@@ -1178,6 +1178,9 @@ describe('QuickDanmakuBar & launch/boomerang orchestration', () => {
         return { left: 542, top: 340, width: 418, height: 74, right: 960, bottom: 414, x: 542, y: 340, toJSON: () => ({}) } as DOMRect
       }
       if (this.classList.contains('quick-say-tab')) {
+        if (this.dataset.expandedTab === 'true' && this.dataset.measureSmall !== 'true') {
+          return { left: 866, top: 374, width: 94, height: 40, right: 960, bottom: 414, x: 866, y: 374, toJSON: () => ({}) } as DOMRect
+        }
         return { left: 920, top: 374, width: 40, height: 40, right: 960, bottom: 414, x: 920, y: 374, toJSON: () => ({}) } as DOMRect
       }
       return origGetRect.call(this)
@@ -1203,7 +1206,8 @@ describe('QuickDanmakuBar & launch/boomerang orchestration', () => {
       openAnim!.onfinish?.()
       expect(panel.dataset.morphing).toBeUndefined()
 
-      // Collapse morph: shrinks directly from 418x74 -> 40x40 with zero opacity fade on the shell.
+      // Case 1: pointer NOT over collapsed button rect -> shrinks directly to compact 40x40 button.
+      fireEvent.pointerMove(window, { clientX: 400, clientY: 200 })
       animations = []
       fireEvent.click(screen.getByRole('button', { name: '收起快捷发弹幕' }))
       await act(async () => { await Promise.resolve() })
@@ -1214,10 +1218,13 @@ describe('QuickDanmakuBar & launch/boomerang orchestration', () => {
       const ghostShell = ghost?.querySelector('.quick-say-panel') as HTMLElement | null
       expect(ghostShell).not.toBeNull()
       expect(ghost?.querySelector('.quick-say-handles')).toBeNull()
-      expect(ghostShell?.querySelector('.quick-say-morph-tab-face')).not.toBeNull()
+      const tabFace1 = ghostShell?.querySelector('.quick-say-morph-tab-face') as HTMLElement | null
+      expect(tabFace1).not.toBeNull()
+      expect(tabFace1?.dataset.expandedTab).toBeUndefined()
 
       const tab = container.querySelector('.quick-say-tab') as HTMLElement
       expect(tab.dataset.morphHidden).toBe('true')
+      expect(tab.dataset.expandedTab).toBeUndefined()
 
       const collapseAnim = animations.find(a => a.node === ghostShell)
       expect(collapseAnim).toBeDefined()
@@ -1230,8 +1237,49 @@ describe('QuickDanmakuBar & launch/boomerang orchestration', () => {
       expect(collapseAnim!.keyframes[1]).toMatchObject({ width: '40px', height: '40px' })
       expect(collapseAnim!.keyframes.every(frame => frame.opacity === undefined)).toBe(true)
 
-      // Rapid reopen cancels and removes the collapse morph shell and restores hidden state cleanly.
+      // Finish all collapse animations -> tab reveals cleanly with no expanded lock.
+      for (const a of animations) a.onfinish?.()
+      expect(container.querySelector('.quick-say.is-exiting-ghost')).toBeNull()
+      expect(tab.dataset.morphHidden).toBeUndefined()
+      expect(tab.dataset.expandedTab).toBeUndefined()
+
+      // Case 2: pointer IS hovering over collapsed button rect -> shrinks directly to expanded 94x40 button.
       fireEvent.click(tab)
+      await screen.findByRole('textbox', { name: '快捷哔哩哔哩弹幕内容' })
+      fireEvent.pointerMove(window, { clientX: 938, clientY: 392 })
+      animations = []
+      fireEvent.click(screen.getByRole('button', { name: '收起快捷发弹幕' }))
+      await act(async () => { await Promise.resolve() })
+
+      const ghost2 = container.querySelector('.quick-say.is-exiting-ghost') as HTMLElement | null
+      const ghostShell2 = ghost2?.querySelector('.quick-say-panel') as HTMLElement | null
+      const tabFace2 = ghostShell2?.querySelector('.quick-say-morph-tab-face') as HTMLElement | null
+      const tab2 = container.querySelector('.quick-say-tab') as HTMLElement
+      expect(tabFace2?.dataset.expandedTab).toBe('true')
+      expect(tab2.dataset.expandedTab).toBe('true')
+
+      const collapseAnim2 = animations.find(a => a.node === ghostShell2)
+      expect(collapseAnim2).toBeDefined()
+      expect(collapseAnim2!.keyframes[0]).toMatchObject({ width: '418px', height: '74px' })
+      expect(collapseAnim2!.keyframes[1]).toMatchObject({ width: '94px', height: '40px' })
+      expect(collapseAnim2!.keyframes.every(frame => frame.opacity === undefined)).toBe(true)
+
+      // Finishing hands off directly in expanded state (zero snap), then releases lock after 2 rAFs.
+      for (const a of animations) a.onfinish?.()
+      expect(tab2.dataset.morphHidden).toBeUndefined()
+      expect(tab2.dataset.expandedTab).toBe('true')
+      act(() => { flushRaf(16) })
+      expect(tab2.dataset.expandedTab).toBe('true')
+      act(() => { flushRaf(32) })
+      expect(tab2.dataset.expandedTab).toBeUndefined()
+
+      // Rapid reopen mid-collapse cancels and removes the collapse morph shell cleanly.
+      fireEvent.click(tab2)
+      await screen.findByRole('textbox', { name: '快捷哔哩哔哩弹幕内容' })
+      fireEvent.click(screen.getByRole('button', { name: '收起快捷发弹幕' }))
+      await act(async () => { await Promise.resolve() })
+      expect(container.querySelector('.quick-say.is-exiting-ghost')).not.toBeNull()
+      fireEvent.click(container.querySelector('.quick-say-tab') as HTMLElement)
       await screen.findByRole('textbox', { name: '快捷哔哩哔哩弹幕内容' })
       expect(container.querySelector('.quick-say.is-exiting-ghost')).toBeNull()
 

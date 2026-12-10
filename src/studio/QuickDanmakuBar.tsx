@@ -91,8 +91,18 @@ const QUICK_INITIAL_TAB_EASE = 'cubic-bezier(0.22, 1, 0.36, 1)'
 interface QuickMorphBox {
   rect: DOMRect
   borderRadius: string
+  appearance: QuickShellAppearance
   anchor: QuickDanmakuAnchor
   scale: number
+}
+
+interface QuickShellAppearance {
+  backgroundColor: string
+  borderTopColor: string
+  borderRightColor: string
+  borderBottomColor: string
+  borderLeftColor: string
+  boxShadow: string
 }
 
 interface PendingCollapseMorph {
@@ -100,9 +110,34 @@ interface PendingCollapseMorph {
   scrollPairs: ScrollPair[]
   panelRect: DOMRect
   panelRadius: string
+  panelAppearance: QuickShellAppearance
   contentWidth: number
   anchor: QuickDanmakuAnchor
   scale: number
+}
+
+function readShellAppearance(el: HTMLElement): QuickShellAppearance {
+  const cs = window.getComputedStyle(el)
+  return {
+    backgroundColor: cs.backgroundColor || '',
+    borderTopColor: cs.borderTopColor || '',
+    borderRightColor: cs.borderRightColor || '',
+    borderBottomColor: cs.borderBottomColor || '',
+    borderLeftColor: cs.borderLeftColor || '',
+    boxShadow: cs.boxShadow || '',
+  }
+}
+
+function assignAppearanceKeyframe(frame: Keyframe, from: QuickShellAppearance, to: QuickShellAppearance, which: 'from' | 'to'): void {
+  const src = which === 'from' ? from : to
+  if (from.backgroundColor && to.backgroundColor) frame.backgroundColor = src.backgroundColor
+  if (from.borderTopColor && to.borderTopColor) frame.borderTopColor = src.borderTopColor
+  if (from.borderRightColor && to.borderRightColor) frame.borderRightColor = src.borderRightColor
+  if (from.borderBottomColor && to.borderBottomColor) frame.borderBottomColor = src.borderBottomColor
+  if (from.borderLeftColor && to.borderLeftColor) frame.borderLeftColor = src.borderLeftColor
+  if (from.boxShadow && to.boxShadow && from.boxShadow !== 'none' && to.boxShadow !== 'none') {
+    frame.boxShadow = src.boxShadow
+  }
 }
 
 function quickTabBorderRadius(anchor: QuickDanmakuAnchor, scale: number): string {
@@ -207,7 +242,7 @@ function QuickTabHost({
       const anchor = activeAnchorRef.current
       const scale = renderMetricsRef.current.scale
       const borderRadius = window.getComputedStyle(tab).borderRadius || quickTabBorderRadius(anchor, scale)
-      onCaptureOpenMorph({ rect, borderRadius, anchor, scale })
+      onCaptureOpenMorph({ rect, borderRadius, appearance: readShellAppearance(tab), anchor, scale })
     }
   }, [activeAnchorRef, gestureRef, hasPlatformRef, onCaptureOpenMorph, renderMetricsRef, unmountingRef])
 
@@ -259,6 +294,7 @@ function QuickPanelHost({
       const anchor = activeAnchorRef.current
       const scale = renderMetricsRef.current.scale
       const panelRadius = window.getComputedStyle(panel).borderRadius || quickPanelBorderRadius(anchor, scale)
+      const panelAppearance = readShellAppearance(panel)
       const content = panel.querySelector<HTMLElement>('.quick-say-form, .quick-say-gate')
       const lockedWidth = content ? parseFloat(content.style.width) : NaN
       const contentWidth = Number.isFinite(lockedWidth) && lockedWidth > 0
@@ -275,6 +311,7 @@ function QuickPanelHost({
         scrollPairs,
         panelRect,
         panelRadius,
+        panelAppearance,
         contentWidth,
         anchor,
         scale,
@@ -326,6 +363,8 @@ export function QuickDanmakuBar({
   const pendingOpenMorphRef = useRef<QuickMorphBox | null>(null)
   const pendingCollapseMorphRef = useRef<PendingCollapseMorph | null>(null)
   const activeCollapseGhostRef = useRef<{ shell: HTMLElement } | null>(null)
+  const pointerPosRef = useRef<{ x: number; y: number } | null>(null)
+  const expandedTabReleaseRafRef = useRef<number | null>(null)
   const snapAnimRef = useRef<Animation | null>(null)
   const catchAnimRef = useRef<Animation | null>(null)
   const hasEnteredRef = useRef(false)
@@ -627,11 +666,43 @@ export function QuickDanmakuBar({
     return () => cancelAnimationFrame(frame)
   }, [open, focusToken, platform])
 
-  // One-shot WAAPI container morph strictly on open/collapse transitions (never re-triggered by anchor snaps or drag end).
+  // Track live pointer coordinates so collapse can decide upfront whether the collapsed button sits
+  // under the cursor (morph directly into the expanded hover button vs the compact icon button).
   const hasPlatform = platform !== null
+  useEffect(() => {
+    if (!hasPlatform) {
+      pointerPosRef.current = null
+      return
+    }
+    const updatePointer = (event: PointerEvent): void => {
+      pointerPosRef.current = { x: event.clientX, y: event.clientY }
+    }
+    const clearPointer = (): void => {
+      pointerPosRef.current = null
+    }
+    window.addEventListener('pointermove', updatePointer, { passive: true })
+    window.addEventListener('pointerdown', updatePointer, { passive: true })
+    document.addEventListener('mouseleave', clearPointer)
+    window.addEventListener('blur', clearPointer)
+    return () => {
+      window.removeEventListener('pointermove', updatePointer)
+      window.removeEventListener('pointerdown', updatePointer)
+      document.removeEventListener('mouseleave', clearPointer)
+      window.removeEventListener('blur', clearPointer)
+    }
+  }, [hasPlatform])
+
+  // One-shot WAAPI container morph strictly on open/collapse transitions (never re-triggered by anchor snaps or drag end).
   const hasPlatformRef = useRef(hasPlatform)
   hasPlatformRef.current = hasPlatform
   const unmountingRef = useRef(false)
+
+  const cancelExpandedTabRelease = useCallback(() => {
+    if (expandedTabReleaseRafRef.current !== null) {
+      cancelAnimationFrame(expandedTabReleaseRafRef.current)
+      expandedTabReleaseRafRef.current = null
+    }
+  }, [])
 
   const captureOpenMorph = useCallback((snapshot: QuickMorphBox) => {
     pendingOpenMorphRef.current = snapshot
@@ -660,12 +731,14 @@ export function QuickDanmakuBar({
       unmountingRef.current = true
       pendingOpenMorphRef.current = null
       pendingCollapseMorphRef.current = null
+      cancelExpandedTabRelease()
       finishOpenMorphSync(false)
       cancelSlotGhost(resolveStageNode() ?? stageAtMount, QUICK_SAY_COLLAPSE_GHOST_SLOT)
     }
-  }, [finishOpenMorphSync, resolveStageNode])
+  }, [cancelExpandedTabRelease, finishOpenMorphSync, resolveStageNode])
 
   useLayoutEffect(() => {
+    cancelExpandedTabRelease()
     finishOpenMorphSync(false)
     snapAnimRef.current?.cancel()
     snapAnimRef.current = null
@@ -700,6 +773,7 @@ export function QuickDanmakuBar({
           fromMorph = {
             rect: liveRect,
             borderRadius: window.getComputedStyle(liveCollapseShell).borderRadius || quickTabBorderRadius(anchor, scale),
+            appearance: readShellAppearance(liveCollapseShell),
             anchor,
             scale,
           }
@@ -739,21 +813,24 @@ export function QuickDanmakuBar({
         }
         cleanupOpenMorphRef.current = cleanupDom
 
+        const panelAppearance = readShellAppearance(panel)
+        const openStartFrame: Keyframe = {
+          width: `${fromMorph.rect.width}px`,
+          height: `${fromMorph.rect.height}px`,
+          borderRadius: fromMorph.borderRadius,
+          transform: `translate3d(${dx}px, ${dy}px, 0)`,
+        }
+        const openEndFrame: Keyframe = {
+          width: `${panelRect.width}px`,
+          height: `${panelRect.height}px`,
+          borderRadius: quickPanelBorderRadius(anchor, scale),
+          transform: 'translate3d(0, 0, 0)',
+        }
+        assignAppearanceKeyframe(openStartFrame, fromMorph.appearance, panelAppearance, 'from')
+        assignAppearanceKeyframe(openEndFrame, fromMorph.appearance, panelAppearance, 'to')
+
         const anim = panel.animate(
-          [
-            {
-              width: `${fromMorph.rect.width}px`,
-              height: `${fromMorph.rect.height}px`,
-              borderRadius: fromMorph.borderRadius,
-              transform: `translate3d(${dx}px, ${dy}px, 0)`,
-            },
-            {
-              width: `${panelRect.width}px`,
-              height: `${panelRect.height}px`,
-              borderRadius: quickPanelBorderRadius(anchor, scale),
-              transform: 'translate3d(0, 0, 0)',
-            },
-          ],
+          [openStartFrame, openEndFrame],
           { duration: QUICK_OPEN_MORPH_MS, easing: QUICK_OPEN_MORPH_EASE },
         )
         enterAnimRef.current = anim
@@ -806,10 +883,42 @@ export function QuickDanmakuBar({
       scheduleSlotGhost(host, QUICK_SAY_COLLAPSE_GHOST_SLOT, () => {
         if (!tab.isConnected || !host.isConnected) return null
         const hostRect = host.getBoundingClientRect()
-        const tabRect = tab.getBoundingClientRect()
-        if (hostRect.width <= 0 || hostRect.height <= 0 || tabRect.width <= 0 || tabRect.height <= 0) return null
+        if (hostRect.width <= 0 || hostRect.height <= 0) return null
 
-        const { clone, scrollPairs, panelRect, panelRadius, contentWidth, anchor, scale } = fromPanel
+        const { clone, scrollPairs, panelRect, panelRadius, panelAppearance, contentWidth, anchor, scale } = fromPanel
+
+        // Hide live tab via `visibility: hidden` (never `opacity: 0`, which triggers a 300ms opacity
+        // fade-in transition when revealed) and deterministically measure the unhovered small tab box.
+        tab.dataset.morphHidden = 'true'
+        tab.removeAttribute('data-expanded-tab')
+        if (anchor !== 'free') tab.dataset.measureSmall = 'true'
+        const smallRect = tab.getBoundingClientRect()
+        if (anchor !== 'free') tab.removeAttribute('data-measure-small')
+        if (smallRect.width <= 0 || smallRect.height <= 0) {
+          tab.removeAttribute('data-morph-hidden')
+          return null
+        }
+
+        const ptr = pointerPosRef.current
+        const pointerOverSmallTab = (ptr !== null
+          && ptr.x >= smallRect.left
+          && ptr.x <= smallRect.right
+          && ptr.y >= smallRect.top
+          && ptr.y <= smallRect.bottom)
+          || (ptr === null && tab.matches(':hover'))
+
+        if (pointerOverSmallTab) {
+          tab.dataset.expandedTab = 'true'
+        }
+        const targetRect = pointerOverSmallTab ? tab.getBoundingClientRect() : smallRect
+        if (targetRect.width <= 0 || targetRect.height <= 0) {
+          tab.removeAttribute('data-expanded-tab')
+          tab.removeAttribute('data-morph-hidden')
+          return null
+        }
+        const targetRadius = window.getComputedStyle(tab).borderRadius || quickTabBorderRadius(anchor, scale)
+        const targetAppearance = readShellAppearance(tab)
+
         clone.dataset.morphing = 'collapse'
         clone.style.width = `${panelRect.width}px`
         clone.style.height = `${panelRect.height}px`
@@ -823,6 +932,7 @@ export function QuickDanmakuBar({
 
         const tabFace = document.createElement('div')
         tabFace.className = 'quick-say-morph-tab-face'
+        if (pointerOverSmallTab) tabFace.dataset.expandedTab = 'true'
         cloneVisualChildrenInto(tab, tabFace)
         clone.appendChild(tabFace)
 
@@ -838,31 +948,31 @@ export function QuickDanmakuBar({
         ghostRoot.style.bottom = 'auto'
         ghostRoot.appendChild(clone)
 
-        tab.dataset.morphHidden = 'true'
         host.appendChild(ghostRoot)
         applyScrollOffsets(scrollPairs)
         activeCollapseGhostRef.current = { shell: clone }
 
-        const dx = tabRect.left - panelRect.left
-        const dy = tabRect.top - panelRect.top
-        const targetRadius = window.getComputedStyle(tab).borderRadius || quickTabBorderRadius(anchor, scale)
+        const dx = targetRect.left - panelRect.left
+        const dy = targetRect.top - panelRect.top
+
+        const startFrame: Keyframe = {
+          width: `${panelRect.width}px`,
+          height: `${panelRect.height}px`,
+          borderRadius: panelRadius,
+          transform: 'translate3d(0, 0, 0)',
+        }
+        const endFrame: Keyframe = {
+          width: `${targetRect.width}px`,
+          height: `${targetRect.height}px`,
+          borderRadius: targetRadius,
+          transform: `translate3d(${dx}px, ${dy}px, 0)`,
+        }
+        assignAppearanceKeyframe(startFrame, panelAppearance, targetAppearance, 'from')
+        assignAppearanceKeyframe(endFrame, panelAppearance, targetAppearance, 'to')
 
         const animations: Animation[] = [
           clone.animate(
-            [
-              {
-                width: `${panelRect.width}px`,
-                height: `${panelRect.height}px`,
-                borderRadius: panelRadius,
-                transform: 'translate3d(0, 0, 0)',
-              },
-              {
-                width: `${tabRect.width}px`,
-                height: `${tabRect.height}px`,
-                borderRadius: targetRadius,
-                transform: `translate3d(${dx}px, ${dy}px, 0)`,
-              },
-            ],
+            [startFrame, endFrame],
             {
               duration: QUICK_COLLAPSE_MORPH_MS,
               easing: QUICK_COLLAPSE_MORPH_EASE,
@@ -908,6 +1018,19 @@ export function QuickDanmakuBar({
             if (activeCollapseGhostRef.current?.shell === clone) {
               activeCollapseGhostRef.current = null
             }
+            if (pointerOverSmallTab && tab.isConnected) {
+              // Hold the expanded state across the reveal paint so Chromium's live :hover hit-test
+              // settles before dropping data-expanded-tab (preventing a snap back and re-expand).
+              cancelExpandedTabRelease()
+              expandedTabReleaseRafRef.current = requestAnimationFrame(() => {
+                expandedTabReleaseRafRef.current = requestAnimationFrame(() => {
+                  expandedTabReleaseRafRef.current = null
+                  tab.removeAttribute('data-expanded-tab')
+                })
+              })
+            } else {
+              tab.removeAttribute('data-expanded-tab')
+            }
           },
         }
       })
@@ -934,7 +1057,7 @@ export function QuickDanmakuBar({
     const clear = (): void => { if (enterAnimRef.current === anim) enterAnimRef.current = null }
     anim.onfinish = clear
     anim.oncancel = clear
-  }, [finishOpenMorphSync, hasPlatform, measureOwnSize, open, resolveStageNode])
+  }, [cancelExpandedTabRelease, finishOpenMorphSync, hasPlatform, measureOwnSize, open, resolveStageNode])
 
   // Cancel any entry/snap/catch animations or active drag gesture on unmount.
   useEffect(() => () => {

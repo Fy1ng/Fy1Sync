@@ -856,6 +856,17 @@ button {
 }
 
 .studio .quick-say-tab[data-morph-hidden='true'] {
+  visibility: hidden !important;
+  transition: none !important;
+}
+
+.studio .quick-say-tab[data-morph-hidden='true'] .quick-say-tab-label {
+  transition: none !important;
+}
+
+.studio .quick-say-tab[data-measure-small='true'] .quick-say-tab-label {
+  max-width: 0 !important;
+  margin-left: 0 !important;
   opacity: 0 !important;
   transition: none !important;
 }
@@ -866,6 +877,10 @@ button {
   justify-content: flex-start;
   overflow: hidden !important;
   transition: none !important;
+}
+
+.studio .quick-say-panel[data-morphing='collapse'] {
+  backdrop-filter: blur(16px);
 }
 
 .studio .quick-say[data-anchor='left'] .quick-say-panel[data-morphing] {
@@ -893,6 +908,16 @@ button {
   width: calc(16px * var(--qs-scale));
   height: calc(16px * var(--qs-scale));
   flex: none;
+}
+
+.studio .quick-say-morph-tab-face .quick-say-tab-label {
+  transition: none !important;
+}
+
+.studio .quick-say-morph-tab-face[data-expanded-tab='true'] .quick-say-tab-label {
+  max-width: calc(64px * var(--qs-scale));
+  margin-left: calc(6px * var(--qs-scale));
+  opacity: 1;
 }
 
 .studio .quick-say[data-dragging='true'] {
@@ -963,20 +988,20 @@ button {
   opacity: 1;
 }
 
-.studio .quick-say-tab:is(:hover, :focus-visible) {
+.studio .quick-say-tab:is(:hover, :focus-visible, [data-expanded-tab='true']) {
   background: rgb(32 32 38 / 92%);
   border-color: rgb(255 255 255 / 22%);
 }
 
-.studio .quick-say[data-anchor='right'] .quick-say-tab:is(:hover, :focus-visible) {
+.studio .quick-say[data-anchor='right'] .quick-say-tab:is(:hover, :focus-visible, [data-expanded-tab='true']) {
   border-right-color: transparent;
 }
 
-.studio .quick-say[data-anchor='left'] .quick-say-tab:is(:hover, :focus-visible) {
+.studio .quick-say[data-anchor='left'] .quick-say-tab:is(:hover, :focus-visible, [data-expanded-tab='true']) {
   border-left-color: transparent;
 }
 
-.studio .quick-say-tab:is(:hover, :focus-visible) .quick-say-tab-label {
+.studio .quick-say-tab:is(:hover, :focus-visible, [data-expanded-tab='true']) .quick-say-tab-label {
   max-width: calc(64px * var(--qs-scale));
   margin-left: calc(6px * var(--qs-scale));
   opacity: 1;
