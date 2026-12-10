@@ -2394,6 +2394,7 @@ describe('domestic acquisition credential boundaries', () => {
       fetchImpl: async (input: string | URL | Request) => String(input).startsWith('https://wup.huya.com')
         ? new Response('wup down', { status: 503 }) : new Response(pageHtml),
       buffer: manager,
+      mediaInput: async (url) => ({ url, proxyUrl: '', readBytes: () => 1_213_569 }),
       network: () => ({
         route: async () => ({ kind: 'direct' as const }),
         media: DEFAULT_MEDIA_NETWORK,
@@ -2406,6 +2407,568 @@ describe('domestic acquisition credential boundaries', () => {
     } finally {
       h.acquisition.dispose()
       await manager.dispose()
+      await rm(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  it('downgrades Huya 4K to 2K when every CDN exits before first segment without 403, and preserves staged 2K on manual 4K switch exhaustion', async () => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'syncer-huya-4k-pre-eof-'))
+    const token = 'wsTime=6ad3bc50&fm=Zml4dHVyZV9zdHJlYW0%3D&ctype=huya_live&t=100&fs=bgct'
+    const pageHtml = huyaPage()
+      .replace(/"gameStreamInfoList": \[[^\]]*\]/, `"gameStreamInfoList": ${JSON.stringify([
+        { sCdnType: 'TX', iWebPriorityRate: 300, sStreamName: 'stream-a', sFlvUrl: 'http://tx.flv.huya.com/src', sFlvUrlSuffix: 'flv', lPresenterUid: '12345678', sFlvAntiCode: token },
+        { sCdnType: 'HS', iWebPriorityRate: 200, sStreamName: 'stream-b', sFlvUrl: 'http://hs.flv.huya.com/src', sFlvUrlSuffix: 'flv', lPresenterUid: '12345678', sFlvAntiCode: token },
+        { sCdnType: 'AL', iWebPriorityRate: 100, sStreamName: 'stream-c', sFlvUrl: 'http://al.flv.huya.com/src', sFlvUrlSuffix: 'flv', lPresenterUid: '12345678', sFlvAntiCode: token },
+      ])}`)
+      .replace(/"vMultiStreamInfo": \[[^\]]*\]/, `"vMultiStreamInfo": ${JSON.stringify([
+        { iBitRate: 20000, sDisplayName: '4K', iCodecType: 1 },
+        { iBitRate: 14000, sDisplayName: '2K', iCodecType: 1 },
+        { iBitRate: 0, sDisplayName: '原画', iCodecType: 0 },
+      ])}`)
+    const spawned: Array<{ host: string; ratio: string }> = []
+    const spawn = vi.fn((_file: string, args: string[]) => {
+      const inputUrl = new URL(args[args.indexOf('-i') + 1]!)
+      const ratio = inputUrl.searchParams.get('ratio') ?? '0'
+      spawned.push({ host: inputUrl.hostname, ratio })
+      const child = Object.assign(new EventEmitter(), {
+        pid: 4610 + spawned.length, stderr: new PassThrough(), stdout: new PassThrough(),
+        kill: vi.fn(() => { child.emit('close', null, 'SIGKILL'); return true }),
+      }) as BufferChild & EventEmitter & { stderr: PassThrough; stdout: PassThrough }
+      const manifest = args.at(-1)!
+      const directory = path.dirname(manifest)
+      const run = /raw_(\d+)\.m3u8$/.exec(manifest)![1]!
+      setImmediate(async () => {
+        if (ratio === '20000') {
+          // Simulate 200 OK stale-cache instant EOF (zero segments, no HTTP 403).
+          child.emit('close', 0)
+          return
+        }
+        const segment = `segment_${run}_000000000.ts`
+        await writeFile(path.join(directory, segment), 'video-bytes')
+        await writeFile(manifest, `#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:4,\n${segment}\n`)
+        child.stdout.write('frame=60\nout_time_us=4000000\n')
+      })
+      return child
+    })
+    const manager = new BufferManager({
+      userDataDir: tmpDir, ffmpegPath: 'fake-ffmpeg', spawn, killTree: async child => { child.kill('SIGKILL') },
+      pollIntervalMs: 15, backoffMs: [10], maxReconnects: 10, deleteGraceMs: 0,
+    })
+    const h = harness({
+      fetchImpl: async (input: string | URL | Request) => String(input).startsWith('https://wup.huya.com')
+        ? new Response('wup down', { status: 503 }) : new Response(pageHtml),
+      buffer: manager,
+      mediaInput: async (url) => ({ url, proxyUrl: '', readBytes: () => 1_213_569 }),
+      network: () => ({
+        route: async () => ({ kind: 'direct' as const }),
+        media: DEFAULT_MEDIA_NETWORK,
+      }),
+    })
+    try {
+      const initial = await h.acquisition.resolve('825801', 'huya', 'official', undefined, false, undefined, undefined, undefined, true)
+      expect(initial).toMatchObject({
+        ok: true,
+        stream: {
+          quality: '14000',
+          notes: ['虎牙 4K 暂不可用，已自动切换为 2K'],
+        },
+      })
+      expect(spawned).toEqual([
+        { host: 'tx.flv.huya.com', ratio: '20000' },
+        { host: 'hs.flv.huya.com', ratio: '20000' },
+        { host: 'al.flv.huya.com', ratio: '20000' },
+        { host: 'tx.flv.huya.com', ratio: '14000' },
+      ])
+      const activeUrlBefore = initial.ok ? initial.stream.url : ''
+
+      // Manual switch back to broken 4K (all CDNs EOF with no 403 -> huya-no-untried-cdn)
+      // must preserve the healthy 2K buffer rather than failing out or rebuilding.
+      const switched = await h.acquisition.switchQuality('official', '20000')
+      expect(switched).toMatchObject({
+        ok: true,
+        stream: {
+          url: activeUrlBefore,
+          quality: '14000',
+          notes: expect.arrayContaining(['暂时无法播放虎牙 4K，已恢复原清晰度']),
+        },
+      })
+    } finally {
+      h.acquisition.dispose()
+      await manager.dispose()
+      await rm(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  it('auto-downgrades Huya 4K post-publish after TX EOF + HS 403 + AL stale-cache burst EOF, rotates 2K CDNs on pre-publish 2K failure, and stays pinned to 2K', async () => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'syncer-huya-4k-post-eof-'))
+    const token = 'wsTime=6ad3bc50&fm=Zml4dHVyZV9zdHJlYW0%3D&ctype=huya_live&t=100&fs=bgct'
+    const pageHtml = huyaPage()
+      .replace(/"gameStreamInfoList": \[[^\]]*\]/, `"gameStreamInfoList": ${JSON.stringify([
+        { sCdnType: 'TX', iWebPriorityRate: 300, sStreamName: 'stream-a', sFlvUrl: 'http://tx.flv.huya.com/src', sFlvUrlSuffix: 'flv', lPresenterUid: '12345678', sFlvAntiCode: token },
+        { sCdnType: 'HS', iWebPriorityRate: 200, sStreamName: 'stream-b', sFlvUrl: 'http://hs.flv.huya.com/src', sFlvUrlSuffix: 'flv', lPresenterUid: '12345678', sFlvAntiCode: token },
+        { sCdnType: 'AL', iWebPriorityRate: 100, sStreamName: 'stream-c', sFlvUrl: 'http://al.flv.huya.com/src', sFlvUrlSuffix: 'flv', lPresenterUid: '12345678', sFlvAntiCode: token },
+      ])}`)
+      .replace(/"vMultiStreamInfo": \[[^\]]*\]/, `"vMultiStreamInfo": ${JSON.stringify([
+        { iBitRate: 20000, sDisplayName: '4K', iCodecType: 1 },
+        { iBitRate: 14000, sDisplayName: '2K', iCodecType: 1 },
+        { iBitRate: 0, sDisplayName: '原画', iCodecType: 0 },
+      ])}`)
+    const spawned: Array<{ host: string; ratio: string; child: BufferChild & EventEmitter & { stderr: PassThrough; stdout: PassThrough } }> = []
+    let al4kChild: (BufferChild & EventEmitter & { stderr: PassThrough; stdout: PassThrough }) | undefined
+    let hs2kChild: (BufferChild & EventEmitter & { stderr: PassThrough; stdout: PassThrough }) | undefined
+    const spawn = vi.fn((_file: string, args: string[]) => {
+      const inputUrl = new URL(args[args.indexOf('-i') + 1]!)
+      const host = inputUrl.hostname
+      const ratio = inputUrl.searchParams.get('ratio') ?? '0'
+      const child = Object.assign(new EventEmitter(), {
+        pid: 4710 + spawned.length, stderr: new PassThrough(), stdout: new PassThrough(),
+        kill: vi.fn(() => { child.emit('close', null, 'SIGKILL'); return true }),
+      }) as BufferChild & EventEmitter & { stderr: PassThrough; stdout: PassThrough }
+      const entry = { host, ratio, child }
+      spawned.push(entry)
+      const manifest = args.at(-1)!
+      const directory = path.dirname(manifest)
+      const run = /raw_(\d+)\.m3u8$/.exec(manifest)![1]!
+      const ext = args.includes('fmp4') ? 'm4s' : 'ts'
+      setImmediate(async () => {
+        if (ratio === '20000' && host === 'tx.flv.huya.com') {
+          // Run 0: stale cache flushed bytes and exited before sealing any segment (no 403).
+          child.emit('close', 0)
+          return
+        }
+        if (ratio === '20000' && host === 'hs.flv.huya.com') {
+          // Run 1: cold origin returns 403.
+          child.stderr.write('Server returned 403 Forbidden (access denied)\n')
+          child.emit('close', 1)
+          return
+        }
+        if (ratio === '20000' && host === 'al.flv.huya.com') {
+          // Run 2: warm edge cache burst publishes 1 HEVC fMP4 segment (false ready!), then closes.
+          al4kChild = child
+          const init = `init_${run}.mp4`
+          const segment = `segment_${run}_000000000.${ext}`
+          await writeFile(path.join(directory, init), 'init-bytes')
+          await writeFile(path.join(directory, segment), 'hevc-cached-gop')
+          await writeFile(manifest, `#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-MAP:URI="${init}"\n#EXTINF:4,\n${segment}\n`)
+          child.stdout.write('frame=60\nout_time_us=4000000\n')
+          return
+        }
+        if (ratio === '14000' && host === 'tx.flv.huya.com' && spawned.filter(s => s.ratio === '14000' && s.host === 'tx.flv.huya.com').length === 1) {
+          // Run 3: 2K on TX fails pre-publish with 403 -> must rotate to 2K/HS instead of bouncing back to 4K!
+          child.stderr.write('Server returned 403 Forbidden (access denied)\n')
+          child.emit('close', 1)
+          return
+        }
+        // Run 4 (2K/HS) and subsequent 2K reconnects succeed cleanly with AVC TS segments.
+        if (ratio === '14000' && host === 'hs.flv.huya.com' && !hs2kChild) hs2kChild = child
+        const segment = `segment_${run}_000000000.${ext}`
+        await writeFile(path.join(directory, segment), 'avc-video-bytes')
+        await writeFile(manifest, `#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:4,\n${segment}\n`)
+        child.stdout.write('frame=60\nout_time_us=4000000\n')
+      })
+      return child
+    })
+    const manager = new BufferManager({
+      userDataDir: tmpDir, ffmpegPath: 'fake-ffmpeg', spawn, killTree: async child => { child.kill('SIGKILL') },
+      pollIntervalMs: 15, backoffMs: [10], maxReconnects: 10, deleteGraceMs: 0,
+    })
+    const events: BufferState[] = []
+    const h = harness({
+      fetchImpl: async (input: string | URL | Request) => String(input).startsWith('https://wup.huya.com')
+        ? new Response('wup down', { status: 503 }) : new Response(pageHtml),
+      buffer: manager,
+      mediaInput: async (url) => ({
+        url,
+        proxyUrl: '',
+        // Ensure TX's instant 0-segment EOF still reports observedMedia via final readBytes sampling!
+        readBytes: () => 1_213_569,
+      }),
+      network: () => ({
+        route: async () => ({ kind: 'direct' as const }),
+        media: DEFAULT_MEDIA_NETWORK,
+      }),
+    })
+    const unsub = h.acquisition.subscribe(s => { if (s.role === 'official') events.push(s) })
+    try {
+      const initial = await h.acquisition.resolve('825801', 'huya', 'official', undefined, false, undefined, undefined, undefined, true)
+      expect(initial).toMatchObject({ ok: true, stream: { quality: '20000', videoCodec: 'hevc' } })
+      const initialUrl = initial.ok ? initial.stream.url : ''
+      const initialGen = initial.ok ? initial.stream.bufferGeneration : 0
+
+      // Immediately kill AL 4K (stale-cache burst EOF before stabilizing).
+      al4kChild!.emit('close', 0)
+
+      // Must immediately step down to 2K (zero wasted 4K retries!), rotate 2K/TX -> 2K/HS,
+      // rotate buffer URL + bump bufferGeneration, clear videoCodec, and emit auth-denial notice.
+      await vi.waitFor(() => expect(h.acquisition.describe('official')?.quality).toBe('14000'))
+      const downgraded = h.acquisition.describe('official')!
+      expect(downgraded.videoCodec).toBeUndefined()
+      expect(downgraded.url).not.toBe(initialUrl)
+      expect(downgraded.bufferGeneration).toBeGreaterThan(initialGen!)
+      expect(downgraded.notes).toEqual(['虎牙拒绝播放 4K，已自动切换为 2K。请在官网确认该画质的观看权限'])
+      expect(spawned.map(s => `${s.host}:${s.ratio}`)).toEqual([
+        'tx.flv.huya.com:20000',
+        'hs.flv.huya.com:20000',
+        'al.flv.huya.com:20000',
+        'tx.flv.huya.com:14000',
+        'hs.flv.huya.com:14000',
+      ])
+      await vi.waitFor(() => expect(events.some(e => e.stream?.quality === '14000' && e.stream?.bufferGeneration === downgraded.bufferGeneration)).toBe(true))
+
+      // Subsequent reconnect after 2K is active must stay pinned on 2K (never bounce back to 4K).
+      hs2kChild!.emit('close', 1)
+      await vi.waitFor(() => expect(spawned.length).toBeGreaterThanOrEqual(6))
+      expect(spawned[5]!.ratio).toBe('14000')
+    } finally {
+      unsub()
+      h.acquisition.dispose()
+      await manager.dispose()
+      await rm(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  it('grants one bounded post-publish 4K->2K fallback pass at finite reconnectAttempts limit and ignores pure DNS failures', async () => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'syncer-huya-4k-budget-'))
+    const token = 'wsTime=6ad3bc50&fm=Zml4dHVyZV9zdHJlYW0%3D&ctype=huya_live&t=100&fs=bgct'
+    const pageHtml = huyaPage()
+      .replace(/"gameStreamInfoList": \[[^\]]*\]/, `"gameStreamInfoList": ${JSON.stringify([
+        { sCdnType: 'TX', iWebPriorityRate: 300, sStreamName: 'stream-a', sFlvUrl: 'http://tx.flv.huya.com/src', sFlvUrlSuffix: 'flv', lPresenterUid: '12345678', sFlvAntiCode: token },
+        { sCdnType: 'HS', iWebPriorityRate: 200, sStreamName: 'stream-b', sFlvUrl: 'http://hs.flv.huya.com/src', sFlvUrlSuffix: 'flv', lPresenterUid: '12345678', sFlvAntiCode: token },
+      ])}`)
+      .replace(/"vMultiStreamInfo": \[[^\]]*\]/, `"vMultiStreamInfo": ${JSON.stringify([
+        { iBitRate: 20000, sDisplayName: '4K', iCodecType: 1 },
+        { iBitRate: 14000, sDisplayName: '2K', iCodecType: 1 },
+      ])}`)
+
+    // Subcase 1: finite reconnectAttempts=1 -> Run 0 TX 4K EOF, Run 1 HS 4K publishes then EOFs ->
+    // BufferManager grants bounded fallback budget -> 2K/TX returns 403 -> rotates to 2K/HS and succeeds!
+    let hs4kChild: (BufferChild & EventEmitter & { stderr: PassThrough; stdout: PassThrough }) | undefined
+    const attempts1: Array<{ host: string; ratio: string }> = []
+    const spawn1 = vi.fn((_file: string, args: string[]) => {
+      const inputUrl = new URL(args[args.indexOf('-i') + 1]!)
+      const host = inputUrl.hostname
+      const ratio = inputUrl.searchParams.get('ratio') ?? '0'
+      attempts1.push({ host, ratio })
+      const child = Object.assign(new EventEmitter(), {
+        pid: 4810 + attempts1.length, stderr: new PassThrough(), stdout: new PassThrough(),
+        kill: vi.fn(() => { child.emit('close', null, 'SIGKILL'); return true }),
+      }) as BufferChild & EventEmitter & { stderr: PassThrough; stdout: PassThrough }
+      const manifest = args.at(-1)!
+      const directory = path.dirname(manifest)
+      const run = /raw_(\d+)\.m3u8$/.exec(manifest)![1]!
+      const ext = args.includes('fmp4') ? 'm4s' : 'ts'
+      setImmediate(async () => {
+        if (ratio === '20000') {
+          if (attempts1.length === 1) {
+            child.emit('close', 0)
+            return
+          }
+          hs4kChild = child
+          const init = `init_${run}.mp4`
+          const segment = `segment_${run}_000000000.${ext}`
+          await writeFile(path.join(directory, init), 'init')
+          await writeFile(path.join(directory, segment), 'hevc')
+          await writeFile(manifest, `#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-MAP:URI="${init}"\n#EXTINF:4,\n${segment}\n`)
+          child.stdout.write('frame=60\nout_time_us=4000000\n')
+          return
+        }
+        if (ratio === '14000' && host === 'tx.flv.huya.com') {
+          // First 2K CDN returns 403 -> bounded fallback pass must still try backup 2K/HS!
+          child.stderr.write('Server returned 403 Forbidden (access denied)\n')
+          child.emit('close', 1)
+          return
+        }
+        const segment = `segment_${run}_000000000.${ext}`
+        await writeFile(path.join(directory, segment), 'avc')
+        await writeFile(manifest, `#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:4,\n${segment}\n`)
+        child.stdout.write('frame=60\nout_time_us=4000000\n')
+      })
+      return child
+    })
+    const manager1 = new BufferManager({
+      userDataDir: tmpDir, ffmpegPath: 'fake-ffmpeg', spawn: spawn1, killTree: async child => { child.kill('SIGKILL') },
+      pollIntervalMs: 15, backoffMs: [10], maxReconnects: 1, deleteGraceMs: 0,
+    })
+    const h1 = harness({
+      fetchImpl: async (input: string | URL | Request) => String(input).startsWith('https://wup.huya.com')
+        ? new Response('wup down', { status: 503 }) : new Response(pageHtml),
+      buffer: manager1,
+      mediaInput: async (url) => ({ url, proxyUrl: '', readBytes: () => 500_000 }),
+      network: () => ({
+        route: async () => ({ kind: 'direct' as const }),
+        media: { ...DEFAULT_MEDIA_NETWORK, reconnectAttempts: 1 },
+      }),
+    })
+    try {
+      const initial = await h1.acquisition.resolve('825801', 'huya', 'official', undefined, false, undefined, undefined, undefined, true)
+      expect(initial).toMatchObject({ ok: true, stream: { quality: '20000' } })
+      // attempts is already 1 === reconnectAttempts(1); EOF must still trigger the bounded fallback pass to 2K
+      // AND allow rotating past a 403 on 2K/TX onto healthy 2K/HS.
+      hs4kChild!.emit('close', 0)
+      await vi.waitFor(() => expect(h1.acquisition.describe('official')?.quality).toBe('14000'))
+      expect(attempts1).toEqual([
+        { host: 'tx.flv.huya.com', ratio: '20000' },
+        { host: 'hs.flv.huya.com', ratio: '20000' },
+        { host: 'tx.flv.huya.com', ratio: '14000' },
+        { host: 'hs.flv.huya.com', ratio: '14000' },
+      ])
+    } finally {
+      h1.acquisition.dispose()
+      await manager1.dispose()
+    }
+
+    // Subcase 2: pure pre-segment DNS failures across all 4K CDNs must NOT falsely downgrade 4K to 2K.
+    const preDnsRatios: string[] = []
+    const spawnPreDns = vi.fn((_file: string, args: string[]) => {
+      const inputUrl = new URL(args[args.indexOf('-i') + 1]!)
+      preDnsRatios.push(inputUrl.searchParams.get('ratio') ?? '0')
+      const child = Object.assign(new EventEmitter(), {
+        pid: 4860 + preDnsRatios.length, stderr: new PassThrough(), stdout: new PassThrough(),
+        kill: vi.fn(() => { child.emit('close', null, 'SIGKILL'); return true }),
+      }) as BufferChild & EventEmitter & { stderr: PassThrough; stdout: PassThrough }
+      setImmediate(() => { child.emit('close', 1) })
+      return child
+    })
+    const managerPreDns = new BufferManager({
+      userDataDir: tmpDir, ffmpegPath: 'fake-ffmpeg', spawn: spawnPreDns, killTree: async child => { child.kill('SIGKILL') },
+      pollIntervalMs: 15, backoffMs: [10], maxReconnects: 5, deleteGraceMs: 0,
+    })
+    const hPreDns = harness({
+      fetchImpl: async (input: string | URL | Request) => String(input).startsWith('https://wup.huya.com')
+        ? new Response('wup down', { status: 503 }) : new Response(pageHtml),
+      buffer: managerPreDns,
+      mediaInput: async (url) => ({
+        url,
+        proxyUrl: '',
+        readBytes: () => 0,
+        readFailure: () => ({ stage: 'connect' as const, code: 'dns-failed', message: '域名解析失败' }),
+      }),
+      network: () => ({
+        route: async () => ({ kind: 'direct' as const }),
+        media: DEFAULT_MEDIA_NETWORK,
+      }),
+    })
+    try {
+      const failed = await hPreDns.acquisition.resolve('825801', 'huya', 'official', undefined, false, undefined, undefined, undefined, true)
+      expect(failed.ok).toBe(false)
+      expect(preDnsRatios).toEqual(['20000', '20000'])
+    } finally {
+      hPreDns.acquisition.dispose()
+      await managerPreDns.dispose()
+    }
+
+    // Subcase 3: if pending fallback 2K vanishes from the room menu (unsupported-url) after 2K/TX fails pre-publish,
+    // prepare() must immediately step down to the next available tier (原画) using availableQualities instead of looping on 2K.
+    const pageWithOrigin = huyaPage()
+      .replace(/"gameStreamInfoList": \[[^\]]*\]/, `"gameStreamInfoList": ${JSON.stringify([
+        { sCdnType: 'TX', iWebPriorityRate: 300, sStreamName: 'stream-a', sFlvUrl: 'http://tx.flv.huya.com/src', sFlvUrlSuffix: 'flv', lPresenterUid: '12345678', sFlvAntiCode: token },
+        { sCdnType: 'HS', iWebPriorityRate: 200, sStreamName: 'stream-b', sFlvUrl: 'http://hs.flv.huya.com/src', sFlvUrlSuffix: 'flv', lPresenterUid: '12345678', sFlvAntiCode: token },
+      ])}`)
+      .replace(/"vMultiStreamInfo": \[[^\]]*\]/, `"vMultiStreamInfo": ${JSON.stringify([
+        { iBitRate: 20000, sDisplayName: '4K', iCodecType: 1 },
+        { iBitRate: 14000, sDisplayName: '2K', iCodecType: 1 },
+        { iBitRate: 0, sDisplayName: '原画', iCodecType: 0 },
+      ])}`)
+    const pageWithout2k = pageWithOrigin.replace(/"vMultiStreamInfo": \[[^\]]*\]/, `"vMultiStreamInfo": ${JSON.stringify([
+      { iBitRate: 20000, sDisplayName: '4K', iCodecType: 1 },
+      { iBitRate: 0, sDisplayName: '原画', iCodecType: 0 },
+    ])}`)
+    let drop2kFromMenu = false
+    let hs4kChild3: (BufferChild & EventEmitter & { stderr: PassThrough; stdout: PassThrough }) | undefined
+    const ratios3: string[] = []
+    const spawn3 = vi.fn((_file: string, args: string[]) => {
+      const inputUrl = new URL(args[args.indexOf('-i') + 1]!)
+      const ratio = inputUrl.searchParams.get('ratio') ?? '0'
+      ratios3.push(ratio)
+      const child = Object.assign(new EventEmitter(), {
+        pid: 4880 + ratios3.length, stderr: new PassThrough(), stdout: new PassThrough(),
+        kill: vi.fn(() => { child.emit('close', null, 'SIGKILL'); return true }),
+      }) as BufferChild & EventEmitter & { stderr: PassThrough; stdout: PassThrough }
+      const manifest = args.at(-1)!
+      const directory = path.dirname(manifest)
+      const run = /raw_(\d+)\.m3u8$/.exec(manifest)![1]!
+      const ext = args.includes('fmp4') ? 'm4s' : 'ts'
+      setImmediate(async () => {
+        if (ratio === '20000') {
+          if (ratios3.length === 1) { child.emit('close', 0); return }
+          hs4kChild3 = child
+          const init = `init_${run}.mp4`
+          const segment = `segment_${run}_000000000.${ext}`
+          await writeFile(path.join(directory, init), 'init')
+          await writeFile(path.join(directory, segment), 'hevc')
+          await writeFile(manifest, `#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-MAP:URI="${init}"\n#EXTINF:4,\n${segment}\n`)
+          child.stdout.write('frame=60\nout_time_us=4000000\n')
+          return
+        }
+        if (ratio === '14000') {
+          drop2kFromMenu = true
+          child.emit('close', 0)
+          return
+        }
+        const segment = `segment_${run}_000000000.${ext}`
+        await writeFile(path.join(directory, segment), 'avc')
+        await writeFile(manifest, `#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:4,\n${segment}\n`)
+        child.stdout.write('frame=60\nout_time_us=4000000\n')
+      })
+      return child
+    })
+    const manager3 = new BufferManager({
+      userDataDir: tmpDir, ffmpegPath: 'fake-ffmpeg', spawn: spawn3, killTree: async child => { child.kill('SIGKILL') },
+      pollIntervalMs: 15, backoffMs: [10], maxReconnects: 6, deleteGraceMs: 0,
+    })
+    const h3 = harness({
+      fetchImpl: async (input: string | URL | Request) => String(input).startsWith('https://wup.huya.com')
+        ? new Response('wup down', { status: 503 }) : new Response(drop2kFromMenu ? pageWithout2k : pageWithOrigin),
+      buffer: manager3,
+      mediaInput: async (url) => ({ url, proxyUrl: '', readBytes: () => 500_000 }),
+      network: () => ({
+        route: async () => ({ kind: 'direct' as const }),
+        media: DEFAULT_MEDIA_NETWORK,
+      }),
+    })
+    try {
+      const initial = await h3.acquisition.resolve('825801', 'huya', 'official', undefined, false, undefined, undefined, undefined, true)
+      expect(initial).toMatchObject({ ok: true, stream: { quality: '20000' } })
+      hs4kChild3!.emit('close', 0)
+      await vi.waitFor(() => expect(h3.acquisition.describe('official')?.quality).toBe('0'))
+      expect(ratios3).toEqual(['20000', '20000', '14000', '0'])
+      expect(h3.acquisition.describe('official')?.notes).toEqual(['虎牙 4K 暂不可用，已自动切换为 原画'])
+    } finally {
+      h3.acquisition.dispose()
+      await manager3.dispose()
+    }
+
+    // Subcase 3b: if both 4K and pending 2K vanish and no non-restricted fallback candidate remains,
+    // reconnect must fail fast (non-retryable) even under reconnectAttempts=0 instead of looping forever.
+    const pageOnlyVipLeft = pageWithOrigin.replace(/"vMultiStreamInfo": \[[^\]]*\]/, `"vMultiStreamInfo": ${JSON.stringify([
+      { iBitRate: 22000, sDisplayName: '4KVIP', iCodecType: 1 },
+    ])}`)
+    let dropAllPlayable = false
+    let hs4kChild3b: (BufferChild & EventEmitter & { stderr: PassThrough; stdout: PassThrough }) | undefined
+    const ratios3b: string[] = []
+    const spawn3b = vi.fn((_file: string, args: string[]) => {
+      const inputUrl = new URL(args[args.indexOf('-i') + 1]!)
+      const ratio = inputUrl.searchParams.get('ratio') ?? '0'
+      ratios3b.push(ratio)
+      const child = Object.assign(new EventEmitter(), {
+        pid: 4895 + ratios3b.length, stderr: new PassThrough(), stdout: new PassThrough(),
+        kill: vi.fn(() => { child.emit('close', null, 'SIGKILL'); return true }),
+      }) as BufferChild & EventEmitter & { stderr: PassThrough; stdout: PassThrough }
+      const manifest = args.at(-1)!
+      const directory = path.dirname(manifest)
+      const run = /raw_(\d+)\.m3u8$/.exec(manifest)![1]!
+      const ext = args.includes('fmp4') ? 'm4s' : 'ts'
+      setImmediate(async () => {
+        if (ratio === '20000') {
+          if (ratios3b.length === 1) { child.emit('close', 0); return }
+          hs4kChild3b = child
+          const init = `init_${run}.mp4`
+          const segment = `segment_${run}_000000000.${ext}`
+          await writeFile(path.join(directory, init), 'init')
+          await writeFile(path.join(directory, segment), 'hevc')
+          await writeFile(manifest, `#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-MAP:URI="${init}"\n#EXTINF:4,\n${segment}\n`)
+          child.stdout.write('frame=60\nout_time_us=4000000\n')
+          return
+        }
+        dropAllPlayable = true
+        child.emit('close', 0)
+      })
+      return child
+    })
+    const manager3b = new BufferManager({
+      userDataDir: tmpDir, ffmpegPath: 'fake-ffmpeg', spawn: spawn3b, killTree: async child => { child.kill('SIGKILL') },
+      pollIntervalMs: 15, backoffMs: [10], maxReconnects: 10, deleteGraceMs: 0,
+    })
+    const h3b = harness({
+      fetchImpl: async (input: string | URL | Request) => String(input).startsWith('https://wup.huya.com')
+        ? new Response('wup down', { status: 503 }) : new Response(dropAllPlayable ? pageOnlyVipLeft : pageWithOrigin),
+      buffer: manager3b,
+      mediaInput: async (url) => ({ url, proxyUrl: '', readBytes: () => 500_000 }),
+      network: () => ({
+        route: async () => ({ kind: 'direct' as const }),
+        media: DEFAULT_MEDIA_NETWORK,
+      }),
+    })
+    try {
+      const initial = await h3b.acquisition.resolve('825801', 'huya', 'official', undefined, false, undefined, undefined, undefined, true)
+      expect(initial).toMatchObject({ ok: true, stream: { quality: '20000' } })
+      hs4kChild3b!.emit('close', 0)
+      await vi.waitFor(() => expect(manager3b.stateOf('official')?.state).toBe('failed'))
+      expect(manager3b.stateOf('official')?.failure).toMatchObject({ code: 'source-resolve-failed', nonRetryable: true })
+      expect(ratios3b).toEqual(['20000', '20000', '14000'])
+    } finally {
+      h3b.acquisition.dispose()
+      await manager3b.dispose()
+    }
+
+    // Subcase 4: pure local DNS failures after 4K starts must NOT falsely downgrade 4K to 2K.
+    const ratios2: string[] = []
+    let runCount2 = 0
+    let firstChild2: (BufferChild & EventEmitter & { stderr: PassThrough; stdout: PassThrough }) | undefined
+    const spawn2 = vi.fn((_file: string, args: string[]) => {
+      const inputUrl = new URL(args[args.indexOf('-i') + 1]!)
+      const ratio = inputUrl.searchParams.get('ratio') ?? '0'
+      ratios2.push(ratio)
+      runCount2++
+      const currentRun = runCount2
+      const child = Object.assign(new EventEmitter(), {
+        pid: 4910 + currentRun, stderr: new PassThrough(), stdout: new PassThrough(),
+        kill: vi.fn(() => { child.emit('close', null, 'SIGKILL'); return true }),
+      }) as BufferChild & EventEmitter & { stderr: PassThrough; stdout: PassThrough }
+      const manifest = args.at(-1)!
+      const directory = path.dirname(manifest)
+      const run = /raw_(\d+)\.m3u8$/.exec(manifest)![1]!
+      setImmediate(async () => {
+        if (currentRun === 1 || currentRun >= 4) {
+          if (currentRun === 1) firstChild2 = child
+          const init = `init_${run}.mp4`
+          const segment = `segment_${run}_000000000.m4s`
+          await writeFile(path.join(directory, init), 'init')
+          await writeFile(path.join(directory, segment), 'hevc')
+          await writeFile(manifest, `#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-MAP:URI="${init}"\n#EXTINF:4,\n${segment}\n`)
+          child.stdout.write('frame=60\nout_time_us=4000000\n')
+          return
+        }
+        // Runs 2 & 3 fail with local DNS error before receiving any media bytes.
+        child.emit('close', 1)
+      })
+      return child
+    })
+    const manager2 = new BufferManager({
+      userDataDir: tmpDir, ffmpegPath: 'fake-ffmpeg', spawn: spawn2, killTree: async child => { child.kill('SIGKILL') },
+      pollIntervalMs: 15, backoffMs: [10], maxReconnects: 5, deleteGraceMs: 0,
+    })
+    let mediaCall = 0
+    const h2 = harness({
+      fetchImpl: async (input: string | URL | Request) => String(input).startsWith('https://wup.huya.com')
+        ? new Response('wup down', { status: 503 }) : new Response(pageHtml),
+      buffer: manager2,
+      mediaInput: async (url) => {
+        const call = ++mediaCall
+        return {
+          url,
+          proxyUrl: '',
+          readBytes: () => 0,
+          readFailure: () => (call === 2 || call === 3)
+            ? { stage: 'connect' as const, code: 'dns-failed', message: '域名解析失败' }
+            : undefined,
+        }
+      },
+      network: () => ({
+        route: async () => ({ kind: 'direct' as const }),
+        media: DEFAULT_MEDIA_NETWORK,
+      }),
+    })
+    try {
+      const initial = await h2.acquisition.resolve('825801', 'huya', 'official', undefined, false, undefined, undefined, undefined, true)
+      expect(initial).toMatchObject({ ok: true, stream: { quality: '20000' } })
+      firstChild2!.emit('close', 1)
+      await vi.waitFor(() => expect(ratios2.length).toBeGreaterThanOrEqual(4))
+      expect(ratios2.slice(0, 4)).toEqual(['20000', '20000', '20000', '20000'])
+      expect(h2.acquisition.describe('official')?.quality).toBe('20000')
+    } finally {
+      h2.acquisition.dispose()
+      await manager2.dispose()
       await rm(tmpDir, { recursive: true, force: true })
     }
   })

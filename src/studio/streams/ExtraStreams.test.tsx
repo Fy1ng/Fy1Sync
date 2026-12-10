@@ -418,33 +418,6 @@ describe('extra stream windows', () => {
     expect(invoke).toHaveBeenCalledWith('switchStreamSessionQuality', { id: ID, quality: '0' })
   })
 
-  it('annotates VIP qualities in extra stream selectors without duplicating existing VIP labels', async () => {
-    vi.stubGlobal('MediaSource', { isTypeSupported: () => false })
-    sessions = [view(ID, {
-      stream: {
-        platform: 'huya', url: `/media/${ID}.m3u8`, kind: 'hls', label: '虎牙 825801', channel: '825801', requiresProxy: false,
-        qualities: [
-          { id: '20000', label: '4K', height: 2160, videoCodec: 'hevc', vip: true },
-          { id: '21000', label: '4K', height: 2160, vip: true },
-          { id: '22000', label: '4KVIP', height: 2160, vip: true },
-          { id: '14000', label: '2K' },
-        ],
-        quality: '14000',
-      },
-    })]
-    renderStreams()
-    await flush()
-
-    const select = screen.getByLabelText('清晰度') as HTMLSelectElement
-    const options = within(select).getAllByRole('option') as HTMLOptionElement[]
-    expect(options.map((item) => ({ text: item.textContent, disabled: item.disabled }))).toEqual([
-      { text: '4K（VIP · 设备不支持 HEVC）', disabled: true },
-      { text: '4K（VIP）', disabled: false },
-      { text: '4KVIP', disabled: false },
-      { text: '2K', disabled: false },
-    ])
-  })
-
   it('surfaces Huya 403 downgrade notices on initial extra stream load', async () => {
     const note = '虎牙拒绝播放 4K，已自动切换为 2K。请在官网确认该画质的观看权限'
     sessions = [view(ID, {

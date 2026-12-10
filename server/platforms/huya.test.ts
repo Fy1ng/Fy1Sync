@@ -185,11 +185,11 @@ describe('Huya quality metadata', () => {
     ])
     expect(parsed).toEqual([
       { id: '22000', label: '4KVIP', height: 2160, vip: true },
-      { id: '21000', label: '4KHDR', height: 2160, vip: true, videoCodec: 'hevc', hevcRatio: 21000, hdr: true },
-      { id: '20500', label: '2160pHDR', height: 2160, vip: true, videoCodec: 'hevc', hevcRatio: 20500, hdr: true },
-      { id: '20000', label: '4K', height: 2160, vip: true },
-      { id: '18000', label: '4K HDR', height: 2160, vip: true, videoCodec: 'hevc', hevcRatio: 18000, hdr: true },
-      { id: '16000', label: '2160P 超清', height: 2160, vip: true },
+      { id: '21000', label: '4KHDR', height: 2160, videoCodec: 'hevc', hevcRatio: 21000, hdr: true },
+      { id: '20500', label: '2160pHDR', height: 2160, videoCodec: 'hevc', hevcRatio: 20500, hdr: true },
+      { id: '20000', label: '4K', height: 2160 },
+      { id: '18000', label: '4K HDR', height: 2160, videoCodec: 'hevc', hevcRatio: 18000, hdr: true },
+      { id: '16000', label: '2160P 超清', height: 2160 },
       { id: '15000', label: '蓝光付费', vip: true },
       { id: '14000', label: '原画VIP', vip: true },
       { id: '12000', label: '蓝光12M', vip: true },
@@ -338,7 +338,7 @@ describe('Huya resolver token fallback and media boundary', () => {
     const result = await resolveHuya('123456', deps({ fetchText, quality }))
     const selected = quality ?? '14000'
     expect(result).toMatchObject({ ok: true, stream: { quality: selected, qualities: [
-      { id: '20000', label: '4K', height: 2160, vip: true, videoCodec: 'hevc' },
+      { id: '20000', label: '4K', videoCodec: 'hevc' },
       { id: '14100', label: '2K HDR', videoCodec: 'hevc', hdr: true },
       { id: '14000', label: '2K' },
       { id: '0', label: '原画', videoCodec: 'hevc' },
@@ -572,10 +572,11 @@ describe('Huya resolver token fallback and media boundary', () => {
       { iBitRate: 14000, sDisplayName: 'SDR2K', iCodecType: 1 },
       { iBitRate: 13900, sDisplayName: '2K SDR', iCodecType: 1 },
     ])
-    expect(parsed.find(q => q.id === '21500')).toMatchObject({ height: 2160, vip: true, videoCodec: 'hevc', hdr: true })
-    expect(parsed.find(q => q.id === '21200')).toMatchObject({ height: 2160, vip: true })
+    expect(parsed.find(q => q.id === '21500')).toMatchObject({ height: 2160, videoCodec: 'hevc', hdr: true })
+    expect(parsed.find(q => q.id === '21200')).toMatchObject({ height: 2160 })
     expect(parsed.find(q => q.id === '21100')).toMatchObject({ height: 2160, vip: true })
-    expect(parsed.find(q => q.id === '21050')).toMatchObject({ height: 2160, vip: true, hdr: true })
+    expect(parsed.find(q => q.id === '21050')).toMatchObject({ height: 2160, hdr: true })
+    expect(parsed.find(q => q.id === '21200')?.vip).toBeUndefined()
     expect(parsed.find(q => q.id === '14500')?.vip).toBeUndefined()
     expect(isHuyaRestrictedQuality(parsed.find(q => q.id === '14500')!)).toBe(false)
     expect(parsed.find(q => q.id === '14000')?.videoCodec).toBeUndefined()
@@ -782,7 +783,7 @@ describe('Huya resolver token fallback and media boundary', () => {
     })
   })
 
-  it('skips Huya 4K/VIP during automatic selection even when preferHighestQuality=true, marks 4K as VIP, and keeps 2K above origin', async () => {
+  it('auto-selects non-VIP 4K when preferHighestQuality=true (skipping VIP 4K), keeps conservative selection when false, and preserves 2K>origin on 4K fallback', async () => {
     const roomWith4k = async () => page({}, [sampleLine()], [
       { iBitRate: 22000, sDisplayName: '4KVIP', iCodecType: 1 },
       { iBitRate: 20000, sDisplayName: '4K', iCodecType: 1 },
@@ -790,24 +791,20 @@ describe('Huya resolver token fallback and media boundary', () => {
       { iBitRate: 0, sDisplayName: '原画', iCodecType: 0 },
     ])
     const highest = await resolveHuya('825801', deps({ preferHighestQuality: true, fetchText: roomWith4k }))
-    expect(highest).toMatchObject({
-      ok: true,
-      stream: {
-        quality: '14100',
-        videoCodec: 'hevc',
-        qualities: expect.arrayContaining([
-          expect.objectContaining({ id: '20000', label: '4K', height: 2160, vip: true, videoCodec: 'hevc' }),
-        ]),
-      },
-    })
+    expect(highest).toMatchObject({ ok: true, stream: { quality: '20000', videoCodec: 'hevc' } })
+    if (highest.ok) {
+      expect(highest.stream.qualities?.find(q => q.id === '20000')?.vip).toBeUndefined()
+      expect(highest.stream.qualities?.find(q => q.id === '22000')?.vip).toBe(true)
+      // Fallback off 4K with preferHigherRes=true skips all 4K/VIP tiers while ranking 2K HDR above origin.
+      expect(orderHuyaFallbackQualities(highest.stream.qualities ?? [], new Set(['20000']), false, false, true).map(q => q.id))
+        .toEqual(['14100', '0'])
+      expect(orderHuyaFallbackQualities(highest.stream.qualities ?? [], new Set(['20000']), false, false, false).map(q => q.id))
+        .toEqual(['0', '14100'])
+    }
 
     const conservative = await resolveHuya('825801', deps({ preferHighestQuality: false, fetchText: roomWith4k }))
     expect(conservative).toMatchObject({ ok: true, stream: { quality: '0' } })
     if (conservative.ok) expect(conservative.stream.videoCodec).toBeUndefined()
-
-    // Explicit manual selection of VIP-tagged 4K still resolves when requested.
-    const manual4k = await resolveHuya('825801', deps({ quality: '20000', preferHighestQuality: true, fetchText: roomWith4k }))
-    expect(manual4k).toMatchObject({ ok: true, stream: { quality: '20000', videoCodec: 'hevc' } })
 
     // When a room reuses the same iBitRate for 4K HEVC and normal AVC, preferHighestQuality=true must not clobber the AVC tier.
     const sameRateRoom = async () => page({}, [sampleLine()], [

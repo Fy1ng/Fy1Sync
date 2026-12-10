@@ -21,7 +21,6 @@ import {
   MAX_YOUTUBE_CODEC_RECOVERY_ATTEMPTS,
   pickHevcFallbackQuality,
   qualityDisplayLabel,
-  showQualityVipBadge,
   sourceQualityUnavailable,
   waitForHevcPicture,
   waitForYoutubeCodecPicture,
@@ -960,10 +959,9 @@ export function StreamWindow({ view, placement, wallSlot, selected, pip, registr
             {!stream?.quality && <option value="" disabled>清晰度</option>}
             {qualities.map((option) => {
               const reason = sourceQualityUnavailable(option, signedIn, stream?.quality)
-              const suffix = [showQualityVipBadge(option) ? 'VIP' : null, reason ?? null].filter(Boolean).join(' · ')
               return (
                 <option key={option.id} value={option.id} disabled={Boolean(reason)}>
-                  {suffix ? `${option.label}（${suffix}）` : option.label}
+                  {reason ? `${option.label}（${reason}）` : option.label}
                 </option>
               )
             })}

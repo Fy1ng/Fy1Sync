@@ -176,8 +176,8 @@ function huyaCodecRank(option: Pick<QualityOption, 'videoCodec' | 'hdr'>): numbe
 
 /**
  * Rank Huya qualities for automatic selection and 401/403 fallback:
- * always defer VIP and 4K/2160p tiers; within primary tiers rank by clarity/bitrate
- * band first (when `preferHigherRes`: 2K > original `0` / >=8M; conservatively:
+ * skip VIP (and 4K/2160p unless `allow4k` is true) first; within primary tiers rank by
+ * clarity/bitrate band first (when `preferHigherRes`: 4K > 2K > original `0` / >=8M; conservatively:
  * original `0` and >=8M share tier 5 so AVC/SDR outranks HDR HEVC), preferring
  * AVC > SDR HEVC > HDR HEVC only within the same clarity tier, and preserving
  * Huya's advertised bitrate order on ties.
@@ -186,7 +186,8 @@ export function orderHuyaFallbackQualities<T extends QualityOption>(
   qualities: readonly T[],
   excludedIds: ReadonlySet<string> = new Set(),
   includeRestricted = false,
-  preferHigherRes = false,
+  allow4k = false,
+  preferHigherRes = allow4k,
 ): T[] {
   const rankBucket = (items: readonly T[]): T[] => items
     .map((option, index) => ({ option, index }))
@@ -198,9 +199,10 @@ export function orderHuyaFallbackQualities<T extends QualityOption>(
     .map(({ option }) => option)
 
   const candidates = qualities.filter(option => !excludedIds.has(option.id))
-  const ordered = rankBucket(candidates.filter(option => !isHuyaRestrictedQuality(option)))
+  const isDeferred = (option: T) => allow4k ? isHuyaVipQuality(option) : isHuyaRestrictedQuality(option)
+  const ordered = rankBucket(candidates.filter(option => !isDeferred(option)))
   if (!includeRestricted) return ordered
-  return [...ordered, ...rankBucket(candidates.filter(isHuyaRestrictedQuality))]
+  return [...ordered, ...rankBucket(candidates.filter(isDeferred))]
 }
 
 export function parseHuyaQualities(value: unknown): HuyaQuality[] {
@@ -214,9 +216,8 @@ export function parseHuyaQualities(value: unknown): HuyaQuality[] {
     // Huya can advertise SDR 2K (2K / 2K SDR / SDR2K) as HEVC while serving the same ratio on its AVC stream.
     const hevc = item.iCodecType === 1 && !(rate > 0 && /^(?:2k(?:\s*sdr)?|sdr\s*2k)$/i.test(label))
     const hdr = hevc && /hdr/i.test(label)
+    const vip = isHuyaVipItem(item, label)
     const height = HUYA_4K_LABEL.test(label) ? 2160 : undefined
-    // Huya gates 4K/2160p streams server-side even when page metadata omits an explicit VIP flag.
-    const vip = isHuyaVipItem(item, label) || height !== undefined
     const option: HuyaQuality = { id: String(rate), label }
     if (height !== undefined) option.height = height
     if (vip) option.vip = true
