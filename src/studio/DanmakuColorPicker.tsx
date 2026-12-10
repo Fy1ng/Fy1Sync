@@ -85,8 +85,7 @@ export function DanmakuColorPicker({
 }): React.ReactNode {
   const pop = usePopover()
   const { close: closePopover } = pop
-  const [hoveredValue, setHoveredValue] = useState<number | null>(null)
-  const [blockedHint, setBlockedHint] = useState<string | null>(null)
+  const [statusHint, setStatusHint] = useState<string | null>(null)
   const openStateRef = useRef(pop.open)
   openStateRef.current = pop.open
 
@@ -105,8 +104,7 @@ export function DanmakuColorPicker({
 
   useEffect(() => {
     closePopover()
-    setHoveredValue(null)
-    setBlockedHint(null)
+    setStatusHint(null)
   }, [room, platform, closePopover])
 
   useEffect(() => {
@@ -115,8 +113,7 @@ export function DanmakuColorPicker({
 
   useEffect(() => {
     if (!pop.open) {
-      setHoveredValue(null)
-      setBlockedHint(null)
+      setStatusHint(null)
       return
     }
     if (canLoad && (!palette || palette.room !== room)) {
@@ -146,39 +143,19 @@ export function DanmakuColorPicker({
   }, [effectivePalette])
 
   const selectedOption = effectivePalette.options.find(option => option.value === selectedColor)
-  const hoveredOption = hoveredValue !== null
-    ? effectivePalette.options.find(option => option.value === hoveredValue) ?? null
-    : null
   const isCustomColor = selectedColor !== defaultDanmakuColor(platform)
   const selectedName = selectedOption?.name ?? (isCustomColor ? selectedColorHex.toUpperCase() : '默认白色')
   const triggerTitle = `弹幕颜色（当前：${selectedName}）`
 
-  const focusOption: DanmakuColorOption = hoveredOption ?? selectedOption ?? {
-    value: selectedColor,
-    name: selectedName,
-    hex: selectedColorHex,
-    unlocked: true,
-  }
-
-  const statusOverride = error
+  const noticeBar = error
     ? { text: error, warn: true }
-    : saving
-      ? { text: '正在切换弹幕颜色…', warn: false }
-      : loading
-        ? { text: '正在读取可用颜色…', warn: false }
-        : blockedHint
-          ? { text: blockedHint, warn: false }
-          : !canLoad
-            ? { text: '请先登录并连接弹幕房间后读取可用颜色', warn: false }
-            : !hoveredOption && effectivePalette.notice
-              ? { text: effectivePalette.notice, warn: false }
-              : null
-
-  const focusBadge = !focusOption.unlocked
-    ? { text: focusOption.hint || '暂未解锁', tone: 'locked' as const }
-    : focusOption.value === selectedColor
-      ? { text: '当前已选', tone: 'selected' as const }
-      : { text: '可用', tone: 'unlocked' as const }
+    : statusHint
+      ? { text: statusHint, warn: false }
+      : !canLoad
+        ? { text: '请先登录并连接弹幕房间后读取可用颜色', warn: false }
+        : effectivePalette.notice
+          ? { text: effectivePalette.notice, warn: false }
+          : null
 
   return (
     <>
@@ -207,12 +184,12 @@ export function DanmakuColorPicker({
               className="link-btn dm-color-refresh"
               aria-label="刷新弹幕颜色"
               disabled={!canLoad || loading || saving}
-              onClick={() => { void onLoadPalette(true) }}
+              onClick={() => { setStatusHint(null); void onLoadPalette(true) }}
             >
-              {loading ? '读取中…' : '刷新'}
+              {saving ? '切换中…' : loading ? '读取中…' : '刷新'}
             </button>
           </div>
-          <div className="dm-color-groups" onPointerLeave={() => { setHoveredValue(null); setBlockedHint(null) }}>
+          <div className="dm-color-groups">
             {groupedOptions.map(group => (
               <div key={group.name} className="dm-color-group">
                 {groupedOptions.length > 1 && <div className="dm-color-group-label">{group.name}</div>}
@@ -232,19 +209,17 @@ export function DanmakuColorPicker({
                         aria-pressed={isSelected}
                         aria-disabled={disabled}
                         aria-label={label}
-                        onPointerEnter={() => { setHoveredValue(option.value); setBlockedHint(null) }}
-                        onFocus={() => { setHoveredValue(option.value); setBlockedHint(null) }}
-                        onBlur={() => setHoveredValue(current => current === option.value ? null : current)}
+                        title={locked ? (option.hint || '暂未解锁') : undefined}
                         onClick={() => {
                           if (locked) {
-                            setHoveredValue(option.value)
-                            setBlockedHint(null)
+                            setStatusHint(option.hint || '暂未解锁')
                             return
                           }
                           if (saving || !canSelect) {
-                            if (!canSelect) setBlockedHint('请先登录并连接弹幕房间后切换颜色')
+                            if (!canSelect) setStatusHint('请先登录并连接弹幕房间后切换颜色')
                             return
                           }
+                          setStatusHint(null)
                           if (option.value === selectedColor) {
                             closePopover()
                             return
@@ -274,19 +249,11 @@ export function DanmakuColorPicker({
               </div>
             ))}
           </div>
-          <div className={`dm-color-foot${statusOverride?.warn ? ' is-warn' : ''}`} aria-live="polite">
-            {statusOverride ? (
-              <span className="dm-color-foot-msg">{statusOverride.text}</span>
-            ) : (
-              <>
-                <span className="dm-color-foot-preview">
-                  <span className="dm-color-foot-chip" style={{ backgroundColor: focusOption.hex }} aria-hidden="true" />
-                  <span className="dm-color-foot-name">{focusOption.name}</span>
-                </span>
-                <span className={`dm-color-foot-badge is-${focusBadge.tone}`}>{focusBadge.text}</span>
-              </>
-            )}
-          </div>
+          {noticeBar && (
+            <div className={`dm-color-foot${noticeBar.warn ? ' is-warn' : ''}`} aria-live="polite">
+              <span className="dm-color-foot-msg">{noticeBar.text}</span>
+            </div>
+          )}
         </div>
       </Popover>
     </>

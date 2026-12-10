@@ -4465,7 +4465,7 @@ html[data-titlebar='custom']:not(:has(:fullscreen)) .notice-center {
 }
 
 .dm-color-pop {
-  width: 258px;
+  width: 262px;
   max-width: calc(100vw - 24px);
   padding: 11px 12px;
 }
@@ -4473,7 +4473,7 @@ html[data-titlebar='custom']:not(:has(:fullscreen)) .notice-center {
 .dm-color-picker {
   display: flex;
   flex-direction: column;
-  gap: 9px;
+  gap: 8px;
 }
 
 .dm-color-head {
@@ -4499,10 +4499,13 @@ html[data-titlebar='custom']:not(:has(:fullscreen)) .notice-center {
   display: flex;
   flex-direction: column;
   gap: 9px;
-  max-height: 204px;
+  max-height: 212px;
   overflow-y: auto;
   scrollbar-width: thin;
-  padding: 2px;
+  /* Extra padding + matching negative horizontal margin keeps the 3px selection ring and
+     hover scale completely unclipped on every edge while aligning flush with the header. */
+  padding: 5px;
+  margin: -3px -5px -4px;
 }
 
 .dm-color-group {
@@ -4519,15 +4522,15 @@ html[data-titlebar='custom']:not(:has(:fullscreen)) .notice-center {
 
 .dm-color-grid {
   display: grid;
-  grid-template-columns: repeat(5, minmax(0, 1fr));
-  gap: 8px;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 7px;
 }
 
 .dm-color-swatch {
   position: relative;
   display: grid;
   place-items: center;
-  height: 26px;
+  height: 24px;
   padding: 0;
   color: #ffffff;
   border: 1px solid rgb(255 255 255 / 10%);
@@ -4547,7 +4550,7 @@ html[data-titlebar='custom']:not(:has(:fullscreen)) .notice-center {
 }
 
 .dm-color-swatch.is-selected {
-  box-shadow: 0 0 0 2px #16161a, 0 0 0 3.5px var(--chalk);
+  box-shadow: 0 0 0 1.5px #16161a, 0 0 0 3px var(--chalk);
 }
 
 .dm-color-swatch.is-locked {
@@ -4571,28 +4574,25 @@ html[data-titlebar='custom']:not(:has(:fullscreen)) .notice-center {
   bottom: 2px;
   display: grid;
   place-items: center;
-  width: 14px;
-  height: 14px;
-  border-radius: 4px;
+  width: 13px;
+  height: 13px;
+  border-radius: 3.5px;
   background: rgb(0 0 0 / 76%);
   color: var(--chalk);
 }
 
 .dm-color-lock svg {
-  width: 9px;
-  height: 9px;
+  width: 8.5px;
+  height: 8.5px;
 }
 
 .dm-color-foot {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  min-height: 20px;
-  padding-top: 7px;
+  padding-top: 6px;
   border-top: 1px solid var(--line);
-  font-size: 11.5px;
-  color: var(--ash-2);
+  font-size: 11px;
+  color: var(--ash);
 }
 
 .dm-color-foot.is-warn {
@@ -4603,46 +4603,6 @@ html[data-titlebar='custom']:not(:has(:fullscreen)) .notice-center {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-
-.dm-color-foot-preview {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-}
-
-.dm-color-foot-chip {
-  flex: none;
-  width: 12px;
-  height: 12px;
-  border-radius: 3px;
-  border: 1px solid rgb(255 255 255 / 20%);
-}
-
-.dm-color-foot-name {
-  color: var(--chalk);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.dm-color-foot-badge {
-  flex: none;
-  font-size: 11px;
-  white-space: nowrap;
-}
-
-.dm-color-foot-badge.is-selected {
-  color: var(--lock);
-}
-
-.dm-color-foot-badge.is-unlocked {
-  color: var(--ash);
-}
-
-.dm-color-foot-badge.is-locked {
-  color: var(--drift);
 }
 
 .bili-emote-pop {

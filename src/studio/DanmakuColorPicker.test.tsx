@@ -76,11 +76,11 @@ describe('DanmakuColorPicker', () => {
 
     const lockedBtn = screen.getByRole('button', { name: '蓝色（需本房间粉丝牌 6 级）' })
     expect(lockedBtn.getAttribute('aria-disabled')).toBe('true')
-    // Swatches rely on the popover footer status bar rather than duplicate native/custom title tooltips.
-    expect(lockedBtn.hasAttribute('title')).toBe(false)
+    expect(lockedBtn.getAttribute('title')).toBe('需本房间粉丝牌 6 级')
+    // No redundant color-name/selected footer at rest.
+    expect(screen.queryByText('当前已选')).toBeNull()
     fireEvent.click(lockedBtn)
     expect(onSelectColor).not.toHaveBeenCalled()
-    expect(screen.getByText('蓝色')).toBeTruthy()
     expect(screen.getByText('需本房间粉丝牌 6 级')).toBeTruthy()
 
     const unlockedBtn = screen.getByRole('button', { name: '红色' })
