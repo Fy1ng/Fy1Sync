@@ -1540,4 +1540,34 @@ describe('split layout', () => {
     // Panel stays open after importing & loading the stream, with input cleared for the next room.
     expect(screen.getByRole('textbox', { name: '直播间房间号或链接' })).toHaveValue('')
   })
+
+  it('clears targetSlotForAdd when adding closes externally (e.g. collapsing the top toolbar)', async () => {
+    function Host() {
+      const [adding, setAdding] = useState(true)
+      return (
+        <div className="studio">
+          <button type="button" onClick={() => setAdding(false)}>外部关闭</button>
+          <button type="button" onClick={() => setAdding(true)}>外部打开</button>
+          <ExtraStreams adding={adding} onAddingChange={setAdding} />
+        </div>
+      )
+    }
+
+    render(<Host />)
+    await flush()
+
+    // Apply a 2-slot split preset so an empty split slot is created.
+    fireEvent.click(screen.getByRole('button', { name: '主画面向右拆分' }))
+    fireEvent.click(screen.getByRole('button', { name: '外部关闭' }))
+
+    // Click 添加直播间 inside the empty split slot -> popover opens with 填入已选空位.
+    fireEvent.click(screen.getByRole('button', { name: '添加直播间' }))
+    expect(await screen.findByText('填入已选空位')).toBeInTheDocument()
+
+    // Externally closing adding (without firing Popover.onClose) must clear targetSlotForAdd.
+    fireEvent.click(screen.getByRole('button', { name: '外部关闭' }))
+    fireEvent.click(screen.getByRole('button', { name: '外部打开' }))
+    expect(await screen.findByRole('textbox', { name: '直播间房间号或链接' })).toBeInTheDocument()
+    expect(screen.queryByText('填入已选空位')).toBeNull()
+  })
 })

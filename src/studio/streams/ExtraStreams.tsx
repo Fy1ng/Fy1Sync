@@ -521,6 +521,21 @@ export function ExtraStreams({
   const [savedDraft, setSavedDraft] = useState<AddStreamDraft | null>(null)
   const [formResetSeq, setFormResetSeq] = useState(0)
   const submitLockRef = useRef(false)
+  const addingRef = useRef(adding)
+  addingRef.current = adding
+  const prevAddingRef = useRef(adding)
+
+  useEffect(() => {
+    const wasAdding = prevAddingRef.current
+    prevAddingRef.current = adding
+    if (wasAdding && !adding) {
+      if (!pendingImportRef.current) {
+        setSavedDraft(null)
+        setTargetSlotForAdd(null)
+      }
+      setPendingOverflow(null)
+    }
+  }, [adding])
   const fullRef = useRef(full)
   fullRef.current = full
   const mountedRef = useRef(true)
@@ -648,7 +663,10 @@ export function ExtraStreams({
         entry.retryInFlight = false
         if (mountedRef.current && entry.dialogClosed) {
           if (pendingImportRef.current === entry) pendingImportRef.current = null
-          if (!entry.succeeded) {
+          if (!addingRef.current) {
+            setSavedDraft(null)
+            setTargetSlotForAdd(null)
+          } else if (!entry.succeeded) {
             setSavedDraft(entry.draft)
           }
         }
@@ -660,7 +678,10 @@ export function ExtraStreams({
       if (entry.retryInFlight) return
       if (pendingImportRef.current === entry) pendingImportRef.current = null
       if (!mountedRef.current) return
-      if (entry.succeeded) {
+      if (!addingRef.current) {
+        setSavedDraft(null)
+        setTargetSlotForAdd(null)
+      } else if (entry.succeeded) {
         setSavedDraft(null)
       } else {
         setSavedDraft(entry.draft)

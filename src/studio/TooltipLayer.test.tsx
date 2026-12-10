@@ -323,5 +323,180 @@ describe('TooltipLayer', () => {
     fireEvent.scroll(ancestorScroller)
     expect(tip.dataset.visible).toBeUndefined()
     expect(button.getAttribute('title')).toBe('')
+
+    // Moving the pointer off the button afterwards cleanly restores the original title (no suppressed leak).
+    fireEvent.pointerMove(document.body, { pointerType: 'mouse', buttons: 0, clientX: 5, clientY: 5 })
+    expect(button.getAttribute('title')).toBe('弹幕颜色（当前：默认白色）')
+  })
+
+  it('ignores unrelated focusout while hovering so native title never leaks under the pointer', () => {
+    const { getByRole } = render(
+      <div>
+        <button type="button" title="收藏直播间">收藏直播间</button>
+        <button type="button" title="设置">设置</button>
+        <TooltipLayer />
+      </div>,
+    )
+    const favBtn = getByRole('button', { name: '收藏直播间' })
+    const settingsBtn = getByRole('button', { name: '设置' })
+    const tip = getByRole('tooltip', { hidden: true })
+    setBox(favBtn, { left: 16, top: 46, width: 36, height: 36 })
+
+    settingsBtn.focus()
+    fireEvent.pointerOver(favBtn, { pointerType: 'mouse', buttons: 0, clientX: 34, clientY: 64 })
+    act(() => { vi.advanceTimersByTime(340) })
+    expect(tip.dataset.visible).toBe('true')
+    expect(tip.textContent).toBe('收藏直播间')
+    expect(favBtn.getAttribute('title')).toBe('')
+
+    // An unrelated control losing focus must NOT hide the hovered tooltip or restore native title.
+    fireEvent.focusOut(settingsBtn)
+    expect(tip.dataset.visible).toBe('true')
+    expect(tip.textContent).toBe('收藏直播间')
+    expect(favBtn.getAttribute('title')).toBe('')
+  })
+
+  it('keeps native title suppressed across window blur, resize, and pointer-button press while physically hovered', () => {
+    const { getByRole } = render(
+      <div>
+        <button type="button" title="CS2 赛程">CS2 赛程</button>
+        <TooltipLayer />
+      </div>,
+    )
+    const btn = getByRole('button', { name: 'CS2 赛程' })
+    const tip = getByRole('tooltip', { hidden: true })
+    setBox(btn, { left: 60, top: 46, width: 36, height: 36 })
+
+    let hovered = true
+    const origMatches = btn.matches.bind(btn)
+    vi.spyOn(btn, 'matches').mockImplementation((selector: string) => (
+      selector === ':hover' ? hovered : origMatches(selector)
+    ))
+
+    fireEvent.pointerOver(btn, { pointerType: 'mouse', buttons: 0, clientX: 78, clientY: 64 })
+    act(() => { vi.advanceTimersByTime(340) })
+    expect(tip.dataset.visible).toBe('true')
+    expect(btn.getAttribute('title')).toBe('')
+
+    // Window blur and resize while pointer still physically hovers the button hide custom tooltip without restoring native title.
+    fireEvent(window, new Event('blur'))
+    expect(tip.dataset.visible).toBeUndefined()
+    expect(btn.getAttribute('title')).toBe('')
+
+    fireEvent.pointerMove(btn, { pointerType: 'mouse', buttons: 0, clientX: 78, clientY: 64 })
+    act(() => { vi.advanceTimersByTime(340) })
+    expect(tip.dataset.visible).toBe('true')
+    fireEvent(window, new Event('resize'))
+    expect(tip.dataset.visible).toBeUndefined()
+    expect(btn.getAttribute('title')).toBe('')
+
+    // Re-hovering and wiggling while mouse button is held keeps native title suppressed too.
+    fireEvent.pointerMove(btn, { pointerType: 'mouse', buttons: 0, clientX: 79, clientY: 64 })
+    act(() => { vi.advanceTimersByTime(340) })
+    expect(tip.dataset.visible).toBe('true')
+
+    fireEvent.pointerMove(btn, { pointerType: 'mouse', buttons: 1, clientX: 80, clientY: 64 })
+    expect(tip.dataset.visible).toBeUndefined()
+    expect(btn.getAttribute('title')).toBe('')
+
+    // Once the cursor actually moves off the button, native title is restored cleanly.
+    hovered = false
+    fireEvent.pointerMove(document.body, { pointerType: 'mouse', buttons: 0, clientX: 5, clientY: 5 })
+    expect(btn.getAttribute('title')).toBe('CS2 赛程')
+  })
+
+  it('ignores NotificationCenter toggle events and suppresses tooltips inside inert containers', () => {
+    const { getByRole, getByTestId } = render(
+      <div>
+        <div data-testid="notice" data-notice-center="true" />
+        <div data-testid="regular-pop" className="pop" />
+        <button type="button" title="搜索直播间">搜索直播间</button>
+        <div inert>
+          <button type="button" data-testid="inert-btn" title="已收起按钮">已收起按钮</button>
+        </div>
+        <TooltipLayer />
+      </div>,
+    )
+    const notice = getByTestId('notice')
+    const regularPop = getByTestId('regular-pop')
+    const btn = getByRole('button', { name: '搜索直播间' })
+    const inertBtn = getByTestId('inert-btn')
+    const tip = getByRole('tooltip', { hidden: true })
+    setBox(btn, { left: 100, top: 46, width: 36, height: 36 })
+    setBox(inertBtn, { left: 16, top: 46, width: 36, height: 36 })
+
+    fireEvent.pointerOver(btn, { pointerType: 'mouse', buttons: 0, clientX: 118, clientY: 64 })
+    act(() => { vi.advanceTimersByTime(340) })
+    expect(tip.dataset.visible).toBe('true')
+
+    // NotificationCenter opening/closing must not kill an active control tooltip.
+    fireEvent(notice, new Event('toggle', { bubbles: false }))
+    expect(tip.dataset.visible).toBe('true')
+
+    // Other popovers (e.g. menus) still dismiss the tooltip cleanly without restoring native title.
+    fireEvent(regularPop, new Event('toggle', { bubbles: false }))
+    expect(tip.dataset.visible).toBeUndefined()
+    expect(btn.getAttribute('title')).toBe('')
+
+    // Controls inside an inert container (e.g. collapsed topbar) never activate tooltips.
+    fireEvent.pointerOver(inertBtn, { pointerType: 'mouse', buttons: 0, clientX: 34, clientY: 64 })
+    act(() => { vi.advanceTimersByTime(400) })
+    expect(tip.dataset.visible).toBeUndefined()
+    expect(inertBtn.getAttribute('title')).toBe('已收起按钮')
+  })
+
+  it('re-suppresses a title that React removes and later re-adds under a stationary cursor, and preserves batched title updates', async () => {
+    const { getByRole, rerender } = render(
+      <div>
+        <button type="button" title="按 Esc 取消">按下新按键</button>
+        <TooltipLayer />
+      </div>,
+    )
+    const button = getByRole('button', { name: '按下新按键' })
+    const tip = getByRole('tooltip', { hidden: true })
+    setBox(button, { left: 100, top: 100, width: 88, height: 30 })
+
+    let hovered = true
+    const origMatches = button.matches.bind(button)
+    vi.spyOn(button, 'matches').mockImplementation((selector: string) => (
+      selector === ':hover' ? hovered : origMatches(selector)
+    ))
+
+    fireEvent.pointerOver(button, { pointerType: 'mouse', buttons: 0, clientX: 120, clientY: 112 })
+    act(() => { vi.advanceTimersByTime(340) })
+    expect(tip.dataset.visible).toBe('true')
+    expect(button.getAttribute('title')).toBe('')
+
+    // Batched non-empty mutations on the same suppressed element must preserve the final value.
+    button.setAttribute('title', '第一步提示')
+    button.setAttribute('title', '最终提示')
+    await act(async () => { await Promise.resolve() })
+    expect(button.getAttribute('title')).toBe('')
+    expect(tip.textContent).toBe('最终提示')
+
+    // React removes title (e.g. cancelling shortcut recording via Esc), then re-adds it while cursor stays put.
+    rerender(
+      <div>
+        <button type="button">添加</button>
+        <TooltipLayer />
+      </div>,
+    )
+    await act(async () => { await Promise.resolve() })
+    expect(tip.dataset.visible).toBeUndefined()
+    expect(button.hasAttribute('title')).toBe(false)
+
+    rerender(
+      <div>
+        <button type="button" title="按 Esc 取消">按下新按键</button>
+        <TooltipLayer />
+      </div>,
+    )
+    await act(async () => { await Promise.resolve() })
+    expect(button.getAttribute('title')).toBe('')
+
+    // Moving away restores the re-added title cleanly.
+    hovered = false
+    fireEvent.pointerMove(document.body, { pointerType: 'mouse', buttons: 0, clientX: 5, clientY: 5 })
+    expect(button.getAttribute('title')).toBe('按 Esc 取消')
   })
 })

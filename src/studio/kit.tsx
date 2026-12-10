@@ -842,6 +842,8 @@ const PATHS = {
   close: <path d="m6.5 6.5 11 11m0-11-11 11" />,
   collapseRight: <><path d="M5 12h10M11 7.5 15.5 12 11 16.5" /><path d="M19 5.5v13" /></>,
   expandLeft: <><path d="M15.5 12h-10M9.5 7.5 5 12l4.5 4.5" /><path d="M19 5.5v13" /></>,
+  collapseUp: <><path d="M12 19V9M7.5 13 12 8.5 16.5 13" /><path d="M5.5 5h13" /></>,
+  expandDown: <><path d="M12 8.5v10M7.5 14.5 12 19l4.5-4.5" /><path d="M5.5 5h13" /></>,
   tune: <path d="M4 7.5h9M17 7.5h3M4 16.5h3M11 16.5h9M15 5.5v4M9 14.5v4" />,
   swap: <path d="M7 8.5h11l-3-3M17 15.5H6l3 3" />,
   chevron: <path d="m7.5 10 4.5 4.5 4.5-4.5" />,
