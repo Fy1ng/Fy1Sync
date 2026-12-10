@@ -914,9 +914,9 @@ export function QuickDanmakuBar({
     return () => window.clearTimeout(timer)
   }, [autoCollapseArmed, countdownSeq, collapseBar])
 
-  // Outside click collapses immediately (except clicks inside top-layer popovers or hover danmaku menu).
+  // Outside click collapses immediately when unpinned (except clicks inside top-layer popovers or hover danmaku menu).
   useEffect(() => {
-    if (!open) return
+    if (!open || pinned) return
     const onPointerDown = (event: PointerEvent): void => {
       const target = event.target
       if (!(target instanceof Element)) return
@@ -926,7 +926,7 @@ export function QuickDanmakuBar({
     }
     document.addEventListener('pointerdown', onPointerDown, true)
     return () => document.removeEventListener('pointerdown', onPointerDown, true)
-  }, [open, collapseBar])
+  }, [open, pinned, collapseBar])
 
   // Global Escape while expanded (never intercept Escape when a modal dialog/sheet is open above).
   useEffect(() => {
@@ -1298,7 +1298,7 @@ export function QuickDanmakuBar({
                   className={`icon-btn quick-say-tool${pinned ? ' is-active' : ''}`}
                   aria-pressed={pinned}
                   aria-label={pinned ? '取消固定展开' : '固定展开'}
-                  title={pinned ? '已固定展开（发完不自动收起），点击取消' : '固定展开（发完不自动收起）'}
+                  title={pinned ? '已固定展开（发送或点击空白处不收起），点击取消' : '固定展开（发送或点击空白处不收起）'}
                   onMouseDown={event => event.preventDefault()}
                   onClick={() => setPinned(current => !current)}
                 >

@@ -1275,31 +1275,6 @@ button {
 .studio .quick-say-handle[data-handle='sw'] { bottom: -5px; left: -5px; cursor: nesw-resize; }
 .studio .quick-say-handle[data-handle='se'] { bottom: -5px; right: -5px; cursor: nwse-resize; }
 
-.studio .quick-say-handle:is([data-handle='nw'], [data-handle='ne'], [data-handle='sw'], [data-handle='se'])::after {
-  content: '';
-  position: absolute;
-  width: 7px;
-  height: 7px;
-  box-sizing: border-box;
-  border-color: rgb(255 255 255 / 78%);
-  border-style: solid;
-  border-width: 0;
-  filter: drop-shadow(0 1px 2px rgb(0 0 0 / 85%));
-  opacity: 0;
-  transition: opacity 150ms var(--ease);
-  pointer-events: none;
-}
-
-.studio .quick-say-handle[data-handle='nw']::after { top: 4px; left: 4px; border-top-width: 1.5px; border-left-width: 1.5px; }
-.studio .quick-say-handle[data-handle='ne']::after { top: 4px; right: 4px; border-top-width: 1.5px; border-right-width: 1.5px; }
-.studio .quick-say-handle[data-handle='sw']::after { bottom: 4px; left: 4px; border-bottom-width: 1.5px; border-left-width: 1.5px; }
-.studio .quick-say-handle[data-handle='se']::after { bottom: 4px; right: 4px; border-bottom-width: 1.5px; border-right-width: 1.5px; }
-
-.studio .quick-say-panel:is(:hover, :focus-within) .quick-say-handle::after,
-.studio .quick-say[data-dragging='true'] .quick-say-handle::after {
-  opacity: 1;
-}
-
 .studio .danmaku-launch-layer {
   position: absolute;
   inset: 0;

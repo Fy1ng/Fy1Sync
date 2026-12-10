@@ -145,8 +145,22 @@ export function GiftPanel({
       event.stopPropagation()
       if (!givingRef.current) onCloseRef.current()
     }
+    const onPointerDown = (event: PointerEvent): void => {
+      if (givingRef.current) return
+      const node = panelRef.current
+      const target = event.target
+      if (!node || !(target instanceof Element)) return
+      if (node.contains(target)) return
+      if (document.querySelector('dialog[open]')) return
+      if (target.closest('.dock-gift-btn, [data-notice-center], .studio-tooltip')) return
+      onCloseRef.current()
+    }
     window.addEventListener('keydown', onWindowKeyDown)
-    return () => window.removeEventListener('keydown', onWindowKeyDown)
+    document.addEventListener('pointerdown', onPointerDown, true)
+    return () => {
+      window.removeEventListener('keydown', onWindowKeyDown)
+      document.removeEventListener('pointerdown', onPointerDown, true)
+    }
   }, [])
 
   // Exit ghost inside `.theater` matching DanmakuPanel.

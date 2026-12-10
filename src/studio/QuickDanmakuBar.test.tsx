@@ -457,6 +457,15 @@ describe('QuickDanmakuBar & launch/boomerang orchestration', () => {
     })
     act(() => { vi.advanceTimersByTime(QUICK_DANMAKU_IDLE_MS + 1000) })
     expect(screen.getByRole('textbox', { name: '快捷虎牙弹幕内容' })).toBeInTheDocument()
+
+    // While pinned, clicking outside blank space MUST NOT collapse the bar.
+    fireEvent.pointerDown(document.body)
+    expect(screen.getByRole('textbox', { name: '快捷虎牙弹幕内容' })).toBeInTheDocument()
+
+    // Unpinning restores outside-click collapse.
+    fireEvent.click(screen.getByRole('button', { name: '取消固定展开' }))
+    fireEvent.pointerDown(document.body)
+    expect(screen.queryByRole('textbox', { name: '快捷虎牙弹幕内容' })).toBeNull()
   })
 
   it('preserves Huya draft seamlessly when toggling between QuickDanmakuBar and ChatDrawer', async () => {
