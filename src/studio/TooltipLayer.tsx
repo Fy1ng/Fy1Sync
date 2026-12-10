@@ -73,10 +73,20 @@ function closestElement(node: EventTarget | null): Element | null {
   return isElementNode(parent) ? parent : null
 }
 
+function isElementHovered(el: Element): boolean {
+  if (!el.isConnected) return false
+  try {
+    return el.matches(':hover')
+  } catch {
+    return false
+  }
+}
+
 function findTooltipHost(
   start: Element | null,
   suppressed: ReadonlyMap<Element, string>,
 ): { host: Element; text: string } | null {
+  if (!start || start.closest('[inert]')) return null
   let cursor: Element | null = start
   while (cursor) {
     const saved = suppressed.get(cursor)
@@ -113,12 +123,14 @@ export function TooltipLayer({ targetWindow }: { targetWindow?: Window }): React
 
     const suppressed = new Map<Element, string>()
     let activeHost: Element | null = null
+    let activeSource: 'pointer' | 'focus' | null = null
     let visibleHost: Element | null = null
     let ownedDescribedByHost: Element | null = null
     let showTimer: ReturnType<typeof setTimeout> | null = null
     let hideTimer: ReturnType<typeof setTimeout> | null = null
     let rafId: number | null = null
     let lastHiddenAt = 0
+    let lastTouchAt = 0
 
     const clearShowTimer = (): void => {
       if (showTimer !== null) {
@@ -269,45 +281,73 @@ export function TooltipLayer({ targetWindow }: { targetWindow?: Window }): React
       }
     }
 
+    const processMutationRecords = (records: MutationRecord[]): void => {
+      const seen = new Set<Element>()
+      for (const record of records) {
+        const el = record.target
+        if (!isElementNode(el) || seen.has(el)) continue
+        seen.add(el)
+        const current = el.getAttribute('title')
+        const trimmed = current?.trim() ?? ''
+        if (suppressed.has(el)) {
+          if (current === null || !trimmed) {
+            suppressed.delete(el)
+            if (el === activeHost || el === visibleHost) {
+              activeHost = null
+              activeSource = null
+              hide(true)
+            }
+            continue
+          }
+          suppressed.set(el, trimmed)
+          writeTitleSilently(el, '')
+          if (el === visibleHost) {
+            positionTooltip(el, trimmed)
+          }
+          continue
+        }
+        // If React adds or restores a non-empty `title` on a control already under the pointer
+        // (e.g. toggling recording mode without moving the cursor), suppress it immediately.
+        if (trimmed && el.isConnected && !el.closest('[inert]') && (el === activeHost || isElementHovered(el))) {
+          suppressed.set(el, trimmed)
+          writeTitleSilently(el, '')
+          if (el === visibleHost) {
+            positionTooltip(el, trimmed)
+          }
+        }
+      }
+    }
+
+    let flushingMutations = false
+    const flushPendingMutations = (): void => {
+      if (!observer || flushingMutations) return
+      const pending = observer.takeRecords()
+      if (pending.length === 0) return
+      flushingMutations = true
+      try {
+        processMutationRecords(pending)
+      } finally {
+        flushingMutations = false
+      }
+    }
+
     const writeTitleSilently = (el: Element, value: string): void => {
+      // Process any external React mutations queued before our own write, then drain only our own write.
+      flushPendingMutations()
       el.setAttribute('title', value)
-      // Synchronously drain the MutationRecord produced by our own write so external
-      // React updates (including clearing `title=""`) are never confused with suppression.
       observer?.takeRecords()
     }
 
     const observer = typeof MutationObserver !== 'undefined'
-      ? new MutationObserver((records) => {
-          for (const record of records) {
-            const el = record.target
-            if (!isElementNode(el) || !suppressed.has(el)) continue
-            const current = el.getAttribute('title')
-            const trimmed = current?.trim() ?? ''
-            if (current === null || !trimmed) {
-              suppressed.delete(el)
-              if (el === activeHost || el === visibleHost) {
-                activeHost = null
-                hide(true)
-              }
-              continue
-            }
-            suppressed.set(el, trimmed)
-            writeTitleSilently(el, '')
-            if (el === visibleHost) {
-              positionTooltip(el, trimmed)
-            }
-          }
-        })
+      ? new MutationObserver(processMutationRecords)
       : null
 
-    const reobserve = (): void => {
-      if (!observer) return
-      observer.disconnect()
-      for (const el of suppressed.keys()) {
-        if (el.isConnected) {
-          observer.observe(el, { attributes: true, attributeFilter: ['title'] })
-        }
-      }
+    if (observer && doc.documentElement) {
+      observer.observe(doc.documentElement, {
+        subtree: true,
+        attributes: true,
+        attributeFilter: ['title'],
+      })
     }
 
     const restoreElement = (el: Element, saved: string): void => {
@@ -316,9 +356,10 @@ export function TooltipLayer({ targetWindow }: { targetWindow?: Window }): React
       }
     }
 
-    const syncSuppressed = (host: Element | null): void => {
+    const syncSuppressed = (host: Element | null, options?: { keepHovered?: boolean }): void => {
+      flushPendingMutations()
+      const keepHovered = options?.keepHovered === true
       const keep = new Set<Element>()
-      let added = false
       let cursor: Element | null = host
       while (cursor) {
         if (suppressed.has(cursor)) {
@@ -330,41 +371,49 @@ export function TooltipLayer({ targetWindow }: { targetWindow?: Window }): React
             suppressed.set(cursor, trimmed)
             writeTitleSilently(cursor, '')
             keep.add(cursor)
-            added = true
           }
         }
         cursor = cursor.parentElement
       }
 
-      let removed = false
       for (const [el, saved] of [...suppressed.entries()]) {
-        if (!keep.has(el) || !el.isConnected) {
-          restoreElement(el, saved)
-          suppressed.delete(el)
-          removed = true
+        if (keep.has(el) && el.isConnected) continue
+        if (keepHovered && el.isConnected && !el.closest('[inert]') && isElementHovered(el)) {
+          continue
         }
+        restoreElement(el, saved)
+        suppressed.delete(el)
       }
-      if (added || removed) reobserve()
     }
 
-    const activate = (host: Element | null, text: string | null, delayMs: number): void => {
+    const activate = (
+      host: Element | null,
+      text: string | null,
+      delayMs: number,
+      source: 'pointer' | 'focus' | null,
+      options?: { keepHovered?: boolean },
+    ): void => {
+      const keepHovered = options?.keepHovered ?? (source === 'focus')
       if (!host || !text) {
-        if (activeHost !== null || visibleHost !== null) {
+        if (activeHost !== null || visibleHost !== null || showTimer !== null || suppressed.size > 0) {
           activeHost = null
-          syncSuppressed(null)
+          activeSource = null
+          syncSuppressed(null, { keepHovered })
           hide(false)
         }
         return
       }
-      syncSuppressed(host)
+      syncSuppressed(host, { keepHovered })
       const latestText = suppressed.get(host) ?? text
       if (host === activeHost) {
+        if (source) activeSource = source
         if (visibleHost === host && tip.textContent !== latestText) {
           positionTooltip(host, latestText)
         }
         return
       }
       activeHost = host
+      activeSource = source
       clearShowTimer()
       const warm = visibleHost !== null || (Date.now() - lastHiddenAt <= WARM_WINDOW_MS)
       const wait = warm ? Math.min(delayMs, WARM_HANDOFF_DELAY_MS) : delayMs
@@ -374,7 +423,7 @@ export function TooltipLayer({ targetWindow }: { targetWindow?: Window }): React
       }
       showTimer = setTimeout(() => {
         showTimer = null
-        if (activeHost !== host || !host.isConnected) return
+        if (activeHost !== host || !host.isConnected || host.closest('[inert]')) return
         const currentText = suppressed.get(host) ?? latestText
         if (!currentText) return
         showNow(host, currentText)
@@ -395,32 +444,62 @@ export function TooltipLayer({ targetWindow }: { targetWindow?: Window }): React
       return findTooltipHost(start, suppressed)
     }
 
+    const suppressPointerOnly = (event: PointerEvent | MouseEvent): void => {
+      const found = resolvePointerHost(event)
+      syncSuppressed(found?.host ?? null, { keepHovered: false })
+    }
+
     const onPointerMove = (event: PointerEvent): void => {
-      if (event.pointerType === 'touch') return
+      if (event.pointerType === 'touch') {
+        lastTouchAt = Date.now()
+        return
+      }
       if (event.buttons !== 0) {
-        if (visibleHost !== null || activeHost !== null) {
+        if (visibleHost !== null || activeHost !== null || showTimer !== null) {
           activeHost = null
-          syncSuppressed(null)
+          activeSource = null
           hide(true)
         }
+        // Keep the control under the pressed pointer suppressed so click-wiggle / drag release
+        // never restores native `title` under a stationary cursor.
+        suppressPointerOnly(event)
         return
       }
       const found = resolvePointerHost(event)
       if (!found) {
-        activate(null, null, 0)
+        activate(null, null, 0, null)
         return
       }
-      activate(found.host, found.text, HOVER_DELAY_MS)
+      activate(found.host, found.text, HOVER_DELAY_MS, 'pointer')
     }
 
     const onPointerOver = (event: PointerEvent): void => {
-      if (event.pointerType === 'touch' || event.buttons !== 0) return
-      const found = resolvePointerHost(event)
-      if (!found) {
-        activate(null, null, 0)
+      if (event.pointerType === 'touch') {
+        lastTouchAt = Date.now()
         return
       }
-      activate(found.host, found.text, HOVER_DELAY_MS)
+      if (event.buttons !== 0) {
+        suppressPointerOnly(event)
+        return
+      }
+      const found = resolvePointerHost(event)
+      if (!found) {
+        activate(null, null, 0, null)
+        return
+      }
+      activate(found.host, found.text, HOVER_DELAY_MS, 'pointer')
+    }
+
+    const onMouseOver = (event: MouseEvent): void => {
+      if (Date.now() - lastTouchAt < 700) return
+      if (event.buttons !== 0) {
+        suppressPointerOnly(event)
+        return
+      }
+      const found = resolvePointerHost(event)
+      if (found && !suppressed.has(found.host)) {
+        activate(found.host, found.text, HOVER_DELAY_MS, 'pointer')
+      }
     }
 
     const onPointerDown = (): void => {
@@ -436,18 +515,24 @@ export function TooltipLayer({ targetWindow }: { targetWindow?: Window }): React
       if (!focusVisible) return
       const found = findTooltipHost(target, suppressed)
       if (!found) {
-        activate(null, null, 0)
+        if (activeSource === 'focus') activate(null, null, 0, null, { keepHovered: true })
         return
       }
-      activate(found.host, found.text, FOCUS_DELAY_MS)
+      activate(found.host, found.text, FOCUS_DELAY_MS, 'focus', { keepHovered: true })
     }
 
-    const onFocusOut = (): void => {
-      if (activeHost !== null || visibleHost !== null) {
-        activeHost = null
-        syncSuppressed(null)
-        hide(true)
-      }
+    const onFocusOut = (event: FocusEvent): void => {
+      // Unrelated focus changes (e.g. dialogs closing, inputs blurring, virtualized chat rows
+      // recycling) must never dismiss a pointer-hovered tooltip or leak native `title`.
+      if (activeSource === 'pointer') return
+      const host = visibleHost ?? activeHost
+      if (!host) return
+      const target = closestElement(event.target)
+      if (target && target !== host && !host.contains(target)) return
+      activeHost = null
+      activeSource = null
+      syncSuppressed(null, { keepHovered: true })
+      hide(true)
     }
 
     const onKeyDown = (event: KeyboardEvent): void => {
@@ -459,9 +544,12 @@ export function TooltipLayer({ targetWindow }: { targetWindow?: Window }): React
     }
 
     const onDismiss = (): void => {
-      if (activeHost !== null || visibleHost !== null || showTimer !== null) {
+      if (activeHost !== null || visibleHost !== null || showTimer !== null || suppressed.size > 0) {
         activeHost = null
-        syncSuppressed(null)
+        activeSource = null
+        // Never restore native `title` onto a control that is still physically hovered under
+        // the pointer (e.g. window blur, resize, or fullscreen transition).
+        syncSuppressed(null, { keepHovered: true })
         hide(true)
       }
     }
@@ -478,6 +566,7 @@ export function TooltipLayer({ targetWindow }: { targetWindow?: Window }): React
         || (isElementNode(target) && target.contains(host))
       if (!affectsHost) return
       activeHost = null
+      activeSource = null
       hide(true)
     }
 
@@ -489,7 +578,10 @@ export function TooltipLayer({ targetWindow }: { targetWindow?: Window }): React
     }
 
     const onToggle = (event: Event): void => {
-      if (event.target === tip) return
+      const target = closestElement(event.target)
+      if (!target || target === tip) return
+      // Background notification banners opening/closing must not kill an active control tooltip.
+      if (target.hasAttribute('data-notice-center') || target.closest('[data-notice-center]')) return
       if (visibleHost !== null || showTimer !== null) {
         clearShowTimer()
         hide(true)
@@ -501,6 +593,7 @@ export function TooltipLayer({ targetWindow }: { targetWindow?: Window }): React
     }
 
     doc.addEventListener('pointerover', onPointerOver, true)
+    doc.addEventListener('mouseover', onMouseOver, true)
     doc.addEventListener('pointermove', onPointerMove, true)
     doc.addEventListener('pointerdown', onPointerDown, true)
     doc.addEventListener('focusin', onFocusIn, true)
@@ -517,6 +610,7 @@ export function TooltipLayer({ targetWindow }: { targetWindow?: Window }): React
 
     return () => {
       doc.removeEventListener('pointerover', onPointerOver, true)
+      doc.removeEventListener('mouseover', onMouseOver, true)
       doc.removeEventListener('pointermove', onPointerMove, true)
       doc.removeEventListener('pointerdown', onPointerDown, true)
       doc.removeEventListener('focusin', onFocusIn, true)

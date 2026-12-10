@@ -1700,4 +1700,93 @@ describe('the studio', () => {
     expect(session.settings.muted.official).toBe(false)
     expect(screen.getByRole('button', { name: '画面静音' })).toHaveAttribute('aria-pressed', 'false')
   })
+
+  it('places a collapse button to the left of 收藏直播间, collapses/expands the upper toolbar, closes open topbar popovers, and persists state', async () => {
+    window.localStorage.removeItem('stream-syncer:topbar-collapsed')
+    try {
+      const session = makeSession()
+      const { container, unmount } = renderStudio(session)
+      await flush()
+      fireEvent.click(screen.getByRole('button', { name: '跳过' }))
+      await flush()
+
+      const topbar = container.querySelector('header.topbar') as HTMLElement
+      const sources = topbar.querySelector('.topbar-sources') as HTMLElement
+      const directButtons = Array.from(sources.children).filter((el): el is HTMLButtonElement => el.tagName === 'BUTTON')
+      const collapseIndex = directButtons.findIndex(btn => btn.getAttribute('aria-label') === '收起顶部工具栏')
+      const favIndex = directButtons.findIndex(btn => btn.getAttribute('aria-label') === '收藏直播间')
+      expect(collapseIndex).toBeGreaterThanOrEqual(0)
+      expect(favIndex).toBe(collapseIndex + 1)
+      expect(topbar).not.toHaveAttribute('data-collapsed')
+      expect(container.querySelector('.topbar-expand')).toBeNull()
+
+      // Open a topbar popover (同屏观看) then click collapse: popover closes and topbar collapses.
+      fireEvent.click(within(topbar).getByRole('button', { name: '同屏观看其他直播间' }))
+      const addStreamDialog = screen.getByRole('dialog', { name: '同屏观看' })
+      expect(addStreamDialog).toHaveAttribute('data-open', 'true')
+
+      fireEvent.click(directButtons[collapseIndex]!)
+      expect(topbar).toHaveAttribute('data-collapsed', 'true')
+      expect(topbar).toHaveAttribute('aria-hidden', 'true')
+      expect(topbar).toHaveAttribute('inert')
+      expect(addStreamDialog).not.toHaveAttribute('data-open')
+      expect(window.localStorage.getItem('stream-syncer:topbar-collapsed')).toBe('true')
+
+      const expandBtn = screen.getByRole('button', { name: '展开顶部工具栏' })
+      expect(expandBtn).toHaveClass('topbar-expand')
+      expect(expandBtn).toHaveAttribute('title', '展开顶部工具栏')
+
+      // Collapsed state persists across remount (`studio:entered` is already remembered so Intake does not block).
+      unmount()
+      const remounted = renderStudio(session)
+      await flush()
+      const remountedTopbar = remounted.container.querySelector('header.topbar') as HTMLElement
+      expect(remountedTopbar).toHaveAttribute('data-collapsed', 'true')
+      const remountedExpand = screen.getByRole('button', { name: '展开顶部工具栏' })
+
+      // Expanding restores the topbar and clears persisted collapse flag.
+      fireEvent.click(remountedExpand)
+      expect(remountedTopbar).not.toHaveAttribute('data-collapsed')
+      expect(remountedTopbar).not.toHaveAttribute('aria-hidden')
+      expect(remountedTopbar).not.toHaveAttribute('inert')
+      expect(remounted.container.querySelector('.topbar-expand')).toBeNull()
+      expect(window.localStorage.getItem('stream-syncer:topbar-collapsed')).toBeNull()
+    } finally {
+      window.localStorage.removeItem('stream-syncer:topbar-collapsed')
+    }
+  })
+
+  it('keeps the collapsed topbar expand handle visible while keyboard-focused during playback', async () => {
+    window.localStorage.removeItem('stream-syncer:topbar-collapsed')
+    vi.useFakeTimers()
+    try {
+      const session = makeSession()
+      const { container } = renderStudio(session)
+      await act(async () => {
+        await session.loadSource('official', {
+          kind: 'test', url: '/test-sources/official.mp4', input: 'official', label: 'official', loop: true, viaProxy: false, platform: 'test',
+        })
+        await session.setPlaying(true)
+        session.flush()
+      })
+      const dismissIntake = screen.queryByRole('button', { name: /^(跳过|开始观看)$/ })
+      if (dismissIntake) fireEvent.click(dismissIntake)
+
+      const theater = container.querySelector('main.theater') as HTMLElement
+      const collapseBtn = screen.getByRole('button', { name: '收起顶部工具栏' })
+      fireEvent.click(collapseBtn, { detail: 0 })
+
+      const expandBtn = screen.getByRole('button', { name: '展开顶部工具栏' })
+      fireEvent.focus(expandBtn)
+      await act(async () => { vi.advanceTimersByTime(4000) })
+      expect(theater).toHaveAttribute('data-chrome', 'on')
+
+      fireEvent.blur(expandBtn)
+      await act(async () => { vi.advanceTimersByTime(3500) })
+      expect(theater).toHaveAttribute('data-chrome', 'off')
+    } finally {
+      vi.useRealTimers()
+      window.localStorage.removeItem('stream-syncer:topbar-collapsed')
+    }
+  })
 })

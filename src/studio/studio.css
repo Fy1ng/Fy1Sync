@@ -680,24 +680,29 @@ button {
 }
 
 /* Chrome fades as a whole, so nothing is ever half there. */
-.studio :is(.topbar, .dock, .pip-actions, .pip-label, .drawer-expand, .quick-say-tab) {
-  transition: opacity 220ms var(--ease), transform 220ms var(--ease), width 160ms var(--ease), max-width 180ms var(--ease), background 140ms var(--ease), border-color 140ms var(--ease);
+.studio :is(.topbar, .topbar-expand, .dock, .pip-actions, .pip-label, .drawer-expand, .quick-say-tab) {
+  transition: opacity 220ms var(--ease), transform 220ms var(--ease), width 160ms var(--ease), height 160ms var(--ease), max-width 180ms var(--ease), background 140ms var(--ease), border-color 140ms var(--ease);
 }
 
-.studio .theater[data-chrome='off']:not(:has(.pop[data-open])) :is(.topbar, .dock, .drawer-expand, .quick-say[data-open='false']:not([data-dragging='true']) .quick-say-tab) {
+.studio .theater[data-chrome='off']:not(:has(.pop[data-open])) :is(.topbar, .topbar-expand, .dock, .drawer-expand, .quick-say[data-open='false']:not([data-dragging='true']) .quick-say-tab) {
   opacity: 0;
   pointer-events: none;
 }
 
 /* Override explicit pointer-events: auto on bar children while chrome is hidden or a floating window is being dragged. */
-.studio .theater[data-chrome='off']:not(:has(.pop[data-open])) :is(.topbar, .dock, .drawer-expand, .quick-say[data-open='false']:not([data-dragging='true']) .quick-say-tab) *,
-.studio .theater:is([data-window-dragging], :has([data-window-dragging])) :is(.topbar, .dock, .drawer-expand, .quick-say[data-open='false']:not([data-dragging='true']) .quick-say-tab),
-.studio .theater:is([data-window-dragging], :has([data-window-dragging])) :is(.topbar, .dock, .drawer-expand, .quick-say[data-open='false']:not([data-dragging='true']) .quick-say-tab) * {
+.studio .theater[data-chrome='off']:not(:has(.pop[data-open])) :is(.topbar, .topbar-expand, .dock, .drawer-expand, .quick-say[data-open='false']:not([data-dragging='true']) .quick-say-tab) *,
+.studio .theater:is([data-window-dragging], :has([data-window-dragging])) :is(.topbar, .topbar-expand, .dock, .drawer-expand, .quick-say[data-open='false']:not([data-dragging='true']) .quick-say-tab),
+.studio .theater:is([data-window-dragging], :has([data-window-dragging])) :is(.topbar, .topbar-expand, .dock, .drawer-expand, .quick-say[data-open='false']:not([data-dragging='true']) .quick-say-tab) * {
   pointer-events: none;
 }
 
-.studio .theater[data-chrome='off']:not(:has(.pop[data-open])) .topbar {
+.studio .theater[data-chrome='off']:not(:has(.pop[data-open])) .topbar:not([data-collapsed='true']) {
   transform: translateY(-6px);
+}
+
+.studio .theater[data-chrome='off']:not(:has(.pop[data-open])) .topbar-expand {
+  animation: none;
+  transform: translateY(-100%);
 }
 
 .studio .theater[data-chrome='off']:not(:has(.pop[data-open])) .dock {
@@ -749,6 +754,70 @@ button {
 
 .studio .topbar > * {
   pointer-events: auto;
+}
+
+.studio .topbar[data-collapsed='true'] {
+  opacity: 0;
+  transform: translateY(-100%);
+  pointer-events: none;
+}
+
+.studio .topbar[data-collapsed='true'] * {
+  pointer-events: none;
+}
+
+.studio .topbar[data-collapsed='true'] :is(.btn-glass, .icon-btn.glass, .chip, .chip-swap) {
+  backdrop-filter: none;
+}
+
+.studio .topbar[data-collapsed='true'] .chip[data-status='loading'] .chip-dot {
+  animation: none;
+}
+
+.studio .topbar-expand {
+  position: absolute;
+  top: 0;
+  left: 16px;
+  z-index: 40;
+  display: grid;
+  place-items: center;
+  width: 52px;
+  height: 24px;
+  color: var(--chalk);
+  background: rgb(20 20 24 / 86%);
+  border: 1px solid var(--line-2);
+  border-top: 0;
+  border-radius: 0 0 var(--r) var(--r);
+  box-shadow: 0 6px 20px rgb(0 0 0 / 35%);
+  user-select: none;
+  will-change: transform, opacity;
+  animation: topbar-expand-in 200ms var(--ease) 70ms backwards;
+}
+
+.studio .topbar-expand:focus-visible {
+  outline-offset: -2px;
+}
+
+.studio .topbar-expand .icon {
+  width: 17px;
+  height: 17px;
+}
+
+.studio .topbar-expand:hover {
+  height: 30px;
+  background: rgb(32 32 37 / 90%);
+  border-color: var(--line-2);
+}
+
+.studio .topbar-expand:active {
+  background: rgb(42 42 48 / 95%);
+}
+
+@keyframes topbar-expand-in {
+  from {
+    opacity: 0;
+    transform: translateY(-100%);
+  }
 }
 
 .studio .topbar-sources,
@@ -1364,6 +1433,8 @@ button {
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .studio .topbar-expand,
+  .studio .drawer-expand,
   .studio .quick-say-tab,
   .studio .quick-say-panel {
     animation: none;
