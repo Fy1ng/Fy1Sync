@@ -1191,9 +1191,13 @@ describe('QuickDanmakuBar & launch/boomerang orchestration', () => {
       fireEvent.click(initialTab)
       await screen.findByRole('textbox', { name: '快捷哔哩哔哩弹幕内容' })
 
-      // Open morph: expands directly from 40x40 -> 418x74 with zero opacity fade and zero nested form scale.
+      // Open morph: expands directly from 40x40 -> 418x74 with zero shell fade, holds the button
+      // face longer into the morph, and delays the composer reveal with pure opacity (no scale).
       const panel = container.querySelector('.quick-say-panel') as HTMLElement
       const form = panel.querySelector('.quick-say-form') as HTMLElement
+      const openTabFace = panel.querySelector('.quick-say-morph-tab-face') as HTMLElement | null
+      expect(openTabFace).not.toBeNull()
+
       const openAnim = animations.find(a => a.node === panel)
       expect(openAnim).toBeDefined()
       expect(openAnim!.options).toMatchObject({
@@ -1203,10 +1207,22 @@ describe('QuickDanmakuBar & launch/boomerang orchestration', () => {
       expect(openAnim!.keyframes[0]).toMatchObject({ width: '40px', height: '40px' })
       expect(openAnim!.keyframes[1]).toMatchObject({ width: '418px', height: '74px' })
       expect(openAnim!.keyframes.every(frame => frame.opacity === undefined)).toBe(true)
-      expect(animations.find(a => a.node === form)).toBeUndefined()
+
+      const faceAnim = animations.find(a => a.node === openTabFace)
+      expect(faceAnim).toBeDefined()
+      expect(faceAnim!.keyframes[1]).toMatchObject({ opacity: 1, offset: 0.38 })
+      expect(faceAnim!.keyframes[2]).toMatchObject({ opacity: 0, offset: 0.68 })
+
+      const formAnim = animations.find(a => a.node === form)
+      expect(formAnim).toBeDefined()
+      expect(formAnim!.keyframes[1]).toMatchObject({ opacity: 0, offset: 0.46 })
+      expect(formAnim!.keyframes[2]).toMatchObject({ opacity: 1, offset: 0.88 })
+      expect(formAnim!.keyframes.every(frame => frame.transform === undefined)).toBe(true)
+
       expect(panel.dataset.morphing).toBe('open')
       openAnim!.onfinish?.()
       expect(panel.dataset.morphing).toBeUndefined()
+      expect(panel.querySelector('.quick-say-morph-tab-face')).toBeNull()
 
       // Case 1: pointer NOT over collapsed button rect -> shrinks directly to compact 40x40 button.
       fireEvent.pointerMove(window, { clientX: 400, clientY: 200 })

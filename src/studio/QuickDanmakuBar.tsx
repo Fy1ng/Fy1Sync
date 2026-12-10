@@ -92,6 +92,7 @@ interface QuickMorphBox {
   rect: DOMRect
   borderRadius: string
   appearance: QuickShellAppearance
+  tabFace: HTMLElement | null
   anchor: QuickDanmakuAnchor
   scale: number
 }
@@ -242,7 +243,20 @@ function QuickTabHost({
       const anchor = activeAnchorRef.current
       const scale = renderMetricsRef.current.scale
       const borderRadius = window.getComputedStyle(tab).borderRadius || quickTabBorderRadius(anchor, scale)
-      onCaptureOpenMorph({ rect, borderRadius, appearance: readShellAppearance(tab), anchor, scale })
+      const labelNode = tab.querySelector<HTMLElement>('.quick-say-tab-label')
+      const labelVisible = labelNode ? parseFloat(window.getComputedStyle(labelNode).opacity) > 0.1 : false
+      const expandedLabel = anchor === 'free'
+        || tab.dataset.expandedTab === 'true'
+        || tab.matches(':hover')
+        || labelVisible
+        || rect.width > rect.height + 12
+      const tabFace = document.createElement('div')
+      tabFace.className = 'quick-say-morph-tab-face'
+      if (expandedLabel) tabFace.dataset.expandedTab = 'true'
+      cloneVisualChildrenInto(tab, tabFace, {
+        skipChild: node => node instanceof Element && node.classList.contains('quick-say-draft-dot'),
+      })
+      onCaptureOpenMorph({ rect, borderRadius, appearance: readShellAppearance(tab), tabFace, anchor, scale })
     }
   }, [activeAnchorRef, gestureRef, hasPlatformRef, onCaptureOpenMorph, renderMetricsRef, unmountingRef])
 
@@ -304,7 +318,9 @@ function QuickPanelHost({
       const { clone, scrollPairs } = cloneVisualSubtree(panel, {
         skipChild: node =>
           node instanceof Element
-          && (node.classList.contains('quick-say-countdown-track') || node.classList.contains('quick-say-handles')),
+          && (node.classList.contains('quick-say-countdown-track')
+            || node.classList.contains('quick-say-handles')
+            || node.classList.contains('quick-say-morph-tab-face')),
       })
       onCaptureCollapseMorph({
         clone,
@@ -357,6 +373,8 @@ export function QuickDanmakuBar({
   const emoteControlRef = useRef<EmotePopoverControl | null>(null)
   const colorControlRef = useRef<ColorPopoverControl | null>(null)
   const enterAnimRef = useRef<Animation | null>(null)
+  const enterContentAnimRef = useRef<Animation | null>(null)
+  const enterTabFaceAnimRef = useRef<Animation | null>(null)
   const cleanupOpenMorphRef = useRef<(() => void) | null>(null)
   const morphingRef = useRef(false)
   const pendingOpenMorphRef = useRef<QuickMorphBox | null>(null)
@@ -717,6 +735,10 @@ export function QuickDanmakuBar({
     cleanup?.()
     enterAnimRef.current?.cancel()
     enterAnimRef.current = null
+    enterContentAnimRef.current?.cancel()
+    enterContentAnimRef.current = null
+    enterTabFaceAnimRef.current?.cancel()
+    enterTabFaceAnimRef.current = null
     morphingRef.current = false
     if (remeasure) measureOwnSize()
   }, [measureOwnSize])
@@ -767,10 +789,21 @@ export function QuickDanmakuBar({
         if (liveRect.width > 0 && liveRect.height > 0) {
           const anchor = activeAnchorRef.current
           const scale = renderMetricsRef.current.scale
+          const existingFace = liveCollapseShell.querySelector<HTMLElement>('.quick-say-morph-tab-face')
+          let tabFace: HTMLElement | null = null
+          if (existingFace) {
+            tabFace = document.createElement('div')
+            tabFace.className = 'quick-say-morph-tab-face'
+            if (existingFace.dataset.expandedTab === 'true') tabFace.dataset.expandedTab = 'true'
+            cloneVisualChildrenInto(existingFace, tabFace, {
+              skipChild: node => node instanceof Element && node.classList.contains('quick-say-draft-dot'),
+            })
+          }
           fromMorph = {
             rect: liveRect,
             borderRadius: window.getComputedStyle(liveCollapseShell).borderRadius || quickTabBorderRadius(anchor, scale),
             appearance: readShellAppearance(liveCollapseShell),
+            tabFace,
             anchor,
             scale,
           }
@@ -834,6 +867,10 @@ export function QuickDanmakuBar({
           content.style.width = `${contentWidth}px`
           content.style.flex = 'none'
         }
+        const tabFace = fromMorph.tabFace
+        if (tabFace) {
+          panel.appendChild(tabFace)
+        }
 
         const cleanupDom = (): void => {
           panel.removeAttribute('data-morphing')
@@ -841,6 +878,7 @@ export function QuickDanmakuBar({
             content.style.width = ''
             content.style.flex = ''
           }
+          tabFace?.remove()
         }
         cleanupOpenMorphRef.current = cleanupDom
 
@@ -866,10 +904,48 @@ export function QuickDanmakuBar({
         )
         enterAnimRef.current = anim
 
+        // Keep the "发弹幕" button face visible further into the expansion, and delay the
+        // composer reveal via pure opacity (no transform scale) so the input border never snaps.
+        if (tabFace && canAnimateElement(tabFace)) {
+          const faceAnim = tabFace.animate(
+            [
+              { opacity: 1, offset: 0 },
+              { opacity: 1, offset: 0.38 },
+              { opacity: 0, offset: 0.68 },
+              { opacity: 0, offset: 1 },
+            ],
+            { duration: QUICK_OPEN_MORPH_MS, easing: QUICK_OPEN_MORPH_EASE, fill: 'forwards' },
+          )
+          enterTabFaceAnimRef.current = faceAnim
+          const clearFace = (): void => { if (enterTabFaceAnimRef.current === faceAnim) enterTabFaceAnimRef.current = null }
+          faceAnim.onfinish = clearFace
+          faceAnim.oncancel = clearFace
+        }
+
+        if (content && canAnimateElement(content)) {
+          const contentAnim = content.animate(
+            [
+              { opacity: 0, offset: 0 },
+              { opacity: 0, offset: 0.46 },
+              { opacity: 1, offset: 0.88 },
+              { opacity: 1, offset: 1 },
+            ],
+            { duration: QUICK_OPEN_MORPH_MS, easing: QUICK_OPEN_MORPH_EASE, fill: 'backwards' },
+          )
+          enterContentAnimRef.current = contentAnim
+          const clearContent = (): void => { if (enterContentAnimRef.current === contentAnim) enterContentAnimRef.current = null }
+          contentAnim.onfinish = clearContent
+          contentAnim.oncancel = clearContent
+        }
+
         const clear = (): void => {
           if (enterAnimRef.current === anim) enterAnimRef.current = null
           if (cleanupOpenMorphRef.current === cleanupDom) {
             cleanupOpenMorphRef.current = null
+            enterContentAnimRef.current?.cancel()
+            enterContentAnimRef.current = null
+            enterTabFaceAnimRef.current?.cancel()
+            enterTabFaceAnimRef.current = null
             cleanupDom()
             morphingRef.current = false
             measureOwnSize()

@@ -896,12 +896,20 @@ button {
   inset: 0;
   display: inline-flex;
   align-items: center;
-  justify-content: flex-start;
+  justify-content: flex-end;
   padding: 0 calc(11px * var(--qs-scale));
   color: var(--chalk);
   pointer-events: none;
   white-space: nowrap;
   overflow: hidden;
+}
+
+.studio .quick-say[data-anchor='left'] .quick-say-morph-tab-face {
+  justify-content: flex-start;
+}
+
+.studio .quick-say[data-anchor='free'] .quick-say-morph-tab-face {
+  justify-content: center;
 }
 
 .studio .quick-say-morph-tab-face .icon {
