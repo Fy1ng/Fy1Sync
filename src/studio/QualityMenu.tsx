@@ -15,7 +15,7 @@ import { apiClient } from '../app/apiClient'
 import { useSession, useSessionSnapshot } from '../app/SessionContext'
 import { subscribeLoginStateChanged } from '../core/loginEvents'
 import { SOURCE_ROLES, type MediaDescriptor, type SourceRole } from '../core/types'
-import { activeQualityLabel, isDouyuQualitySteppedDown, sourceQualityUnavailable } from '../media/quality'
+import { activeQualityLabel, isDouyuQualitySteppedDown, showQualityVipBadge, sourceQualityUnavailable } from '../media/quality'
 import { Popover, usePopover } from './kit'
 import { BrowserImportButton } from './login/BrowserLoginImport'
 import { isLoginPlatformKey, useLoginStatus } from './login/status'
@@ -26,6 +26,7 @@ interface Choice {
   label: string
   on: boolean
   disabled?: boolean
+  vip?: boolean
   badge?: string
   codecTags?: string[]
   /** Explicit accessible name when duplicate labels or codecs need disambiguation. */
@@ -585,6 +586,7 @@ function useSides(): Side[] {
 
       if (sourced.length === 1) {
         const only = sourced[0]!
+        const vip = showQualityVipBadge(only)
         const codecTags = qualityCodecTags(only, descriptor ?? undefined)
         return [{
           role,
@@ -594,12 +596,13 @@ function useSides(): Side[] {
           hint: '当前直播间仅提供此画质',
           downgrade,
           onRetryAuth,
-          choices: [{ key: only.id, label: only.label, on: true, disabled: true, codecTags, pick: () => {} }],
+          choices: [{ key: only.id, label: only.label, on: true, disabled: true, ...(vip ? { vip: true } : {}), codecTags, pick: () => {} }],
         }]
       }
       const rawChoices = sourced.map((option) => {
         const isCurrent = option.id === selected
         const disambiguate = (labelCounts.get(normalizeAccessibleName(option.label)) ?? 0) > 1
+        const vip = showQualityVipBadge(option)
         const badge = sourceQualityUnavailable(option, signedIn, selected)
         const codecTags = qualityCodecTags(
           option,
@@ -607,12 +610,13 @@ function useSides(): Side[] {
           { disambiguate },
         )
         const baseAriaLabel = disambiguate
-          ? (codecTags.length > 0 ? `${option.label} ${codecTags.join(' ')}` : option.label)
+          ? [option.label, ...(vip ? ['VIP'] : []), ...codecTags].join(' ')
           : undefined
         return {
           key: option.id,
           label: option.label,
           on: isCurrent,
+          ...(vip ? { vip: true } : {}),
           ...(badge ? { disabled: true, badge } : {}),
           ...(codecTags.length > 0 ? { codecTags } : {}),
           ...(disambiguate ? { disambiguateLabel: true } : {}),
@@ -625,7 +629,7 @@ function useSides(): Side[] {
       const usedNames = new Set<string>()
       for (const choice of rawChoices) {
         if (!choice.ariaLabel) {
-          const effective = choice.badge ? `${choice.label} ${choice.badge}` : choice.label
+          const effective = [choice.label, ...(choice.vip ? ['VIP'] : []), ...(choice.badge ? [choice.badge] : [])].join(' ')
           usedNames.add(normalizeAccessibleName(effective))
         }
       }
@@ -745,7 +749,11 @@ function SideQuality({ side, main }: { side: Side; main: boolean }): React.React
           {side.activeCodecTags.length > 0 ? ` · ${side.activeCodecTags.join(' / ')}` : ''}
         </p>
         {side.choices.map((choice) => {
-          const itemTitle = choice.codecTags?.length ? `${choice.label}（${choice.codecTags.join(' / ')}）` : undefined
+          const titleDetails = [
+            ...(choice.vip ? ['VIP'] : []),
+            ...(choice.codecTags ?? []),
+          ]
+          const itemTitle = titleDetails.length ? `${choice.label}（${titleDetails.join(' / ')}）` : undefined
           return (
             <button
               type="button"
@@ -758,7 +766,10 @@ function SideQuality({ side, main }: { side: Side; main: boolean }): React.React
               disabled={side.busy || choice.disabled}
               onClick={() => { if (side.busy || choice.disabled) return; choice.pick(); menu.close() }}
             >
-              <span>{choice.label}</span>
+              <span className="quality-label">
+                <span>{choice.label}</span>
+                {choice.vip && <span className="quality-vip">VIP</span>}
+              </span>
               {choice.badge ? (
                 <span className="quality-tag">{choice.badge}</span>
               ) : choice.codecTags && choice.codecTags.length > 0 ? (

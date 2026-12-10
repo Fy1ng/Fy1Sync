@@ -5342,7 +5342,7 @@ html[data-titlebar='custom']:not(:has(:fullscreen)) .notice-center {
 .studio .quality-item {
   position: relative;
   display: flex;
-  align-items: baseline;
+  align-items: center;
   justify-content: space-between;
   gap: 10px;
   padding-left: 26px;
@@ -5350,6 +5350,33 @@ html[data-titlebar='custom']:not(:has(:fullscreen)) .notice-center {
   font-variant-numeric: tabular-nums;
   font-size: 13px;
   font-weight: 500;
+}
+
+.studio .quality-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.studio .quality-vip {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 4px;
+  border-radius: 4px;
+  border: 1px solid rgb(240 176 63 / 38%);
+  background: rgb(240 176 63 / 14%);
+  color: var(--drift);
+  font-family: var(--figures);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.2;
+  letter-spacing: 0.04em;
+  white-space: nowrap;
+}
+
+.studio .quality-item:disabled .quality-vip {
+  opacity: 0.55;
 }
 
 .studio .quality-item.is-on::before {

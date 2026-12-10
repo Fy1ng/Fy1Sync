@@ -412,6 +412,44 @@ describe('QualityMenu and dock quality feedback', () => {
     expect(items[1]).toHaveTextContent('HEVC')
   })
 
+  it('displays a VIP badge on VIP-tagged qualities without duplicating existing VIP labels and keeps 4K selectable when supported', async () => {
+    vi.stubGlobal('MediaSource', { isTypeSupported: () => true })
+    const session = makeSession()
+    const changeSpy = vi.spyOn(session, 'changeSourceQuality').mockResolvedValue(undefined)
+    await session.loadSource('official', {
+      kind: 'hls',
+      url: 'app://app/buffer/official/index.m3u8',
+      input: 'https://www.huya.com/825801',
+      label: '虎牙 完美世界电竞频道一',
+      loop: false,
+      viaProxy: false,
+      platform: 'huya',
+      sourceQuality: '14000',
+      sourceQualities: [
+        { id: '20000', label: '4K', height: 2160, videoCodec: 'hevc', vip: true },
+        { id: '22000', label: '4KVIP', height: 2160, vip: true },
+        { id: '14000', label: '2K' },
+        { id: '0', label: '原画', videoCodec: 'hevc' },
+      ],
+    })
+    session.flush()
+
+    render(<StrictMode><SessionProvider session={session}><div className="studio"><QualityMenu /></div></SessionProvider></StrictMode>)
+    fireEvent.click(screen.getByRole('button', { name: '画面清晰度' }))
+    const dialog = screen.getByRole('dialog', { name: '画面清晰度' })
+    const items = within(dialog).getAllByRole('menuitemradio')
+    expect(items[0]).toHaveTextContent('4K')
+    expect(items[0]!.querySelector('.quality-vip')?.textContent).toBe('VIP')
+    expect(items[0]).toHaveTextContent('HEVC')
+    expect(items[0]).toHaveAttribute('title', '4K（VIP / HEVC）')
+    expect(items[0]).not.toBeDisabled()
+    expect(items[1]!.querySelector('.quality-vip')).toBeNull()
+    expect(items[2]!.querySelector('.quality-vip')).toBeNull()
+
+    fireEvent.click(items[0]!)
+    expect(changeSpy).toHaveBeenCalledExactlyOnceWith('official', '20000')
+  })
+
   it('shows transparent downgrade guidance with account check and re-login for signed-in Douyu/Bilibili step-downs without falsely claiming login expired', async () => {
     douyuLoggedIn = true
     bilibiliLoggedIn = true
