@@ -11,7 +11,7 @@ import type { DouyinMessageOutcome, DouyinSendState } from '../core/douyinMessag
 import type { HuyaSendState } from '../core/huyaMessage'
 import type { DouyuMessageOutcome } from '../../server/douyu/types'
 import { DanmakuLaunchController } from './danmakuLaunch'
-import { ScrollingLayer } from './danmakuLayer'
+import { LAUNCH_ARC_MS, ScrollingLayer } from './danmakuLayer'
 import {
   clearQuickDanmakuLayout,
   computeQuickDanmakuPlacedPosition,
@@ -694,7 +694,7 @@ describe('QuickDanmakuBar & launch/boomerang orchestration', () => {
     expect(screen.getByText('回复 @观众甲')).toBeInTheDocument()
   })
 
-  it('keeps the launched bullet lane reserved if scroll speed increases during the 340ms launch arc', () => {
+  it('keeps the launched bullet lane reserved if scroll speed increases during the launch arc and plays a smooth arc', () => {
     const host = document.createElement('div')
     const layer = new ScrollingLayer<{ id: string }>(host, { laneHeight: 30, areaHeight: 30, width: 400, speed: 120 })
     const makeNode = (text: string) => {
@@ -715,16 +715,31 @@ describe('QuickDanmakuBar & launch/boomerang orchestration', () => {
     }], 0)
     expect(launched).toHaveLength(1)
 
-    // 10ms into the 340ms fixed launch arc, user doubles scroll speed from 120 -> 240 px/s.
+    const launchAnim = animations.find(a => a.node === launched[0]!.node)
+    expect(launchAnim).toBeDefined()
+    expect(launchAnim!.options).toMatchObject({
+      duration: LAUNCH_ARC_MS,
+      easing: 'cubic-bezier(0.25, 0.46, 0.45, 0.94)',
+      fill: 'forwards',
+    })
+    expect(launchAnim!.keyframes.length).toBeGreaterThanOrEqual(5)
+    expect(launchAnim!.keyframes[0]).toMatchObject({ offset: 0 })
+    expect(launchAnim!.keyframes.at(-1)).toMatchObject({
+      transform: `translate3d(${launched[0]!.from}px, ${launched[0]!.top}px, 0) scale(1)`,
+      opacity: 1,
+      offset: 1,
+    })
+
+    // 10ms into the fixed launch arc, user doubles scroll speed from 120 -> 240 px/s.
     layer.setLayout({ laneHeight: 30, areaHeight: 30, width: 400, speed: 240 }, 10)
 
-    // At 300ms (launch arc STILL hasn't landed!), a regular bullet must NOT enter the same lane early.
+    // Near the end of the launch arc (still hasn't landed!), a regular bullet must NOT enter the same lane early.
     const earlyRegular = layer.spawn([{
       data: { id: 'other-1' },
       text: '普通弹幕',
       fontSize: 20,
       build: () => makeNode('普通弹幕'),
-    }], 300)
+    }], LAUNCH_ARC_MS - 40)
     expect(earlyRegular).toHaveLength(0)
   })
 

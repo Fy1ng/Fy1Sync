@@ -24,9 +24,61 @@ import { prefersReducedMotion } from './motion'
 
 /** Room for the text shadow past the box, so a message is gone before its node is. */
 const SHADOW_PX = 4
-const LAUNCH_ARC_MS = 340
+export const LAUNCH_ARC_MS = 620
+const LAUNCH_ARC_EASE = 'cubic-bezier(0.25, 0.46, 0.45, 0.94)'
+const LAUNCH_ARC_SAMPLES = 8
 const LAUNCH_REDUCED_FADE_MS = 120
 const LAUNCH_RIGHT_INSET_PX = 16
+
+function roundTenth(value: number): number {
+  return Math.round(value * 10) / 10
+}
+
+/**
+ * Decouples arc geometry (uniform baseline + sinusoidal bow) from WAAPI timing so
+ * the easing curve alone governs velocity—preventing double ease-out snap at takeoff.
+ */
+function buildLaunchArcKeyframes(
+  startX: number,
+  startY: number,
+  landX: number,
+  targetY: number,
+  stageWidth: number,
+): Keyframe[] {
+  const dx = landX - startX
+  const dy = targetY - startY
+  const dist = Math.hypot(dx, dy)
+  const arcX = -Math.min(36, Math.max(12, dist * 0.06))
+  const arcY = -Math.min(48, Math.max(14, dist * 0.08))
+  const maxX = Math.max(12, stageWidth - 24)
+
+  const frames: Keyframe[] = []
+  for (let i = 0; i <= LAUNCH_ARC_SAMPLES; i += 1) {
+    const s = i / LAUNCH_ARC_SAMPLES
+    const bow = Math.sin(Math.PI * s)
+    const x = i === 0
+      ? startX
+      : i === LAUNCH_ARC_SAMPLES
+        ? landX
+        : roundTenth(Math.max(12, Math.min(maxX, startX + dx * s + arcX * bow)))
+    const y = i === 0
+      ? startY
+      : i === LAUNCH_ARC_SAMPLES
+        ? targetY
+        : roundTenth(Math.max(0, startY + dy * s + arcY * bow))
+    const scale = i === 0
+      ? 0.86
+      : i === LAUNCH_ARC_SAMPLES
+        ? 1
+        : Math.round((0.86 + 0.14 * s + 0.1 * bow) * 1000) / 1000
+    frames.push({
+      transform: `translate3d(${x}px, ${y}px, 0) scale(${scale})`,
+      opacity: i === 0 ? 0.88 : 1,
+      offset: s,
+    })
+  }
+  return frames
+}
 
 export interface LayerLaunchSpec {
   launchId: string
@@ -204,17 +256,11 @@ export class ScrollingLayer<T> {
         } else {
           const startX = Math.max(12, Math.min(Math.max(12, width - 48), launch.originX))
           const startY = Math.max(8, launch.originY)
-          const midX = Math.max(12, Math.min(startX, landX) - 18)
-          const midY = Math.max(0, assignment.top - 10)
-          const startTransform = `translate3d(${startX}px, ${startY}px, 0) scale(0.84)`
-          node.style.transform = startTransform
+          const arcFrames = buildLaunchArcKeyframes(startX, startY, landX, assignment.top, width)
+          node.style.transform = String(arcFrames[0]!.transform)
           const launchAnim = node.animate(
-            [
-              { transform: startTransform, opacity: 0.9, offset: 0 },
-              { transform: `translate3d(${midX}px, ${midY}px, 0) scale(1.05)`, opacity: 1, offset: 0.56 },
-              { transform: `translate3d(${landX}px, ${assignment.top}px, 0) scale(1)`, opacity: 1, offset: 1 },
-            ],
-            { duration: LAUNCH_ARC_MS, easing: 'cubic-bezier(0.2, 0.9, 0.28, 1)', fill: 'forwards' },
+            arcFrames,
+            { duration: LAUNCH_ARC_MS, easing: LAUNCH_ARC_EASE, fill: 'forwards' },
           )
           item.launchAnim = launchAnim
           launchAnim.onfinish = () => {
