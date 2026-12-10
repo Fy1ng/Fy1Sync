@@ -89,7 +89,9 @@ describe('window controls preload boundary', () => {
     await expect(bridge.invoke('loginCardAction' as DesktopMethod, undefined)).resolves.toMatchObject({ code: 'unknown-method' })
     const listener = vi.fn()
     const release = bridge.subscribeEmbeddedLogin!(listener)
-    const receive = electron.ipcRenderer.on.mock.calls[0]![1] as (_event: unknown, state: unknown) => void
+    const loginCalls = electron.ipcRenderer.on.mock.calls.filter(([channel]) => channel === 'stream-syncer:embedded-login')
+    expect(loginCalls).toHaveLength(1)
+    const receive = loginCalls[0]![1] as (_event: unknown, state: unknown) => void
     receive({}, { id: 'fixture-attempt', platform: 'douyin', purpose: 'login', phase: 'ready' })
     release()
     receive({}, null)
@@ -123,8 +125,9 @@ describe('window controls preload boundary', () => {
     const bridge = await loadBridge()
     const listener = vi.fn()
     const release = bridge.subscribeWindowState!(listener)
-    expect(electron.ipcRenderer.on).toHaveBeenCalledExactlyOnceWith('stream-syncer:window-state', expect.any(Function))
-    const receive = electron.ipcRenderer.on.mock.calls[0]![1] as (event: unknown, state: WindowState) => void
+    const stateCalls = electron.ipcRenderer.on.mock.calls.filter(([channel]) => channel === 'stream-syncer:window-state')
+    expect(stateCalls).toHaveLength(1)
+    const receive = stateCalls[0]![1] as (event: unknown, state: WindowState) => void
     const state: WindowState = { maximized: true, fullscreen: false, focused: true }
     receive({ sender: { privileged: true } }, state)
     expect(listener).toHaveBeenCalledExactlyOnceWith(state)
@@ -142,8 +145,10 @@ describe('window controls preload boundary', () => {
     const second = vi.fn()
     const releaseFirst = bridge.subscribeWindowState!(first)
     const releaseSecond = bridge.subscribeWindowState!(second)
-    const firstReceive = electron.ipcRenderer.on.mock.calls[0]![1] as (event: unknown, state: WindowState) => void
-    const secondReceive = electron.ipcRenderer.on.mock.calls[1]![1] as (event: unknown, state: WindowState) => void
+    const stateCalls = electron.ipcRenderer.on.mock.calls.filter(([channel]) => channel === 'stream-syncer:window-state')
+    expect(stateCalls).toHaveLength(2)
+    const firstReceive = stateCalls[0]![1] as (event: unknown, state: WindowState) => void
+    const secondReceive = stateCalls[1]![1] as (event: unknown, state: WindowState) => void
     const state: WindowState = { maximized: false, fullscreen: true, focused: true }
     releaseFirst()
     firstReceive({}, state)
@@ -152,6 +157,20 @@ describe('window controls preload boundary', () => {
     expect(second).toHaveBeenCalledExactlyOnceWith(state)
     expect(electron.ipcRenderer.removeListener).toHaveBeenCalledExactlyOnceWith('stream-syncer:window-state', firstReceive)
     releaseSecond()
+  })
+
+  it('buffers early startup-update feature events until subscribeFeatures attaches', async () => {
+    const bridge = await loadBridge()
+    const featureCalls = electron.ipcRenderer.on.mock.calls.filter(([channel]) => channel === 'stream-syncer:features')
+    expect(featureCalls).toHaveLength(1)
+    const receive = featureCalls[0]![1] as (_event: unknown, payload: unknown) => void
+    const event = { topic: 'startup-update' as const, state: { phase: 'available' } }
+    receive({}, event)
+    const listener = vi.fn()
+    const release = bridge.subscribeFeatures!(listener)
+    await Promise.resolve()
+    expect(listener).toHaveBeenCalledExactlyOnceWith(event)
+    release()
   })
 })
 

@@ -275,8 +275,9 @@ describe('network and account preload contract', () => {
     const api = await bridge()
     const listener = vi.fn()
     const release = api.subscribeDouyuAccounts!(listener)
-    expect(electron.ipcRenderer.on).toHaveBeenCalledExactlyOnceWith('stream-syncer:douyu-accounts', expect.any(Function))
-    const receive = electron.ipcRenderer.on.mock.calls[0]![1] as (event: unknown, state: DouyuAccountsSnapshot) => void
+    const accountCalls = electron.ipcRenderer.on.mock.calls.filter(([channel]) => channel === 'stream-syncer:douyu-accounts')
+    expect(accountCalls).toHaveLength(1)
+    const receive = accountCalls[0]![1] as (event: unknown, state: DouyuAccountsSnapshot) => void
     receive({ sender: 'privileged event is hidden' }, snapshot)
     expect(listener).toHaveBeenCalledExactlyOnceWith(snapshot)
     release()
