@@ -194,7 +194,6 @@ function slotPositionStyle(
 }
 
 export interface PrimaryStreamFallback {
-  readonly empty: boolean
   readonly isMainEmpty: () => boolean
   readonly loadIntoMain: (
     input: string,
@@ -1918,14 +1917,12 @@ function AddStreamForm({
     }}>
       <div className="xs-add-head">
         <p className="xs-add-title">同屏观看</p>
-        {targetSlotHint ? (
+        {targetSlotHint && (
           <span className="xs-target-badge">
             填入已选空位
             <button type="button" className="link-btn" onClick={onClearTargetSlot}>取消</button>
           </span>
-        ) : primaryFallback?.empty ? (
-          <span className="xs-target-badge">首个将载入主画面</span>
-        ) : null}
+        )}
         {onOpenSearch && (
           <button
             type="button"

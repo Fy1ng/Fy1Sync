@@ -1214,7 +1214,6 @@ describe('the add form', () => {
             adding
             onAddingChange={onAddingChange}
             primaryFallback={{
-              empty: mainEmpty,
               isMainEmpty: () => mainEmpty,
               loadIntoMain,
             }}
@@ -1224,7 +1223,6 @@ describe('the add form', () => {
     )
     const { rerender } = render(makeTree())
     await flush()
-    expect(screen.getByText('首个将载入主画面')).toBeInTheDocument()
 
     // First room routes to primary stage instead of opening an extra stream session.
     const field = screen.getByLabelText('直播间房间号或链接')
@@ -1240,7 +1238,6 @@ describe('the add form', () => {
 
     // Rerender with main populated -> second room opens as an extra stream session.
     rerender(makeTree())
-    expect(screen.queryByText('首个将载入主画面')).toBeNull()
     fireEvent.change(field, { target: { value: '888888' } })
     fireEvent.submit(field.closest('form')!)
     await flush()

@@ -318,10 +318,9 @@ function StudioView({ settingsAt, setSettingsAt, giftOpen, setGiftOpen, giftBusy
     }
   }, [session])
   const primaryStreamFallback = useMemo(() => ({
-    empty: snapshot.media[snapshot.mainRole].status === 'empty' && !loader.state[snapshot.mainRole].busy,
     isMainEmpty: isMainEmptyLive,
     loadIntoMain: loadIntoMainRole,
-  }), [isMainEmptyLive, loadIntoMainRole, loader.state, snapshot.mainRole, snapshot.media])
+  }), [isMainEmptyLive, loadIntoMainRole])
   const composer = useComposer()
   const platformComposer = usePlatformComposer()
   const huyaComposer = useHuyaComposer()
