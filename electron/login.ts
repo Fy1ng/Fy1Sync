@@ -513,9 +513,13 @@ export class LoginManager {
           try {
             profile = platform === 'youtube' ? this.store.resetProfile('youtube', browser.kind) : this.store.prepareProfile(platform, browser.kind)
           } catch (error) { throw new LoginError('cookie-storage-failed', platform, error) }
-          cookies = browser.kind === 'chrome'
-            ? await this.driver.login(browser.executable, profile, platform, controller.signal, destination)
-            : await this.driver.login(browser.executable, profile, platform, controller.signal, destination, browser.kind)
+          try {
+            cookies = browser.kind === 'chrome'
+              ? await this.driver.login(browser.executable, profile, platform, controller.signal, destination)
+              : await this.driver.login(browser.executable, profile, platform, controller.signal, destination, browser.kind)
+          } finally {
+            if (platform === 'youtube') this.store.cleanupYoutubeProfile?.(profile)
+          }
         }
         cancelled(controller.signal)
         if (this.disposed || this.loggingOut.has(platform) || revision !== this.revisions[platform]) throw new LoginError('login-cancelled')
@@ -861,7 +865,7 @@ export class LoginManager {
         this.signingBlocked=true; this.signingProblem=undefined
         try { await this.options.douyinSigning.clear() } catch (error) { signingError=error }
       }
-      try { this.store.logout(platform) } catch { throw new LoginError('cookie-storage-failed') }
+      try { this.store.logout(platform) } catch (error) { throw new LoginError('cookie-storage-failed', platform, error) }
       if (signingError) throw new LoginError('cookie-storage-failed',platform,signingError)
     } finally { this.loggingOut.delete(platform) }
   }

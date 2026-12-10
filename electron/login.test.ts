@@ -994,4 +994,65 @@ describe('nickname and avatar of in-app logins', () => {
     expect(seenNewFile).toContain('new-account-token')
     await manager.dispose()
   })
+
+  it('allows YouTube logout and immediate re-login even when the old Chrome profile directory is locked', async () => {
+    const store = new CookieStore(root, { now: () => clock })
+    const oldCookies = [
+      { name: 'LOGIN_INFO', value: 'old-account-token', domain: '.youtube.com', path: '/', secure: true, httpOnly: true, expirationDate: clock + 3600 },
+      { name: 'SAPISID', value: 'old-sapisid', domain: '.youtube.com', path: '/', secure: true, httpOnly: false, expirationDate: clock + 3600 },
+    ]
+    const newCookies = [
+      { name: 'LOGIN_INFO', value: 'relogin-account-token', domain: '.youtube.com', path: '/', secure: true, httpOnly: true, expirationDate: clock + 3600 },
+      { name: 'SAPISID', value: 'relogin-sapisid', domain: '.youtube.com', path: '/', secure: true, httpOnly: false, expirationDate: clock + 3600 },
+    ]
+    store.write('youtube', oldCookies)
+    const canonicalProfile = store.prepareProfile('youtube', 'chrome')
+    const lockfile = path.join(canonicalProfile, 'lockfile')
+    fs.writeFileSync(lockfile, 'held-by-browser')
+
+    const originalRm = fs.rmSync
+    const originalUnlink = fs.unlinkSync
+    let locked = true
+    vi.spyOn(fs, 'rmSync').mockImplementation((target, options) => {
+      if (locked && path.resolve(String(target)) === path.resolve(canonicalProfile)) {
+        throw Object.assign(new Error('busy'), { code: 'EBUSY' })
+      }
+      return originalRm(target, options)
+    })
+    vi.spyOn(fs, 'unlinkSync').mockImplementation(target => {
+      if (locked && path.resolve(String(target)) === path.resolve(lockfile)) {
+        throw Object.assign(new Error('busy'), { code: 'EBUSY' })
+      }
+      return originalUnlink(target)
+    })
+
+    let usedProfile = ''
+    const manager = new LoginManager(root, {
+      store,
+      now: () => clock,
+      chromeExecutable: '/fake/chrome',
+      driver: {
+        login: vi.fn(async (_executable, profile) => {
+          usedProfile = profile
+          expect(fs.existsSync(profile)).toBe(true)
+          return newCookies
+        }),
+      },
+    })
+
+    await manager.logout('youtube')
+    expect((await manager.loginStatus()).youtube.loggedIn).toBe(false)
+
+    const result = await manager.login('youtube')
+    expect(result).toMatchObject({ cookieCount: 2, authKeysPresent: ['LOGIN_INFO', 'SAPISID'] })
+    expect(path.basename(usedProfile)).toMatch(/^youtube-[0-9a-f-]{36}$/)
+    // Disposable fallback profile is cleaned up after login completes.
+    expect(fs.existsSync(usedProfile)).toBe(false)
+    expect((await manager.loginStatus()).youtube.loggedIn).toBe(true)
+
+    locked = false
+    await manager.logout('youtube')
+    expect(fs.existsSync(canonicalProfile)).toBe(false)
+    await manager.dispose()
+  })
 })
