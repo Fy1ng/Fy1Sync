@@ -129,6 +129,8 @@ function samePlacement(a: StreamWindowProps['placement'], b: StreamWindowProps['
     && a.bounds.h === b.bounds.h
     && a.insets?.top === b.insets?.top
     && a.insets?.bottom === b.insets?.bottom
+    && a.insets?.left === b.insets?.left
+    && a.insets?.right === b.insets?.right
 }
 
 function sameWallSlot(a: WallSlotPlacement | null | undefined, b: WallSlotPlacement | null | undefined): boolean {
@@ -203,6 +205,8 @@ function StreamWindowInner({ view, placement, wallSlot, selected, pip, registry,
   } | null>(null)
   const [manualSwitching, setManualSwitching] = useState(false)
   const [hevcRecheckNonce, setHevcRecheckNonce] = useState(0)
+  const [loadedKeyState, setLoadedKeyState] = useState<string | null>(null)
+  const [verifyDoneNonce, setVerifyDoneNonce] = useState(0)
   const [draft, setDraft] = useState<Rect | null>(null)
   const [muted, setMuted] = useState(true)
   const [volume, setVolume] = useState(1)
@@ -283,7 +287,10 @@ function StreamWindowInner({ view, placement, wallSlot, selected, pip, registry,
         ? `gen:${generation}|${source.kind}|${source.url}`
         : `${entry.readyCount}|${source.kind}|${source.url}|${source.quality ?? ''}`
       if (entry.loadedKey === key) {
-        if (live) setAttached(true)
+        if (live) {
+          setAttached(true)
+          setLoadedKeyState((prev) => (prev === key ? prev : key))
+        }
         return
       }
       entry.loadedKey = key
@@ -297,11 +304,14 @@ function StreamWindowInner({ view, placement, wallSlot, selected, pip, registry,
       try {
         await entry.media.load(descriptorFor(view, source))
       } catch (caught) {
-        if (live && entry.loadedKey === key) { entry.loadedKey = null; setPlaybackFailed(true); setPlaybackError(displayError(caught, '播放来源载入失败')) }
+        if (live && entry.loadedKey === key) { entry.loadedKey = null; setLoadedKeyState(null); setPlaybackFailed(true); setPlaybackError(displayError(caught, '播放来源载入失败')) }
         return
       }
       if (entry.loadedKey !== key) return
-      if (live) setAttached(true)
+      if (live) {
+        setAttached(true)
+        setLoadedKeyState(key)
+      }
       const video = entry.media.video
       void video.play().catch(caught => {
         if (live && entry.loadedKey === key) { setPlaybackFailed(true); setPlaybackError(displayError(caught, '播放失败，请稍后重试')) }
@@ -380,7 +390,7 @@ function StreamWindowInner({ view, placement, wallSlot, selected, pip, registry,
       const video = currentEntry.media.video
       if (!video.muted || video.paused) return
       // Avoid interrupting a viewer who intentionally rewound this extra stream in DVR (or VOD playback).
-      const timebase = readTimebase(video)
+      const timebase = readTimebase(video, currentEntry.media.isLive?.())
       if (
         timebase
         && (timebase.kind === 'vod'
@@ -398,7 +408,7 @@ function StreamWindowInner({ view, placement, wallSlot, selected, pip, registry,
         focusPauseTimerRef.current = null
       }
     }
-  }, [attached, eligibleForFocusPause, id, playbackFailed, registry, view.phase])
+  }, [attached, eligibleForFocusPause, id, loadedKeyState, playbackFailed, registry, verifyDoneNonce, view.phase])
 
   // External/manual `view.switching` aborts in-flight HEVC picture waits, while `view.switching`
   // caused by our OWN auto HEVC recovery must never abort the ongoing recovery loop.
@@ -461,9 +471,14 @@ function StreamWindowInner({ view, placement, wallSlot, selected, pip, registry,
       if (!stillActive()) return
       if (picture) {
         hevcVerifiedKey.current = key
+        if (hevcAbort.current === controller) {
+          hevcAbort.current = null
+          hevcRunKeyRef.current = null
+        }
         const hadRecovery = Boolean(recovery.firstFailedLabel)
         hevcRecovery.current = null
         if (!hadRecovery && !latestStreamNote) setProblem(null)
+        if (mountedRef.current) setVerifyDoneNonce(n => n + 1)
         return
       }
       if (stream.quality) recovery.failedIds.add(stream.quality)
@@ -530,6 +545,11 @@ function StreamWindowInner({ view, placement, wallSlot, selected, pip, registry,
         hevcVerifiedKey.current = key
         hevcRecovery.current = null
         setProblem(`${platformLabel}所选画质未正常出画，请切换清晰度或重试`)
+      }
+      if (hevcAbort.current === controller) {
+        hevcAbort.current = null
+        hevcRunKeyRef.current = null
+        if (mountedRef.current) setVerifyDoneNonce(n => n + 1)
       }
     }
     void verify()
@@ -603,7 +623,12 @@ function StreamWindowInner({ view, placement, wallSlot, selected, pip, registry,
       if (!stillActive()) return
       if (picture) {
         ytCodecVerifiedKey.current = key
+        if (ytCodecAbort.current === controller) {
+          ytCodecAbort.current = null
+          ytCodecRunKeyRef.current = null
+        }
         ytCodecRecovery.current = null
+        if (mountedRef.current) setVerifyDoneNonce(n => n + 1)
         return
       }
       recovery.excluded.add(codec)
@@ -651,6 +676,11 @@ function StreamWindowInner({ view, placement, wallSlot, selected, pip, registry,
           autoSwitchingRef.current = false
           autoRecoveryRunRef.current = null
           if (ytCodecRunKeyRef.current === key) ytCodecRunKeyRef.current = null
+        }
+        if (ytCodecAbort.current === controller) {
+          ytCodecAbort.current = null
+          ytCodecRunKeyRef.current = null
+          if (mountedRef.current) setVerifyDoneNonce(n => n + 1)
         }
       }
     }

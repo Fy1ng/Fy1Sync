@@ -733,7 +733,15 @@ export class ComboRestoreCoordinator {
         while (nextOpenIndex < diff.toOpen.length) {
           if (seq !== this.latestSeq) return
           const item = diff.toOpen[nextOpenIndex++]!
-          const result = await deps.openExtraSession(item.desired.source)
+          let result: Awaited<ReturnType<ComboRestoreDeps['openExtraSession']>>
+          try {
+            result = await deps.openExtraSession(item.desired.source)
+          } catch (error) {
+            if (seq !== this.latestSeq) return
+            const detail = error instanceof Error && error.message ? error.message : '打开失败'
+            failures.push(`${item.desired.source.label}：${detail}`)
+            continue
+          }
           if (seq !== this.latestSeq) return
           if (result.ok) {
             deps.rememberExtraSourceIntent(result.view.id, item.desired.source)

@@ -47,7 +47,11 @@ const bridge: StreamSyncerBridge = {
       if (!active || payload.subscriptionId !== subscriptionId || !Array.isArray(payload.items)) return
       for (const item of payload.items) {
         if (!active) break
-        listener({ event: item.event, data: item.data })
+        try {
+          listener({ event: item.event, data: item.data })
+        } catch (error) {
+          queueMicrotask(() => { throw error })
+        }
       }
     }
     ipcRenderer.on('stream-syncer:danmaku', receive)

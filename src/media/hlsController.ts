@@ -659,6 +659,7 @@ export async function attachMedia(
   let currentPlayingFragment: PlayingFragment | null = null
   let rewindWindowExpired = false
   let hiddenPaused = false
+  let resumingFromHidden = false
   let enteredLiveWindow = false
   let rewindExpiredWindowStart: number | null = null
   let lastKnownWindowStart: number | null = null
@@ -707,6 +708,13 @@ export async function attachMedia(
       && video.currentTime <= computedEnd + 1
     ) {
       enteredLiveWindow = true
+      resumingFromHidden = false
+    }
+    // While resuming from an automatic focus-hidden pause, the playhead may temporarily
+    // sit at the pre-hide timestamp until hls.js / returnToLive snaps it into the new live
+    // window. Never misclassify that stale pre-hide playhead as a user rewind expiry.
+    if (resumingFromHidden) {
+      return false
     }
     // Guard deliberately rewound or paused playback BEFORE hls.js StreamController.synchronizeToLiveEdge()
     // can overwrite video.currentTime to liveSyncPosition when the playhead slides past the DVR window start.
@@ -971,6 +979,7 @@ export async function attachMedia(
     pauseForHidden(): boolean {
       if (!owner.current() || rewindWindowExpired || hiddenPaused) return false
       hiddenPaused = true
+      resumingFromHidden = false
       try { hls.stopLoad() } catch { /* Ignore detached loader. */ }
       return true
     },
@@ -978,6 +987,8 @@ export async function attachMedia(
       if (!owner.current() || !hiddenPaused) return false
       hiddenPaused = false
       if (!rewindWindowExpired) {
+        resumingFromHidden = true
+        enteredLiveWindow = false
         try { hls.startLoad(-1) } catch { /* Ignore detached loader. */ }
       }
       return true

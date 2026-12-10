@@ -56,6 +56,7 @@ export class IndependentMedia {
     if (revision !== this.generation || this.disposed) attachment.destroy()
     else this.attachment = attachment
   }
+  isLive(): boolean | undefined { return this.live }
   /**
    * Pause decoding and HLS segment loading for a split-screen tile hidden behind focus mode.
    * Returns true only when this call actively paused live playback.
@@ -70,14 +71,17 @@ export class IndependentMedia {
   /** Resume a tile that was previously paused by `pauseForHidden()`, jumping smoothly back to live. */
   async resumeFromHidden(): Promise<boolean> {
     if (this.disposed) return false
+    const revision = this.generation
     this.attachment?.resumeFromHidden?.()
     if (this.live !== false) {
-      await this.controls.returnToLive().catch(() => {})
+      const seekResult = await this.controls.returnToLive().catch(() => null)
+      if (this.disposed || revision !== this.generation) return false
+      if (seekResult && seekResult.reason === 'cancelled') return false
     }
-    if (this.disposed) return false
+    if (this.disposed || revision !== this.generation) return false
     try {
       await this.video.play()
-      return true
+      return !this.disposed && revision === this.generation
     } catch {
       return false
     }

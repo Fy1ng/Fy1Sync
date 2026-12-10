@@ -405,6 +405,10 @@ export function CameraOverlay({
       watchdog = setInterval(() => {
         if (cancelled) return
         if (performance.now() - lastRvfc2dMsRef.current >= 250) {
+          if (rvfcId !== null && !video.paused && typeof video.cancelVideoFrameCallback === 'function') {
+            try { video.cancelVideoFrameCallback(rvfcId) } catch { /* Ignore detached video. */ }
+            rvfcId = null
+          }
           if (rvfcId === null) scheduleFrame()
           draw2dFallback(false)
         }
@@ -419,7 +423,7 @@ export function CameraOverlay({
         try { video.cancelVideoFrameCallback(rvfcId) } catch { /* Ignore detached video. */ }
       }
     }
-  }, [steady2dActive, video, hasRvfc2d, draw2dFallback])
+  }, [steady2dActive, video, hasRvfc2d, draw2dFallback, commentaryDescriptor])
 
   // Keep rAF retries active during `needsFallbackPaint` WebGPU handoff (where readyState may settle
   // without a fresh rVFC) and as a frame-gated fallback when rVFC is unavailable.

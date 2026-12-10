@@ -443,6 +443,7 @@ export class LlhlsSegmenter {
   private closed = false
   private queuedWriteBytes = 0
   private backpressured = false
+  private queueWedged = false
   private opQueue: Promise<void> = Promise.resolve()
 
   constructor(options: LlhlsSegmenterOptions) {
@@ -581,30 +582,37 @@ export class LlhlsSegmenter {
       await this.awaitQueue(timeoutMs)
       return
     }
-    if (sealTrailing && !this.failed) {
-      this.enqueue(async () => {
-        if (this.failed || this.closed) return
-        if (this.openSegment && this.openSegment.parts.length > 0 && this.openSegment.duration >= MIN_PART_DURATION_SECONDS) {
-          await this.sealActiveOpenSegment()
-        } else {
-          await this.discardOpenSegment()
-        }
-      })
-    } else {
-      this.enqueue(async () => {
+    this.enqueue(async () => {
+      if (
+        sealTrailing
+        && !this.failed
+        && !this.closed
+        && this.openSegment
+        && this.openSegment.parts.length > 0
+        && this.openSegment.duration >= MIN_PART_DURATION_SECONDS
+      ) {
+        await this.sealActiveOpenSegment()
+      } else {
         await this.discardOpenSegment()
-      })
-    }
-    await this.awaitQueue(timeoutMs)
+      }
+    })
+    const completed = await this.awaitQueue(timeoutMs)
     this.closed = true
     this.clearPendingChunks()
     this.pendingMoof = null
     this.releaseBackpressure()
+    if (!completed) {
+      // Ensure any open segment created/written by an in-flight task is still closed and removed once it unwinds.
+      this.enqueue(async () => {
+        await this.discardOpenSegment()
+      })
+    }
   }
 
   /** Immediately cancel future parsing and clean up any unpublished open segment file handle. */
   async abort(timeoutMs?: number): Promise<void> {
     if (this.closed) {
+      if (this.queueWedged) return
       await this.awaitQueue(timeoutMs)
       return
     }
@@ -618,19 +626,23 @@ export class LlhlsSegmenter {
     await this.awaitQueue(timeoutMs)
   }
 
-  private async awaitQueue(timeoutMs?: number): Promise<void> {
+  private async awaitQueue(timeoutMs?: number): Promise<boolean> {
     if (timeoutMs === undefined || timeoutMs <= 0) {
       await this.opQueue
-      return
+      return true
     }
+    if (this.queueWedged) return false
     let timer: ReturnType<typeof setTimeout> | null = null
+    let settled = false
     try {
       await Promise.race([
-        this.opQueue,
+        this.opQueue.then(() => { settled = true }),
         new Promise<void>((resolve) => {
           timer = setTimeout(resolve, timeoutMs)
         }),
       ])
+      if (!settled) this.queueWedged = true
+      return settled
     } finally {
       if (timer !== null) clearTimeout(timer)
     }
@@ -792,7 +804,10 @@ export class LlhlsSegmenter {
         }
 
         const current = await this.ensureOpenSegment()
-        if (this.closed || this.failed) return
+        if (!current || this.closed || this.failed) {
+          await this.discardOpenSegment()
+          return
+        }
 
         if (
           current.byteOffset + fragmentBuf.byteLength > this.maxOpenSegmentBytes
@@ -804,9 +819,13 @@ export class LlhlsSegmenter {
 
         const byteOffset = current.byteOffset
         const byteLength = fragmentBuf.byteLength
-        await writeAll(current.handle!, fragmentBuf)
-        if (this.closed || this.failed) return
-        try { this.callbacks.onWriteProgress?.(this.now()) } catch { /* Isolate callback errors. */ }
+        await writeAll(current.handle!, fragmentBuf, () => {
+          try { this.callbacks.onWriteProgress?.(this.now()) } catch { /* Isolate callback errors. */ }
+        })
+        if (this.closed || this.failed) {
+          await this.discardOpenSegment()
+          return
+        }
 
         current.byteOffset += byteLength
         current.duration = roundDuration(current.duration + duration)
@@ -827,12 +846,18 @@ export class LlhlsSegmenter {
     }
   }
 
-  private async ensureOpenSegment(): Promise<OpenSegmentState> {
+  private async ensureOpenSegment(): Promise<OpenSegmentState | null> {
     if (this.openSegment) return this.openSegment
+    if (this.closed || this.failed) return null
     const sequence = this.nextSequence++
     const segmentUri = `segment_${this.runId}_${String(sequence).padStart(9, '0')}.m4s`
     const tempPath = path.join(this.directory, `${segmentUri}.tmp`)
     const handle = await open(tempPath, 'w', 0o600)
+    if (this.closed || this.failed) {
+      await handle.close().catch(() => {})
+      await rm(tempPath, { force: true }).catch(() => {})
+      return null
+    }
     const state: OpenSegmentState = {
       sequence,
       segmentUri,
@@ -887,12 +912,13 @@ export class LlhlsSegmenter {
   }
 }
 
-async function writeAll(handle: FileHandle, data: Buffer): Promise<void> {
+async function writeAll(handle: FileHandle, data: Buffer, onChunkWritten?: () => void): Promise<void> {
   let offset = 0
   while (offset < data.byteLength) {
     const { bytesWritten } = await handle.write(data, offset, data.byteLength - offset)
     if (bytesWritten <= 0) throw new Error('fmp4-short-disk-write')
     offset += bytesWritten
+    onChunkWritten?.()
   }
 }
 

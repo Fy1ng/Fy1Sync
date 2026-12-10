@@ -27,6 +27,7 @@ interface FakeMediaShape {
   video: HTMLVideoElement
   disposed: boolean
   load: ReturnType<typeof vi.fn>
+  isLive: ReturnType<typeof vi.fn>
   pauseForHidden: ReturnType<typeof vi.fn>
   resumeFromHidden: ReturnType<typeof vi.fn>
   emitError: (error: MediaError | null) => void
@@ -38,6 +39,7 @@ vi.mock('../../media/independentMedia', () => ({
     readonly video: HTMLVideoElement
     disposed = false
     load = vi.fn(async () => {})
+    isLive = vi.fn(() => true)
     pauseForHidden = vi.fn(() => {
       if (this.disposed || this.video.paused) return false
       this.video.pause()
@@ -1762,9 +1764,14 @@ describe('split layout', () => {
       )
       await act(async () => { await Promise.resolve(); await Promise.resolve() })
       const fake = fakes.created[0]!
-      // Simulate actively playing muted video.
+      // Simulate actively playing muted MSE live video with finite duration=60 and playhead 1s behind live edge.
       let paused = false
-      Object.defineProperty(fake.video, 'paused', { configurable: true, get: () => paused })
+      Object.defineProperties(fake.video, {
+        paused: { configurable: true, get: () => paused },
+        duration: { configurable: true, value: 60 },
+        currentTime: { configurable: true, value: 59 },
+        seekable: { configurable: true, value: { length: 1, start: () => 0, end: () => 60 } },
+      })
       fake.video.pause = vi.fn(() => { paused = true })
       fake.video.play = vi.fn(async () => { paused = false })
 
@@ -1831,6 +1838,30 @@ describe('split layout', () => {
       )
       act(() => { vi.advanceTimersByTime(FOCUS_AUTO_PAUSE_DELAY_MS + 2_000) })
       expect(fake.pauseForHidden).not.toHaveBeenCalled()
+
+      // Rotating to a new bufferGeneration while already hiddenByFocus re-arms the 4s grace timer for the new playing generation.
+      fake.video.muted = true
+      act(() => { fake.video.dispatchEvent(new Event('volumechange')) })
+      fake.pauseForHidden.mockClear()
+      paused = false
+      rerender(
+        <StreamWindow
+          view={view(ID, { bufferGeneration: 2 })}
+          placement={null}
+          wallSlot={makeSlot(true)}
+          selected={false}
+          pip={null}
+          registry={registry}
+          onSelect={noop}
+          onRect={noop}
+          onView={noop}
+          onClosed={noop}
+          onPip={noop}
+        />,
+      )
+      await act(async () => { await Promise.resolve(); await Promise.resolve() })
+      act(() => { vi.advanceTimersByTime(FOCUS_AUTO_PAUSE_DELAY_MS) })
+      expect(fake.pauseForHidden).toHaveBeenCalledTimes(1)
 
       unmount()
       registry.release()

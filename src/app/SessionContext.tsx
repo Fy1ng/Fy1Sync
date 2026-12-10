@@ -56,21 +56,32 @@ export function useSessionSelector<T>(
   selectorRef.current = selector
   const equalsRef = useRef(equals)
   equalsRef.current = equals
-  const cacheRef = useRef<{ session: Session; snapshot: SessionSnapshot; value: T } | null>(null)
+  const cacheRef = useRef<{
+    session: Session
+    snapshot: SessionSnapshot
+    selector: (snapshot: SessionSnapshot) => T
+    value: T
+  } | null>(null)
 
   const subscribe = useCallback((onChange: () => void) => session.subscribe(() => onChange()), [session])
   const getSnapshot = useCallback((): T => {
     const nextSnapshot = session.snapshot
+    const currentSelector = selectorRef.current
     const cached = cacheRef.current
-    if (cached && cached.session === session && Object.is(cached.snapshot, nextSnapshot)) {
+    if (
+      cached
+      && cached.session === session
+      && cached.selector === currentSelector
+      && Object.is(cached.snapshot, nextSnapshot)
+    ) {
       return cached.value
     }
-    const nextValue = selectorRef.current(nextSnapshot)
+    const nextValue = currentSelector(nextSnapshot)
     if (cached && cached.session === session && equalsRef.current(cached.value, nextValue)) {
-      cacheRef.current = { session, snapshot: nextSnapshot, value: cached.value }
+      cacheRef.current = { session, snapshot: nextSnapshot, selector: currentSelector, value: cached.value }
       return cached.value
     }
-    cacheRef.current = { session, snapshot: nextSnapshot, value: nextValue }
+    cacheRef.current = { session, snapshot: nextSnapshot, selector: currentSelector, value: nextValue }
     return nextValue
   }, [session])
 

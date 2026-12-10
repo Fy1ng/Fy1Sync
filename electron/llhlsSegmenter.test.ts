@@ -403,10 +403,13 @@ describe('LlhlsSegmenter & ISO BMFF metadata parser', () => {
     expect(segmenter.pendingWriteBytes).toBe(0)
     expect(writeProgressCalls).toBeGreaterThanOrEqual(4)
 
-    // Verify abort(timeoutMs) never hangs forever if a write/callback wedges permanently.
+    // Verify abort(timeoutMs) never hangs if an in-flight write/callback wedges permanently,
+    // and a follow-up unbounded abort() (as in BufferManager.cleanup) also returns immediately.
     const wedgedDir = await mkdtemp(path.join(os.tmpdir(), 'fy1-llhls-wedge-'))
     tempDirs.push(wedgedDir)
     const wedgedBp: boolean[] = []
+    let onInitEntered!: () => void
+    const initEnteredPromise = new Promise<void>(resolve => { onInitEntered = resolve })
     const wedged = new LlhlsSegmenter({
       runId: 10,
       directory: wedgedDir,
@@ -415,14 +418,44 @@ describe('LlhlsSegmenter & ISO BMFF metadata parser', () => {
       lowWatermarkBytes: 512,
       callbacks: {
         onBackpressureChange: paused => { wedgedBp.push(paused) },
-        onInit: () => new Promise<void>(() => {}), // Never resolves.
+        onInit: () => {
+          onInitEntered()
+          return new Promise<void>(() => {}) // Never resolves.
+        },
       },
     })
     wedged.push(Buffer.concat([makeFtyp(), moov, k0]))
+    await initEnteredPromise
     const started = Date.now()
     await wedged.abort(40)
+    await wedged.abort()
     expect(Date.now() - started).toBeLessThan(500)
     expect(wedged.isBackpressured).toBe(false)
     expect(wedgedBp.at(-1)).toBe(false)
+
+    // Verify finish(true, timeoutMs) timeout still closes/removes any open temp file once in-flight part unwinds.
+    const timeoutDir = await mkdtemp(path.join(os.tmpdir(), 'fy1-llhls-finish-timeout-'))
+    tempDirs.push(timeoutDir)
+    let releaseSlowPart!: () => void
+    let partEntered!: () => void
+    const partEnteredPromise = new Promise<void>(resolve => { partEntered = resolve })
+    const slowFinish = new LlhlsSegmenter({
+      runId: 11,
+      directory: timeoutDir,
+      startSequence: 1,
+      callbacks: {
+        onPart: async () => {
+          partEntered()
+          await new Promise<void>(resolve => { releaseSlowPart = resolve })
+        },
+      },
+    })
+    slowFinish.push(Buffer.concat([makeFtyp(), moov, k0]))
+    await partEnteredPromise
+    await slowFinish.finish(true, 30)
+    releaseSlowPart()
+    await new Promise(resolve => setTimeout(resolve, 40))
+    const leftover = await readdir(timeoutDir)
+    expect(leftover.some(name => name.endsWith('.tmp'))).toBe(false)
   })
 })

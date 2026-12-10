@@ -1158,9 +1158,7 @@ export class BufferManager {
   private async poll(session: RoleSession, run: Run): Promise<void> {
     if (!this.current(session, run) || run.finishing) return
     try {
-      if (run.lowLatency) {
-        await this.evictDiscarded(session)
-      } else {
+      if (!run.lowLatency) {
         await this.refresh(session, run)
       }
       if (!this.current(session, run) || run.finishing) return
@@ -1243,6 +1241,11 @@ export class BufferManager {
       } else {
         if (run.readCommercialBreak) this.emit(session, this.isReady(session, run) ? 'ready' : 'buffering')
         this.schedulePoll(session, run)
+        // Run LL-HLS expired-file eviction AFTER scheduling the next poll so a slow or wedged
+        // filesystem deletion can never silence stall/backpressure watchdog checks.
+        if (run.lowLatency) {
+          await this.evictDiscarded(session)
+        }
       }
     } catch { this.fail(session, 'buffer-write-failed') }
   }
@@ -1985,6 +1988,9 @@ export class BufferManager {
           if (run.publishRejected || session.cancelled) await run.segmenter.abort(2_000)
           else await run.segmenter.finish(run.published, 5_000)
         }
+        // Revoke late publish authority immediately after the finish/abort window closes so
+        // any still-unwinding slow disk write can never republish deleted segments into the playlist.
+        run.publishRejected = true
         if (this.current(session, run) && session.lowLatency && session.segments.length > 0 && !session.staged) {
           // Clear any unsealed trailing parts and omit preload hint while disconnected/reconnecting.
           const staleOpenUris = session.openParts.map(p => p.uri)
@@ -2307,13 +2313,14 @@ export class BufferManager {
   }
   private async cleanup(session: RoleSession, bestEffort = false): Promise<void> {
     this.closeWatcher(session.run)
+    if (session.run) session.run.publishRejected = true
     session.run?.abort?.abort()
     session.run?.transport?.close()
     if (session.run?.child && !session.run.exited) {
       if (bestEffort) await this.kill(session.run.child).catch(() => {})
       else await this.kill(session.run.child)
     }
-    await session.run?.segmenter?.abort().catch(() => {})
+    await session.run?.segmenter?.abort(2_000).catch(() => {})
     await session.run?.finishTask?.catch(() => {})
     await session.run?.refresh?.catch(() => {})
     const directories = [...new Set([session.directory, ...(session.run?.directory ? [session.run.directory] : [])])]

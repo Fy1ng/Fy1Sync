@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { MediaDescriptor } from '../core/types'
 import { primeMediaElement } from '../test/setup'
 import { attachMedia, computeHlsBufferLimits, hlsLoader } from './hlsController'
+import { IndependentMedia } from './independentMedia'
 import { MediaEngine } from './mediaEngine'
 
 function descriptor(url: string, kind: MediaDescriptor['kind'] = 'progressive'): MediaDescriptor {
@@ -349,7 +350,54 @@ describe('bounded HLS recovery', () => {
     attachment.resumeLoad?.()
     expect(hls.startLoad).not.toHaveBeenCalled()
 
-    // resumeFromHidden resumes at live edge (-1) exactly once.
+    // resumeFromHidden resumes at live edge (-1) exactly once and suppresses false rewind-expiry
+    // when the stale pre-hide playhead temporarily falls behind the new live manifest window.
+    const onRewindWindowExpired = vi.fn()
+    const video2 = document.createElement('video')
+    let curTime = 10
+    let readyStateVal = 2
+    Object.defineProperties(video2, {
+      currentTime: { configurable: true, get: () => curTime, set: v => { curTime = v } },
+      readyState: { configurable: true, get: () => readyStateVal },
+      HAVE_ENOUGH_DATA: { configurable: true, value: 4 },
+      paused: { configurable: true, value: true },
+    })
+    const att2 = await attachMedia(video2, descriptor('https://example.test/live2.m3u8', 'hls'), { onRewindWindowExpired }, undefined, { compactBuffer: true })
+    const hls2 = fixture.instances[1]!
+    // Enter live window [0, 30] at t=10, then hide-pause while live window advances to [200, 260].
+    hls2.handlers.get('levelLoaded')?.('levelLoaded', { details: { live: true, fragmentStart: 0, edge: 30, fragments: [] } })
+    expect(att2.pauseForHidden?.()).toBe(true)
+    expect(hls2.stopLoad).toHaveBeenCalledTimes(1)
+    expect(att2.resumeFromHidden?.()).toBe(true)
+    expect(hls2.startLoad).toHaveBeenCalledWith(-1)
+    // Stale playhead t=10 sees new live window [200, 260] -> must NOT trigger stopLoad or rewind expiry!
+    hls2.handlers.get('levelLoaded')?.('levelLoaded', { details: { live: true, fragmentStart: 200, edge: 260, fragments: [] } })
+    expect(hls2.stopLoad).toHaveBeenCalledTimes(1)
+    expect(onRewindWindowExpired).not.toHaveBeenCalled()
+    // Once playhead lands in [200, 260], normal rewind expiry guard re-arms.
+    curTime = 250
+    hls2.handlers.get('levelLoaded')?.('levelLoaded', { details: { live: true, fragmentStart: 200, edge: 260, fragments: [] } })
+    curTime = 250
+    hls2.handlers.get('levelLoaded')?.('levelLoaded', { details: { live: true, fragmentStart: 280, edge: 340, fragments: [] } })
+    expect(onRewindWindowExpired).toHaveBeenCalledTimes(1)
+    expect(hls2.stopLoad).toHaveBeenCalledTimes(2)
+    att2.destroy()
+
+    // IndependentMedia.resumeFromHidden never calls play() on a newer source generation if load() supersedes it mid-seek.
+    const media = new IndependentMedia('stream-a')
+    await media.load(descriptor('https://example.test/a.m3u8', 'hls'))
+    let resolveSeek!: (res: { ok: boolean; target: number; clamped: boolean; reason: 'cancelled' | null }) => void
+    vi.spyOn(media.controls, 'returnToLive').mockImplementationOnce(
+      () => new Promise(resolve => { resolveSeek = resolve }),
+    )
+    const playSpy = vi.spyOn(media.video, 'play').mockResolvedValue(undefined)
+    const resumePromise = media.resumeFromHidden()
+    await media.load(descriptor('https://example.test/b.m3u8', 'hls'))
+    resolveSeek({ ok: false, target: 0, clamped: false, reason: 'cancelled' })
+    expect(await resumePromise).toBe(false)
+    expect(playSpy).not.toHaveBeenCalled()
+    media.dispose()
+
     expect(attachment.resumeFromHidden?.()).toBe(true)
     expect(attachment.resumeFromHidden?.()).toBe(false)
     expect(hls.startLoad).toHaveBeenCalledWith(-1)
