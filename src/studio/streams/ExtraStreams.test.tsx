@@ -1983,21 +1983,90 @@ describe('split layout', () => {
     }
   })
 
-  it('passes explicit preferHighestQuality: false across platforms when performanceMode is enabled', () => {
+  it('auto-pauses muted extra streams when the window becomes hidden and resumes on visibility restore while preserving unmuted audio', async () => {
+    vi.useFakeTimers()
+    let hidden = false
+    const hiddenSpy = vi.spyOn(document, 'hidden', 'get').mockImplementation(() => hidden)
+    try {
+      const registry = new MediaRegistry()
+      registry.hold()
+      const streamView = view(ID)
+      const noop = vi.fn()
+      const { unmount } = render(
+        <StreamWindow
+          view={streamView}
+          placement={null}
+          wallSlot={null}
+          selected={false}
+          pip={null}
+          registry={registry}
+          onSelect={noop}
+          onRect={noop}
+          onView={noop}
+          onClosed={noop}
+          onPip={noop}
+        />,
+      )
+      await act(async () => { await Promise.resolve(); await Promise.resolve() })
+      const fake = fakes.created[0]!
+      let paused = false
+      Object.defineProperties(fake.video, {
+        paused: { configurable: true, get: () => paused },
+        duration: { configurable: true, value: 60 },
+        currentTime: { configurable: true, value: 59 },
+        seekable: { configurable: true, value: { length: 1, start: () => 0, end: () => 60 } },
+      })
+      fake.video.pause = vi.fn(() => { paused = true })
+      fake.video.play = vi.fn(async () => { paused = false })
+
+      hidden = true
+      act(() => { document.dispatchEvent(new Event('visibilitychange')) })
+      act(() => { vi.advanceTimersByTime(FOCUS_AUTO_PAUSE_DELAY_MS) })
+      expect(fake.pauseForHidden).toHaveBeenCalledTimes(1)
+      expect(paused).toBe(true)
+
+      hidden = false
+      act(() => { document.dispatchEvent(new Event('visibilitychange')) })
+      await act(async () => { await Promise.resolve() })
+      expect(fake.resumeFromHidden).toHaveBeenCalledTimes(1)
+      expect(paused).toBe(false)
+
+      // Unmuted stream keeps playing audio even when window is minimized/hidden.
+      fake.pauseForHidden.mockClear()
+      fake.video.muted = false
+      act(() => { fake.video.dispatchEvent(new Event('volumechange')) })
+      hidden = true
+      act(() => { document.dispatchEvent(new Event('visibilitychange')) })
+      act(() => { vi.advanceTimersByTime(FOCUS_AUTO_PAUSE_DELAY_MS + 2_000) })
+      expect(fake.pauseForHidden).not.toHaveBeenCalled()
+
+      unmount()
+      registry.release()
+    } finally {
+      hiddenSpy.mockRestore()
+      vi.useRealTimers()
+    }
+  })
+
+  it('passes explicit preferHighestQuality: false and compactStream: true across platforms when performanceMode is enabled', () => {
     const perfSettings = { autoHighestQuality: true, performanceMode: true, youtubeDefaultQuality: 'highest' as const, preferAdaptive: true }
     expect(openInputFor('https://www.twitch.tv/eslcs', 'douyu', undefined, perfSettings)).toMatchObject({
       preferHighestQuality: false,
+      compactStream: true,
     })
     expect(openInputFor('https://live.douyin.com/123456', 'douyu', undefined, perfSettings)).toMatchObject({
       preferHighestQuality: false,
+      compactStream: true,
     })
     expect(openInputFor('6979222', 'douyu', undefined, perfSettings)).toMatchObject({
       preferHighestQuality: false,
+      compactStream: true,
     })
     const yt = openInputFor('https://www.youtube.com/watch?v=abcdefghijk', 'douyu', undefined, perfSettings)
     expect(yt).toMatchObject({
-      quality: '1080p',
+      quality: '720p',
       preferHighestQuality: false,
+      compactStream: true,
     })
     expect(yt.preferAdaptive).toBeUndefined()
   })

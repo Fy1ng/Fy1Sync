@@ -906,6 +906,41 @@ describe('BufferManager experimental LL-HLS pipeline', () => {
     await manager.dispose()
   })
 
+  it('honors per-session retainSeconds and explicit lowLatency:false even when lowLatencyByDefault is enabled', async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), 'fy1-ll-compact-'))
+    tempDirs.push(root)
+    const spawnArgs: string[][] = []
+    const manager = new BufferManager({
+      userDataDir: root,
+      ffmpegPath: async () => 'ffmpeg',
+      lowLatencyByDefault: true,
+      retainSeconds: 180,
+      spawn: (_tool, args) => {
+        spawnArgs.push(args)
+        return fakeFfmpegChild().child
+      },
+      killTree: async child => { child.kill() },
+    })
+
+    await manager.start(
+      'official',
+      async () => ({
+        url: 'https://live.example.com/stream.flv',
+        inputContainer: 'flv',
+        lowLatency: false,
+      }),
+      { retainSeconds: 45 },
+    )
+    await vi.waitFor(() => expect(spawnArgs).toHaveLength(1))
+    expect(spawnArgs[0]).toContain('-hls_time')
+    expect(spawnArgs[0]).not.toContain('cmaf+frag_keyframe+delay_moov+default_base_moof+skip_trailer')
+
+    const internal = manager as unknown as { roles: Map<string, { retention: number }> }
+    expect(internal.roles.get('official')?.retention).toBe(45)
+
+    await manager.dispose()
+  })
+
   it('remuxes real Enhanced FLV and CodecID-12 FLV HEVC+AAC streams into hvc1 init, sub-second parts, and GOP-sealed segments', async () => {
     const ffmpeg = await locateTool('ffmpeg').catch(() => null)
     let fixtureFfmpeg: string | null = null

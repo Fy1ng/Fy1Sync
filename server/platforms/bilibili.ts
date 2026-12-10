@@ -107,7 +107,7 @@ export async function resolveBilibili(
   }
 
   const explicitQuality = deps.quality && /^[1-9]\d{0,5}$/.test(deps.quality) ? deps.quality : undefined
-  const initialQn = explicitQuality ?? '10000'
+  const initialQn = explicitQuality ?? (deps.compactStream ? '150' : '10000')
   const fetchPlayInfo = async (qn: string): Promise<{ ok: true; payload: PlayInfoResponse; cookie: string | undefined } | { ok: false; result: ResolveResult }> => {
     const params = new URLSearchParams({
       room_id: room,
@@ -190,7 +190,7 @@ export async function resolveBilibili(
   // Opportunistic upgrade on auto-load when global highest quality is enabled and the room
   // advertises a playable tier strictly above default 原画 (10000), e.g. 2K (15000), 4K (20000), 原画真彩 (25000).
   const initialAuthenticated = hasBilibiliAuthCookie(cookie)
-  if (explicitQuality === undefined && deps.preferHighestQuality === true) {
+  if (explicitQuality === undefined && deps.preferHighestQuality === true && !deps.compactStream) {
     const initialCurrent = validQn(selected.codec.current_qn) ? selected.codec.current_qn : undefined
     const initialDelivered = renditions.flatMap(({ codec }) => validQn(codec.current_qn) ? [codec.current_qn] : [])
     const initialMaxDelivered = initialDelivered.length ? Math.max(...initialDelivered) : initialCurrent

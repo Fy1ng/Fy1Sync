@@ -267,12 +267,14 @@ export function openInputFromComboSource(
   source: SanitizedComboSource,
   preferHighestQuality?: boolean,
   excludeVideoCodecs?: OpenStreamInput['excludeVideoCodecs'],
+  compactStream?: boolean,
 ): OpenStreamInput {
   return {
     input: source.input,
     ...(source.platform !== 'test' ? { platform: source.platform as OpenStreamInput['platform'] } : {}),
     ...(source.quality ? { quality: source.quality } : {}),
     ...(preferHighestQuality !== undefined ? { preferHighestQuality } : {}),
+    ...(compactStream ? { compactStream: true } : {}),
     ...(source.platform === 'direct' && source.customLabel && source.label
       ? { direct: { label: source.label } }
       : {}),

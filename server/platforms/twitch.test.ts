@@ -256,6 +256,12 @@ describe('Twitch upstream quality selection', () => {
       '#EXT-X-MEDIA:TYPE=VIDEO,GROUP-ID="1080p60",NAME="1080p60",AUTOSELECT=YES,DEFAULT=NO',
       '#EXT-X-STREAM-INF:BANDWIDTH=6000000,RESOLUTION=1920x1080,FRAME-RATE=60,VIDEO="1080p60"',
       'https://video.ttvnw.net/1080p60.m3u8',
+      '#EXT-X-MEDIA:TYPE=VIDEO,GROUP-ID="720p60",NAME="720p60",AUTOSELECT=YES,DEFAULT=NO',
+      '#EXT-X-STREAM-INF:BANDWIDTH=3500000,RESOLUTION=1280x720,FRAME-RATE=60,VIDEO="720p60"',
+      'https://video.ttvnw.net/720p60.m3u8',
+      '#EXT-X-MEDIA:TYPE=VIDEO,GROUP-ID="720p30",NAME="720p30",AUTOSELECT=YES,DEFAULT=NO',
+      '#EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=1280x720,FRAME-RATE=30,VIDEO="720p30"',
+      'https://video.ttvnw.net/720p30.m3u8',
     ].join('\n')
     const baseDeps = () => {
       const d = dependencies()
@@ -264,6 +270,8 @@ describe('Twitch upstream quality selection', () => {
     }
     const capped = await resolveTwitch('fixture_channel', { ...baseDeps(), preferHighestQuality: false })
     expect(capped).toMatchObject({ ok: true, stream: { quality: '1080p60' } })
+    const compact = await resolveTwitch('fixture_channel', { ...baseDeps(), preferHighestQuality: false, compactStream: true })
+    expect(compact).toMatchObject({ ok: true, stream: { quality: '720p30' } })
     const highest = await resolveTwitch('fixture_channel', { ...baseDeps(), preferHighestQuality: true })
     expect(highest).toMatchObject({ ok: true, stream: { quality: '1440p60' } })
   })

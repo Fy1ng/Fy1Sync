@@ -8,12 +8,12 @@
  * messages are dropped from the front. A way back down is offered meanwhile.
  */
 
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
+import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { ErrorText } from '../ui/ErrorDetails'
 import type { DisplayError } from '../core/errorDetails'
 import { useVirtualizer } from '@tanstack/react-virtual'
 import { apiClient } from '../app/apiClient'
-import { useSession, useSessionSnapshot } from '../app/SessionContext'
+import { useSession, useSessionSelector } from '../app/SessionContext'
 import { shortcutTitle } from '../app/shortcuts'
 import type { DanmakuMessage } from '../core/danmakuTimeline'
 import { sourceDanmakuRoom } from '../core/sourceDanmaku'
@@ -48,7 +48,7 @@ import { BrowserImportButton } from './login/BrowserLoginImport'
 /** A one-line row; longer messages wrap and are measured. */
 const ROW = 30
 
-export function ChatDrawer({ onClose, onPopout, poppedOut = false, onOpenSettings, onOpenRecords, onDisconnectRoom, douyuLottery, platformActivities, restrictedChatSources = [] }: {
+export const ChatDrawer = memo(function ChatDrawer({ onClose, onPopout, poppedOut = false, onOpenSettings, onOpenRecords, onDisconnectRoom, douyuLottery, platformActivities, restrictedChatSources = [] }: {
   onClose: () => void
   onPopout?: () => void
   poppedOut?: boolean
@@ -60,8 +60,17 @@ export function ChatDrawer({ onClose, onPopout, poppedOut = false, onOpenSetting
   restrictedChatSources?: SourceRole[]
 }): React.ReactNode {
   const session = useSession()
-  const snapshot = useSessionSnapshot()
-  const { danmaku } = snapshot
+  const { danmaku, toggleSidebarShortcut, shortcutsEnabled } = useSessionSelector(
+    (s) => ({
+      danmaku: s.danmaku,
+      toggleSidebarShortcut: s.settings.shortcuts.toggleSidebar,
+      shortcutsEnabled: s.settings.shortcutsEnabled,
+    }),
+    (a, b) =>
+      a.danmaku === b.danmaku
+      && a.toggleSidebarShortcut === b.toggleSidebarShortcut
+      && a.shortcutsEnabled === b.shortcutsEnabled,
+  )
   const roomMenu = usePopover()
   const connectionFailure = danmaku as typeof danmaku & { errorDetail?: unknown; detail?: unknown }
   const readOnly = isReadOnlyDanmakuRoom(danmaku.room) || (!danmaku.room && restrictedChatSources.length > 0)
@@ -228,7 +237,7 @@ export function ChatDrawer({ onClose, onPopout, poppedOut = false, onOpenSetting
     <aside className={`drawer ${poppedOut ? 'is-popped-out' : ''}`.trim()} aria-label="弹幕">
       <header className="drawer-head">
         {!poppedOut && (
-          <button type="button" className="icon-btn" onClick={onClose} aria-label="收起弹幕" title={shortcutTitle('收起弹幕', snapshot.settings.shortcuts.toggleSidebar, snapshot.settings.shortcutsEnabled)}>
+          <button type="button" className="icon-btn" onClick={onClose} aria-label="收起弹幕" title={shortcutTitle('收起弹幕', toggleSidebarShortcut, shortcutsEnabled)}>
             <Icon name="collapseRight" />
           </button>
         )}
@@ -457,7 +466,7 @@ export function ChatDrawer({ onClose, onPopout, poppedOut = false, onOpenSetting
       )}
     </aside>
   )
-}
+})
 
 /** The actions behind a row's "更多操作": the same ones the hover menu over the picture offers. */
 function RowActions({ message, note, setNote, close, onReply }: {
@@ -470,9 +479,9 @@ function RowActions({ message, note, setNote, close, onReply }: {
   const composer = useComposer()
   const platformComposer = usePlatformComposer()
   const actions = useDanmakuActions()
-  const { danmaku } = useSessionSnapshot()
-  const readOnly = isReadOnlyDanmakuPlatform(message.platform) || isReadOnlyDanmakuRoom(danmaku.room)
-  const bilibiliReply = platformComposer ? bilibiliReplyTargetFor(danmaku.room, message) : null
+  const danmakuRoom = useSessionSelector((s) => s.danmaku.room)
+  const readOnly = isReadOnlyDanmakuPlatform(message.platform) || isReadOnlyDanmakuRoom(danmakuRoom)
+  const bilibiliReply = platformComposer ? bilibiliReplyTargetFor(danmakuRoom, message) : null
   const writes = useDouyuWrites()
   const uid = message.sender?.uid
   const favoriteRevision = useRef(0)
@@ -503,8 +512,17 @@ function DanmakuRoomMenu({ onDone, onDisconnectRoom }: {
   onDisconnectRoom?: () => void
 }): React.ReactNode {
   const session = useSession()
-  const snapshot = useSessionSnapshot()
-  const { danmaku } = snapshot
+  const { danmaku, officialDescriptor, commentaryDescriptor } = useSessionSelector(
+    (s) => ({
+      danmaku: s.danmaku,
+      officialDescriptor: s.media.official.descriptor,
+      commentaryDescriptor: s.media.commentary.descriptor,
+    }),
+    (a, b) =>
+      a.danmaku === b.danmaku
+      && a.officialDescriptor === b.officialDescriptor
+      && a.commentaryDescriptor === b.commentaryDescriptor,
+  )
   const { roomName, connectRoom, disconnectRoom } = useSourceLoader()
   const [editing, setEditing] = useState(false)
   const [room, setRoom] = useState('')
@@ -525,7 +543,8 @@ function DanmakuRoomMenu({ onDone, onDisconnectRoom }: {
   const parsed = parseDanmakuRoomInput(room, platform)
 
   const loadedChats = SOURCE_ROLES.flatMap((role) => {
-    const chat = sourceDanmakuRoom(snapshot.media[role].descriptor)
+    const descriptor = role === 'official' ? officialDescriptor : commentaryDescriptor
+    const chat = sourceDanmakuRoom(descriptor)
     return chat ? [{ role, chat }] : []
   })
 

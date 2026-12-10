@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { StreamSessions } from './streamSessions'
+import { readOpenStream, StreamSessionError, StreamSessions } from './streamSessions'
 import type { StreamId } from './streamIdentity'
 import type { ResolveResult, ResolvedStream } from '../server/platforms'
 import { StreamFailureError } from '../server/networkFailure'
@@ -434,5 +434,32 @@ describe('independent stream sessions', () => {
     } finally {
       vi.useRealTimers()
     }
+  })
+
+  it('validates and forwards compactStream through readOpenStream to acquisition.resolve', async () => {
+    expect(readOpenStream({ input: '12345', platform: 'douyu', preferHighestQuality: false, compactStream: true })).toEqual({
+      input: '12345',
+      platform: 'douyu',
+      preferHighestQuality: false,
+      compactStream: true,
+    })
+    expect(() => readOpenStream({ input: '12345', compactStream: 'yes' })).toThrow(StreamSessionError)
+
+    const f = fixture()
+    const opened = await f.manager.open({ input: '12345', platform: 'douyu', preferHighestQuality: false, compactStream: true })
+    expect(opened.phase).toBe('ready')
+    expect(f.port.resolve).toHaveBeenCalledWith(
+      '12345',
+      'douyu',
+      opened.id,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      false,
+      true,
+    )
+    await f.manager.dispose()
   })
 })

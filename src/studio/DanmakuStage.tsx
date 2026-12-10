@@ -65,6 +65,8 @@ const MENU_MARGIN = 8
 const OFF_MODE_POP_FADE_MS = 460
 const BOOMERANG_FLIGHT_MS = 330
 const LAUNCH_RECORD_TTL_MS = 25_000
+/** Soft cap on concurrent scrolling DOM bullets in extreme performance mode (self-sent launches bypass). */
+export const PERF_MODE_MAX_ACTIVE_DANMAKU = 48
 
 interface ActiveQuickLaunch {
   launchId: string
@@ -127,6 +129,9 @@ export function DanmakuStage({ onReply }: { onReply: () => void }): React.ReactN
   const needsMeasureRef = useRef(false)
   const settingsRef = useRef(danmaku)
   settingsRef.current = danmaku
+  const perfModeRef = useRef(performanceMode)
+  perfModeRef.current = performanceMode
+  const documentHiddenRef = useRef(typeof document !== 'undefined' && document.hidden)
   const [menu, setMenu] = useState<Menu | null>(null)
   const menuRef = useRef<Menu | null>(null)
   menuRef.current = menu
@@ -154,6 +159,7 @@ export function DanmakuStage({ onReply }: { onReply: () => void }): React.ReactN
       laneHeight,
       areaHeight,
       ...(customLines ? { maxLanes: settings.maxLines } : {}),
+      ...(perfModeRef.current ? { maxActiveItems: PERF_MODE_MAX_ACTIVE_DANMAKU } : {}),
       width,
       speed: settings.speed,
     }
@@ -310,7 +316,22 @@ export function DanmakuStage({ onReply }: { onReply: () => void }): React.ReactN
   }, [layoutFor, syncHostSize])
 
   useEffect(() => { layerRef.current?.setLayout(layoutFor(), performance.now()) },
-    [danmaku.fontSize, danmaku.area, danmaku.maxLines, danmaku.speed, verticalGapPx, layoutFor])
+    [danmaku.fontSize, danmaku.area, danmaku.maxLines, danmaku.speed, verticalGapPx, performanceMode, layoutFor])
+
+  useEffect(() => {
+    if (typeof document === 'undefined') return
+    const syncVisibility = (): void => {
+      const hidden = document.hidden
+      const wasHidden = documentHiddenRef.current
+      documentHiddenRef.current = hidden
+      if (wasHidden && !hidden) {
+        layerRef.current?.sweep(performance.now())
+      }
+    }
+    syncVisibility()
+    document.addEventListener('visibilitychange', syncVisibility)
+    return () => document.removeEventListener('visibilitychange', syncVisibility)
+  }, [])
 
   // "合并计数" raises the count of a message already on screen; follow it there, and upgrade optimistic Bilibili echoes.
   useEffect(() => session.subscribeChat(() => {
@@ -534,6 +555,7 @@ export function DanmakuStage({ onReply }: { onReply: () => void }): React.ReactN
   const handleBeginLaunch = useCallback((request: QuickLaunchRequest): void => {
     const queued = request.boundMessageId ? session.consumeImmediateOverlay(request.boundMessageId) : null
     const message = queued ?? syntheticMessageForLaunch(request)
+    if (documentHiddenRef.current) return
     if (settingsRef.current.enabled) {
       const ok = launchIntoScrollingLayer(request, message, performance.now())
       if (!ok) playOffModeLaunchFade(request, message)
@@ -758,6 +780,18 @@ export function DanmakuStage({ onReply }: { onReply: () => void }): React.ReactN
     }
 
     if (!layer) return
+    // While the window is minimized or hidden, keep draining the session queue so chat history
+    // stays current and never piles up, but skip DOM bullet creation & layout measurement.
+    if (documentHiddenRef.current) {
+      if (launch && scrolling.length > 0) {
+        for (const message of scrolling) {
+          const pendingLaunch = launch.consumePendingLaunchForMessage(message.id)
+          if (!pendingLaunch) launch.matchAndConsumeEchoDedup(message)
+        }
+      }
+      layer.sweep(nowMs)
+      return
+    }
     if (needsMeasureRef.current || (scrolling.length > 0 && (sizeRef.current.width <= 0 || sizeRef.current.height <= 0))) {
       needsMeasureRef.current = false
       syncHostSize(nowMs)
@@ -780,7 +814,7 @@ export function DanmakuStage({ onReply }: { onReply: () => void }): React.ReactN
             continue
           }
         }
-        toSpawn.push(entryFor(message))
+        toSpawn.push(entryFor(message, message.selfSent ? { forceLane: true } : undefined))
       }
       if (toSpawn.length > 0) {
         const spawned = layer.spawn(toSpawn, nowMs)

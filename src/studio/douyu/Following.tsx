@@ -138,6 +138,7 @@ export function Following({ data, onWatch }: {
       input: room.room,
       platform: 'douyu',
       preferHighestQuality: settings.performanceMode ? false : settings.autoHighestQuality,
+      ...(settings.performanceMode ? { compactStream: true } : {}),
     }).then((result) => {
       if (!mounted.current || mine !== generation.current) return
       setOpening((items) => items.filter((item) => item !== room.room))

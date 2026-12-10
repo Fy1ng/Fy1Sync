@@ -27,6 +27,10 @@ const SHADOW_PX = 4
 const LAUNCH_ARC_MS = 340
 const LAUNCH_REDUCED_FADE_MS = 120
 const LAUNCH_RIGHT_INSET_PX = 16
+/** Minimum horizontal breathing gap (px) separating a newly launched self bullet from existing bullets. */
+const LAUNCH_GAP_PX = 24
+/** Right-edge clearance (px) so normal bullets never drop on top of a hover-paused bullet entering the edge. */
+const HELD_EDGE_GAP_PX = 12
 /** Low-frequency fallback cadence to catch missed Web Animation `onfinish` callbacks. */
 const SWEEP_FALLBACK_INTERVAL_MS = 250
 
@@ -55,6 +59,12 @@ export interface LayerItem<T> {
   from: number
   /** px/s at spawn; the run's playback rate carries any later change. */
   speed: number
+  /** Wall-clock seconds when current linear motion snapshot began (for layout-free position estimation). */
+  scrollStartedAt?: number
+  /** Horizontal x coordinate at `scrollStartedAt`. */
+  scrollStartX?: number
+  /** Frozen horizontal x coordinate while hover-paused (`held === true`). */
+  heldX?: number
   held: boolean
   done: boolean
 }
@@ -86,17 +96,25 @@ export class ScrollingLayer<T> {
 
   setLayout(next: LaneLayout, nowMs: number): void {
     const previous = this.layout
-    this.layout = next
-    this.allocator.setLayout(next)
     const now = nowMs / 1000
     if (previous.speed > 0 && next.speed > 0 && previous.speed !== next.speed) {
-      for (const item of this.items) item.run?.updatePlaybackRate(next.speed / item.speed)
+      for (const item of this.items) {
+        if (!item.done && !item.held && !item.launchAnim) {
+          item.scrollStartX = this.estimateItemLeftX(item, now, now, previous.speed)
+          item.scrollStartedAt = now
+        }
+        item.run?.updatePlaybackRate(next.speed / item.speed)
+      }
+    }
+    this.layout = next
+    this.allocator.setLayout(next)
+    if (previous.speed > 0 && next.speed > 0 && previous.speed !== next.speed) {
       this.allocator.rescale(now, previous.speed / next.speed)
       // A fixed-duration launch arc does not accelerate when scroll speed increases:
       // re-assert the lane floor until the arc lands and the bullet's tail clears the right edge.
       for (const item of this.items) {
         if (!item.done && item.launchAnim && item.launchEndsAt !== undefined && item.launchEndsAt > now) {
-          const tailPastRightSec = Math.max(0, (item.from + item.width - next.width) / next.speed)
+          const tailPastRightSec = Math.max(0, (item.from + item.width + LAUNCH_GAP_PX - next.width) / next.speed)
           this.allocator.reserveUntil(item.lane, item.launchEndsAt + Math.max(0.25, tailPastRightSec + 0.15))
         }
       }
@@ -109,15 +127,68 @@ export class ScrollingLayer<T> {
     }
   }
 
+  /** Estimate an active item's left x at `atSec` without forcing synchronous DOM layout. */
+  private estimateItemLeftX(item: LayerItem<T>, atSec: number, nowSec: number, speed: number): number {
+    if (item.held) {
+      return item.heldX ?? item.scrollStartX ?? item.from
+    }
+    if (item.launchAnim) {
+      // Project the landing point backward/forward along the shared scroll speed so comparing
+      // tails against another bullet at `atSec` preserves their exact post-landing separation.
+      const endsAt = item.launchEndsAt ?? nowSec
+      return item.from + (endsAt - atSec) * speed
+    }
+    const progress = item.run?.effect?.getComputedTiming?.().progress
+    if (typeof progress === 'number' && Number.isFinite(progress)) {
+      const clamped = Math.max(0, Math.min(1, progress))
+      const currentLeft = item.from + (-item.width - item.from) * clamped
+      return currentLeft - (atSec - nowSec) * speed
+    }
+    const baseX = item.scrollStartX ?? item.from
+    const baseT = item.scrollStartedAt ?? nowSec
+    return baseX - (atSec - baseT) * speed
+  }
+
+  /** Rightmost occupied tail x coordinate in `lane` at wall-clock `atSec` (`-Infinity` if empty). */
+  private laneTailAt(lane: number, atSec: number, nowSec: number): number {
+    const { width, speed } = this.layout
+    let rightmost = -Infinity
+    const freeAt = this.allocator.laneFreeAt(lane)
+    if (freeAt > 0 && speed > 0) {
+      rightmost = Math.max(rightmost, width - (atSec - freeAt) * speed)
+    }
+    for (const item of this.items) {
+      if (item.done || item.lane !== lane) continue
+      const tail = this.estimateItemLeftX(item, atSec, nowSec, speed) + item.width
+      if (tail > rightmost) rightmost = tail
+    }
+    return rightmost
+  }
+
   /** Place as many of this frame's messages as there are lanes for; returns the items that actually entered a lane. */
   spawn(entries: readonly LayerEntry<T>[], nowMs: number): LayerItem<T>[] {
-    const { width, speed } = this.layout
+    const { width, speed, maxActiveItems } = this.layout
     if (width <= 0 || speed <= 0 || entries.length === 0) return []
     const now = nowMs / 1000
-    const free = this.allocator.freeLanes(now)
-    // Always retain forceLane entries (self-sent quick launches) ahead of general throttling.
+    const heldLanes = new Set<number>()
+    const blockedEdgeLanes = new Set<number>()
+    let activeCount = 0
+    for (const item of this.items) {
+      if (item.done) continue
+      activeCount += 1
+      if (item.held) {
+        heldLanes.add(item.lane)
+        const heldTail = this.estimateItemLeftX(item, now, now, speed) + item.width
+        if (heldTail + HELD_EDGE_GAP_PX > width) blockedEdgeLanes.add(item.lane)
+      }
+    }
+    const free = this.allocator.freeLanes(now, blockedEdgeLanes)
+    const activeRoom = maxActiveItems !== undefined && Number.isFinite(maxActiveItems) && maxActiveItems > 0
+      ? Math.max(0, Math.floor(maxActiveItems) - activeCount)
+      : Number.POSITIVE_INFINITY
+    // Always retain forceLane entries (self-sent launches) ahead of general throttling and density caps.
     const taken: LayerEntry<T>[] = []
-    let regularSlots = free
+    let regularSlots = Math.min(free, activeRoom)
     for (const entry of entries) {
       if (entry.forceLane) {
         taken.push(entry)
@@ -147,23 +218,68 @@ export class ScrollingLayer<T> {
 
     const reducedMotion = prefersReducedMotion()
     const spawned: LayerItem<T>[] = []
+    const laneCount = this.allocator.laneCount
     taken.forEach((entry, index) => {
       const node = nodes[index]!
       const itemWidth = widths[index]!
       const launch = entry.launch
-      const landX = launch
-        ? Math.max(24, Math.round(width - Math.min(itemWidth, Math.max(120, width * 0.42)) - LAUNCH_RIGHT_INSET_PX))
-        : width
       const launchSec = launch && !reducedMotion && typeof node.animate === 'function' ? LAUNCH_ARC_MS / 1000 : 0
-      const tailPastRightSec = launch ? Math.max(0, (landX + itemWidth - width) / speed) : itemWidth / speed
-      const reserveSeconds = launch
-        ? launchSec + Math.max(0.25, tailPastRightSec + 0.15)
-        : undefined
-      const assignment = this.allocator.allocateScroll(now, itemWidth, {
-        force: entry.forceLane,
-        ...(reserveSeconds !== undefined ? { reserveSeconds } : {}),
-      })
-      if (!assignment) { node.remove(); return }
+      let lane: number
+      let top: number
+      let landX: number
+
+      if (launch || entry.forceLane) {
+        // Choose a lane whose occupied tail at landing time sits strictly left of the landing point,
+        // avoiding hover-paused lanes first; if every lane is busy near the right edge, slide `landX`
+        // rightward past the cleanest lane's tail so self-sent bullets never overlap existing text.
+        const idealLandX = launch
+          ? Math.max(24, Math.round(width - Math.min(itemWidth, Math.max(120, width * 0.42)) - LAUNCH_RIGHT_INSET_PX))
+          : width
+        const landAtSec = now + launchSec
+        let chosen = -1
+        let bestLane = 0
+        let bestTail = Number.POSITIVE_INFINITY
+        let bestAnyLane = 0
+        let bestAnyTail = Number.POSITIVE_INFINITY
+        for (let candidate = 0; candidate < laneCount; candidate += 1) {
+          const tailAtLand = this.laneTailAt(candidate, landAtSec, now)
+          if (tailAtLand < bestAnyTail) {
+            bestAnyTail = tailAtLand
+            bestAnyLane = candidate
+          }
+          if (heldLanes.has(candidate)) continue
+          if (tailAtLand + LAUNCH_GAP_PX <= idealLandX) {
+            chosen = candidate
+            break
+          }
+          if (tailAtLand < bestTail) {
+            bestTail = tailAtLand
+            bestLane = candidate
+          }
+        }
+        if (chosen >= 0) {
+          lane = chosen
+          landX = idealLandX
+        } else if (bestTail < Number.POSITIVE_INFINITY) {
+          lane = bestLane
+          landX = Math.max(idealLandX, Math.ceil(bestTail + LAUNCH_GAP_PX))
+        } else {
+          lane = bestAnyLane
+          landX = Math.max(idealLandX, Math.ceil(bestAnyTail + LAUNCH_GAP_PX))
+        }
+        top = this.allocator.laneTop(lane)
+        const tailPastRightSec = Math.max(0, (landX + itemWidth + LAUNCH_GAP_PX - width) / speed)
+        const reserveSeconds = launch
+          ? launchSec + Math.max(0.25, tailPastRightSec + 0.15)
+          : tailPastRightSec
+        this.allocator.reserveLane(lane, now + reserveSeconds)
+      } else {
+        const assignment = this.allocator.allocateScroll(now, itemWidth, { skipLanes: blockedEdgeLanes })
+        if (!assignment) { node.remove(); return }
+        lane = assignment.lane
+        top = assignment.top
+        landX = width
+      }
 
       const item: LayerItem<T> = {
         node,
@@ -172,17 +288,21 @@ export class ScrollingLayer<T> {
         launchAnim: null,
         ...(launch && launchSec > 0 ? { launchEndsAt: now + launchSec } : {}),
         ...(launch ? { launchId: launch.launchId } : {}),
-        lane: assignment.lane,
-        top: assignment.top,
+        lane,
+        top,
         width: itemWidth,
         from: landX,
         speed,
+        scrollStartedAt: now + launchSec,
+        scrollStartX: landX,
         held: false,
         done: false,
       }
 
       const startLinearScroll = (alignNowMs: number): void => {
         if (item.done || !node.isConnected) return
+        item.scrollStartX = item.from
+        item.scrollStartedAt = alignNowMs / 1000
         const scrollFrom = `translate3d(${item.from}px, ${item.top}px, 0)`
         const scrollTo = `translate3d(${-item.width}px, ${item.top}px, 0)`
         node.style.transform = scrollFrom
@@ -215,14 +335,14 @@ export class ScrollingLayer<T> {
           const startX = Math.max(12, Math.min(Math.max(12, width - 48), launch.originX))
           const startY = Math.max(8, launch.originY)
           const midX = Math.max(12, Math.min(startX, landX) - 18)
-          const midY = Math.max(0, assignment.top - 10)
+          const midY = Math.max(0, top - 10)
           const startTransform = `translate3d(${startX}px, ${startY}px, 0) scale(0.84)`
           node.style.transform = startTransform
           const launchAnim = node.animate(
             [
               { transform: startTransform, opacity: 0.9, offset: 0 },
               { transform: `translate3d(${midX}px, ${midY}px, 0) scale(1.05)`, opacity: 1, offset: 0.56 },
-              { transform: `translate3d(${landX}px, ${assignment.top}px, 0) scale(1)`, opacity: 1, offset: 1 },
+              { transform: `translate3d(${landX}px, ${top}px, 0) scale(1)`, opacity: 1, offset: 1 },
             ],
             { duration: LAUNCH_ARC_MS, easing: 'cubic-bezier(0.2, 0.9, 0.28, 1)', fill: 'forwards' },
           )
@@ -283,6 +403,8 @@ export class ScrollingLayer<T> {
   }
 
   hold(item: LayerItem<T>): void {
+    const now = performance.now() / 1000
+    item.heldX = this.estimateItemLeftX(item, now, now, this.layout.speed)
     item.held = true
     item.launchAnim?.pause()
     item.run?.pause()
@@ -291,6 +413,9 @@ export class ScrollingLayer<T> {
   resume(item: LayerItem<T>): void {
     if (!item.held) return
     item.held = false
+    item.scrollStartX = item.heldX ?? item.scrollStartX ?? item.from
+    item.scrollStartedAt = performance.now() / 1000
+    item.heldX = undefined
     item.launchAnim?.play()
     item.run?.play()
   }

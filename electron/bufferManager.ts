@@ -131,6 +131,8 @@ export interface StagedBuffer {
 export interface BufferStartOptions {
   /** Optional pre-allocated generation token so callers own the handle before async mkdir completes. */
   generation?: string
+  /** Optional tighter local DVR retention window (seconds) for compact multi-stream tiles. */
+  retainSeconds?: number
 }
 export interface BufferChild {
   pid?: number
@@ -240,7 +242,7 @@ interface Run {
   llhlsFinalized?: boolean
 }
 interface RoleSession {
-  role: Role; readonly sessionToken: string; generation: string; directory: string; url?: string; resolve: (hlsOnly?: boolean, options?: BufferResolveOptions) => Promise<BufferInput>; cancelled: boolean
+  role: Role; readonly sessionToken: string; generation: string; directory: string; retention: number; url?: string; resolve: (hlsOnly?: boolean, options?: BufferResolveOptions) => Promise<BufferInput>; cancelled: boolean
   staged: boolean; onState?: (state: BufferState) => void; onSessionState?: (state: BufferState) => void; stagedDiscard?: Promise<void>
   run?: Run; nextRun: number; nextSequence: number; removedDiscontinuities: number; segments: Segment[]
   discarded: { uri: string; deleteAfter: number; retries?: number }[]; attempts: number; retry?: unknown
@@ -344,8 +346,11 @@ export class BufferManager {
     const generation = allocateGeneration(options?.generation)
     const previous = this.roles.get(role)
     if (previous) this.cancel(previous)
+    const retention = options?.retainSeconds !== undefined
+      ? Math.min(this.retention, Math.max(20, positive(options.retainSeconds)))
+      : this.retention
     const session: RoleSession = {
-      role, sessionToken: generation, generation, directory: path.join(this.sessionRoot, role, generation), resolve, cancelled: false, staged: false,
+      role, sessionToken: generation, generation, directory: path.join(this.sessionRoot, role, generation), retention, resolve, cancelled: false, staged: false,
       nextRun: 0, nextSequence: 0, removedDiscontinuities: 0, segments: [], discarded: [], attempts: 0, adaptiveAttempts: 0, youtubeCodecFallback: false, youtubeCodecFallbackSteps: 0, hlsCandidateAttempts: 0, preSegmentAuthFailures: 0, hlsOnly: false, disableAacBsf: false,
       rtmpExpectVideo: false, rtmpExpectAudio: false, rtmpHintRelaunches: 0,
       disableLowLatency: false, openSequence: 1, openParts: [], openPartBlobs: new Map(), initBlobs: new Map(), retiredParts: [],
@@ -389,8 +394,11 @@ export class BufferManager {
     assertRole(role)
     if (this.disposed) throw new Error('缓冲管理器已关闭')
     const generation = allocateGeneration(options?.generation)
+    const retention = options?.retainSeconds !== undefined
+      ? Math.min(this.retention, Math.max(20, positive(options.retainSeconds)))
+      : this.retention
     const session: RoleSession = {
-      role, sessionToken: generation, generation, directory: path.join(this.sessionRoot, role, generation), resolve, cancelled: false, staged: true, onState,
+      role, sessionToken: generation, generation, directory: path.join(this.sessionRoot, role, generation), retention, resolve, cancelled: false, staged: true, onState,
       nextRun: 0, nextSequence: 0, removedDiscontinuities: 0, segments: [], discarded: [], attempts: 0, adaptiveAttempts: 0, youtubeCodecFallback: false, youtubeCodecFallbackSteps: 0, hlsCandidateAttempts: 0, preSegmentAuthFailures: 0, hlsOnly: false, disableAacBsf: false,
       rtmpExpectVideo: false, rtmpExpectAudio: false, rtmpHintRelaunches: 0,
       disableLowLatency: false, openSequence: 1, openParts: [], openPartBlobs: new Map(), initBlobs: new Map(), retiredParts: [],
@@ -1450,7 +1458,7 @@ export class BufferManager {
       const pendingRetiredParts: { uri: string; deleteAfter: number }[] = []
 
       let seconds = duration(pendingSegments)
-      while (pendingSegments.length > 1 && seconds - pendingSegments[0]!.duration >= this.retention) {
+      while (pendingSegments.length > 1 && seconds - pendingSegments[0]!.duration >= session.retention) {
         const removed = pendingSegments.shift()!
         seconds -= removed.duration
         if (removed.discontinuity) pendingRemovedDiscontinuities++
@@ -1786,7 +1794,7 @@ export class BufferManager {
       } else {
         const trimNow = this.clock.now()
         let seconds = duration(pendingSegments)
-        while (pendingSegments.length > 1 && seconds - pendingSegments[0]!.duration >= this.retention) {
+        while (pendingSegments.length > 1 && seconds - pendingSegments[0]!.duration >= session.retention) {
           const removed = pendingSegments.shift()!
           seconds -= removed.duration
           if (removed.discontinuity) pendingRemovedDiscontinuities++

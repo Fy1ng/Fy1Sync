@@ -16,6 +16,7 @@ export interface OpenStreamInput {
   quality?: string
   preferAdaptive?: boolean
   preferHighestQuality?: boolean
+  compactStream?: boolean
   direct?: DirectStreamOptions
   excludeVideoCodecs?: YouTubeLowBitrateCodec[]
 }
@@ -181,6 +182,9 @@ export class StreamSessions {
       : this.resolveFromSource(id, runtime.source))
   }
   private resolveFromSource(id: StreamId, input: OpenStreamInput): Promise<ResolveResult> {
+    if (input.compactStream !== undefined) {
+      return this.acquisition.resolve(input.input, input.platform, id, input.quality, input.preferAdaptive, input.direct, undefined, input.excludeVideoCodecs, input.preferHighestQuality, input.compactStream)
+    }
     if (input.preferHighestQuality !== undefined) {
       return this.acquisition.resolve(input.input, input.platform, id, input.quality, input.preferAdaptive, input.direct, undefined, input.excludeVideoCodecs, input.preferHighestQuality)
     }
@@ -322,12 +326,13 @@ function mergeExcludeVideoCodecs(
 export function readOpenStream(raw: unknown): OpenStreamInput {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new StreamSessionError('invalid-arguments')
   const value = raw as Record<string, unknown>
-  if (Object.keys(value).some(k => !['input', 'platform', 'quality', 'preferAdaptive', 'preferHighestQuality', 'direct', 'excludeVideoCodecs'].includes(k))
+  if (Object.keys(value).some(k => !['input', 'platform', 'quality', 'preferAdaptive', 'preferHighestQuality', 'compactStream', 'direct', 'excludeVideoCodecs'].includes(k))
     || typeof value.input !== 'string' || !value.input.trim() || value.input.length > MAX_MEDIA_INPUT_LENGTH
     || (value.platform !== undefined && !['youtube', 'twitch', 'douyu', 'bilibili', 'huya', 'douyin', 'direct'].includes(String(value.platform)))
     || (value.quality !== undefined && (typeof value.quality !== 'string' || !value.quality || value.quality.length > 128))
     || (value.preferAdaptive !== undefined && typeof value.preferAdaptive !== 'boolean')
-    || (value.preferHighestQuality !== undefined && typeof value.preferHighestQuality !== 'boolean')) throw new StreamSessionError('invalid-arguments')
+    || (value.preferHighestQuality !== undefined && typeof value.preferHighestQuality !== 'boolean')
+    || (value.compactStream !== undefined && typeof value.compactStream !== 'boolean')) throw new StreamSessionError('invalid-arguments')
   const excludeVideoCodecs = parseExcludeVideoCodecs(value.excludeVideoCodecs)
   if (excludeVideoCodecs === null) throw new StreamSessionError('invalid-arguments')
   const trimmed = value.input.trim()
@@ -342,6 +347,7 @@ export function readOpenStream(raw: unknown): OpenStreamInput {
     ...(value.quality ? { quality: value.quality as string } : {}),
     ...(value.preferAdaptive !== undefined ? { preferAdaptive: value.preferAdaptive as boolean } : {}),
     ...(value.preferHighestQuality !== undefined ? { preferHighestQuality: value.preferHighestQuality as boolean } : {}),
+    ...(value.compactStream !== undefined ? { compactStream: value.compactStream as boolean } : {}),
     ...(direct ? { direct } : {}),
     ...(excludeVideoCodecs ? { excludeVideoCodecs } : {}) }
 }

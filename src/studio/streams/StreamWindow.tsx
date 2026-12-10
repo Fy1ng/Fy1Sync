@@ -211,6 +211,7 @@ function StreamWindowInner({ view, placement, wallSlot, selected, pip, registry,
   const [muted, setMuted] = useState(true)
   const [volume, setVolume] = useState(1)
   const [nativePip, setNativePip] = useState(false)
+  const [documentHidden, setDocumentHidden] = useState(() => typeof document !== 'undefined' && document.hidden)
   const [playbackFailed, setPlaybackFailed] = useState(false)
   const [playbackError, setPlaybackError, playbackDetail] = useErrorState()
   // A picture is up: a quality switch or restart keeps showing it rather than a blank panel.
@@ -344,12 +345,21 @@ function StreamWindowInner({ view, placement, wallSlot, selected, pip, registry,
     }
   }, [id])
 
-  // Auto-pause muted split-screen tiles covered by focus mode after a brief grace window to save
-  // decoder & CPU/GPU budget. Strictly respects audio ownership, PiP, active codec verification,
-  // manual pause, and intentional DVR rewind, and only resumes the exact paused media generation.
+  useEffect(() => {
+    if (typeof document === 'undefined') return
+    const syncVisibility = (): void => setDocumentHidden(document.hidden)
+    syncVisibility()
+    document.addEventListener('visibilitychange', syncVisibility)
+    return () => document.removeEventListener('visibilitychange', syncVisibility)
+  }, [])
+
+  // Auto-pause muted split-screen tiles covered by focus mode OR when the app window is minimized/hidden
+  // after a brief grace window to save decoder & CPU/GPU budget. Strictly respects audio ownership, PiP,
+  // active codec verification, manual pause, and intentional DVR rewind, and only resumes the exact paused generation.
   const enhancedHereForPause = pip !== null && pip.streamId === id && (pip.phase === 'opening' || pip.phase === 'ready')
   const hiddenByFocus = Boolean(wallSlot?.hiddenByFocus)
-  const eligibleForFocusPause = hiddenByFocus
+  const hiddenFromView = hiddenByFocus || documentHidden
+  const eligibleForFocusPause = hiddenFromView
     && muted
     && !nativePip
     && !enhancedHereForPause

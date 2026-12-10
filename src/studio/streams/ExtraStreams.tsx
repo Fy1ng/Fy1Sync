@@ -1094,7 +1094,8 @@ export function ExtraStreams({
     setFocusedSlotId(null)
 
     const currentSettings = session?.settings ?? loadSettings()
-    const preferHighestQuality = currentSettings.performanceMode
+    const compactStream = currentSettings.performanceMode === true
+    const preferHighestQuality = compactStream
       ? false
       : (typeof currentSettings.autoHighestQuality === 'boolean' ? currentSettings.autoHighestQuality : undefined)
     const excludeYoutubeCodecs = detectUnsupportedYoutubeCodecs()
@@ -1132,7 +1133,7 @@ export function ExtraStreams({
       openExtraSession: async (source) => {
         const result = await apiClient.feature(
           'openStreamSession',
-          openInputFromComboSource(source, preferHighestQuality, excludeYoutubeCodecs),
+          openInputFromComboSource(source, preferHighestQuality, excludeYoutubeCodecs, compactStream || undefined),
         ).catch((caught) => ({ ok: false as const, message: displayError(caught, '打开失败').message }))
         if (result.ok) {
           if (result.value.phase === 'failed') {
@@ -1734,6 +1735,7 @@ export function openInputFor(
       input: typed.room,
       platform: typed.platform ?? roomPlatform,
       ...(preferHighestQuality !== undefined ? { preferHighestQuality } : {}),
+      ...(perfCapped ? { compactStream: true } : {}),
     }
   }
   const trimmed = text.trim()
@@ -1748,25 +1750,27 @@ export function openInputFor(
       input: normalized,
       ...(normalized !== trimmed || hasDirectOptions(effectiveDirect) ? { platform: 'direct' } : {}),
       ...(hasDirectOptions(effectiveDirect) ? { direct: effectiveDirect } : {}),
+      ...(perfCapped ? { compactStream: true } : {}),
     }
   }
   if (parsed.ok && parsed.platform === 'youtube') {
     const excludeVideoCodecs = detectUnsupportedYoutubeCodecs()
-    const effectiveYtSettings = perfCapped
-      ? { ...qualitySettings, autoHighestQuality: false }
-      : qualitySettings
-    const resolved = effectiveYtSettings ? youtubeResolveQuality(effectiveYtSettings) : null
+    const resolved = perfCapped
+      ? { quality: '720p', preferAdaptive: false }
+      : (qualitySettings ? youtubeResolveQuality(qualitySettings) : null)
     return {
       input: trimmed,
       ...(resolved?.quality ? { quality: resolved.quality } : {}),
       ...(resolved?.preferAdaptive ? { preferAdaptive: true } : {}),
       ...(preferHighestQuality !== undefined ? { preferHighestQuality } : {}),
+      ...(perfCapped ? { compactStream: true } : {}),
       ...(excludeVideoCodecs.length > 0 ? { excludeVideoCodecs } : {}),
     }
   }
   return {
     input: trimmed,
     ...(preferHighestQuality !== undefined ? { preferHighestQuality } : {}),
+    ...(perfCapped ? { compactStream: true } : {}),
   }
 }
 

@@ -457,8 +457,15 @@ export async function resolveHuya(input: string, deps: ResolverDeps): Promise<Re
   } catch (error) { if (error instanceof StreamFailureError) throw error; return failure('upstream-error', '请求虎牙房间页面失败', MANUAL_URL_HINT, error) }
   if (!page.ok) return page
   const displayRoom = inputRoom !== page.room ? inputRoom : undefined
+  const orderedAuto = requestedQuality === undefined
+    ? orderHuyaFallbackQualities(page.qualities, undefined, true, deps.preferHighestQuality === true && !deps.compactStream)
+    : undefined
   const selected = requestedQuality === undefined
-    ? orderHuyaFallbackQualities(page.qualities, undefined, true, deps.preferHighestQuality === true)[0]
+    ? (deps.compactStream
+      ? orderedAuto?.find(option => !isHuyaRestrictedQuality(option) && option.videoCodec !== 'hevc' && Number(option.id) > 0 && Number(option.id) <= 4000)
+        ?? orderedAuto?.find(option => !isHuyaRestrictedQuality(option) && option.videoCodec !== 'hevc')
+        ?? orderedAuto?.[0]
+      : orderedAuto?.[0])
     : page.qualities.find(option => option.id === requestedQuality)
   if (page.qualities.length && !selected) {
     return {

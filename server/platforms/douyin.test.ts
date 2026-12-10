@@ -282,6 +282,9 @@ describe('Douyin stream resolution', () => {
     const capped = await resolveDouyin('100', deps({ preferHighestQuality: false, fetchText: async () => syntheticDouyinPage(room) }))
     expect(capped).toMatchObject({ ok: true, stream: { quality: 'origin' } })
 
+    const compact = await resolveDouyin('100', deps({ preferHighestQuality: false, compactStream: true, fetchText: async () => syntheticDouyinPage(room) }))
+    expect(compact).toMatchObject({ ok: true, stream: { quality: 'sd' } })
+
     // When heights are unknown on all tiers, preferHighestQuality=false still resolves cleanly to the top tier.
     const unknownHeightRoom = syntheticDouyinRoom()
     unknownHeightRoom.stream_url.live_core_sdk_data.pull_data.options.qualities = [
