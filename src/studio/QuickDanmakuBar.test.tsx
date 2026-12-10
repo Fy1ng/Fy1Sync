@@ -1210,13 +1210,13 @@ describe('QuickDanmakuBar & launch/boomerang orchestration', () => {
 
       const faceAnim = animations.find(a => a.node === openTabFace)
       expect(faceAnim).toBeDefined()
-      expect(faceAnim!.keyframes[1]).toMatchObject({ opacity: 1, offset: 0.38 })
-      expect(faceAnim!.keyframes[2]).toMatchObject({ opacity: 0, offset: 0.68 })
+      expect(faceAnim!.keyframes[0]).toMatchObject({ opacity: 1, offset: 0 })
+      expect(faceAnim!.keyframes[1]).toMatchObject({ opacity: 0, offset: 0.22 })
 
       const formAnim = animations.find(a => a.node === form)
       expect(formAnim).toBeDefined()
-      expect(formAnim!.keyframes[1]).toMatchObject({ opacity: 0, offset: 0.46 })
-      expect(formAnim!.keyframes[2]).toMatchObject({ opacity: 1, offset: 0.88 })
+      expect(formAnim!.keyframes[1]).toMatchObject({ opacity: 0, offset: 0.58 })
+      expect(formAnim!.keyframes[2]).toMatchObject({ opacity: 1, offset: 0.94 })
       expect(formAnim!.keyframes.every(frame => frame.transform === undefined)).toBe(true)
 
       expect(panel.dataset.morphing).toBe('open')

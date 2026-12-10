@@ -904,14 +904,13 @@ export function QuickDanmakuBar({
         )
         enterAnimRef.current = anim
 
-        // Keep the "发弹幕" button face visible further into the expansion, and delay the
-        // composer reveal via pure opacity (no transform scale) so the input border never snaps.
+        // Clear the "发弹幕" button face right as expansion starts, and delay the composer reveal
+        // until late in the morph via pure opacity (no transform scale) so the input border never snaps.
         if (tabFace && canAnimateElement(tabFace)) {
           const faceAnim = tabFace.animate(
             [
               { opacity: 1, offset: 0 },
-              { opacity: 1, offset: 0.38 },
-              { opacity: 0, offset: 0.68 },
+              { opacity: 0, offset: 0.22 },
               { opacity: 0, offset: 1 },
             ],
             { duration: QUICK_OPEN_MORPH_MS, easing: QUICK_OPEN_MORPH_EASE, fill: 'forwards' },
@@ -926,8 +925,8 @@ export function QuickDanmakuBar({
           const contentAnim = content.animate(
             [
               { opacity: 0, offset: 0 },
-              { opacity: 0, offset: 0.46 },
-              { opacity: 1, offset: 0.88 },
+              { opacity: 0, offset: 0.58 },
+              { opacity: 1, offset: 0.94 },
               { opacity: 1, offset: 1 },
             ],
             { duration: QUICK_OPEN_MORPH_MS, easing: QUICK_OPEN_MORPH_EASE, fill: 'backwards' },
