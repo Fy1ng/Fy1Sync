@@ -32,10 +32,6 @@ export function detectUnsupportedYoutubeCodecs(
   return excluded
 }
 
-export function showQualityVipBadge(option: Pick<SourceQualityOption, 'label' | 'vip'>): boolean {
-  return Boolean(option.vip && !/(?:s?vip|(?<!非)会员|(?<!非)付费)/i.test(option.label))
-}
-
 export function sourceQualityUnavailable(option: SourceQualityOption, signedIn: boolean, current?: string): string | undefined {
   if (option.id === current) return undefined
   if (option.requiresLogin && !signedIn) return '需登录'

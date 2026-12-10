@@ -9,14 +9,14 @@ import { inspectDirectHlsStream } from '../server/platforms/directHls'
 import { detectPlatform, resolveStream, type PlatformKind, type QualityOption, type ResolveResult, type ResolvedStream } from '../server/platforms'
 import type { ResolveFailure, YouTubeLowBitrateCodec } from '../server/platforms/types'
 import { isYouTubeRefusal, YOUTUBE_REFUSALS, youtubeAdaptiveFormats, youtubeFormats, youtubeSeparatedHlsFormats } from '../server/platforms/youtube'
-import { normalizeHuyaEndpoint, orderHuyaFallbackQualities } from '../server/platforms/huya'
+import { isHuyaRestrictedQuality, normalizeHuyaEndpoint, orderHuyaFallbackQualities } from '../server/platforms/huya'
 import { hasExplicitDirectHeaders, type DirectStreamOptions } from '../src/core/directStream'
 import { isRtmpScheme, parseRtmpUrl } from '../src/core/rtmpUrl'
 import { checkUrlSyntax, ProxyError, type Resolver } from '../server/safeFetch'
 import { directNetwork, networkContext, parseCustomProxyRoute, type NetworkContext } from '../server/networkPolicy'
 import { StreamFailureError, classifyNetworkFailure, sanitizeRefusalDetail, streamFailureForCode, type StreamFailure } from '../server/networkFailure'
 import { isStreamId, type StreamId } from './streamIdentity'
-import type { BufferInput, BufferManager, BufferResolveOptions, BufferStartOptions, BufferState, BufferStreamMetadata, StagedBuffer } from './bufferManager'
+import { isPostPublishQualityFallbackFailure, type BufferInput, type BufferManager, type BufferResolveOptions, type BufferStartOptions, type BufferState, type BufferStreamMetadata, type StagedBuffer } from './bufferManager'
 import { createRtmpRedirectState, type RtmpRedirectState } from './rtmpClient'
 import type { LoginManager } from './login'
 import { getYouTubeExtractionBinding, youtubeSingleRouteDigest, type YtDlpDiagnostic } from './ytdlp'
@@ -72,6 +72,7 @@ type ResolveOptions = {
   excludedHuyaQualities?: Set<string>
   huyaFallbackBudget?: FallbackBudget
   deniedHuyaLabel?: string
+  deniedHuyaReason?: 'auth' | 'unavailable'
   allowBilibiliCodecFallback?: boolean
   disableDolby?: boolean
   excludeFormats?: Set<'fmp4' | 'ts' | 'flv'>
@@ -672,6 +673,7 @@ export class Acquisition implements AcquisitionService {
       if (currentQuality && currentQuality !== 'auto') triedHuyaQualities.add(currentQuality)
     }
     let deniedHuyaLabel = options.deniedHuyaLabel
+    let deniedHuyaReason: 'auth' | 'unavailable' | undefined = options.deniedHuyaReason ?? (options.deniedHuyaLabel ? 'auth' : undefined)
 
     let biliDisableDolby = Boolean(options.disableDolby)
     const biliExcludeFormats = new Set<'fmp4' | 'ts' | 'flv'>(options.excludeFormats ?? [])
@@ -720,6 +722,17 @@ export class Acquisition implements AcquisitionService {
       }
       let hasPublishedSegment = false
       const triedHuyaEndpoints = new Set<string>()
+      const huyaUnstableEndpoints = new Set<string>()
+      let huyaUnstableFailures = 0
+      let huyaSawMediaAuthDenied = false
+      let huyaCurrentRunEndpoint: string | undefined
+      let huyaPendingFallback: {
+        fromLabel: string
+        authDenied: boolean
+        quality: string
+        triedEndpoints: Set<string>
+        sawAuthDenied: boolean
+      } | undefined
       const failedFormatIds = new Set<string>()
       let lastResolvedFormatId: string | undefined = attemptFirst.stream.platform === 'youtube' ? attemptFirst.stream.quality : undefined
       let latestPublishedUrl: string | undefined
@@ -819,37 +832,207 @@ export class Acquisition implements AcquisitionService {
           if (reuse) {
             resolved = attemptFirst
           } else {
+            const lastRun = resolveOptions?.lastRun
+            const hasHuyaFallbackCandidates = (qualities: readonly QualityOption[] | undefined, extraExcluded?: string): boolean => {
+              if (huyaBudget.remaining <= 0) return false
+              const excluded = new Set(triedHuyaQualities)
+              if (extraExcluded && extraExcluded !== 'auto') excluded.add(extraExcluded)
+              return orderHuyaFallbackQualities(
+                qualities ?? [],
+                excluded,
+                false,
+                false,
+                options.preferHighestQuality === true,
+              ).length > 0
+            }
+            if (attemptFirst.stream.platform === 'huya' && lastRun) {
+              if (lastRun.stable) {
+                huyaUnstableEndpoints.clear()
+                huyaUnstableFailures = 0
+                huyaSawMediaAuthDenied = false
+              } else if (huyaCurrentRunEndpoint && isPostPublishQualityFallbackFailure(lastRun.reason, lastRun.observedMedia, lastRun.failure)) {
+                const authDenied = Boolean(lastRun.failure && isMediaAuthDeniedFailure(lastRun.failure))
+                if (huyaPendingFallback) {
+                  huyaPendingFallback.triedEndpoints.add(huyaCurrentRunEndpoint)
+                  if (authDenied) huyaPendingFallback.sawAuthDenied = true
+                } else if (isHuyaRestrictedStream(lastResolvedStream, reconnectTargetQuality)) {
+                  huyaUnstableFailures += 1
+                  if (authDenied) huyaSawMediaAuthDenied = true
+                  if (authDenied || (lastResolvedStream.cdnLineCount ?? 1) > 1 || huyaUnstableFailures >= 2) {
+                    huyaUnstableEndpoints.add(huyaCurrentRunEndpoint)
+                  }
+                }
+              }
+            }
+            const huyaQualityCandidates = lastResolvedStream.qualities ?? selection.stream.qualities ?? attemptFirst.stream.qualities
+            const huyaActiveQualityId = huyaPendingFallback?.quality ?? lastResolvedStream.quality ?? targetQuality
+            // Only allow inline reconnect fallback once committed (or after first segment on an initial load
+            // waiting for startup cushion); never bypass pre-commit switchQuality (`allowHuyaAuthFallback: false`).
+            const huyaInlineFallbackAllowed = attemptCommitted || (hasPublishedSegment && options.allowHuyaAuthFallback !== false)
+            const huyaRestrictedPostCommit = huyaInlineFallbackAllowed
+              && attemptFirst.stream.platform === 'huya'
+              && !huyaPendingFallback
+              && isHuyaRestrictedStream(lastResolvedStream, targetQuality)
+            const huyaCanPostCommitFallback = huyaInlineFallbackAllowed
+              && attemptFirst.stream.platform === 'huya'
+              && hasHuyaFallbackCandidates(huyaQualityCandidates, huyaActiveQualityId)
+            const huyaForcePostCommitFallback = Boolean(
+              resolveOptions?.forceQualityFallback
+              && huyaRestrictedPostCommit
+              && huyaCanPostCommitFallback,
+            )
+            const effectiveTargetQuality = huyaPendingFallback ? huyaPendingFallback.quality : targetQuality
+            const huyaExcludeEndpoints = attemptFirst.stream.platform !== 'huya'
+              ? undefined
+              : !hasPublishedSegment
+                ? (triedHuyaEndpoints.size > 0 ? triedHuyaEndpoints : undefined)
+                : huyaPendingFallback
+                  ? (huyaPendingFallback.triedEndpoints.size > 0 ? huyaPendingFallback.triedEndpoints : undefined)
+                  : (huyaRestrictedPostCommit && huyaCanPostCommitFallback && huyaUnstableEndpoints.size > 0
+                    ? huyaUnstableEndpoints
+                    : undefined)
             const canFallbackDouyuAuto = detected === 'douyu' && pinnedDouyuAuto
               && Boolean(targetQuality) && targetQuality !== 'auto' && targetQuality !== '0'
             let douyuPinnedError: unknown
-            try {
-              resolved = await this.runWithExtractionGuard(network, usedAdaptiveReconnect, guardedNetwork =>
-                this.resolveInput(reconnectInput, platform, targetQuality, forcedHlsOnly ? false : preferAdaptive, forcedHlsOnly, selection.stream.sourceRoom, guardedNetwork, reconnect ?? diagnostic, selection.direct, attemptIndex, {
-                  disableDolby: biliDisableDolby,
-                  excludeFormats: biliExcludeFormats,
-                  preferHardwareCodecs,
-                  preferHighestQuality: options.preferHighestQuality,
-                  excludeVideoCodecs: options.excludeVideoCodecs,
-                  ...(detected === 'youtube' && forcedHlsOnly && failedFormatIds.size > 0
-                    ? { excludeFormatIds: failedFormatIds }
-                    : {}),
-                  ...(attemptFirst.stream.platform === 'huya' && !hasPublishedSegment && triedHuyaEndpoints.size > 0
-                    ? { excludeEndpoints: triedHuyaEndpoints }
-                    : {}),
-                  ...(detected === 'youtube' ? { youtubeAdaptive: usedAdaptiveReconnect } : {}),
-                  ...(detected === 'youtube' ? { youtubeMetadata: { onInfo: info => { capturedInfo = info } } } : {}),
-                }),
-              )
-            } catch (error) {
-              const detail = error instanceof StreamFailureError && error.failure.detail && typeof error.failure.detail === 'object'
-                ? error.failure.detail as { name?: unknown }
-                : undefined
-              if (!canFallbackDouyuAuto || !stillOwned() || network.signal?.aborted
-                || (error instanceof Error && error.name === 'AbortError') || detail?.name === 'AbortError') {
-                throw error
+            if (huyaForcePostCommitFallback) {
+              resolved = {
+                ok: false,
+                failure: {
+                  code: 'needs-manual-url',
+                  reason: 'huya-no-untried-cdn',
+                  message: '虎牙当前画质暂无其他可用线路',
+                },
               }
-              douyuPinnedError = error
-              resolved = { ok: false, failure: { code: 'upstream-error', message: '原画质暂不可用' } }
+            } else {
+              try {
+                resolved = await this.runWithExtractionGuard(network, usedAdaptiveReconnect, guardedNetwork =>
+                  this.resolveInput(reconnectInput, platform, effectiveTargetQuality, forcedHlsOnly ? false : preferAdaptive, forcedHlsOnly, selection.stream.sourceRoom, guardedNetwork, reconnect ?? diagnostic, selection.direct, attemptIndex, {
+                    disableDolby: biliDisableDolby,
+                    excludeFormats: biliExcludeFormats,
+                    preferHardwareCodecs,
+                    preferHighestQuality: options.preferHighestQuality,
+                    excludeVideoCodecs: options.excludeVideoCodecs,
+                    ...(detected === 'youtube' && forcedHlsOnly && failedFormatIds.size > 0
+                      ? { excludeFormatIds: failedFormatIds }
+                      : {}),
+                    ...(huyaExcludeEndpoints ? { excludeEndpoints: huyaExcludeEndpoints } : {}),
+                    ...(detected === 'youtube' ? { youtubeAdaptive: usedAdaptiveReconnect } : {}),
+                    ...(detected === 'youtube' ? { youtubeMetadata: { onInfo: info => { capturedInfo = info } } } : {}),
+                  }),
+                )
+              } catch (error) {
+                const detail = error instanceof StreamFailureError && error.failure.detail && typeof error.failure.detail === 'object'
+                  ? error.failure.detail as { name?: unknown }
+                  : undefined
+                if (!canFallbackDouyuAuto || !stillOwned() || network.signal?.aborted
+                  || (error instanceof Error && error.name === 'AbortError') || detail?.name === 'AbortError') {
+                  throw error
+                }
+                douyuPinnedError = error
+                resolved = { ok: false, failure: { code: 'upstream-error', message: '原画质暂不可用' } }
+              }
+            }
+            // Post-publish Huya fallback: if a 4K/restricted tier exhausts all CDNs without stabilizing
+            // (403 or stale-cache early EOF) or vanishes from the refreshed quality menu, or a pending
+            // fallback tier exhausts all CDNs / vanishes before publishing, step down inside reconnect prepare().
+            const huyaVanishedTier = !resolved.ok && resolved.failure.code === 'unsupported-url'
+            const huyaExhaustedTier = !resolved.ok && resolved.failure.reason === 'huya-no-untried-cdn'
+            const huyaCanStepDownPostCommit = huyaInlineFallbackAllowed
+              && attemptFirst.stream.platform === 'huya'
+              && (huyaExhaustedTier || huyaVanishedTier)
+              && stillOwned()
+              && (huyaRestrictedPostCommit || Boolean(huyaPendingFallback))
+            if (huyaCanStepDownPostCommit) {
+              const failingQualityId = huyaPendingFallback?.quality ?? lastResolvedStream.quality ?? targetQuality
+              if (failingQualityId && failingQualityId !== 'auto') triedHuyaQualities.add(failingQualityId)
+              const candidateSource = (!resolved.ok && resolved.failure.code === 'unsupported-url' && resolved.failure.availableQualities)
+                ? resolved.failure.availableQualities
+                : (huyaQualityCandidates ?? [])
+              let fallbackCandidates = orderHuyaFallbackQualities(
+                candidateSource,
+                triedHuyaQualities,
+                false,
+                false,
+                options.preferHighestQuality === true,
+              )
+              let stepped = false
+              const fromLabel = huyaPendingFallback?.fromLabel ?? qualityLabel(lastResolvedStream, targetQuality)
+              const authDenied = Boolean(huyaPendingFallback?.authDenied || huyaPendingFallback?.sawAuthDenied || huyaSawMediaAuthDenied)
+              while (fallbackCandidates.length > 0 && huyaBudget.remaining > 0 && stillOwned()) {
+                const candidate = fallbackCandidates.shift()!
+                if (triedHuyaQualities.has(candidate.id)) continue
+                triedHuyaQualities.add(candidate.id)
+                huyaBudget.remaining--
+                const candidateResolved = await this.runWithExtractionGuard(network, false, guardedNetwork =>
+                  this.resolveInput(reconnectInput, platform, candidate.id, preferAdaptive, false, selection.stream.sourceRoom, guardedNetwork, reconnect ?? diagnostic, selection.direct, 0, {
+                    preferHardwareCodecs,
+                    preferHighestQuality: options.preferHighestQuality,
+                  }),
+                )
+                if (!stillOwned()) break
+                if (candidateResolved.ok) {
+                  const nextQualityId = candidateResolved.stream.quality ?? candidate.id
+                  triedHuyaQualities.add(nextQualityId)
+                  huyaPendingFallback = {
+                    fromLabel,
+                    authDenied,
+                    quality: nextQualityId,
+                    triedEndpoints: new Set(),
+                    sawAuthDenied: false,
+                  }
+                  huyaUnstableEndpoints.clear()
+                  huyaUnstableFailures = 0
+                  huyaSawMediaAuthDenied = false
+                  resolved = candidateResolved
+                  stepped = true
+                  break
+                }
+                if (candidateResolved.failure.code === 'unsupported-url') {
+                  if (candidateResolved.failure.availableQualities) {
+                    fallbackCandidates = orderHuyaFallbackQualities(
+                      candidateResolved.failure.availableQualities,
+                      triedHuyaQualities,
+                      false,
+                      false,
+                      options.preferHighestQuality === true,
+                    )
+                  }
+                  continue
+                }
+                resolved = candidateResolved
+                break
+              }
+              if (!stepped && !resolved.ok && stillOwned()) {
+                if (resolved.failure.reason === 'huya-no-untried-cdn') {
+                  // No fallback quality remained (e.g., 4K-only room or budget spent): clear endpoint bans
+                  // so future reconnects keep retrying rather than permanently self-blocking.
+                  if (huyaPendingFallback) huyaPendingFallback.triedEndpoints.clear()
+                  else huyaUnstableEndpoints.clear()
+                } else if (resolved.failure.code === 'unsupported-url') {
+                  huyaPendingFallback = undefined
+                  throw new StreamFailureError({
+                    stage: 'resolve',
+                    code: 'source-resolve-failed',
+                    message: resolved.failure.message,
+                    nonRetryable: true,
+                  })
+                }
+              }
+            }
+            if (resolved.ok && huyaPendingFallback) {
+              const actualLabel = qualityLabel(resolved.stream, huyaPendingFallback.quality)
+              const downgradeNote = huyaPendingFallback.authDenied
+                ? `虎牙拒绝播放 ${huyaPendingFallback.fromLabel}，已自动切换为 ${actualLabel}。请在官网确认该画质的观看权限`
+                : `虎牙 ${huyaPendingFallback.fromLabel} 暂不可用，已自动切换为 ${actualLabel}`
+              if (!(resolved.stream.notes ?? []).includes(downgradeNote)) {
+                resolved = {
+                  ok: true,
+                  stream: {
+                    ...resolved.stream,
+                    notes: [...(resolved.stream.notes ?? []), downgradeNote],
+                  },
+                }
+              }
             }
             // When auto-pinned Douyu (e.g. 2K) vanishes or is rejected on reconnect,
             // fall back cleanly to base rate=0 instead of failing out of the session.
@@ -1033,8 +1216,14 @@ export class Acquisition implements AcquisitionService {
         if (runResolvedStream.platform === 'youtube') {
           lastResolvedFormatId = runResolvedStream.quality
         }
-        if (runResolvedStream.platform === 'huya' && !hasPublishedSegment) {
-          triedHuyaEndpoints.add(normalizeHuyaEndpoint(runResolvedStream.url))
+        if (runResolvedStream.platform === 'huya') {
+          const normalizedEndpoint = normalizeHuyaEndpoint(runResolvedStream.url)
+          huyaCurrentRunEndpoint = normalizedEndpoint
+          if (!hasPublishedSegment) {
+            triedHuyaEndpoints.add(normalizedEndpoint)
+          }
+        } else {
+          huyaCurrentRunEndpoint = undefined
         }
         const droppedAdaptive = detected === 'youtube' && Boolean(selection.stream.adaptive) && !runResolvedStream.adaptive
         // Before first publication of a reconnect run, do not overwrite active publicStream yet:
@@ -1195,6 +1384,11 @@ export class Acquisition implements AcquisitionService {
             reconnectTargetQuality = selection.stream.quality
           } else if (runResolvedStream.platform === 'douyu' && pinnedDouyuAuto && selection.stream.quality) {
             reconnectTargetQuality = selection.stream.quality
+          } else if (runResolvedStream.platform === 'huya' && selection.stream.quality) {
+            reconnectTargetQuality = selection.stream.quality
+            if (huyaPendingFallback && selection.stream.quality === huyaPendingFallback.quality) {
+              huyaPendingFallback = undefined
+            }
           }
           publishedDowngradedToHls = downgradedToHls
           publishedReconnectTargetQuality = reconnectTargetQuality
@@ -1379,7 +1573,21 @@ export class Acquisition implements AcquisitionService {
           ...(runResolvedStream.inputContainer ? { inputContainer: runResolvedStream.inputContainer } : {}),
           ...(runResolvedStream.platform === 'youtube' ? { youtubeCodecFallback: true } : {}),
           ...(runResolvedStream.platform === 'huya'
-            ? { preSegmentAuthLimit: Math.min(Math.max(1, runResolvedStream.cdnLineCount ?? 1), MAX_HUYA_PRE_SEGMENT_CDNS) }
+            ? {
+                preSegmentAuthLimit: Math.min(Math.max(1, runResolvedStream.cdnLineCount ?? 1), MAX_HUYA_PRE_SEGMENT_CDNS),
+                ...(isHuyaRestrictedStream(runResolvedStream, reconnectTargetQuality)
+                  && !huyaPendingFallback
+                  && huyaBudget.remaining > 0
+                  && orderHuyaFallbackQualities(
+                    runResolvedStream.qualities ?? [],
+                    new Set([...triedHuyaQualities, ...(runResolvedStream.quality ? [runResolvedStream.quality] : [])]),
+                    false,
+                    false,
+                    options.preferHighestQuality === true,
+                  ).length > 0
+                  ? { allowPostPublishQualityFallback: true }
+                  : {}),
+              }
             : {}),
           canPublishRun,
           onRunPublished: ({ url: publishedUrl, generation: routeGen, containerRotated, lowLatency }) =>
@@ -1580,7 +1788,9 @@ export class Acquisition implements AcquisitionService {
 
         const notes = [...selection.stream.notes ?? []]
         if (attemptFirst.stream.platform === 'huya' && deniedHuyaLabel) {
-          notes.push(`虎牙拒绝播放 ${deniedHuyaLabel}，已自动切换为 ${qualityLabel(selection.stream)}。请在官网确认该画质的观看权限`)
+          notes.push(deniedHuyaReason === 'unavailable'
+            ? `虎牙 ${deniedHuyaLabel} 暂不可用，已自动切换为 ${qualityLabel(selection.stream)}`
+            : `虎牙拒绝播放 ${deniedHuyaLabel}，已自动切换为 ${qualityLabel(selection.stream)}。请在官网确认该画质的观看权限`)
         } else if (attemptFirst.stream.platform === 'bilibili' && biliCodecNoticeLabel) {
           notes.push(`哔哩哔哩 ${biliCodecNoticeLabel} 音频或编码不兼容，已自动切换为 ${qualityLabel(selection.stream)}`)
         }
@@ -1653,18 +1863,25 @@ export class Acquisition implements AcquisitionService {
         }
         const failure = classifyNetworkFailure(error, 'playback-not-ready')
 
-        // Huya pre-first-segment media 401/403 downgrade to next non-4K/VIP candidate.
+        // Huya pre-first-segment media 401/403 (any tier) or all-CDN exhaustion on 4K/VIP tiers
+        // backed by at least one server-EOF/auth failure (never pure local DNS/transport outages):
+        // downgrade to next non-4K/VIP candidate.
+        const huyaAuthDenied = isMediaAuthDeniedFailure(failure)
+        const huyaRestrictedExhausted = failure.code === 'huya-no-untried-cdn'
+          && isHuyaRestrictedStream(lastResolvedStream, attemptQuality)
+          && huyaUnstableFailures > 0
         const canFallbackHuya = options.allowHuyaAuthFallback !== false
           && attemptFirst.stream.platform === 'huya'
-          && isMediaAuthDeniedFailure(failure)
+          && (huyaAuthDenied || huyaRestrictedExhausted)
           && huyaBudget.remaining > 0
         if (canFallbackHuya) {
           if (lastResolvedStream.quality !== undefined) triedHuyaQualities.add(lastResolvedStream.quality)
           if (attemptQuality && attemptQuality !== 'auto') triedHuyaQualities.add(attemptQuality)
           const latestQualities = lastResolvedStream.qualities ?? attemptFirst.stream.qualities ?? []
-          let nextCandidates = orderHuyaFallbackQualities(latestQualities, triedHuyaQualities, false)
+          let nextCandidates = orderHuyaFallbackQualities(latestQualities, triedHuyaQualities, false, false, options.preferHighestQuality === true)
           if (nextCandidates.length > 0) {
             deniedHuyaLabel ??= qualityLabel(lastResolvedStream, attemptQuality)
+            deniedHuyaReason = huyaAuthDenied ? 'auth' : (deniedHuyaReason ?? 'unavailable')
             if (!useStaged) await this.stopUncommittedDirect(role, generation)
             if (generation !== this.latestGenerations.get(role) || this.disposed) return cancelled()
             let nextResolved: Extract<ResolveResult, { ok: true }> | undefined
@@ -1700,7 +1917,7 @@ export class Acquisition implements AcquisitionService {
               if (resolvedCandidate.failure.code === 'unsupported-url') {
                 // Prune all disappeared tiers in one shot from the refreshed room menu.
                 if (resolvedCandidate.failure.availableQualities) {
-                  nextCandidates = orderHuyaFallbackQualities(resolvedCandidate.failure.availableQualities, triedHuyaQualities, false)
+                  nextCandidates = orderHuyaFallbackQualities(resolvedCandidate.failure.availableQualities, triedHuyaQualities, false, false, options.preferHighestQuality === true)
                 }
                 continue
               }
@@ -2050,13 +2267,14 @@ export class Acquisition implements AcquisitionService {
     const result = await pending
     if (result.ok || generation !== this.latestGenerations.get(role) || this.disposed) return stripInternalFailure(result)
 
+    const huyaCdnExhausted = platform === 'huya' && result.failure.reason === 'huya-no-untried-cdn'
     // Never treat room-page/API WAF 403 or resolve failures as quality refusal, and never rebuild a live buffer for them.
-    if (result.failure.source === 'page' || result.failure.stage === 'resolve') {
+    if (result.failure.source === 'page' || (result.failure.stage === 'resolve' && !huyaCdnExhausted)) {
       return stripInternalFailure(result)
     }
 
     const mediaDenied = isMediaAuthDeniedFailure(result.failure)
-    const canRecover = (platform === 'huya' && (mediaDenied || option.videoCodec === 'hevc')) || platform === 'bilibili'
+    const canRecover = (platform === 'huya' && (mediaDenied || option.videoCodec === 'hevc' || (huyaCdnExhausted && isHuyaRestrictedQuality(option)))) || platform === 'bilibili'
     if (!canRecover) return stripInternalFailure(result)
 
     const platformLabel = platform === 'huya' ? '虎牙' : '哔哩哔哩'
@@ -2112,7 +2330,7 @@ export class Acquisition implements AcquisitionService {
     // Both the requested tier and the previous tier were refused. Fall back to the next non-4K/VIP tier
     // under the single shared candidate budget.
     if (previousQuality) triedHuya.add(previousQuality)
-    let fallbackCandidates = orderHuyaFallbackQualities(refreshedQualities, triedHuya, false)
+    let fallbackCandidates = orderHuyaFallbackQualities(refreshedQualities, triedHuya, false, false, selected.preferHighestQuality === true)
     while (fallbackCandidates.length > 0 && huyaBudget.remaining > 0) {
       const nextCandidate = fallbackCandidates.shift()!
       if (triedHuya.has(nextCandidate.id)) continue
@@ -2136,7 +2354,7 @@ export class Acquisition implements AcquisitionService {
       if (fallback.ok) return fallback
       if (fallback.failure.code === 'unsupported-url') {
         if (fallback.failure.availableQualities) {
-          fallbackCandidates = orderHuyaFallbackQualities(fallback.failure.availableQualities, triedHuya, false)
+          fallbackCandidates = orderHuyaFallbackQualities(fallback.failure.availableQualities, triedHuya, false, false, selected.preferHighestQuality === true)
         }
         continue
       }
@@ -3527,6 +3745,17 @@ function isLikelyNonAacDirectUrl(raw: string): boolean {
 
 function tagPageFailure(failure: StreamFailure): StreamFailure {
   return failure.stage === 'http' && !failure.source ? { ...failure, source: 'page' } : failure
+}
+
+function isHuyaRestrictedStream(
+  stream: Pick<ResolvedStream, 'platform' | 'quality' | 'qualities'>,
+  fallbackQuality?: string,
+): boolean {
+  if (stream.platform !== 'huya') return false
+  const id = stream.quality ?? fallbackQuality
+  if (!id || id === 'auto') return false
+  const matched = stream.qualities?.find(option => option.id === id)
+  return matched ? isHuyaRestrictedQuality(matched) : false
 }
 
 function isMediaAuthDeniedFailure(failure: { status?: number; source?: string }): boolean {
