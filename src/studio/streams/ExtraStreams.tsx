@@ -1094,9 +1094,9 @@ export function ExtraStreams({
     setFocusedSlotId(null)
 
     const currentSettings = session?.settings ?? loadSettings()
-    const preferHighestQuality = typeof currentSettings.autoHighestQuality === 'boolean'
-      ? currentSettings.autoHighestQuality
-      : undefined
+    const preferHighestQuality = currentSettings.performanceMode
+      ? false
+      : (typeof currentSettings.autoHighestQuality === 'boolean' ? currentSettings.autoHighestQuality : undefined)
     const excludeYoutubeCodecs = detectUnsupportedYoutubeCodecs()
 
     void coordinator.restore(combo, {
@@ -1113,8 +1113,9 @@ export function ExtraStreams({
       fetchLiveExtraSessions: async () => {
         const result = await apiClient.feature('getStreamSessions', undefined).catch(() => null)
         if (result?.ok && isSnapshot(result.value)) {
-          if (mountedRef.current) setSnapshot(result.value)
-          return result.value.sessions.filter((view) => EXTRA_ID.test(view.id) && !closed.current.has(view.id))
+          const next = result.value
+          if (mountedRef.current) setSnapshot((prev) => reconcileIncomingSnapshot(prev, next))
+          return next.sessions.filter((view) => EXTRA_ID.test(view.id) && !closed.current.has(view.id))
         }
         return sessions
       },
@@ -1721,11 +1722,12 @@ export function openInputFor(
   text: string,
   roomPlatform: RoomPlatform,
   direct?: DirectStreamOptions,
-  qualitySettings?: Partial<Pick<AppSettings, 'autoHighestQuality' | 'youtubeDefaultQuality' | 'preferAdaptive'>>,
+  qualitySettings?: Partial<Pick<AppSettings, 'autoHighestQuality' | 'youtubeDefaultQuality' | 'preferAdaptive' | 'performanceMode'>>,
 ): OpenStreamInput {
-  const preferHighestQuality = typeof qualitySettings?.autoHighestQuality === 'boolean'
-    ? qualitySettings.autoHighestQuality
-    : undefined
+  const perfCapped = qualitySettings?.performanceMode === true
+  const preferHighestQuality = perfCapped
+    ? false
+    : (typeof qualitySettings?.autoHighestQuality === 'boolean' ? qualitySettings.autoHighestQuality : undefined)
   const typed = parseRoomInput(text)
   if (typed) {
     return {
@@ -1750,7 +1752,10 @@ export function openInputFor(
   }
   if (parsed.ok && parsed.platform === 'youtube') {
     const excludeVideoCodecs = detectUnsupportedYoutubeCodecs()
-    const resolved = qualitySettings ? youtubeResolveQuality(qualitySettings) : null
+    const effectiveYtSettings = perfCapped
+      ? { ...qualitySettings, autoHighestQuality: false }
+      : qualitySettings
+    const resolved = effectiveYtSettings ? youtubeResolveQuality(effectiveYtSettings) : null
     return {
       input: trimmed,
       ...(resolved?.quality ? { quality: resolved.quality } : {}),

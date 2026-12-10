@@ -15,7 +15,7 @@ import { BrowserLoginImportProvider } from '../login/BrowserLoginImport'
 import { ExtraStreams, openInputFor, reconcileIncomingSnapshot } from './ExtraStreams'
 import * as loginStatusModule from '../login/status'
 import { MediaRegistry } from './mediaRegistry'
-import { StreamWindow } from './StreamWindow'
+import { FOCUS_AUTO_PAUSE_DELAY_MS, StreamWindow } from './StreamWindow'
 import { WORKSPACE_STORAGE_KEY } from './workspaceState'
 import { MAX_ENTRIES, arrangeStreams, boundLayout, clampRect, defaultRect, movedRect, pruneLayout, readLayout, readLayoutPreference, resizedRect,
   selectLayoutMode, writeLayout, writeLayoutPreference } from './layout'
@@ -27,6 +27,8 @@ interface FakeMediaShape {
   video: HTMLVideoElement
   disposed: boolean
   load: ReturnType<typeof vi.fn>
+  pauseForHidden: ReturnType<typeof vi.fn>
+  resumeFromHidden: ReturnType<typeof vi.fn>
   emitError: (error: MediaError | null) => void
   controls: { seekBy: ReturnType<typeof vi.fn>; returnToLive: ReturnType<typeof vi.fn>; toggleNativePip: ReturnType<typeof vi.fn> }
 }
@@ -36,6 +38,16 @@ vi.mock('../../media/independentMedia', () => ({
     readonly video: HTMLVideoElement
     disposed = false
     load = vi.fn(async () => {})
+    pauseForHidden = vi.fn(() => {
+      if (this.disposed || this.video.paused) return false
+      this.video.pause()
+      return true
+    })
+    resumeFromHidden = vi.fn(async () => {
+      if (this.disposed) return false
+      await this.video.play()
+      return true
+    })
     private readonly errorListeners = new Set<(error: MediaError | null) => void>()
     subscribeErrors(listener: (error: MediaError | null) => void): () => void { this.errorListeners.add(listener); listener(null); return () => { this.errorListeners.delete(listener) } }
     emitError(error: MediaError | null): void { for (const listener of this.errorListeners) listener(error) }
@@ -1710,5 +1722,139 @@ describe('split layout', () => {
     const placed = container.querySelector<HTMLElement>('[data-slot-id="slot-2"]')
     expect(placed).not.toBeNull()
     expect(placed?.textContent).toContain('8888')
+  })
+
+  it('auto-pauses a muted hidden-by-focus tile after 4s and resumes on focus exit or unmute without clobbering unmuted streams', async () => {
+    vi.useFakeTimers()
+    try {
+      const registry = new MediaRegistry()
+      registry.hold()
+      const streamView = view(ID)
+      const noop = vi.fn()
+      const makeSlot = (hiddenByFocus: boolean) => ({
+        slotId: 'slot-1',
+        rect: { x: 0, y: 0, w: 400, h: 300 },
+        style: { left: 0, top: 0, width: 400, height: 300, zIndex: hiddenByFocus ? 0 : 2 },
+        focused: false,
+        hiddenByFocus,
+        dragSource: false,
+        dragTarget: false,
+        canSplit: true,
+        onBeginSwapDrag: noop,
+        onToggleFocus: noop,
+        onSplit: noop,
+      })
+
+      const { rerender, unmount } = render(
+        <StreamWindow
+          view={streamView}
+          placement={null}
+          wallSlot={makeSlot(false)}
+          selected={false}
+          pip={null}
+          registry={registry}
+          onSelect={noop}
+          onRect={noop}
+          onView={noop}
+          onClosed={noop}
+          onPip={noop}
+        />,
+      )
+      await act(async () => { await Promise.resolve(); await Promise.resolve() })
+      const fake = fakes.created[0]!
+      // Simulate actively playing muted video.
+      let paused = false
+      Object.defineProperty(fake.video, 'paused', { configurable: true, get: () => paused })
+      fake.video.pause = vi.fn(() => { paused = true })
+      fake.video.play = vi.fn(async () => { paused = false })
+
+      // Covering the tile via focus mode waits 4s before auto-pausing.
+      rerender(
+        <StreamWindow
+          view={streamView}
+          placement={null}
+          wallSlot={makeSlot(true)}
+          selected={false}
+          pip={null}
+          registry={registry}
+          onSelect={noop}
+          onRect={noop}
+          onView={noop}
+          onClosed={noop}
+          onPip={noop}
+        />,
+      )
+      act(() => { vi.advanceTimersByTime(FOCUS_AUTO_PAUSE_DELAY_MS - 100) })
+      expect(fake.pauseForHidden).not.toHaveBeenCalled()
+      act(() => { vi.advanceTimersByTime(100) })
+      expect(fake.pauseForHidden).toHaveBeenCalledTimes(1)
+      expect(paused).toBe(true)
+
+      // Exiting focus mode resumes immediately.
+      rerender(
+        <StreamWindow
+          view={streamView}
+          placement={null}
+          wallSlot={makeSlot(false)}
+          selected={false}
+          pip={null}
+          registry={registry}
+          onSelect={noop}
+          onRect={noop}
+          onView={noop}
+          onClosed={noop}
+          onPip={noop}
+        />,
+      )
+      await act(async () => { await Promise.resolve() })
+      expect(fake.resumeFromHidden).toHaveBeenCalledTimes(1)
+      expect(paused).toBe(false)
+
+      // Unmuted stream is NEVER auto-paused even when hidden by focus beyond 4s.
+      fake.pauseForHidden.mockClear()
+      fake.video.muted = false
+      act(() => { fake.video.dispatchEvent(new Event('volumechange')) })
+      rerender(
+        <StreamWindow
+          view={streamView}
+          placement={null}
+          wallSlot={makeSlot(true)}
+          selected={false}
+          pip={null}
+          registry={registry}
+          onSelect={noop}
+          onRect={noop}
+          onView={noop}
+          onClosed={noop}
+          onPip={noop}
+        />,
+      )
+      act(() => { vi.advanceTimersByTime(FOCUS_AUTO_PAUSE_DELAY_MS + 2_000) })
+      expect(fake.pauseForHidden).not.toHaveBeenCalled()
+
+      unmount()
+      registry.release()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('passes explicit preferHighestQuality: false across platforms when performanceMode is enabled', () => {
+    const perfSettings = { autoHighestQuality: true, performanceMode: true, youtubeDefaultQuality: 'highest' as const, preferAdaptive: true }
+    expect(openInputFor('https://www.twitch.tv/eslcs', 'douyu', undefined, perfSettings)).toMatchObject({
+      preferHighestQuality: false,
+    })
+    expect(openInputFor('https://live.douyin.com/123456', 'douyu', undefined, perfSettings)).toMatchObject({
+      preferHighestQuality: false,
+    })
+    expect(openInputFor('6979222', 'douyu', undefined, perfSettings)).toMatchObject({
+      preferHighestQuality: false,
+    })
+    const yt = openInputFor('https://www.youtube.com/watch?v=abcdefghijk', 'douyu', undefined, perfSettings)
+    expect(yt).toMatchObject({
+      quality: '1080p',
+      preferHighestQuality: false,
+    })
+    expect(yt.preferAdaptive).toBeUndefined()
   })
 })

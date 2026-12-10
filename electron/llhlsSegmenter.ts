@@ -65,6 +65,10 @@ export interface LlhlsSegmenterCallbacks {
   onProgress?: (info: { hasVideo: boolean; audioOnly: boolean; frames: number; outTimeUs: number; bytes: number }) => void
   onPart?: (part: LlhlsPublishedPart) => void | Promise<void>
   onSegmentSealed?: (segment: LlhlsSealedSegment) => void | Promise<void>
+  /** Invoked when uncompleted queued disk-write bytes cross high/low backpressure watermarks. */
+  onBackpressureChange?: (paused: boolean) => void
+  /** Invoked after each queued disk write finishes so callers can distinguish slow-advancing vs wedged disks. */
+  onWriteProgress?: (atMs: number) => void
   onError?: (reason: string) => void
 }
 
@@ -81,6 +85,10 @@ export interface LlhlsSegmenterOptions {
   maxOpenSegmentBytes?: number
   /** Max single ISO BMFF top-level box size / pending framing buffer (default 16 MiB). */
   maxBoxBytes?: number
+  /** Uncompleted queued disk-write byte threshold to engage stdout backpressure (default 16 MiB). */
+  highWatermarkBytes?: number
+  /** Uncompleted queued disk-write byte threshold to release stdout backpressure (default 8 MiB). */
+  lowWatermarkBytes?: number
   /** Clock provider for deterministic tests. */
   now?: () => number
   callbacks: LlhlsSegmenterCallbacks
@@ -151,12 +159,6 @@ function walkChildBoxes(buf: Buffer, start: number, end: number): ChildBox[] {
     offset += size
   }
   return result
-}
-
-function toOwnedUint8Array(buf: Buffer): Uint8Array<ArrayBuffer> {
-  const out = new Uint8Array(new ArrayBuffer(buf.byteLength))
-  out.set(buf)
-  return out
 }
 
 /**
@@ -408,6 +410,9 @@ async function renameWithRetry(from: string, to: string): Promise<void> {
  * emits sub-second LL-HLS partial segments in real time, and incrementally archives each
  * GOP into a single private temp file that atomically renames to a sealed `.m4s` DVR segment.
  */
+const DEFAULT_HIGH_WATERMARK_BYTES = 16 * 1024 * 1024
+const DEFAULT_LOW_WATERMARK_BYTES = 8 * 1024 * 1024
+
 export class LlhlsSegmenter {
   private readonly runId: number
   private readonly directory: string
@@ -416,10 +421,14 @@ export class LlhlsSegmenter {
   private readonly maxOpenSegmentDurationSeconds: number
   private readonly maxOpenSegmentBytes: number
   private readonly maxBoxBytes: number
+  private readonly highWatermarkBytes: number
+  private readonly lowWatermarkBytes: number
   private readonly now: () => number
   private readonly callbacks: LlhlsSegmenterCallbacks
 
-  private pending: Buffer = Buffer.alloc(0)
+  private pendingChunks: Buffer[] = []
+  private pendingHeadOffset = 0
+  private pendingBytes = 0
   private ftypBox: Buffer | null = null
   private moovMeta: ParsedMoovMetadata | null = null
   private initEmitted = false
@@ -432,6 +441,8 @@ export class LlhlsSegmenter {
   private seenVideoKeyframe = false
   private failed = false
   private closed = false
+  private queuedWriteBytes = 0
+  private backpressured = false
   private opQueue: Promise<void> = Promise.resolve()
 
   constructor(options: LlhlsSegmenterOptions) {
@@ -443,6 +454,9 @@ export class LlhlsSegmenter {
     this.maxOpenSegmentDurationSeconds = options.maxOpenSegmentDurationSeconds ?? DEFAULT_MAX_OPEN_DURATION_SECONDS
     this.maxOpenSegmentBytes = options.maxOpenSegmentBytes ?? DEFAULT_MAX_OPEN_BYTES
     this.maxBoxBytes = options.maxBoxBytes ?? DEFAULT_MAX_BOX_BYTES
+    this.highWatermarkBytes = Math.max(1024, Math.floor(options.highWatermarkBytes ?? DEFAULT_HIGH_WATERMARK_BYTES))
+    const rawLow = options.lowWatermarkBytes ?? Math.min(DEFAULT_LOW_WATERMARK_BYTES, Math.floor(this.highWatermarkBytes / 2))
+    this.lowWatermarkBytes = Math.max(0, Math.min(this.highWatermarkBytes - 1, Math.floor(rawLow)))
     this.now = options.now ?? Date.now
     this.callbacks = options.callbacks
   }
@@ -455,28 +469,95 @@ export class LlhlsSegmenter {
     return this.initEmitted
   }
 
+  /** Total bytes belonging to queued, not-yet-completed disk write tasks. */
+  get pendingWriteBytes(): number {
+    return this.queuedWriteBytes
+  }
+
+  get isBackpressured(): boolean {
+    return this.backpressured
+  }
+
+  private clearPendingChunks(): void {
+    this.pendingChunks = []
+    this.pendingHeadOffset = 0
+    this.pendingBytes = 0
+  }
+
+  private peekBytes(length: number): Buffer {
+    const first = this.pendingChunks[0]!
+    const availableInFirst = first.length - this.pendingHeadOffset
+    if (availableInFirst >= length) {
+      return first.subarray(this.pendingHeadOffset, this.pendingHeadOffset + length)
+    }
+    const header = Buffer.allocUnsafe(length)
+    let copied = 0
+    for (let i = 0; i < this.pendingChunks.length && copied < length; i++) {
+      const chunk = this.pendingChunks[i]!
+      const start = i === 0 ? this.pendingHeadOffset : 0
+      const take = Math.min(length - copied, chunk.length - start)
+      chunk.copy(header, copied, start, start + take)
+      copied += take
+    }
+    return header
+  }
+
+  private takeBytes(length: number): Buffer {
+    const first = this.pendingChunks[0]!
+    const availableInFirst = first.length - this.pendingHeadOffset
+    if (availableInFirst >= length) {
+      const out = Buffer.from(first.subarray(this.pendingHeadOffset, this.pendingHeadOffset + length))
+      this.pendingHeadOffset += length
+      this.pendingBytes -= length
+      if (this.pendingHeadOffset >= first.length) {
+        this.pendingChunks.shift()
+        this.pendingHeadOffset = 0
+      }
+      return out
+    }
+    const out = Buffer.allocUnsafe(length)
+    let copied = 0
+    while (copied < length) {
+      const head = this.pendingChunks[0]!
+      const avail = head.length - this.pendingHeadOffset
+      const take = Math.min(length - copied, avail)
+      head.copy(out, copied, this.pendingHeadOffset, this.pendingHeadOffset + take)
+      copied += take
+      this.pendingHeadOffset += take
+      this.pendingBytes -= take
+      if (this.pendingHeadOffset >= head.length) {
+        this.pendingChunks.shift()
+        this.pendingHeadOffset = 0
+      }
+    }
+    return out
+  }
+
   /** Feed raw stdout bytes from FFmpeg (`pipe:1`). */
   push(chunk: Buffer): void {
     if (this.closed || this.failed || chunk.length === 0) return
     this.totalBytes += chunk.length
-    this.pending = this.pending.length === 0 ? chunk : Buffer.concat([this.pending, chunk])
+    this.pendingChunks.push(chunk)
+    this.pendingBytes += chunk.length
 
-    if (this.pending.length > this.maxBoxBytes * 2) {
+    if (this.pendingBytes > this.maxBoxBytes * 2) {
       this.fail('fmp4-pending-overflow')
       return
     }
 
-    while (!this.closed && !this.failed && this.pending.length >= 8) {
-      if (!isPrintableFourCC(this.pending, 4)) {
+    while (!this.closed && !this.failed && this.pendingBytes >= 8) {
+      const head8 = this.peekBytes(8)
+      if (!isPrintableFourCC(head8, 4)) {
         this.fail('fmp4-invalid-fourcc')
         return
       }
-      let size = this.pending.readUInt32BE(0)
-      const type = readFourCC(this.pending, 4)
+      let size = head8.readUInt32BE(0)
+      const type = readFourCC(head8, 4)
       let headerSize = 8
       if (size === 1) {
-        if (this.pending.length < 16) break
-        const wide = this.pending.readBigUInt64BE(8)
+        if (this.pendingBytes < 16) break
+        const head16 = this.peekBytes(16)
+        const wide = head16.readBigUInt64BE(8)
         if (wide > BigInt(this.maxBoxBytes)) {
           this.fail('fmp4-box-too-large')
           return
@@ -488,17 +569,16 @@ export class LlhlsSegmenter {
         this.fail(`fmp4-invalid-box:${type}:${size}`)
         return
       }
-      if (this.pending.length < size) break
-      const data = Buffer.from(this.pending.subarray(0, size))
-      this.pending = this.pending.subarray(size)
+      if (this.pendingBytes < size) break
+      const data = this.takeBytes(size)
       this.handleTopLevelBox(type, data)
     }
   }
 
   /** Wait for all queued disk writes and seal/callbacks to settle, sealing the final open segment if valid. */
-  async finish(sealTrailing = true): Promise<void> {
+  async finish(sealTrailing = true, timeoutMs?: number): Promise<void> {
     if (this.closed) {
-      await this.opQueue
+      await this.awaitQueue(timeoutMs)
       return
     }
     if (sealTrailing && !this.failed) {
@@ -515,30 +595,75 @@ export class LlhlsSegmenter {
         await this.discardOpenSegment()
       })
     }
-    await this.opQueue
+    await this.awaitQueue(timeoutMs)
     this.closed = true
-    this.pending = Buffer.alloc(0)
+    this.clearPendingChunks()
     this.pendingMoof = null
+    this.releaseBackpressure()
   }
 
   /** Immediately cancel future parsing and clean up any unpublished open segment file handle. */
-  async abort(): Promise<void> {
+  async abort(timeoutMs?: number): Promise<void> {
     if (this.closed) {
-      await this.opQueue
+      await this.awaitQueue(timeoutMs)
       return
     }
     this.closed = true
-    this.pending = Buffer.alloc(0)
+    this.clearPendingChunks()
     this.pendingMoof = null
+    this.releaseBackpressure()
     this.enqueue(async () => {
       await this.discardOpenSegment()
     })
-    await this.opQueue
+    await this.awaitQueue(timeoutMs)
   }
 
-  private enqueue(task: () => Promise<void>): void {
+  private async awaitQueue(timeoutMs?: number): Promise<void> {
+    if (timeoutMs === undefined || timeoutMs <= 0) {
+      await this.opQueue
+      return
+    }
+    let timer: ReturnType<typeof setTimeout> | null = null
+    try {
+      await Promise.race([
+        this.opQueue,
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, timeoutMs)
+        }),
+      ])
+    } finally {
+      if (timer !== null) clearTimeout(timer)
+    }
+  }
+
+  private adjustQueuedWriteBytes(delta: number): void {
+    this.queuedWriteBytes = Math.max(0, this.queuedWriteBytes + delta)
+    if (this.closed || this.failed) return
+    if (!this.backpressured && this.queuedWriteBytes >= this.highWatermarkBytes) {
+      this.backpressured = true
+      try { this.callbacks.onBackpressureChange?.(true) } catch { /* Isolate callback errors. */ }
+    } else if (this.backpressured && this.queuedWriteBytes <= this.lowWatermarkBytes) {
+      this.backpressured = false
+      try { this.callbacks.onBackpressureChange?.(false) } catch { /* Isolate callback errors. */ }
+    }
+  }
+
+  private releaseBackpressure(): void {
+    if (!this.backpressured) return
+    this.backpressured = false
+    try { this.callbacks.onBackpressureChange?.(false) } catch { /* Isolate callback errors. */ }
+  }
+
+  private enqueue(task: () => Promise<void>, queuedBytes = 0): void {
+    if (queuedBytes > 0) this.adjustQueuedWriteBytes(queuedBytes)
     this.opQueue = this.opQueue
-      .then(task)
+      .then(async () => {
+        try {
+          await task()
+        } finally {
+          if (queuedBytes > 0) this.adjustQueuedWriteBytes(-queuedBytes)
+        }
+      })
       .catch(error => {
         if (!this.closed && !this.failed) {
           this.fail(error instanceof Error ? error.message : 'fmp4-segmenter-io-error')
@@ -549,8 +674,9 @@ export class LlhlsSegmenter {
   private fail(reason: string): void {
     if (this.failed) return
     this.failed = true
-    this.pending = Buffer.alloc(0)
+    this.clearPendingChunks()
     this.pendingMoof = null
+    this.releaseBackpressure()
     this.enqueue(async () => {
       await this.discardOpenSegment()
     })
@@ -571,8 +697,15 @@ export class LlhlsSegmenter {
         return
       }
       this.moovMeta = meta
-      const initBuf = this.ftypBox ? Buffer.concat([this.ftypBox, data]) : data
-      const initOwned = toOwnedUint8Array(initBuf)
+      const initLen = (this.ftypBox?.byteLength ?? 0) + data.byteLength
+      const initOwned = new Uint8Array(new ArrayBuffer(initLen))
+      if (this.ftypBox) {
+        initOwned.set(this.ftypBox, 0)
+        initOwned.set(data, this.ftypBox.byteLength)
+      } else {
+        initOwned.set(data, 0)
+      }
+      const initBuf = Buffer.from(initOwned.buffer, initOwned.byteOffset, initOwned.byteLength)
       this.initEmitted = true
       this.enqueue(async () => {
         if (this.closed || this.failed) return
@@ -585,8 +718,9 @@ export class LlhlsSegmenter {
         }
         await renameWithRetry(tmpPath, finalPath)
         if (this.closed || this.failed) return
+        try { this.callbacks.onWriteProgress?.(this.now()) } catch { /* Isolate callback errors. */ }
         await this.callbacks.onInit?.({ uri: this.initUri, bytes: initOwned, meta })
-      })
+      }, initBuf.byteLength)
       return
     }
     if (type === 'moof') {
@@ -606,8 +740,11 @@ export class LlhlsSegmenter {
       const { data: moofData, meta } = this.pendingMoof
       this.pendingMoof = null
       const moovMeta = this.moovMeta!
-      const fragmentBuf = Buffer.concat([moofData, data])
-      const fragmentOwned = toOwnedUint8Array(fragmentBuf)
+      const fragLen = moofData.byteLength + data.byteLength
+      const fragmentOwned = new Uint8Array(new ArrayBuffer(fragLen))
+      fragmentOwned.set(moofData, 0)
+      fragmentOwned.set(data, moofData.byteLength)
+      const fragmentBuf = Buffer.from(fragmentOwned.buffer, fragmentOwned.byteOffset, fragmentOwned.byteLength)
 
       if (meta.videoFrameCount > 0) this.totalFrames += meta.videoFrameCount
       if (meta.outTimeUs !== null && meta.outTimeUs > this.lastOutTimeUs) {
@@ -669,6 +806,7 @@ export class LlhlsSegmenter {
         const byteLength = fragmentBuf.byteLength
         await writeAll(current.handle!, fragmentBuf)
         if (this.closed || this.failed) return
+        try { this.callbacks.onWriteProgress?.(this.now()) } catch { /* Isolate callback errors. */ }
 
         current.byteOffset += byteLength
         current.duration = roundDuration(current.duration + duration)
@@ -685,7 +823,7 @@ export class LlhlsSegmenter {
         }
         current.parts.push(record)
         await this.callbacks.onPart?.({ ...record, bytes: fragmentOwned })
-      })
+      }, fragmentBuf.byteLength)
     }
   }
 

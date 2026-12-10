@@ -94,18 +94,20 @@ function countLabel(message: DanmakuMessage): string {
 
 export function DanmakuStage({ onReply }: { onReply: () => void }): React.ReactNode {
   const session = useSession()
-  const { danmaku, verticalGapPx, danmakuRoom, douyuWrites } = useSessionSelector(
+  const { danmaku, verticalGapPx, danmakuRoom, douyuWrites, performanceMode } = useSessionSelector(
     (snapshot) => ({
       danmaku: snapshot.settings.danmaku,
       verticalGapPx: snapshot.danmakuPreferences.verticalGapPx,
       danmakuRoom: snapshot.danmaku.room,
       douyuWrites: snapshot.settings.douyuWrites,
+      performanceMode: snapshot.settings.performanceMode,
     }),
     (a, b) =>
       a.danmaku === b.danmaku
       && a.verticalGapPx === b.verticalGapPx
       && a.danmakuRoom === b.danmakuRoom
-      && a.douyuWrites === b.douyuWrites,
+      && a.douyuWrites === b.douyuWrites
+      && a.performanceMode === b.performanceMode,
   )
   const composer = useComposer()
   const platformComposer = usePlatformComposer()
@@ -958,6 +960,7 @@ export function DanmakuStage({ onReply }: { onReply: () => void }): React.ReactN
     <>
       <div className="danmaku-layer danmaku-stage" ref={hostRef} aria-hidden="true"
         data-hover-pause={danmaku.hoverPause ? 'on' : 'off'}
+        data-perf-mode={performanceMode ? 'on' : undefined}
         onPointerOver={danmaku.hoverPause ? onPointerOver : undefined}
         onPointerMove={danmaku.hoverPause ? onPointerMove : undefined}
         onPointerOut={danmaku.hoverPause ? onPointerOut : undefined} />

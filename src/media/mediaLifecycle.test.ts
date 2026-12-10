@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { MediaDescriptor } from '../core/types'
 import { primeMediaElement } from '../test/setup'
-import { attachMedia, hlsLoader } from './hlsController'
+import { attachMedia, computeHlsBufferLimits, hlsLoader } from './hlsController'
 import { MediaEngine } from './mediaEngine'
 
 function descriptor(url: string, kind: MediaDescriptor['kind'] = 'progressive'): MediaDescriptor {
@@ -32,9 +32,10 @@ function moduleFixture(supported = true) {
     nextLevel = -1
     liveSyncPosition: number | null = null
     startLoad = vi.fn()
+    stopLoad = vi.fn()
     recoverMediaError = vi.fn()
     destroy = vi.fn(() => { this.media?.removeAttribute('src'); this.media = null })
-    constructor(readonly config: { pLoader?: typeof FakePlaylistLoader } = {}) { instances.push(this) }
+    constructor(readonly config: { pLoader?: typeof FakePlaylistLoader; maxBufferSize?: number } = {}) { instances.push(this) }
     on(event: string, handler: (...args: any[]) => void) { this.handlers.set(event, handler) }
     loadSource() {}
     attachMedia(video: HTMLVideoElement) { this.media = video; video.src = 'blob:fixture-hls' }
@@ -325,5 +326,34 @@ describe('bounded HLS recovery', () => {
     position = 43
     video.dispatchEvent(new Event('timeupdate'))
     expect(player.getState().official).toMatchObject({ status: 'ready', error: null })
+  })
+
+  it('computes compact MSE buffer limits for extra streams and isolates pauseForHidden from rewindWindowExpired', async () => {
+    const standard = computeHlsBufferLimits(true, { height: 1080, fps: 60 })
+    const compact = computeHlsBufferLimits(true, { height: 1080, fps: 60, compact: true })
+    expect(compact.maxBufferSize).toBeLessThan(standard.maxBufferSize)
+    expect(compact.backBufferLength).toBeLessThan(standard.backBufferLength)
+    expect(compact.maxBufferLength).toBeLessThan(standard.maxBufferLength)
+
+    const fixture = moduleFixture()
+    hlsLoader.load = async () => fixture.module
+    const video = document.createElement('video')
+    const attachment = await attachMedia(video, descriptor('https://example.test/live.m3u8', 'hls'), {}, undefined, { compactBuffer: true })
+    const hls = fixture.instances[0]!
+    expect(hls.config.maxBufferSize).toBe(24_000_000)
+
+    // pauseForHidden stops loading once; resumeLoad (rewind-expiry only) must not unpause hidden state.
+    expect(attachment.pauseForHidden?.()).toBe(true)
+    expect(attachment.pauseForHidden?.()).toBe(false)
+    expect(hls.stopLoad).toHaveBeenCalledTimes(1)
+    attachment.resumeLoad?.()
+    expect(hls.startLoad).not.toHaveBeenCalled()
+
+    // resumeFromHidden resumes at live edge (-1) exactly once.
+    expect(attachment.resumeFromHidden?.()).toBe(true)
+    expect(attachment.resumeFromHidden?.()).toBe(false)
+    expect(hls.startLoad).toHaveBeenCalledWith(-1)
+
+    attachment.destroy()
   })
 })

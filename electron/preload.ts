@@ -43,7 +43,15 @@ const bridge: StreamSyncerBridge = {
     const receive = (_event: unknown, payload: DanmakuEvent & { subscriptionId: string }) => {
       if (active && payload.subscriptionId === subscriptionId) listener({ event: payload.event, data: payload.data })
     }
+    const receiveBatch = (_event: unknown, payload: { subscriptionId: string; items: DanmakuEvent[] }) => {
+      if (!active || payload.subscriptionId !== subscriptionId || !Array.isArray(payload.items)) return
+      for (const item of payload.items) {
+        if (!active) break
+        listener({ event: item.event, data: item.data })
+      }
+    }
     ipcRenderer.on('stream-syncer:danmaku', receive)
+    ipcRenderer.on('stream-syncer:danmaku-batch', receiveBatch)
     // Registration and cancellation use the same ordered invoke channel. A close before
     // subscribe settles still releases the room instead of leaking a pending subscriber.
     void ipcRenderer.invoke('stream-syncer:subscribe', room, subscriptionId).then((result: ApiResult<unknown>) => {
@@ -55,6 +63,7 @@ const bridge: StreamSyncerBridge = {
       if (!active) return
       active = false
       ipcRenderer.removeListener('stream-syncer:danmaku', receive)
+      ipcRenderer.removeListener('stream-syncer:danmaku-batch', receiveBatch)
       void ipcRenderer.invoke('stream-syncer:unsubscribe', subscriptionId).catch(() => {})
     }
   },

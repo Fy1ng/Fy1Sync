@@ -80,6 +80,8 @@ export interface AppSettings {
   sidebarVisible: boolean
   /** Global default quality preference: true picks highest available across platforms; false caps auto-load to <=1080p/standard original. */
   autoHighestQuality: boolean
+  /** Extreme-load / low-end performance mode: caps newly opened extra split streams' default quality and simplifies danmaku text shadows. */
+  performanceMode: boolean
   /** Legacy synchronized flag retained for serialized settings compatibility. */
   preferAdaptive: boolean
   /** Legacy synchronized YouTube preference retained for serialized settings compatibility. */
@@ -130,6 +132,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   seekThresholdSeconds: 0.5,
   sidebarVisible: true,
   autoHighestQuality: true,
+  performanceMode: false,
   preferAdaptive: true,
   youtubeDefaultQuality: 'highest',
   cameraUpscale: 'performance',
@@ -255,6 +258,7 @@ export function mergeSettings(raw: unknown): AppSettings {
     seekThresholdSeconds: clamp(stored.seekThresholdSeconds, 0.2, 2, 0.5),
     sidebarVisible: boolean(stored.sidebarVisible, defaults.sidebarVisible),
     autoHighestQuality,
+    performanceMode: boolean(stored.performanceMode, defaults.performanceMode),
     preferAdaptive,
     youtubeDefaultQuality,
     cameraUpscale: stored.cameraUpscale === 'off' || stored.cameraUpscale === 'performance' || stored.cameraUpscale === 'quality'

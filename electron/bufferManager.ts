@@ -138,7 +138,7 @@ export interface BufferChild {
   once(event: 'close', listener: (code: number | null, signal?: NodeJS.Signals | null) => void): unknown
   kill(signal?: NodeJS.Signals): boolean
   stderr?: { resume(): unknown; on?(event: 'data', listener: (data: Buffer | string) => void): unknown } | null
-  stdout?: { on(event: 'data', listener: (data: Buffer | string) => void): unknown } | null
+  stdout?: { on(event: 'data', listener: (data: Buffer | string) => void): unknown; pause?(): unknown; resume?(): unknown } | null
   stdin?: Writable | null
   stdio?: (unknown | null)[]
 }
@@ -217,6 +217,7 @@ interface Segment extends HlsSegment { sequence: number; commercialBreak?: boole
 interface Run {
   id: number; directory: string; targetGeneration?: string; published: boolean; resolved: boolean; stable?: boolean
   lowLatency: boolean; lowLatencyStatus?: BufferLowLatencyStatus; segmenter?: LlhlsSegmenter; segmenterError?: string; lastPartProgress: number
+  backpressured?: boolean; backpressureSince?: number; lastDiskWriteProgress?: number
   pendingInit?: { uri: string; bytes: Uint8Array<ArrayBuffer> }
   pendingParts: Map<string, { record: LlhlsPartRecord; bytes: Uint8Array<ArrayBuffer> }>
   llPublishChain: Promise<void>
@@ -809,6 +810,22 @@ export class BufferManager {
           onSegmentSealed: async sealed => {
             await this.handleLlhlsSealedSegment(session, run, sealed)
           },
+          onBackpressureChange: paused => {
+            if (!this.current(session, run) || run.finishing) return
+            if (paused) {
+              run.backpressured = true
+              run.backpressureSince ??= this.clock.now()
+              try { child.stdout?.pause?.() } catch { /* Ignore closed pipe. */ }
+            } else {
+              run.backpressured = false
+              run.backpressureSince = undefined
+              try { child.stdout?.resume?.() } catch { /* Ignore closed pipe. */ }
+            }
+          },
+          onWriteProgress: atMs => {
+            if (!this.current(session, run)) return
+            run.lastDiskWriteProgress = atMs
+          },
           onError: reason => {
             if (!this.current(session, run) || run.finishing) return
             run.segmenterError = reason
@@ -1195,16 +1212,30 @@ export class BufferManager {
           run.lastPacketProgress,
           run.lastBytesProgress ?? run.startedAt,
           run.lastPipeWriteProgress ?? run.startedAt,
+          run.backpressured ? (run.lastDiskWriteProgress ?? run.startedAt) : run.startedAt,
         )
         : Math.max(
           run.lastProgress,
           run.lastPartProgress,
           run.lastPacketProgress,
           run.lastPipeWriteProgress ?? run.startedAt,
+          run.backpressured ? (run.lastDiskWriteProgress ?? run.startedAt) : run.startedAt,
         )
       const idle = stallMs > 0 && now - lastActivity >= stallMs
+      const diskWriteStalled = Boolean(
+        run.backpressured
+        && stallMs > 0
+        && now - Math.max(run.backpressureSince ?? run.startedAt, run.lastDiskWriteProgress ?? 0) >= stallMs,
+      )
       const unsealed = sealBudget > 0 && now - (!readyBefore ? run.startedAt : run.lastProgress) >= sealBudget
-      if (idle || unsealed) {
+      if (diskWriteStalled) {
+        run.publishRejected = true
+        run.segmenterError = 'disk-write-stalled'
+        const stallFailure = classifyNetworkFailure(undefined, readyBefore ? 'stall' : 'playback-not-ready')
+        if (!run.stderrFailure) run.failure ??= stallFailure
+        this.emit(session, 'stalled', { failure: run.failure ?? run.stderrFailure ?? stallFailure })
+        await this.finish(session, run, 'llhls-disk-write-stalled')
+      } else if (idle || unsealed) {
         const stallFailure = classifyNetworkFailure(undefined, readyBefore ? 'stall' : 'playback-not-ready')
         if (!run.stderrFailure) run.failure ??= stallFailure
         this.emit(session, 'stalled', { failure: run.failure ?? run.stderrFailure ?? stallFailure })
@@ -1944,10 +1975,15 @@ export class BufferManager {
     const gatewayFailureBeforeKill = run.readFailure?.()
     try {
       if (run.lowLatency) {
+        if (run.backpressured) {
+          run.backpressured = false
+          run.backpressureSince = undefined
+          try { run.child?.stdout?.resume?.() } catch { /* Ignore closed pipe. */ }
+        }
         if (run.child && !run.exited) await this.kill(run.child)
         if (run.segmenter) {
-          if (run.publishRejected || session.cancelled) await run.segmenter.abort()
-          else await run.segmenter.finish(run.published)
+          if (run.publishRejected || session.cancelled) await run.segmenter.abort(2_000)
+          else await run.segmenter.finish(run.published, 5_000)
         }
         if (this.current(session, run) && session.lowLatency && session.segments.length > 0 && !session.staged) {
           // Clear any unsealed trailing parts and omit preload hint while disconnected/reconnecting.

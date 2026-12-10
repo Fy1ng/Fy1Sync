@@ -42,6 +42,10 @@ import { descriptorFor, type MediaEntry, type MediaRegistry } from './mediaRegis
 
 const SEEK_STEP = 5
 const NOTICE_MS = 1600
+/** Grace delay before auto-pausing a muted split-screen tile covered by focus mode. */
+export const FOCUS_AUTO_PAUSE_DELAY_MS = 4_000
+/** Treat playback rewound more than this far behind the buffered tail as intentional DVR viewing. */
+const FOCUS_PAUSE_MAX_REWIND_SECONDS = 8
 
 export function streamTitle(view: StreamSessionView): { platform: string | null; room: string } {
   const platform = view.stream ? PLATFORM_LABEL[view.stream.platform] : null
@@ -176,6 +180,8 @@ function StreamWindowInner({ view, placement, wallSlot, selected, pip, registry,
   const manualOpId = useRef(0)
   const autoSwitchingRef = useRef(false)
   const autoRecoveryRunRef = useRef<AbortController | null>(null)
+  const focusAutoPausedKeyRef = useRef<string | null>(null)
+  const focusPauseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const mountedRef = useRef(true)
   const wasExternalSwitching = useRef(false)
   const hevcAbort = useRef<AbortController | null>(null)
@@ -281,6 +287,11 @@ function StreamWindowInner({ view, placement, wallSlot, selected, pip, registry,
         return
       }
       entry.loadedKey = key
+      focusAutoPausedKeyRef.current = null
+      if (focusPauseTimerRef.current !== null) {
+        clearTimeout(focusPauseTimerRef.current)
+        focusPauseTimerRef.current = null
+      }
       setPlaybackFailed(false)
       setPlaybackError(null)
       try {
@@ -315,8 +326,79 @@ function StreamWindowInner({ view, placement, wallSlot, selected, pip, registry,
       ytCodecRunKeyRef.current = null
       ytCodecAbort.current?.abort()
       ytCodecAbort.current = null
+      focusAutoPausedKeyRef.current = null
+      if (focusPauseTimerRef.current !== null) {
+        clearTimeout(focusPauseTimerRef.current)
+        focusPauseTimerRef.current = null
+      }
     }
   }, [id])
+
+  // Auto-pause muted split-screen tiles covered by focus mode after a brief grace window to save
+  // decoder & CPU/GPU budget. Strictly respects audio ownership, PiP, active codec verification,
+  // manual pause, and intentional DVR rewind, and only resumes the exact paused media generation.
+  const enhancedHereForPause = pip !== null && pip.streamId === id && (pip.phase === 'opening' || pip.phase === 'ready')
+  const hiddenByFocus = Boolean(wallSlot?.hiddenByFocus)
+  const eligibleForFocusPause = hiddenByFocus
+    && muted
+    && !nativePip
+    && !enhancedHereForPause
+    && attached
+    && view.phase === 'ready'
+    && !view.switching
+    && !manualSwitching
+    && !playbackFailed
+
+  useEffect(() => {
+    if (focusPauseTimerRef.current !== null) {
+      clearTimeout(focusPauseTimerRef.current)
+      focusPauseTimerRef.current = null
+    }
+    const entry = registry.peek(id)
+    if (!eligibleForFocusPause) {
+      const pausedKey = focusAutoPausedKeyRef.current
+      focusAutoPausedKeyRef.current = null
+      if (
+        pausedKey !== null
+        && entry
+        && entry.loadedKey === pausedKey
+        && attached
+        && view.phase === 'ready'
+        && !playbackFailed
+      ) {
+        void entry.media.resumeFromHidden?.()
+      }
+      return
+    }
+    focusPauseTimerRef.current = setTimeout(() => {
+      focusPauseTimerRef.current = null
+      if (!mountedRef.current || autoSwitchingRef.current) return
+      if (hevcAbort.current && !hevcAbort.current.signal.aborted) return
+      if (ytCodecAbort.current && !ytCodecAbort.current.signal.aborted) return
+      const currentEntry = registry.peek(id)
+      if (!currentEntry || !currentEntry.loadedKey) return
+      const video = currentEntry.media.video
+      if (!video.muted || video.paused) return
+      // Avoid interrupting a viewer who intentionally rewound this extra stream in DVR (or VOD playback).
+      const timebase = readTimebase(video)
+      if (
+        timebase
+        && (timebase.kind === 'vod'
+          || (Number.isFinite(video.currentTime) && timebase.seekableEnd - video.currentTime > FOCUS_PAUSE_MAX_REWIND_SECONDS))
+      ) {
+        return
+      }
+      if (currentEntry.media.pauseForHidden?.()) {
+        focusAutoPausedKeyRef.current = currentEntry.loadedKey
+      }
+    }, FOCUS_AUTO_PAUSE_DELAY_MS)
+    return () => {
+      if (focusPauseTimerRef.current !== null) {
+        clearTimeout(focusPauseTimerRef.current)
+        focusPauseTimerRef.current = null
+      }
+    }
+  }, [attached, eligibleForFocusPause, id, playbackFailed, registry, view.phase])
 
   // External/manual `view.switching` aborts in-flight HEVC picture waits, while `view.switching`
   // caused by our OWN auto HEVC recovery must never abort the ongoing recovery loop.
