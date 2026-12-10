@@ -825,6 +825,87 @@ describe('BufferManager experimental LL-HLS pipeline', () => {
     await manager.dispose()
   })
 
+  it('revokes late LL-HLS segment publication when killTree rejects during finishRun and fails the session', async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), 'fy1-ll-killfail-'))
+    tempDirs.push(root)
+    const children: Array<ReturnType<typeof fakeFfmpegChild>> = []
+    let failNextKill = true
+    const manager = new BufferManager({
+      userDataDir: root,
+      ffmpegPath: async () => 'ffmpeg',
+      stallTimeoutMs: 60_000,
+      spawn: () => {
+        const fake = fakeFfmpegChild()
+        children.push(fake)
+        return fake.child
+      },
+      killTree: async child => {
+        if (failNextKill) {
+          failNextKill = false
+          throw new Error('kill failed')
+        }
+        child.kill()
+      },
+    })
+
+    await manager.start('official', async () => ({
+      url: 'https://live.example.com/stream.flv',
+      inputContainer: 'flv',
+      network: {
+        media: { ...DEFAULT_MEDIA_NETWORK, lowLatencyLocalBuffer: true },
+        policy: {} as never,
+      } as never,
+    }))
+    await vi.waitFor(() => expect(children).toHaveLength(1))
+
+    const internal = manager as unknown as {
+      roles: Map<string, {
+        directory: string
+        segments: unknown[]
+        run?: { llhlsFinalized?: boolean; hasVideo?: boolean }
+      }>
+      stagePlaylistContent: (session: unknown, dir: string, content: string) => Promise<{ content: string; temporary: string } | undefined>
+      handleLlhlsSealedSegment: (session: unknown, run: unknown, sealed: unknown) => Promise<void>
+      finish: (session: unknown, run: unknown, reason: string) => Promise<void>
+    }
+    const session = internal.roles.get('official')!
+    const run0 = session.run!
+    run0.hasVideo = true
+
+    // Pause an in-flight handleLlhlsSealedSegment right at stagePlaylistContent while finishRun's killTree rejects.
+    const origStage = internal.stagePlaylistContent.bind(manager)
+    let releaseStage!: () => void
+    let stageEntered!: () => void
+    const stageEnteredPromise = new Promise<void>(resolve => { stageEntered = resolve })
+    internal.stagePlaylistContent = async (s, dir, content) => {
+      const staged = await origStage(s, dir, content)
+      stageEntered()
+      await new Promise<void>(resolve => { releaseStage = resolve })
+      return staged
+    }
+
+    const pendingPublish = internal.handleLlhlsSealedSegment(session, run0, {
+      sequence: 1,
+      uri: 'segment_0_000000001.m4s',
+      init: 'init_0.mp4',
+      duration: 2,
+      parts: [],
+    })
+    await stageEnteredPromise
+
+    // Trigger finishRun with rejecting killTree -> must fail session AND set run.llhlsFinalized = true.
+    await internal.finish(session, run0, 'upstream-stalled')
+    expect(manager.stateOf('official')?.state).toBe('failed')
+    expect(run0.llhlsFinalized).toBe(true)
+
+    // Now resume the pending sealed publish -> must NOT mutate segments or playlist on the failed session.
+    releaseStage()
+    await pendingPublish
+    expect(session.segments).toHaveLength(0)
+
+    await manager.dispose()
+  })
+
   it('remuxes real Enhanced FLV and CodecID-12 FLV HEVC+AAC streams into hvc1 init, sub-second parts, and GOP-sealed segments', async () => {
     const ffmpeg = await locateTool('ffmpeg').catch(() => null)
     let fixtureFfmpeg: string | null = null

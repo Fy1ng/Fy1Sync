@@ -1992,14 +1992,17 @@ export class BufferManager {
           run.backpressureSince = undefined
           try { run.child?.stdout?.resume?.() } catch { /* Ignore closed pipe. */ }
         }
-        if (run.child && !run.exited) await this.kill(run.child)
-        if (run.segmenter) {
-          if (run.publishRejected || run.llhlsFinalized || session.cancelled) await run.segmenter.abort(2_000)
-          else await run.segmenter.finish(run.published, 5_000)
+        try {
+          if (run.child && !run.exited) await this.kill(run.child)
+          if (run.segmenter) {
+            if (run.publishRejected || run.llhlsFinalized || session.cancelled) await run.segmenter.abort(2_000)
+            else await run.segmenter.finish(run.published, 5_000)
+          }
+        } finally {
+          // Revoke late LL-HLS publish callbacks unconditionally once teardown ends (even if
+          // killTree or segmenter teardown rejects) without setting `run.publishRejected`.
+          run.llhlsFinalized = true
         }
-        // Revoke late LL-HLS publish callbacks immediately after the finish/abort window closes
-        // without setting `run.publishRejected`, preserving pre-publish fallback and error paths.
-        run.llhlsFinalized = true
         if (this.current(session, run) && session.lowLatency && session.segments.length > 0 && !session.staged) {
           // Clear any unsealed trailing parts and omit preload hint while disconnected/reconnecting.
           const staleOpenUris = session.openParts.map(p => p.uri)
@@ -2227,7 +2230,10 @@ export class BufferManager {
     if (session.retry !== undefined) this.clock.clearTimeout(session.retry)
     if (session.run?.poll !== undefined) this.clock.clearTimeout(session.run.poll)
     this.closeWatcher(session.run)
-    if (session.run) session.run.finishing = true
+    if (session.run) {
+      session.run.finishing = true
+      session.run.llhlsFinalized = true
+    }
     session.run?.abort?.abort()
     session.run?.transport?.close()
     let liveGatewayFailure: StreamFailure | undefined
@@ -2241,6 +2247,7 @@ export class BufferManager {
       retriesRemaining: 0,
     })
     if (session.run?.child && !session.run.exited) void this.kill(session.run.child).catch(() => {})
+    if (session.run?.segmenter) void session.run.segmenter.abort(2_000).catch(() => {})
   }
   private kill(child: BufferChild): Promise<void> {
     const existing = this.kills.get(child)
