@@ -81,12 +81,12 @@ const COLLAPSED_ESTIMATE_WIDTH = 92
 const COLLAPSED_ESTIMATE_HEIGHT = 40
 const PANEL_DRAG_IGNORE_SELECTOR = 'textarea, input, button, a, select, label, [role="button"], .quick-say-handle, .say-note'
 const QUICK_SAY_COLLAPSE_GHOST_SLOT = 'quick-say-collapse'
-const QUICK_OPEN_MORPH_MS = 300
-const QUICK_OPEN_MORPH_EASE = 'cubic-bezier(0.22, 1, 0.36, 1)'
+const QUICK_OPEN_MORPH_MS = 320
+const QUICK_OPEN_MORPH_EASE = 'cubic-bezier(0.4, 0, 0.2, 1)'
 const QUICK_COLLAPSE_MORPH_MS = 340
 const QUICK_COLLAPSE_MORPH_EASE = 'cubic-bezier(0.4, 0, 0.2, 1)'
 const QUICK_INITIAL_TAB_MS = 260
-const QUICK_INITIAL_TAB_EASE = 'cubic-bezier(0.22, 1, 0.36, 1)'
+const QUICK_INITIAL_TAB_EASE = 'cubic-bezier(0.4, 0, 0.2, 1)'
 
 interface QuickMorphBox {
   rect: DOMRect
@@ -357,7 +357,6 @@ export function QuickDanmakuBar({
   const emoteControlRef = useRef<EmotePopoverControl | null>(null)
   const colorControlRef = useRef<ColorPopoverControl | null>(null)
   const enterAnimRef = useRef<Animation | null>(null)
-  const enterContentAnimRef = useRef<Animation | null>(null)
   const cleanupOpenMorphRef = useRef<(() => void) | null>(null)
   const morphingRef = useRef(false)
   const pendingOpenMorphRef = useRef<QuickMorphBox | null>(null)
@@ -718,8 +717,6 @@ export function QuickDanmakuBar({
     cleanup?.()
     enterAnimRef.current?.cancel()
     enterAnimRef.current = null
-    enterContentAnimRef.current?.cancel()
-    enterContentAnimRef.current = null
     morphingRef.current = false
     if (remeasure) measureOwnSize()
   }, [measureOwnSize])
@@ -788,19 +785,54 @@ export function QuickDanmakuBar({
       const panelRect = panel.getBoundingClientRect()
 
       if (fromMorph && panelRect.width > 0 && panelRect.height > 0) {
+        const saved = savedLayoutRef.current
         const pinnedRight = anchor === 'right'
-        const pinnedBottom = !savedLayoutRef.current
-        const dx = pinnedRight ? (fromMorph.rect.right - panelRect.right) : (fromMorph.rect.left - panelRect.left)
-        const dy = pinnedBottom ? (fromMorph.rect.bottom - panelRect.bottom) : (fromMorph.rect.top - panelRect.top)
+        const pinnedBottom = !saved
+        let targetLeft = panelRect.left
+        let targetRight = panelRect.right
+        let targetTop = panelRect.top
+        const targetBottom = panelRect.bottom
+
+        // When a saved layout exists, `measureOwnSize()` just queued a synchronous `setElemSize`
+        // update for the expanded box; predict the exact post-flush top/left so frame 0 starts
+        // glued onto `fromMorph.rect` with zero upward/horizontal teleport!
+        if (saved && host && host.isConnected) {
+          const hostRect = host.getBoundingClientRect()
+          const stageW = host.clientWidth > 0 ? host.clientWidth : hostRect.width
+          const stageH = host.clientHeight > 0 ? host.clientHeight : hostRect.height
+          if (stageW > 0 && stageH > 0) {
+            const rootNode = rootRef.current
+            const finalElemW = rootNode && rootNode.offsetWidth > 0 ? rootNode.offsetWidth : Math.round(panelRect.width)
+            const finalElemH = rootNode && rootNode.offsetHeight > 0 ? rootNode.offsetHeight : Math.round(panelRect.height)
+            const finalPos = computeQuickDanmakuPlacedPosition(
+              saved,
+              { width: stageW, height: stageH },
+              { width: finalElemW, height: finalElemH },
+            )
+            const originX = hostRect.left + host.clientLeft
+            const originY = hostRect.top + host.clientTop
+            targetTop = originY + finalPos.top
+            if (finalPos.left !== undefined) {
+              targetLeft = originX + finalPos.left
+              targetRight = targetLeft + panelRect.width
+            } else if (finalPos.right !== undefined) {
+              targetRight = originX + stageW - finalPos.right
+              targetLeft = targetRight - panelRect.width
+            }
+          }
+        }
+
+        const dx = pinnedRight ? (fromMorph.rect.right - targetRight) : (fromMorph.rect.left - targetLeft)
+        const dy = pinnedBottom ? (fromMorph.rect.bottom - targetBottom) : (fromMorph.rect.top - targetTop)
         const content = panel.querySelector<HTMLElement>('.quick-say-form, .quick-say-gate')
-        const contentWidth = measurePanelInnerWidth(panel, panelRect.width)
+        const measuredContentWidth = content?.getBoundingClientRect().width ?? 0
+        const contentWidth = measuredContentWidth > 0 ? measuredContentWidth : measurePanelInnerWidth(panel, panelRect.width)
 
         morphingRef.current = true
         panel.dataset.morphing = 'open'
         if (content && contentWidth > 0) {
           content.style.width = `${contentWidth}px`
           content.style.flex = 'none'
-          content.style.transformOrigin = quickAnchorTransformOrigin(anchor)
         }
 
         const cleanupDom = (): void => {
@@ -808,7 +840,6 @@ export function QuickDanmakuBar({
           if (content) {
             content.style.width = ''
             content.style.flex = ''
-            content.style.transformOrigin = ''
           }
         }
         cleanupOpenMorphRef.current = cleanupDom
@@ -834,17 +865,6 @@ export function QuickDanmakuBar({
           { duration: QUICK_OPEN_MORPH_MS, easing: QUICK_OPEN_MORPH_EASE },
         )
         enterAnimRef.current = anim
-
-        if (content && canAnimateElement(content)) {
-          const contentAnim = content.animate(
-            [{ transform: 'scale(0.92)' }, { transform: 'scale(1)' }],
-            { duration: QUICK_OPEN_MORPH_MS, easing: QUICK_OPEN_MORPH_EASE },
-          )
-          enterContentAnimRef.current = contentAnim
-          const clearContent = (): void => { if (enterContentAnimRef.current === contentAnim) enterContentAnimRef.current = null }
-          contentAnim.onfinish = clearContent
-          contentAnim.oncancel = clearContent
-        }
 
         const clear = (): void => {
           if (enterAnimRef.current === anim) enterAnimRef.current = null

@@ -1191,17 +1191,19 @@ describe('QuickDanmakuBar & launch/boomerang orchestration', () => {
       fireEvent.click(initialTab)
       await screen.findByRole('textbox', { name: '快捷哔哩哔哩弹幕内容' })
 
-      // Open morph: expands directly from 40x40 -> 418x74 with zero opacity fade on the panel shell.
+      // Open morph: expands directly from 40x40 -> 418x74 with zero opacity fade and zero nested form scale.
       const panel = container.querySelector('.quick-say-panel') as HTMLElement
+      const form = panel.querySelector('.quick-say-form') as HTMLElement
       const openAnim = animations.find(a => a.node === panel)
       expect(openAnim).toBeDefined()
       expect(openAnim!.options).toMatchObject({
-        duration: 300,
-        easing: 'cubic-bezier(0.22, 1, 0.36, 1)',
+        duration: 320,
+        easing: 'cubic-bezier(0.4, 0, 0.2, 1)',
       })
       expect(openAnim!.keyframes[0]).toMatchObject({ width: '40px', height: '40px' })
       expect(openAnim!.keyframes[1]).toMatchObject({ width: '418px', height: '74px' })
       expect(openAnim!.keyframes.every(frame => frame.opacity === undefined)).toBe(true)
+      expect(animations.find(a => a.node === form)).toBeUndefined()
       expect(panel.dataset.morphing).toBe('open')
       openAnim!.onfinish?.()
       expect(panel.dataset.morphing).toBeUndefined()
@@ -1287,6 +1289,41 @@ describe('QuickDanmakuBar & launch/boomerang orchestration', () => {
       unmount()
       await act(async () => { await Promise.resolve() })
       expect(theater.querySelector('.quick-say.is-exiting-ghost')).toBeNull()
+    } finally {
+      rectSpy.mockRestore()
+    }
+  })
+
+  it('compensates post-measure vertical top shift on open when a saved layout is placed near the bottom', async () => {
+    // Save a right-docked layout at y=0.85: for stageH=540, tab (h=40) top=419, panel (h=74) top=391 (delta=+28px).
+    saveQuickDanmakuLayout({ anchor: 'right', x: 1, y: 0.85, width: 418, scale: 1 })
+    const origGetRect = HTMLElement.prototype.getBoundingClientRect
+    const rectSpy = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      if (this.classList.contains('theater')) {
+        return { left: 0, top: 0, width: 960, height: 540, right: 960, bottom: 540, x: 0, y: 0, toJSON: () => ({}) } as DOMRect
+      }
+      if (this.classList.contains('quick-say-tab')) {
+        return { left: 920, top: 419, width: 40, height: 40, right: 960, bottom: 459, x: 920, y: 419, toJSON: () => ({}) } as DOMRect
+      }
+      if (this.classList.contains('quick-say-panel')) {
+        // Stale pre-setElemSize rect (top still at tab's 419 before React flushes expanded height).
+        return { left: 542, top: 419, width: 418, height: 74, right: 960, bottom: 493, x: 542, y: 419, toJSON: () => ({}) } as DOMRect
+      }
+      return origGetRect.call(this)
+    })
+
+    try {
+      const { container } = mountStudio({ room: 'bilibili:600001', sidebarVisible: false })
+      animations = []
+      fireEvent.click(screen.getByRole('button', { name: '快捷发弹幕' }))
+      await screen.findByRole('textbox', { name: '快捷哔哩哔哩弹幕内容' })
+
+      const panel = container.querySelector('.quick-say-panel') as HTMLElement
+      const openAnim = animations.find(a => a.node === panel)
+      expect(openAnim).toBeDefined()
+      // Predicted post-flush panel top is Math.round(8 + 0.85 * (540 - 16 - 74)) = 391 -> dy = 419 - 391 = +28px!
+      expect(openAnim!.keyframes[0]?.transform).toBe('translate3d(0px, 28px, 0)')
+      expect(openAnim!.keyframes[1]?.transform).toBe('translate3d(0, 0, 0)')
     } finally {
       rectSpy.mockRestore()
     }
