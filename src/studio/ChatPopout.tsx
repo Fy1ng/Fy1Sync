@@ -89,7 +89,7 @@ const CHAT_POPOUT_SHELL_STYLES = `
     display: flex;
     align-items: center;
     gap: 8px;
-    padding: 0 0 0 10px;
+    padding: 0 6px 0 10px;
     background: var(--ink, #0d0d0f);
     border-bottom: 1px solid rgb(255 255 255 / 8%);
     color: var(--ash, #9a9893);
@@ -162,18 +162,19 @@ const CHAT_POPOUT_SHELL_STYLES = `
   .chat-popout-tools {
     display: flex;
     align-items: center;
-    gap: 2px;
-    padding: 0 4px;
+    gap: 4px;
+    padding: 0;
     -webkit-app-region: no-drag;
   }
   .chat-popout-btn {
     display: inline-flex;
     align-items: center;
+    justify-content: center;
     gap: 4px;
     height: 24px;
-    padding: 0 7px;
+    padding: 0 8px;
     border: 0;
-    border-radius: 4px;
+    border-radius: 5px;
     background: transparent;
     color: #c7c4be;
     font: inherit;
@@ -182,6 +183,10 @@ const CHAT_POPOUT_SHELL_STYLES = `
     white-space: nowrap;
     -webkit-app-region: no-drag;
     transition: background 90ms linear, color 90ms linear;
+  }
+  .chat-popout-btn.is-icon-only {
+    width: 26px;
+    padding: 0;
   }
   .chat-popout-btn:hover {
     background: rgb(255 255 255 / 10%);
@@ -192,55 +197,10 @@ const CHAT_POPOUT_SHELL_STYLES = `
     color: var(--chalk, #f3f0ea);
   }
   .chat-popout-btn .icon {
-    width: 13px;
-    height: 13px;
+    width: 14px;
+    height: 14px;
     display: block;
     flex: none;
-  }
-  .chat-popout-sep {
-    width: 1px;
-    height: 14px;
-    background: rgb(255 255 255 / 12%);
-    margin: 0 2px;
-  }
-  .chat-popout-controls {
-    display: flex;
-    height: 100%;
-    -webkit-app-region: no-drag;
-  }
-  .chat-popout-caption {
-    display: grid;
-    place-items: center;
-    width: 40px;
-    height: 100%;
-    padding: 0;
-    border: 0;
-    background: transparent;
-    color: var(--chalk, #f3f0ea);
-    cursor: pointer;
-    -webkit-app-region: no-drag;
-    transition: background 90ms linear;
-  }
-  .chat-popout-caption svg {
-    width: 10px;
-    height: 10px;
-    fill: none;
-    stroke: currentColor;
-    stroke-width: 1;
-    shape-rendering: crispEdges;
-  }
-  .chat-popout-caption.is-close svg {
-    width: 13px;
-    height: 13px;
-    stroke-width: 1.7;
-    shape-rendering: geometricPrecision;
-  }
-  .chat-popout-caption:hover {
-    background: rgb(255 255 255 / 10%);
-  }
-  .chat-popout-caption.is-close:hover {
-    color: #fff;
-    background: #c42b1c;
   }
   .chat-popout-body {
     position: relative;
@@ -484,14 +444,14 @@ function ChatPopoutShell({
           <div className="chat-popout-tools">
             <button
               type="button"
-              className={`chat-popout-btn ${windowState.alwaysOnTop ? 'is-active' : ''}`.trim()}
+              className={`chat-popout-btn is-icon-only ${windowState.alwaysOnTop ? 'is-active' : ''}`.trim()}
+              aria-label={windowState.alwaysOnTop ? '取消窗口置顶' : '窗口置顶'}
               aria-pressed={windowState.alwaysOnTop}
               disabled={!controlsAvailable}
               title={windowState.alwaysOnTop ? '取消窗口置顶' : '窗口置顶'}
               onClick={() => sendControl('toggle-always-on-top')}
             >
-              <Icon name="pin" />
-              <span>{windowState.alwaysOnTop ? '已置顶' : '置顶'}</span>
+              <Icon name={windowState.alwaysOnTop ? 'pinFilled' : 'pin'} />
             </button>
             <button
               type="button"
@@ -503,47 +463,6 @@ function ChatPopoutShell({
               <span>收回</span>
             </button>
           </div>
-          {!mac && (
-            <>
-              <span className="chat-popout-sep" aria-hidden="true" />
-              <div className="chat-popout-controls">
-                <button
-                  type="button"
-                  className="chat-popout-caption"
-                  aria-label="最小化弹幕悬浮窗"
-                  title="最小化"
-                  onClick={() => sendControl('minimize')}
-                >
-                  <svg viewBox="0 0 10 10" aria-hidden="true"><line x1="0" y1="5" x2="10" y2="5" /></svg>
-                </button>
-                <button
-                  type="button"
-                  className="chat-popout-caption"
-                  aria-label={windowState.maximized ? '还原弹幕悬浮窗' : '最大化弹幕悬浮窗'}
-                  title={windowState.maximized ? '还原' : '最大化'}
-                  onClick={() => sendControl('toggle-maximize')}
-                >
-                  {windowState.maximized ? (
-                    <svg viewBox="0 0 10 10" aria-hidden="true">
-                      <rect x="0.5" y="2.5" width="7" height="7" />
-                      <path d="M2.5 2.5V0.5H9.5V7.5H7.5" />
-                    </svg>
-                  ) : (
-                    <svg viewBox="0 0 10 10" aria-hidden="true"><rect x="0.5" y="0.5" width="9" height="9" /></svg>
-                  )}
-                </button>
-                <button
-                  type="button"
-                  className="chat-popout-caption is-close"
-                  aria-label="关闭弹幕悬浮窗并收回"
-                  title="关闭并收回"
-                  onClick={() => sendControl('close')}
-                >
-                  <svg viewBox="0 0 12 12" aria-hidden="true"><path d="M2 2L10 10M10 2L2 10" /></svg>
-                </button>
-              </div>
-            </>
-          )}
         </div>
       </header>
       <div className="studio chat-popout-body">

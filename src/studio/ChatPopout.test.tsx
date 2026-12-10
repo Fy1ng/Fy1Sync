@@ -127,18 +127,27 @@ describe('useChatPopout & ChatPopoutShell', () => {
       expect(mount.textContent).toContain('悬浮弹幕内容')
       expect(childDoc.head.textContent).toContain('.chat-test-token')
 
-      // Pin (always-on-top) button enables once window state loads, toggles via IPC, and updates aria-pressed.
+      // Default minimize / maximize / close caption buttons are omitted; pin is icon-only and "收回" is top-right.
+      expect(childDoc.querySelector('button[title="最小化"]')).toBeNull()
+      expect(childDoc.querySelector('button[title="最大化"]')).toBeNull()
+      expect(childDoc.querySelector('button[title="关闭并收回"]')).toBeNull()
+
+      // Pin (always-on-top) button is icon-only, enables once window state loads, toggles via IPC, and updates aria-pressed.
       const pinBtn = childDoc.querySelector('button[title="窗口置顶"]') as HTMLButtonElement
       expect(pinBtn).not.toBeNull()
+      expect(pinBtn.textContent?.trim()).toBe('')
+      expect(pinBtn.getAttribute('aria-label')).toBe('窗口置顶')
       await waitFor(() => expect(pinBtn.disabled).toBe(false))
       expect(pinBtn.getAttribute('aria-pressed')).toBe('false')
       act(() => { pinBtn.click() })
       await waitFor(() => expect(invoke).toHaveBeenCalledWith('controlChatPopoutWindow', { action: 'toggle-always-on-top' }))
       await waitFor(() => expect(childDoc.querySelector('button[title="取消窗口置顶"]')?.getAttribute('aria-pressed')).toBe('true'))
 
-      // Clicking "收回" inside child titlebar closes child window and invokes onDockBack.
+      // Clicking "收回" at the far top-right closes child window and invokes onDockBack.
+      const toolButtons = [...childDoc.querySelectorAll('.chat-popout-tools button')]
       const dockBtn = childDoc.querySelector('button[title="收回至主窗口右侧抽屉"]') as HTMLButtonElement
       expect(dockBtn).not.toBeNull()
+      expect(toolButtons.at(-1)).toBe(dockBtn)
       act(() => { dockBtn.click() })
       expect(childWin.close).toHaveBeenCalledOnce()
       expect(onDockBack).toHaveBeenCalledOnce()

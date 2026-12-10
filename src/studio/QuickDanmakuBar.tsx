@@ -1302,7 +1302,7 @@ export function QuickDanmakuBar({
                   onMouseDown={event => event.preventDefault()}
                   onClick={() => setPinned(current => !current)}
                 >
-                  <Icon name="pin" />
+                  <Icon name={pinned ? 'pinFilled' : 'pin'} />
                 </button>
 
                 <textarea
