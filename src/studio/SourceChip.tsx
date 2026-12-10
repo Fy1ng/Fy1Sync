@@ -34,10 +34,16 @@ export interface PopoutControlOptions {
   onDock: () => void
 }
 
-export function SourceChip({ role, previewToggle = null, popoutControl = null, onOpenSearch }: {
+export interface SplitControlOptions {
+  active: boolean
+  onToggle: (inSplit: boolean) => void
+}
+
+export function SourceChip({ role, previewToggle = null, popoutControl = null, splitControl = null, onOpenSearch }: {
   role: SourceRole
   previewToggle?: PreviewToggleOptions | null
   popoutControl?: PopoutControlOptions | null
+  splitControl?: SplitControlOptions | null
   onOpenSearch?: (role: SourceRole) => void
 }): React.ReactNode {
   const snapshot = useSessionSnapshot()
@@ -96,17 +102,18 @@ export function SourceChip({ role, previewToggle = null, popoutControl = null, o
         )}
       </button>
       <Popover {...panel.popover} className="source-pop" label={`${ROLE_LABEL[role]}片源`}>
-        <SourcePanel role={role} onDone={panel.close} previewToggle={previewToggle} popoutControl={popoutControl} onOpenSearch={onOpenSearch} />
+        <SourcePanel role={role} onDone={panel.close} previewToggle={previewToggle} popoutControl={popoutControl} splitControl={splitControl} onOpenSearch={onOpenSearch} />
       </Popover>
     </div>
   )
 }
 
-function SourcePanel({ role, onDone, previewToggle, popoutControl, onOpenSearch }: {
+function SourcePanel({ role, onDone, previewToggle, popoutControl, splitControl, onOpenSearch }: {
   role: SourceRole
   onDone: () => void
   previewToggle: PreviewToggleOptions | null
   popoutControl: PopoutControlOptions | null
+  splitControl: SplitControlOptions | null
   onOpenSearch?: (role: SourceRole) => void
 }): React.ReactNode {
   const session = useSession()
@@ -297,6 +304,21 @@ function SourcePanel({ role, onDone, previewToggle, popoutControl, onOpenSearch 
             )}
             <Switch label="" ariaLabel="显示小画面" checked={previewToggle.visible} onChange={previewToggle.onChange} />
           </span>
+        </div>
+      )}
+      {splitControl && (
+        <div className="row-split">
+          <span className="muted">{splitControl.active ? '副画面已并入分屏' : '分屏同屏'}</span>
+          <button
+            type="button"
+            className="btn-quiet small"
+            onClick={() => {
+              splitControl.onToggle(!splitControl.active)
+              onDone()
+            }}
+          >
+            {splitControl.active ? '移出分屏' : '并入分屏'}
+          </button>
         </div>
       )}
       {popoutControl && (

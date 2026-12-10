@@ -44,9 +44,10 @@ interface Actions {
 
 const ActionsContext = createContext<Actions | null>(null)
 
-export function DanmakuActionsProvider({ children, onOpenRecords }: {
+export function DanmakuActionsProvider({ children, onOpenRecords, getClipboardWindow }: {
   children: React.ReactNode
   onOpenRecords: (tab: RecordsTab, uid?: string) => void
+  getClipboardWindow?: () => Window | null
 }): React.ReactNode {
   const session = useSession()
   const { danmaku, danmakuPreferences } = useSessionSnapshot()
@@ -78,14 +79,22 @@ export function DanmakuActionsProvider({ children, onOpenRecords }: {
     return result.ok ? '已收藏' : displayError(result)
   }, [room, session])
 
+  const getClipboardWindowRef = useRef(getClipboardWindow)
+  getClipboardWindowRef.current = getClipboardWindow
+
   const copy = useCallback((text: string): Promise<void> => {
     if (copyPending.current) return copyPending.current
     const context = copyContext.current
     setCopying(true)
     const pending = (async () => {
       try {
-        if (typeof navigator.clipboard?.writeText !== 'function') throw new Error('Clipboard text writing unavailable')
-        await navigator.clipboard.writeText(text)
+        const popoutWin = getClipboardWindowRef.current?.()
+        const popoutClipboard = popoutWin && !popoutWin.closed && popoutWin.document.hasFocus()
+          ? popoutWin.navigator?.clipboard
+          : null
+        const clipboard = popoutClipboard ?? navigator.clipboard
+        if (typeof clipboard?.writeText !== 'function') throw new Error('Clipboard text writing unavailable')
+        await clipboard.writeText(text)
         if (mounted.current && copyContext.current === context) session.notice('info', '弹幕已复制')
       } catch (caught) {
         if (mounted.current && copyContext.current === context) session.notice('warn', '复制失败，请重试', caught)

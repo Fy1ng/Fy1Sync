@@ -571,7 +571,7 @@ const POPOUT_STYLES = `
 export interface SecondaryPopoutHandle {
   open: boolean
   openPopout: () => boolean
-  closePopout: () => void
+  closePopout: (options?: { suppressDockBack?: boolean }) => void
   focusPopout: () => void
   portal: React.ReactNode
 }
@@ -1519,7 +1519,7 @@ export function useSecondaryPopout(options: {
     onDockBackRef.current()
   }, [])
 
-  const closePopout = useCallback((): void => {
+  const closePopout = useCallback((options?: { suppressDockBack?: boolean }): void => {
     const pendingWin = pendingRef.current?.win ?? null
     clearPending()
     setPendingOpen(false)
@@ -1535,7 +1535,7 @@ export function useSecondaryPopout(options: {
     } catch { /* Window may already be gone. */ } finally {
       closingFromCode.current = false
     }
-    onDockBackRef.current()
+    if (!options?.suppressDockBack) onDockBackRef.current()
   }, [clearPending])
 
   const focusPopout = useCallback((): void => {

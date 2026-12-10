@@ -138,13 +138,16 @@ export function useSlidingIndicator(
  * Its content mounts only while open. `anchor` places a panel opened from code (no trigger
  * pointing at it) against that element.
  */
-export function Popover({ id, open, onOpen, onClose, anchor = null, instantClose = false, className = '', children, label }: {
+export function Popover({ id, open, onOpen, onClose, anchor = null, anchorRef, mode = 'auto', instantClose = false, className = '', children, label }: {
   id?: string
   open: boolean
   /** The browser opened it, from a trigger whose `popoverTarget` names this `id`. */
   onOpen?: () => void
   onClose: () => void
   anchor?: HTMLElement | null
+  anchorRef?: React.RefObject<HTMLElement | null>
+  /** `manual` keeps the popover open underneath modal `<dialog>` sheets (e.g. LiveSearchSheet) while still dismissing on Escape or outside clicks when no dialog is above it. */
+  mode?: 'auto' | 'manual'
   /** Skip the exit-transition hold (e.g. when a virtualized anchor has already detached from DOM). */
   instantClose?: boolean
   className?: string
@@ -152,6 +155,8 @@ export function Popover({ id, open, onOpen, onClose, anchor = null, instantClose
   children: React.ReactNode
 }): React.ReactNode {
   const ref = useRef<HTMLDivElement | null>(null)
+  const onCloseRef = useRef(onClose)
+  onCloseRef.current = onClose
   // Retain children for the short native discrete exit transition so the popover fades out with
   // its content intact rather than flashing an empty box; remount fresh on every open via `openSeq`.
   const [lifecycle, setLifecycle] = useState<{ prevOpen: boolean; closing: boolean; openSeq: number }>({
@@ -177,9 +182,53 @@ export function Popover({ id, open, onOpen, onClose, anchor = null, instantClose
     const node = ref.current
     if (!node || !NATIVE_POPOVER) return
     const shown = node.matches(':popover-open')
-    if (open && !shown) node.showPopover(anchor ? { source: anchor } : undefined)
+    const effectiveAnchor = anchor ?? anchorRef?.current ?? null
+    if (open && !shown) node.showPopover(effectiveAnchor ? { source: effectiveAnchor } : undefined)
     else if (!open && shown) node.hidePopover()
-  }, [open, anchor])
+  }, [open, anchor, anchorRef])
+
+  useEffect(() => {
+    if (!open || mode !== 'manual') return
+    const hasOpenAutoPopover = (): boolean => {
+      if (!NATIVE_POPOVER) return false
+      try {
+        return document.querySelector('[popover=""]:popover-open, [popover="auto" i]:popover-open, [popover="hint" i]:popover-open') !== null
+      } catch {
+        return false
+      }
+    }
+    const escapedId = id
+      ? (typeof CSS !== 'undefined' && typeof CSS.escape === 'function' ? CSS.escape(id) : id.replace(/["\\]/g, '\\$&'))
+      : null
+    const onKeyDown = (event: KeyboardEvent): void => {
+      if (event.key !== 'Escape' || event.defaultPrevented) return
+      if (document.querySelector('dialog[open]') || hasOpenAutoPopover()) return
+      event.preventDefault()
+      event.stopPropagation()
+      onCloseRef.current()
+    }
+    const onPointerDown = (event: PointerEvent): void => {
+      const node = ref.current
+      const target = event.target
+      if (!node || !(target instanceof Node)) return
+      if (node.contains(target)) return
+      if (document.querySelector('dialog[open]') || hasOpenAutoPopover()) return
+      if (target instanceof Element) {
+        if (target.closest('.pop')) return
+        if (target.closest('[data-keep-manual-popover="true"]')) return
+        if (escapedId && target.closest(`[popovertarget="${escapedId}"]`)) return
+      }
+      const triggerNode = anchor ?? anchorRef?.current ?? null
+      if (triggerNode?.contains(target)) return
+      onCloseRef.current()
+    }
+    window.addEventListener('keydown', onKeyDown)
+    window.addEventListener('pointerdown', onPointerDown, true)
+    return () => {
+      window.removeEventListener('keydown', onKeyDown)
+      window.removeEventListener('pointerdown', onPointerDown, true)
+    }
+  }, [anchor, anchorRef, id, mode, open])
 
   useEffect(() => {
     if (open || !closing) return
@@ -192,7 +241,7 @@ export function Popover({ id, open, onOpen, onClose, anchor = null, instantClose
   const mounted = open || closing
   return (
     // Without native popovers (jsdom) the attribute alone would hide the panel for good.
-    <div ref={ref} id={id} popover={NATIVE_POPOVER ? 'auto' : undefined} className={`pop ${className}`.trim()} role="dialog" aria-label={label}
+    <div ref={ref} id={id} popover={NATIVE_POPOVER ? mode : undefined} className={`pop ${className}`.trim()} role="dialog" aria-label={label}
       data-open={open || undefined}
       data-popover-open={open ? 'true' : undefined}
       inert={!open && closing ? true : undefined}
@@ -206,7 +255,7 @@ export function Popover({ id, open, onOpen, onClose, anchor = null, instantClose
         if (shown && !open) onOpen?.()
         else if (!shown && open) onClose()
       }}
-      onKeyDown={NATIVE_POPOVER ? undefined : (event) => { if (event.key === 'Escape') { event.stopPropagation(); onClose() } }}>
+      onKeyDown={NATIVE_POPOVER || mode === 'manual' ? undefined : (event) => { if (event.key === 'Escape') { event.stopPropagation(); onClose() } }}>
       {mounted && <Fragment key={openSeq}>{children}</Fragment>}
     </div>
   )
@@ -828,6 +877,9 @@ const PATHS = {
   send: <path d="M20 4 11 13M20 4l-6 16-3.2-6.8L4 10 20 4Z" />,
   pin: <path d="M14.5 4.5 19.5 9.5l-2 2-1.5-.5-3.5 3.5.5 2.5-1.5 1.5-3.5-3.5-3.5 3.5M9.5 11.5 6 8l1.5-1.5 2.5.5 3.5-3.5-.5-1.5 1.5-1.5" />,
   search: <><circle cx="11" cy="11" r="6.5" /><path d="m16 16 4.5 4.5" /></>,
+  splitRight: <><rect x="3.5" y="4.5" width="17" height="15" rx="1.6" /><path d="M12 4.5v15" /></>,
+  splitDown: <><rect x="3.5" y="4.5" width="17" height="15" rx="1.6" /><path d="M3.5 12h17" /></>,
+  layout: <><rect x="3.5" y="4.5" width="17" height="15" rx="1.6" /><path d="M12 4.5v15M12 12h8.5" /></>,
 } as const
 
 export type IconName = keyof typeof PATHS

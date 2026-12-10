@@ -3,6 +3,7 @@ import { NetworkPolicy, installNetworkPolicy } from '../server/networkPolicy'
 import { NetworkPreferences } from './networkPreferences'
 import { installExternalNavigation } from './externalNavigation'
 import { createPopoutBoundsStore, createSecondaryPopoutController, parsePopoutWindowControlAction, SECONDARY_POPOUT_PATH, type SecondaryPopoutController } from './secondaryPopout'
+import { CHAT_POPOUT_PATH, createChatPopoutController, parseChatPopoutWindowControlAction, type ChatPopoutController } from './chatPopout'
 import { MediaGateway } from './mediaGateway'
 import './networkRuntime'
 import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, nativeTheme, Notification, powerMonitor, protocol, screen, session, shell, safeStorage, type WebContents } from 'electron'
@@ -383,6 +384,9 @@ async function start(): Promise<void> {
   let activeSecondaryPopout: SecondaryPopoutController | null = null
   const secondaryPopouts = new Set<SecondaryPopoutController>()
   const secondaryPopoutBoundsStore = createPopoutBoundsStore()
+  let activeChatPopout: ChatPopoutController | null = null
+  const chatPopouts = new Set<ChatPopoutController>()
+  const chatPopoutBoundsStore = createPopoutBoundsStore()
   let workspace!: WindowWorkspace
   const windowDocumentGenerations = new Map<number, number>()
   const navigatingWindows = new Set<number>()
@@ -419,6 +423,8 @@ async function start(): Promise<void> {
     )
   const isSecondaryPopoutContents = (target: WebContents | null | undefined): boolean =>
     activeSecondaryPopout?.isPopoutContents(target) === true
+  const isChatPopoutContents = (target: WebContents | null | undefined): boolean =>
+    activeChatPopout?.isPopoutContents(target) === true
   let handlers: ReturnType<typeof installIpcHandlers> | undefined
   let releaseEmbeddedLoginIpc: (() => void) | undefined
   let releaseLoginCardIpc: (() => void) | undefined
@@ -1206,14 +1212,18 @@ async function start(): Promise<void> {
   })
   session.defaultSession.setPermissionRequestHandler((contents, permission, callback, details) => {
     callback(allowsAppPermission(permission, {
-      trustedWindow: isTrustedAppContents(contents) || (isSecondaryPopoutContents(contents) && permission === 'fullscreen'),
+      trustedWindow: isTrustedAppContents(contents)
+        || (isSecondaryPopoutContents(contents) && permission === 'fullscreen')
+        || (isChatPopoutContents(contents) && permission === 'clipboard-sanitized-write'),
       documentUrl: contents.isDestroyed() ? '' : contents.mainFrame.url,
       requestingUrl: details.requestingUrl, isMainFrame: details.isMainFrame,
     }))
   })
   session.defaultSession.setPermissionCheckHandler((contents, permission, requestingOrigin, details) => {
     return allowsAppPermission(permission, {
-      trustedWindow: isTrustedAppContents(contents) || (isSecondaryPopoutContents(contents) && permission === 'fullscreen'),
+      trustedWindow: isTrustedAppContents(contents)
+        || (isSecondaryPopoutContents(contents) && permission === 'fullscreen')
+        || (isChatPopoutContents(contents) && permission === 'clipboard-sanitized-write'),
       documentUrl: !contents || contents.isDestroyed() ? '' : contents.mainFrame.url,
       requestingUrl: details.requestingUrl, requestingOrigin, isMainFrame: details.isMainFrame,
     })
@@ -1229,7 +1239,7 @@ async function start(): Promise<void> {
       else if (url.pathname.startsWith('/room-image/')) response = backend?.roomImages.response(request) ?? new Response(null, { status: 404 })
       else if (url.pathname.startsWith('/search-image/')) response = offlineE2e ? new Response(null, { status: 404 }) : await (backend?.searchImages.response(request) ?? new Response(null, { status: 404 }))
       else if (url.pathname === '/bilibili-emote') response = offlineE2e ? new Response(null, { status: 404 }) : await bilibiliEmoteResponse(request)
-      else if (['/pip', '/pip/', '/start', '/start/', '/player', '/player/', SECONDARY_POPOUT_PATH, `${SECONDARY_POPOUT_PATH}/`].includes(url.pathname)) {
+      else if (['/pip', '/pip/', '/start', '/start/', '/player', '/player/', SECONDARY_POPOUT_PATH, `${SECONDARY_POPOUT_PATH}/`, CHAT_POPOUT_PATH, `${CHAT_POPOUT_PATH}/`].includes(url.pathname)) {
         response = await serveStatic(new Request(APP_URL, { method: request.method }), { root: clientDir })
       }
       else response = await serveStatic(request, { root: clientDir })
@@ -1273,8 +1283,9 @@ async function start(): Promise<void> {
     if (!playerWindow || playerWindow.isDestroyed() || playerWindow.webContents.isDestroyed()) return
     const pipState = backend?.pip.state()
     const pipLowPower = pipState?.phase === 'ready' && pipState.options.lowPower
-    const popoutActive = activeSecondaryPopout?.currentWindow() !== null && activeSecondaryPopout !== null
-    playerWindow.webContents.backgroundThrottling = Boolean(pipLowPower && !popoutActive)
+    const secondaryPopoutActive = activeSecondaryPopout !== null && activeSecondaryPopout.currentWindow() !== null
+    const chatPopoutActive = activeChatPopout !== null && activeChatPopout.currentWindow() !== null
+    playerWindow.webContents.backgroundThrottling = Boolean(pipLowPower && !secondaryPopoutActive && !chatPopoutActive)
   }
   const applyPipPresentation = (state: ReturnType<NonNullable<typeof backend>['pip']['state']>) => {
     if (playerWindow && !playerWindow.isDestroyed() && !playerWindow.webContents.isDestroyed()) {
@@ -1292,9 +1303,11 @@ async function start(): Promise<void> {
   const runtime: DouyuRuntimeState = { foreground: false, locked: isLocked(), suspended: false }
   const refreshRuntime = () => {
     const popoutWindow = activeSecondaryPopout?.currentWindow() ?? null
+    const chatPopoutWindow = activeChatPopout?.currentWindow() ?? null
     runtime.foreground = primaryWindows().some(win => win.isFocused() && !win.isMinimized())
       || (!!pipWindow && !pipWindow.isDestroyed() && pipWindow.isFocused() && !pipWindow.isMinimized())
       || (!!popoutWindow && !popoutWindow.isDestroyed() && popoutWindow.isFocused() && !popoutWindow.isMinimized())
+      || (!!chatPopoutWindow && !chatPopoutWindow.isDestroyed() && chatPopoutWindow.isFocused() && !chatPopoutWindow.isMinimized())
     douyuTasks?.setRuntime({ ...runtime })
   }
   const lock = () => { runtime.locked = true; refreshRuntime() }
@@ -1396,7 +1409,17 @@ async function start(): Promise<void> {
     const contextMenu = installContextMenu(winContents, { window: created })
     let windowClosing = false
     let popout: SecondaryPopoutController | null = null
+    let chatPopout: ChatPopoutController | null = null
     if (!isStart) {
+      const isAuthorizedPlayerOwner = () => !quitting
+        && !windowClosing
+        && playerWindow === created
+        && !created.isDestroyed()
+        && !winContents.isDestroyed()
+        && !navigatingWindows.has(winContents.id)
+        && workspace.isPlayerSender(winContents.id)
+        && workspace.isPlayerPresented()
+      const ownerGeneration = () => windowDocumentGenerations.get(winContents.id) ?? -1
       popout = createSecondaryPopoutController(winContents, {
         hiddenTestWindows,
         icon: join(__dirname, 'icon.png'),
@@ -1404,15 +1427,8 @@ async function start(): Promise<void> {
         screen,
         ownerWindow: () => created,
         boundsStore: secondaryPopoutBoundsStore,
-        isAuthorizedOwner: () => !quitting
-          && !windowClosing
-          && playerWindow === created
-          && !created.isDestroyed()
-          && !winContents.isDestroyed()
-          && !navigatingWindows.has(winContents.id)
-          && workspace.isPlayerSender(winContents.id)
-          && workspace.isPlayerPresented(),
-        getOwnerGeneration: () => windowDocumentGenerations.get(winContents.id) ?? -1,
+        isAuthorizedOwner: isAuthorizedPlayerOwner,
+        getOwnerGeneration: ownerGeneration,
         onActiveChange: () => syncPlayerBackgroundThrottling(),
         onWindowActivity: refreshRuntime,
         onWindowStateChange: state => {
@@ -1421,16 +1437,43 @@ async function start(): Promise<void> {
           }
         },
       })
-    }
-    if (popout) {
-      activeSecondaryPopout = popout
-      secondaryPopouts.add(popout)
-      winContents.on('did-create-window', (childWindow, details) => {
-        if (popout!.isPopoutOpenDetails(details)) popout!.attachCreatedWindow(childWindow, details)
-        else popout!.rejectUnexpectedWindow(childWindow)
+      chatPopout = createChatPopoutController(winContents, {
+        hiddenTestWindows,
+        icon: join(__dirname, 'icon.png'),
+        titleTag: windowTitleTag,
+        screen,
+        ownerWindow: () => created,
+        boundsStore: chatPopoutBoundsStore,
+        isAuthorizedOwner: isAuthorizedPlayerOwner,
+        getOwnerGeneration: ownerGeneration,
+        onActiveChange: () => syncPlayerBackgroundThrottling(),
+        onWindowActivity: refreshRuntime,
+        onWindowStateChange: state => {
+          if (activeChatPopout === chatPopout) {
+            features.publish({ topic: 'chat-popout-window-state', data: state })
+          }
+        },
       })
     }
-    installExternalNavigation(winContents, url => shell.openExternal(url), undefined, undefined, popout?.windowOpenHandler)
+    if (popout || chatPopout) {
+      if (popout) {
+        activeSecondaryPopout = popout
+        secondaryPopouts.add(popout)
+      }
+      if (chatPopout) {
+        activeChatPopout = chatPopout
+        chatPopouts.add(chatPopout)
+      }
+      winContents.on('did-create-window', (childWindow, details) => {
+        if (popout?.isPopoutOpenDetails(details)) popout.attachCreatedWindow(childWindow, details)
+        else if (chatPopout?.isPopoutOpenDetails(details)) chatPopout.attachCreatedWindow(childWindow, details)
+        else (popout ?? chatPopout)!.rejectUnexpectedWindow(childWindow)
+      })
+    }
+    const allowManagedPopoutOpen = (popout || chatPopout)
+      ? (details: Electron.HandlerDetails) => popout?.windowOpenHandler(details) ?? chatPopout?.windowOpenHandler(details) ?? null
+      : undefined
+    installExternalNavigation(winContents, url => shell.openExternal(url), undefined, undefined, allowManagedPopoutOpen)
     winContents.on('will-attach-webview', event => event.preventDefault())
     const runtimeEvents = ['focus', 'blur', 'minimize', 'restore', 'show', 'hide'] as const
     const emitter: NodeJS.EventEmitter = created
@@ -1444,9 +1487,11 @@ async function start(): Promise<void> {
     created.on('close', () => {
       windowClosing = true
       popout?.close()
+      chatPopout?.close()
     })
     winContents.on('render-process-gone', (_event, details) => {
       popout?.close(true)
+      chatPopout?.close(true)
       navigatingWindows.add(winContents.id)
       bumpWindowGeneration(winContents.id)
       console.error(`Renderer exited (${role}): ${details.reason}, exitCode ${details.exitCode}`)
@@ -1508,6 +1553,11 @@ async function start(): Promise<void> {
         secondaryPopouts.delete(popout)
         if (activeSecondaryPopout === popout) activeSecondaryPopout = null
       }
+      if (chatPopout) {
+        chatPopout.dispose()
+        chatPopouts.delete(chatPopout)
+        if (activeChatPopout === chatPopout) activeChatPopout = null
+      }
       navigatingWindows.delete(winContents.id)
       windowDocumentGenerations.delete(winContents.id)
       retriedBundledWindows.delete(winContents.id)
@@ -1565,6 +1615,7 @@ async function start(): Promise<void> {
     createPlayerWindow: () => createManagedWindow('player'),
     cleanupPlayback: async () => {
       try { activeSecondaryPopout?.close() } catch { /* Ignore close errors. */ }
+      try { activeChatPopout?.close() } catch { /* Ignore close errors. */ }
       try { backend?.pip.close() } catch { /* Ignore close errors. */ }
       await Promise.allSettled([
         stopPlayerConnections(backend, peerSync),
@@ -1583,7 +1634,7 @@ async function start(): Promise<void> {
     },
   })
   features.register(createWorkspaceHandlers(workspace))
-  const requireAuthorizedPopoutController = (senderId: number | undefined): SecondaryPopoutController | null => {
+  const assertAuthorizedPlayerPopoutSender = (senderId: number | undefined): void => {
     const scope = senderContext.getStore()
     if (
       !scope
@@ -1597,7 +1648,14 @@ async function start(): Promise<void> {
     if (!owner || owner !== playerWindow) {
       throw new FeatureApiError('forbidden')
     }
+  }
+  const requireAuthorizedPopoutController = (senderId: number | undefined): SecondaryPopoutController | null => {
+    assertAuthorizedPlayerPopoutSender(senderId)
     return activeSecondaryPopout
+  }
+  const requireAuthorizedChatPopoutController = (senderId: number | undefined): ChatPopoutController | null => {
+    assertAuthorizedPlayerPopoutSender(senderId)
+    return activeChatPopout
   }
   features.register({
     getSecondaryPopoutWindowState: (args, context) => {
@@ -1608,6 +1666,22 @@ async function start(): Promise<void> {
     controlSecondaryPopoutWindow: (args, context) => {
       const controller = requireAuthorizedPopoutController(context.senderId)
       const action = parsePopoutWindowControlAction(args)
+      if (!action) throw new FeatureApiError('invalid-arguments')
+      if (!controller) throw new FeatureApiError('not-available')
+      const result = controller.invokeWindowControl(action)
+      if (!result.ok) {
+        throw new FeatureApiError(result.code === 'invalid-arguments' ? 'invalid-arguments' : 'not-available')
+      }
+      return result.value
+    },
+    getChatPopoutWindowState: (args, context) => {
+      const controller = requireAuthorizedChatPopoutController(context.senderId)
+      if (args !== undefined) throw new FeatureApiError('invalid-arguments')
+      return controller?.getWindowState() ?? null
+    },
+    controlChatPopoutWindow: (args, context) => {
+      const controller = requireAuthorizedChatPopoutController(context.senderId)
+      const action = parseChatPopoutWindowControlAction(args)
       if (!action) throw new FeatureApiError('invalid-arguments')
       if (!controller) throw new FeatureApiError('not-available')
       const result = controller.invokeWindowControl(action)
@@ -1809,6 +1883,11 @@ async function start(): Promise<void> {
     }
     secondaryPopouts.clear()
     activeSecondaryPopout = null
+    for (const controller of [...chatPopouts]) {
+      try { controller.dispose() } catch { /* Ignore popout shutdown errors. */ }
+    }
+    chatPopouts.clear()
+    activeChatPopout = null
     await workspace.dispose()
     releaseOnlineUpdate()
     peerSync.dispose()

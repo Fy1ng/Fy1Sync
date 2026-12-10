@@ -190,6 +190,8 @@ export interface Loader {
   loadDescriptor: (role: SourceRole, descriptor: MediaDescriptor) => Promise<boolean>
   clearProblem: (role: SourceRole) => void
   cancelLoad: (role: SourceRole) => void
+  /** Invalidate any in-flight load for `role` without unloading the currently playing media. */
+  supersedeLoad?: (role: SourceRole) => void
   /** Retry the last input submitted for `role`. */
   retry: (role: SourceRole) => Promise<boolean>
   /** Sign in for `state[role].login` (or an explicit platform), then reload the role's source. */
@@ -546,7 +548,19 @@ export function SourceLoaderProvider({ children, onOpenSettings, onSourceAttachi
             undefined,
             preferHighestQuality,
           )
-      if (generation !== session.sourceRevision(role)) return false
+      if (generation !== session.sourceRevision(role)) {
+        if (result.ok && result.value.ok) {
+          const orphan = result.value.stream
+          if (orphan.producerId !== undefined || orphan.bufferGeneration !== undefined) {
+            void apiClient.stopBuffer(role, {
+              ...(orphan.producerId !== undefined ? { expectedProducerId: orphan.producerId } : {}),
+              ...(orphan.bufferGeneration !== undefined ? { expectedBufferGeneration: orphan.bufferGeneration } : {}),
+              ...(orphan.url ? { expectedUrl: orphan.url } : {}),
+            }).catch(() => {})
+          }
+        }
+        return false
+      }
       if (!result.ok) {
         const detail = errorDetails(result)
         const toolName = typeof detail.tool === 'string' ? detail.tool : undefined
@@ -675,6 +689,19 @@ export function SourceLoaderProvider({ children, onOpenSettings, onSourceAttachi
     delete pendingImportReloads.current[role]
     session.unloadSource(role)
     patch(role, { busy: false, staleBuffer: null, problem: null, notes: [], login: null, qualityDowngrade: null })
+  }, [patch, session])
+
+  const supersedeLoad = useCallback((role: SourceRole) => {
+    const hasPending = Boolean(loads.current[role] || live.current[role].busy || deferredErrorRetries.current[role] || pendingImportReloads.current[role])
+    delete loads.current[role]
+    delete deferredErrorRetries.current[role]
+    delete pendingImportReloads.current[role]
+    if (!hasPending) return
+    // Bump sourceGeneration so any earlier in-flight resolve loses commit ownership,
+    // then immediately end the transient change marker without unloading current playback.
+    const gen = session.beginSourceChange(role)
+    session.endSourceChange(role, gen)
+    patch(role, { busy: false, staleBuffer: null, problem: null })
   }, [patch, session])
 
   const retry = useCallback(async (role: SourceRole): Promise<boolean> => {
@@ -1179,6 +1206,7 @@ export function SourceLoaderProvider({ children, onOpenSettings, onSourceAttachi
     loadDescriptor,
     clearProblem,
     cancelLoad,
+    supersedeLoad,
     retry,
     login,
     reloadAfterImport,
@@ -1188,7 +1216,7 @@ export function SourceLoaderProvider({ children, onOpenSettings, onSourceAttachi
     roomName,
     connectRoom,
     disconnectRoom,
-  }), [state, previousSources, restoring, restorePrevious, restoreProblem, loadInput, loadDescriptor, clearProblem, cancelLoad, retry, login, reloadAfterImport, captureImportReload, updateToolAndRetry, onOpenSettings, roomName, connectRoom, disconnectRoom])
+  }), [state, previousSources, restoring, restorePrevious, restoreProblem, loadInput, loadDescriptor, clearProblem, cancelLoad, supersedeLoad, retry, login, reloadAfterImport, captureImportReload, updateToolAndRetry, onOpenSettings, roomName, connectRoom, disconnectRoom])
   return <LoaderContext.Provider value={value}>{children}</LoaderContext.Provider>
 }
 
