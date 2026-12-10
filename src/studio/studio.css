@@ -3769,11 +3769,13 @@ html[data-titlebar='custom']:not(:has(:fullscreen)) .notice-center {
   background: rgb(255 255 255 / 15%);
 }
 
-/* Nothing loaded and the paste screen skipped: one way back in, centred on the black. */
+/* Nothing loaded and the paste screen skipped: one way back in, centred on the black.
+ * Keep below floating extra stream windows (z-index: 15) and PiP (z-index: 20) so extra streams
+ * never render behind the empty primary stage prompt. */
 .studio .theater-empty {
   position: absolute;
   inset: 0;
-  z-index: 30;
+  z-index: 10;
   display: grid;
   place-items: center;
   pointer-events: none;

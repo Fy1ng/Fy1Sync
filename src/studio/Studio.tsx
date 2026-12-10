@@ -278,6 +278,7 @@ function StudioView({ settingsAt, setSettingsAt, giftOpen, setGiftOpen, giftBusy
     setQuickSwitch(next)
   }, [])
   const [addingStream, setAddingStream] = useState(false)
+  const addStreamBtnRef = useRef<HTMLButtonElement | null>(null)
   const [statsHudOpen, setStatsHudOpen] = useState(false)
   // 赛程 opens over 添加直播间 or the player and closes back to whichever is behind it.
   const [scheduleFrom, setScheduleFrom] = useState<'intake' | 'source' | null>(null)
@@ -1251,11 +1252,12 @@ function StudioView({ settingsAt, setSettingsAt, giftOpen, setGiftOpen, giftBusy
               {splitWindow && (
                 <button type="button" className="icon-btn glass small" aria-label="开始菜单" title="开始菜单" onClick={openStartMenu}><Icon name="home" /></button>
               )}
-              <button type="button" className="icon-btn glass small" aria-label="收藏直播间" title="收藏直播间" onClick={() => setFavorites(true)}><Icon name="star" /></button>
-              <button type="button" className="icon-btn glass small" aria-label="CS2 赛程" title="CS2 赛程" onClick={() => setScheduleFrom('source')}><Icon name="trophy" /></button>
+              <button type="button" className="icon-btn glass small" data-keep-manual-popover="true" aria-label="收藏直播间" title="收藏直播间" onClick={() => setFavorites(true)}><Icon name="star" /></button>
+              <button type="button" className="icon-btn glass small" data-keep-manual-popover="true" aria-label="CS2 赛程" title="CS2 赛程" onClick={() => setScheduleFrom('source')}><Icon name="trophy" /></button>
               <button
                 type="button"
                 className="icon-btn glass small"
+                data-keep-manual-popover="true"
                 aria-label="搜索直播间"
                 title={shortcutTitle('搜索直播间', snapshot.settings.shortcuts.openSearch, snapshot.settings.shortcutsEnabled)}
                 onClick={() => setSearchTarget(null)}
@@ -1305,7 +1307,7 @@ function StudioView({ settingsAt, setSettingsAt, giftOpen, setGiftOpen, giftBusy
                 )
                 return (
                   <>
-                    <span className="topbar-chips" data-tour="source-chips">
+                    <span className="topbar-chips" data-tour="source-chips" data-keep-manual-popover="true">
                       {renderChip('official')}
                       <button
                         type="button"
@@ -1336,6 +1338,7 @@ function StudioView({ settingsAt, setSettingsAt, giftOpen, setGiftOpen, giftBusy
                 )
               })()}
               <button type="button" className="icon-btn glass small"
+                ref={addStreamBtnRef}
                 {...popoverTrigger(ADD_STREAM_POPOVER, addingStream, () => setAddingStream((open) => !open))}
                 aria-label="同屏观看其他直播间" title="同屏观看其他直播间">
                 <Icon name="plus" />
@@ -1465,6 +1468,7 @@ function StudioView({ settingsAt, setSettingsAt, giftOpen, setGiftOpen, giftBusy
           <ExtraStreams
             adding={addingStream}
             onAddingChange={setAddingStream}
+            addTriggerRef={addStreamBtnRef}
             onOpenSearch={() => setSearchTarget('extra')}
             primaryRef={primary}
             safeInsets={chromeInsets}

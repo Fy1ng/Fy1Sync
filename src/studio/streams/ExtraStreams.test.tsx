@@ -1153,7 +1153,7 @@ describe('extra stream windows', () => {
 })
 
 describe('the add form', () => {
-  it('opens the typed room with the chosen platform and closes', async () => {
+  it('opens the typed room with the chosen platform, keeps the panel open, and clears the input', async () => {
     const { onAddingChange } = renderStreams(true)
     await flush()
     const field = screen.getByLabelText('直播间房间号或链接')
@@ -1162,8 +1162,41 @@ describe('the add form', () => {
     fireEvent.submit(field.closest('form')!)
     await flush()
     expect(invoke).toHaveBeenCalledWith('openStreamSession', { input: '6979222', platform: 'bilibili', preferHighestQuality: true })
-    expect(onAddingChange).toHaveBeenCalledWith(false)
+    expect(onAddingChange).not.toHaveBeenCalledWith(false)
+    expect(field).toHaveValue('')
     expect(windowFor(ID_2)).not.toBeNull()
+  })
+
+  it('keeps the panel open when opening live search or while a modal dialog is open above it', async () => {
+    const onAddingChange = vi.fn()
+    const onOpenSearch = vi.fn()
+    render(
+      <StrictMode>
+        <div className="studio">
+          <ExtraStreams adding onAddingChange={onAddingChange} onOpenSearch={onOpenSearch} />
+        </div>
+      </StrictMode>,
+    )
+    await flush()
+    fireEvent.click(screen.getByRole('button', { name: '搜索直播间' }))
+    expect(onOpenSearch).toHaveBeenCalledOnce()
+    expect(onAddingChange).not.toHaveBeenCalledWith(false)
+
+    // While an open modal <dialog> (e.g. LiveSearchSheet) sits above the panel, neither Escape nor clicks close it.
+    const dialog = document.createElement('dialog')
+    dialog.setAttribute('open', '')
+    document.body.appendChild(dialog)
+    try {
+      fireEvent.keyDown(window, { key: 'Escape' })
+      fireEvent.pointerDown(dialog)
+      expect(onAddingChange).not.toHaveBeenCalledWith(false)
+    } finally {
+      dialog.remove()
+    }
+
+    // Once the modal dialog closes, Escape dismisses the panel normally.
+    fireEvent.keyDown(window, { key: 'Escape' })
+    expect(onAddingChange).toHaveBeenCalledWith(false)
   })
 
   it('opens a Huya vanity room using the selected platform', async () => {
@@ -1432,6 +1465,7 @@ describe('split layout', () => {
     await waitFor(() => expect(invoke.mock.calls.filter(([method]) => method === 'openStreamSession')).toHaveLength(1))
     expect(invoke).toHaveBeenCalledWith('openStreamSession', expect.objectContaining({ input: ytUrl }))
     fireEvent.click(within(dialog2).getByRole('button', { name: '关闭' }))
-    expect(screen.queryByRole('textbox', { name: '直播间房间号或链接' })).toBeNull()
+    // Panel stays open after importing & loading the stream, with input cleared for the next room.
+    expect(screen.getByRole('textbox', { name: '直播间房间号或链接' })).toHaveValue('')
   })
 })

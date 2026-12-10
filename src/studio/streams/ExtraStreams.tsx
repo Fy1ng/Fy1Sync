@@ -196,6 +196,7 @@ function slotPositionStyle(
 export function ExtraStreams({
   adding,
   onAddingChange,
+  addTriggerRef,
   onOpenSearch,
   primaryRef,
   safeInsets,
@@ -206,6 +207,7 @@ export function ExtraStreams({
   /** The "同屏观看" form is open. */
   adding: boolean
   onAddingChange: (adding: boolean) => void
+  addTriggerRef?: React.RefObject<HTMLElement | null>
   onOpenSearch?: () => void
   primaryRef?: React.Ref<HTMLDivElement>
   safeInsets?: StageInsets
@@ -494,6 +496,7 @@ export function ExtraStreams({
   const full = snapshot !== null && snapshot.maxExtraStreams > 0 && sessions.length >= snapshot.maxExtraStreams
   const session = useOptionalSession()
   const [savedDraft, setSavedDraft] = useState<AddStreamDraft | null>(null)
+  const [formResetSeq, setFormResetSeq] = useState(0)
   const submitLockRef = useRef(false)
   const fullRef = useRef(full)
   fullRef.current = full
@@ -551,7 +554,6 @@ export function ExtraStreams({
     }
     pendingImportRef.current = entry
     setSavedDraft(draft)
-    onAddingChange(false)
 
     const keepDraft = (next: Partial<AddStreamDraft>): void => {
       const updated: AddStreamDraft = { ...entry.draft, ...next }
@@ -595,7 +597,7 @@ export function ExtraStreams({
             entry.succeeded = true
             if (pendingImportRef.current === entry) setSavedDraft(null)
             recordOpenedStream(result.value, entry.draft.text, entry.draft.roomPlatform, parsedDirect.options)
-            onAddingChange(false)
+            setFormResetSeq((n) => n + 1)
           } else {
             keepDraft({ youtubeLoginNeeded: false, problem: result })
           }
@@ -612,7 +614,6 @@ export function ExtraStreams({
           if (pendingImportRef.current === entry) pendingImportRef.current = null
           if (!entry.succeeded) {
             setSavedDraft(entry.draft)
-            onAddingChange(true)
           }
         }
       }
@@ -627,7 +628,6 @@ export function ExtraStreams({
         setSavedDraft(null)
       } else {
         setSavedDraft(entry.draft)
-        onAddingChange(true)
       }
     }
 
@@ -1378,6 +1378,7 @@ export function ExtraStreams({
               <button
                 type="button"
                 className="btn-glass small"
+                data-keep-manual-popover="true"
                 disabled={full}
                 onClick={() => {
                   setTargetSlotForAdd(leaf.id)
@@ -1391,6 +1392,7 @@ export function ExtraStreams({
                 <button
                   type="button"
                   className="btn-quiet small"
+                  data-keep-manual-popover="true"
                   disabled={full}
                   onClick={() => {
                     pendingSearchSlot.current = { slotId: leaf.id, at: Date.now() }
@@ -1545,6 +1547,8 @@ export function ExtraStreams({
       {/* 7. 同屏观看 popover: quick add form + split layout presets & watch-scene combos */}
       <Popover
         id={ADD_STREAM_POPOVER}
+        mode="manual"
+        anchorRef={addTriggerRef}
         open={adding}
         onOpen={() => onAddingChange(true)}
         onClose={() => {
@@ -1561,22 +1565,20 @@ export function ExtraStreams({
           targetSlotHint={Boolean(targetSlotForAdd)}
           onClearTargetSlot={() => setTargetSlotForAdd(null)}
           initialDraft={savedDraft}
+          resetSeq={formResetSeq}
           submitLockRef={submitLockRef}
           onPrepareYoutubeImport={prepareYoutubeImport}
           onOpenSearch={onOpenSearch ? () => {
             if (targetSlotForAdd) {
               pendingSearchSlot.current = { slotId: targetSlotForAdd, at: Date.now() }
             }
-            setSavedDraft(null)
             setTargetSlotForAdd(null)
-            onAddingChange(false)
             onOpenSearch()
           } : undefined}
-          onOpened={(view, closeForm, text, roomPlatform, direct) => {
+          onOpened={(view, clearForm, text, roomPlatform, direct) => {
             recordOpenedStream(view, text, roomPlatform, direct)
-            if (closeForm) {
+            if (clearForm) {
               setSavedDraft(null)
-              onAddingChange(false)
             }
           }}
         />
@@ -1660,6 +1662,7 @@ function AddStreamForm({
   targetSlotHint,
   onClearTargetSlot,
   initialDraft,
+  resetSeq,
   submitLockRef,
   onPrepareYoutubeImport,
   onOpenSearch,
@@ -1669,12 +1672,13 @@ function AddStreamForm({
   targetSlotHint: boolean
   onClearTargetSlot: () => void
   initialDraft: AddStreamDraft | null
+  resetSeq: number
   submitLockRef: React.MutableRefObject<boolean>
   onPrepareYoutubeImport: (draft: AddStreamDraft) => BrowserImportOpenOptions
   onOpenSearch?: () => void
   onOpened: (
     view: StreamSessionView,
-    closeForm: boolean,
+    clearForm: boolean,
     text: string,
     roomPlatform: RoomPlatform,
     direct?: DirectStreamOptions,
@@ -1690,12 +1694,29 @@ function AddStreamForm({
   const [loggingInYoutube, setLoggingInYoutube] = useState(false)
   const [problem, setProblem, problemDetail] = useErrorState()
   const inputVersionRef = useRef(0)
+  const lastResetSeqRef = useRef(resetSeq)
   const mountedRef = useRef(true)
   useEffect(() => {
     mountedRef.current = true
     if (initialDraft?.problem) setProblem(initialDraft.problem)
     return () => { mountedRef.current = false }
   }, [])
+  useEffect(() => {
+    if (resetSeq === lastResetSeqRef.current) return
+    lastResetSeqRef.current = resetSeq
+    inputVersionRef.current++
+    setText('')
+    setDirectDraft({ ...EMPTY_DIRECT_DRAFT })
+    setDirectOpen(false)
+    setYoutubeLoginNeeded(false)
+    setProblem(null)
+  }, [resetSeq])
+  useEffect(() => {
+    if (!initialDraft) return
+    setYoutubeLoginNeeded(initialDraft.youtubeLoginNeeded)
+    if (initialDraft.directOpen) setDirectOpen(true)
+    if (initialDraft.problem) setProblem(initialDraft.problem)
+  }, [initialDraft])
   const bareRoom = parseRoomInput(text)?.platform === null
   const directConfigured = isRtmpScheme(text) ? Boolean(directDraft.label.trim()) : hasDirectDraft(directDraft)
   const directVisible = !bareRoom && (text.trim() === '' || isDirectStreamInput(text) || directOpen || directConfigured)
@@ -1768,7 +1789,18 @@ function AddStreamForm({
       }
       const result = await apiClient.feature('openStreamSession', openInputFor(submittedText, submittedPlatform, parsedDirect.options, session?.settings ?? loadSettings()))
       if (!mountedRef.current) return
-      if (result.ok) onOpened(result.value, inputVersionRef.current === submittedVersion, submittedText, submittedPlatform, parsedDirect.options)
+      if (result.ok) {
+        const unchanged = inputVersionRef.current === submittedVersion
+        onOpened(result.value, unchanged, submittedText, submittedPlatform, parsedDirect.options)
+        if (unchanged) {
+          inputVersionRef.current++
+          setText('')
+          setDirectDraft({ ...EMPTY_DIRECT_DRAFT })
+          setDirectOpen(false)
+          setYoutubeLoginNeeded(false)
+          setProblem(null)
+        }
+      }
       else if (inputVersionRef.current === submittedVersion) setProblem(result)
     } catch (caught) {
       if (mountedRef.current && inputVersionRef.current === submittedVersion) setProblem(displayError(caught, '同屏直播间打开失败'))
