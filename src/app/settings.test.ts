@@ -148,12 +148,13 @@ describe('mergeSettings', () => {
   })
 
   it('normalizes the camera upscaler without breaking older settings', () => {
-    expect(mergeSettings({ volume: { commentary: 0.4 } }).cameraUpscale).toBe('performance')
+    expect(DEFAULT_SETTINGS.cameraUpscale).toBe('off')
+    expect(mergeSettings({ volume: { commentary: 0.4 } }).cameraUpscale).toBe('off')
     for (const tier of ['off', 'performance', 'quality'] as const) {
       expect(mergeSettings({ cameraUpscale: tier }).cameraUpscale).toBe(tier)
     }
     for (const value of [null, true, 4, 'auto', {}, []]) {
-      expect(mergeSettings({ cameraUpscale: value }).cameraUpscale).toBe('performance')
+      expect(mergeSettings({ cameraUpscale: value }).cameraUpscale).toBe('off')
     }
   })
 
