@@ -39,8 +39,9 @@ const roots: string[] = [], services: OnlineUpdateService[] = []
 afterEach(async () => {
   services.forEach(service => service.dispose())
   await Promise.all(services.splice(0).map(service => service.cancel()))
+  const allowedTempParents = new Set([path.resolve(tmpdir()), fs.realpathSync(tmpdir())])
   for (const root of roots.splice(0)) {
-    if (path.dirname(path.resolve(root)) !== path.resolve(tmpdir()) || !path.basename(root).startsWith('fy1sync-online-tests-')) throw new Error('Unsafe test cleanup')
+    if (!allowedTempParents.has(path.dirname(path.resolve(root))) || !path.basename(root).startsWith('fy1sync-online-tests-')) throw new Error('Unsafe test cleanup')
     await rm(root, { recursive: true, force: true })
   }
   vi.useRealTimers()

@@ -57,7 +57,13 @@ describe('CameraOverlay + useCameraUpscale + CameraUpscaler 2D handoff ordering'
   it('orders delayed RAF 2D draw, DOM visibility switch to 2D, and GPU backing-size resize strictly', async () => {
     const events: string[] = []
     let readyState = 4
-    let vfcCallback: VideoFrameRequestCallback | null = null
+    let nextVfcId = 1
+    const vfcCallbacks = new Map<number, VideoFrameRequestCallback>()
+    const fireVideoFrames = (now: number, metadata: VideoFrameCallbackMetadata): void => {
+      const pending = [...vfcCallbacks.entries()]
+      vfcCallbacks.clear()
+      for (const [, cb] of pending) cb(now, metadata)
+    }
     const video = document.createElement('video')
     Object.defineProperties(video, {
       videoWidth: { configurable: true, value: 1920 },
@@ -68,9 +74,16 @@ describe('CameraOverlay + useCameraUpscale + CameraUpscaler 2D handoff ordering'
       currentTime: { configurable: true, value: 1 },
       requestVideoFrameCallback: {
         configurable: true,
-        value: vi.fn((cb: VideoFrameRequestCallback) => { vfcCallback = cb; return 1 }),
+        value: vi.fn((cb: VideoFrameRequestCallback) => {
+          const id = nextVfcId++
+          vfcCallbacks.set(id, cb)
+          return id
+        }),
       },
-      cancelVideoFrameCallback: { configurable: true, value: vi.fn() },
+      cancelVideoFrameCallback: {
+        configurable: true,
+        value: vi.fn((id: number) => { vfcCallbacks.delete(id) }),
+      },
     })
 
     harness.session = {
@@ -189,7 +202,7 @@ describe('CameraOverlay + useCameraUpscale + CameraUpscaler 2D handoff ordering'
     view.rerender(<CameraOverlay config={largerConfig} stageRef={stageRef} onWindow={vi.fn()} />)
     act(() => {
       readyState = 4
-      vfcCallback?.(200, { mediaTime: 2.0, presentedFrames: 3 } as VideoFrameCallbackMetadata)
+      fireVideoFrames(200, { mediaTime: 2.0, presentedFrames: 3 } as VideoFrameCallbackMetadata)
       readyState = 1
     })
 

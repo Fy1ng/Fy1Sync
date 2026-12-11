@@ -292,16 +292,18 @@ describe('BufferManager experimental LL-HLS pipeline', () => {
     await vi.waitFor(() => expect(publishedCalls).toHaveLength(1))
     expect(publishedCalls[0]!.lowLatency).toBe(true)
 
-    const plRes = await manager.handle(new Request(url))
-    expect(plRes.status).toBe(200)
-    const plText = await plRes.text()
-    expect(plText).toContain('#EXT-X-VERSION:7')
-    expect(plText).toContain('#EXT-X-MEDIA-SEQUENCE:1')
-    expect(plText).toContain('#EXT-X-SERVER-CONTROL:CAN-BLOCK-RELOAD=YES,PART-HOLD-BACK=')
-    expect(plText).toContain('#EXT-X-PART:DURATION=0.500000,URI="part_0_1_0.m4s",INDEPENDENT=YES')
-    expect(plText).toContain('#EXTINF:1.500000,\nsegment_0_000000001.m4s')
-    expect(plText).toContain('#EXT-X-PART:DURATION=0.500000,URI="part_0_2_0.m4s",INDEPENDENT=YES')
-    expect(plText).toContain('#EXT-X-PRELOAD-HINT:TYPE=PART,URI="part_0_2_1.m4s"')
+    await vi.waitFor(async () => {
+      const plRes = await manager.handle(new Request(url))
+      expect(plRes.status).toBe(200)
+      const plText = await plRes.text()
+      expect(plText).toContain('#EXT-X-VERSION:7')
+      expect(plText).toContain('#EXT-X-MEDIA-SEQUENCE:1')
+      expect(plText).toContain('#EXT-X-SERVER-CONTROL:CAN-BLOCK-RELOAD=YES,PART-HOLD-BACK=')
+      expect(plText).toContain('#EXT-X-PART:DURATION=0.500000,URI="part_0_1_0.m4s",INDEPENDENT=YES')
+      expect(plText).toContain('#EXTINF:1.500000,\nsegment_0_000000001.m4s')
+      expect(plText).toContain('#EXT-X-PART:DURATION=0.500000,URI="part_0_2_0.m4s",INDEPENDENT=YES')
+      expect(plText).toContain('#EXT-X-PRELOAD-HINT:TYPE=PART,URI="part_0_2_1.m4s"')
+    })
 
     // Blocking reload waits for SN=2 part 1 and wakes immediately when part 1 arrives BEFORE SN=2 seals
     const blocked = manager.handle(new Request(`${url}?_HLS_msn=2&_HLS_part=1`))
