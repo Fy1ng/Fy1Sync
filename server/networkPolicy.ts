@@ -123,7 +123,7 @@ export class NetworkPolicy {
     catch (error) {
       const failure = error instanceof StreamFailureError
         ? error
-        : new StreamFailureError({ stage: 'proxy', code: 'proxy-type-unsupported', message: '网络配置文件安全校验失败，已阻止网络连接' })
+        : new StreamFailureError({ stage: 'proxy', code: 'network-storage-untrusted', message: '网络配置文件安全校验失败，已阻止网络连接' })
       return { route: async () => { throw failure } }
     }
     const memo = new Map<string, Promise<NetworkRoute>>()
@@ -153,7 +153,7 @@ export class NetworkPolicy {
     catch (error) {
       const failure = error instanceof StreamFailureError
         ? error
-        : new StreamFailureError({ stage: 'proxy', code: 'proxy-type-unsupported', message: '网络配置文件安全校验失败，已阻止网络连接' })
+        : new StreamFailureError({ stage: 'proxy', code: 'network-storage-untrusted', message: '网络配置文件安全校验失败，已阻止网络连接' })
       return { media: STRICT_FAIL_CLOSED_MEDIA, route: async () => { throw failure } }
     }
     const platformNetwork = this.context(platform)

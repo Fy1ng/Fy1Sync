@@ -47,7 +47,7 @@ export type UpdateErrorReason =
   | 'network'
 export type ToolUpdateEgressMode = 'platform' | 'system' | 'custom' | 'direct'
 export type ToolUpdateEgressProtocol = 'http' | 'https' | 'socks5' | 'direct' | 'unsupported' | 'unavailable'
-export type ToolUpdateEgressProblem = 'socks4-unsupported' | 'proxy-type-unsupported' | 'proxy-resolution-failed'
+export type ToolUpdateEgressProblem = 'socks4-unsupported' | 'proxy-type-unsupported' | 'network-storage-untrusted' | 'proxy-resolution-failed'
 export interface ToolUpdateEgress {
   mode: ToolUpdateEgressMode
   protocol: ToolUpdateEgressProtocol
@@ -526,7 +526,7 @@ function classifyTransportError(error: unknown): UpdateError {
   }
   if (error instanceof StreamFailureError) {
     const code = error.failure.code
-    if (code === 'socks4-unsupported' || code === 'proxy-type-unsupported' || code === 'proxy-resolution-failed') {
+    if (code === 'socks4-unsupported' || code === 'proxy-type-unsupported' || code === 'network-storage-untrusted' || code === 'proxy-resolution-failed') {
       return new UpdateError('network', { reason: 'proxy-unsupported', proxyProblem: code, cause: error })
     }
     if (code === 'proxy-rejected' || code === 'http-407') {
@@ -614,10 +614,14 @@ function describeUpdateFailure(error: UpdateError): { reason: UpdateErrorReason;
         reason,
         message: error.proxyProblem === 'socks4-unsupported'
           ? '当前代理为 SOCKS4，暂不支持用于工具更新。已保留原版本。'
-          : '无法读取或不支持当前代理设置。已保留原版本。',
+          : error.proxyProblem === 'network-storage-untrusted'
+            ? '网络配置文件权限或所有者校验失败，已阻止工具更新联网。已保留原版本。'
+            : '无法读取或不支持当前代理设置。已保留原版本。',
         hint: error.proxyProblem === 'socks4-unsupported'
           ? '请在代理软件中改用 HTTP 或 SOCKS5，或在「设置 > 通用 > 网络」配置自定义代理。'
-          : '请检查系统代理状态，或在「设置 > 通用 > 网络」配置 HTTP / SOCKS5 自定义代理后重试。',
+          : error.proxyProblem === 'network-storage-untrusted'
+            ? '请在「设置 > 通用 > 网络」检查网络配置文件的权限与所有者后重试。'
+            : '请检查系统代理状态，或在「设置 > 通用 > 网络」配置 HTTP / SOCKS5 自定义代理后重试。',
       }
     case 'rate-limited': {
       const statusLabel = error.status === 429 ? 'HTTP 429' : 'HTTP 403'

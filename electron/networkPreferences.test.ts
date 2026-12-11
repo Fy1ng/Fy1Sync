@@ -278,6 +278,8 @@ describe('persistent domestic network preferences', () => {
       new NetworkPreferences(location, { storageGuard: failingGuard }),
     ]) {
       expect(preferences.storageError).toBeInstanceOf(Error)
+      expect(preferences.storageError).toMatchObject({ failure: { stage: 'proxy', code: 'network-storage-untrusted' } })
+      expect(preferences.storageError?.cause).toMatchObject({ message: 'untrusted acl' })
       expect(preferences.extraStreamLimit()).toBe(0)
       expect(() => preferences.domesticRouting()).toThrow(/权限或所有者校验失败/)
       expect(() => preferences.mediaOptions()).toThrow(/权限或所有者校验失败/)
@@ -288,8 +290,8 @@ describe('persistent domestic network preferences', () => {
       const policy = new NetworkPolicy(async () => 'DIRECT', preferences.domesticRouting, Date.now, 15_000, undefined, preferences.mediaOptions)
       const mediaCtx = policy.mediaContext('youtube')
       expect(mediaCtx.media).toMatchObject({ allowPrivate: false, verifyTls: true, verifyProxyTls: true })
-      await expect(mediaCtx.route('https://www.youtube.com/')).rejects.toMatchObject({ failure: { stage: 'proxy', code: 'proxy-type-unsupported' } })
-      await expect(policy.context('youtube').route('https://www.youtube.com/')).rejects.toMatchObject({ failure: { stage: 'proxy', code: 'proxy-type-unsupported' } })
+      await expect(mediaCtx.route('https://www.youtube.com/')).rejects.toMatchObject({ failure: { stage: 'proxy', code: 'network-storage-untrusted' } })
+      await expect(policy.context('youtube').route('https://www.youtube.com/')).rejects.toMatchObject({ failure: { stage: 'proxy', code: 'network-storage-untrusted' } })
     }
   })
 
@@ -307,7 +309,7 @@ describe('persistent domestic network preferences', () => {
       const policy = new NetworkPolicy(async () => 'DIRECT', preferences.domesticRouting, Date.now, 15_000, undefined, preferences.mediaOptions)
       const mediaCtx = policy.mediaContext('youtube')
       expect(mediaCtx.media).toMatchObject({ allowPrivate: false, verifyTls: true, verifyProxyTls: true })
-      await expect(mediaCtx.route('https://www.youtube.com/')).rejects.toMatchObject({ failure: { stage: 'proxy', code: 'proxy-type-unsupported' } })
+      await expect(mediaCtx.route('https://www.youtube.com/')).rejects.toMatchObject({ failure: { stage: 'proxy', code: 'network-storage-untrusted' } })
     }
 
     // Case 2: Shared-writable parent directory containing NO network-preferences.json.
@@ -325,7 +327,7 @@ describe('persistent domestic network preferences', () => {
       const policy = new NetworkPolicy(async () => 'DIRECT', preferences.domesticRouting, Date.now, 15_000, undefined, preferences.mediaOptions)
       const mediaCtx = policy.mediaContext('youtube')
       expect(mediaCtx.media).toMatchObject({ allowPrivate: false, verifyTls: true, verifyProxyTls: true })
-      await expect(mediaCtx.route('https://www.youtube.com/')).rejects.toMatchObject({ failure: { stage: 'proxy', code: 'proxy-type-unsupported' } })
+      await expect(mediaCtx.route('https://www.youtube.com/')).rejects.toMatchObject({ failure: { stage: 'proxy', code: 'network-storage-untrusted' } })
     }
   }, 20_000)
 

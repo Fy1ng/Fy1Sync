@@ -191,4 +191,32 @@ describe('source failure explanations', () => {
     const decodeError = translateHlsError(fakeHls, { fatal: true, type: 'mediaError', details: 'bufferAppendError' })
     expect(deriveProblemActions(null, decodeError, idleLoad)).toMatchObject({ canOpenDecoding: true, canRetryPlain: true })
   })
+
+  it('offers network settings without a plain manual retry for network-storage-untrusted', () => {
+    const idleLoad = { busy: false, staleBuffer: null, problem: null, notes: [], login: null, signedIn: false, loggingIn: false, updatingTool: false }
+    const storageProblem = {
+      message: '网络配置文件权限或所有者校验失败，已阻止使用不安全配置',
+      code: 'upstream-error', reason: 'network-storage-untrusted', stage: 'proxy', platform: 'youtube' as const,
+    }
+    expect(deriveProblemActions(storageProblem, null, idleLoad)).toMatchObject({
+      canOpenNetwork: true, canRetryPlain: false, canUpdateYtDlp: false,
+    })
+    const directCodeProblem = { message: '网络配置文件权限或所有者校验失败', code: 'network-storage-untrusted' }
+    expect(deriveProblemActions(directCodeProblem, null, idleLoad)).toMatchObject({
+      canOpenNetwork: true, canRetryPlain: false,
+    })
+    const proxyProblem = {
+      message: '系统代理类型或地址不受支持，请检查代理设置',
+      code: 'upstream-error', reason: 'proxy-type-unsupported', stage: 'proxy', platform: 'youtube' as const,
+    }
+    expect(deriveProblemActions(proxyProblem, null, idleLoad)).toMatchObject({
+      canOpenNetwork: true, canRetryPlain: false,
+    })
+    const unreachableProblem = {
+      message: '无法连接取流代理', code: 'upstream-error', reason: 'proxy-unreachable', stage: 'proxy', platform: 'youtube' as const,
+    }
+    expect(deriveProblemActions(unreachableProblem, null, idleLoad)).toMatchObject({
+      canOpenNetwork: true, canRetryPlain: true,
+    })
+  })
 })

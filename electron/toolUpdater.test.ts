@@ -809,6 +809,26 @@ describe('tool updater proxy routing, strict TLS and error diagnostics', () => {
     expect(await describeToolUpdateEgress(directOnly.mediaContext('youtube'))).toMatchObject({ mode: 'direct', protocol: 'direct', label: '直接连接' })
   })
 
+  it('classifies network-storage-untrusted as its own proxy problem while keeping genuine unsupported proxies distinct', async () => {
+    const f = await fixture()
+    const refusal = new StreamFailureError({ stage: 'proxy', code: 'network-storage-untrusted', message: '网络配置文件权限或所有者校验失败，已阻止使用不安全配置' })
+    const storageTransport = vi.fn(async () => { throw refusal })
+    const storageResult = await new ManagedYtdlp(f.root, { ...f.options, transport: storageTransport, verify: f.verify }).update()
+    expect(storageResult.phase).toBe('error')
+    expect(storageResult.errorReason).toBe('proxy-unsupported')
+    expect(storageResult.errorDetail).toMatchObject({ proxyProblem: 'network-storage-untrusted' })
+    expect(storageResult.message).toContain('权限或所有者校验失败')
+    expect(storageResult.message).toContain('已保留原版本')
+
+    const unsupportedTransport = vi.fn(async () => {
+      throw new StreamFailureError({ stage: 'proxy', code: 'proxy-type-unsupported', message: '系统代理类型不受支持' })
+    })
+    const unsupportedResult = await new ManagedYtdlp(f.root, { ...f.options, transport: unsupportedTransport, verify: f.verify }).update()
+    expect(unsupportedResult.errorReason).toBe('proxy-unsupported')
+    expect(unsupportedResult.errorDetail).toMatchObject({ proxyProblem: 'proxy-type-unsupported' })
+    expect(unsupportedResult.message).toContain('无法读取或不支持当前代理设置')
+  })
+
   it('describes YouTube dedicated proxy egress without leaking credentials and fails closed on invalid youtubeProxyUrl even with fallbackDirect', async () => {
     const f = await fixture()
     for (const [youtubeProxyUrl, protocol, label] of [

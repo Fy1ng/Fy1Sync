@@ -1497,9 +1497,10 @@ function isRetryableUpstreamError(error: unknown): boolean {
     const value = pending.shift()
     if (!value || typeof value !== 'object' || seen.has(value)) continue
     seen.add(value)
-    const item = value as { name?: unknown; code?: unknown; message?: unknown; status?: unknown; statusCode?: unknown; cause?: unknown; errors?: unknown; failure?: { detail?: unknown } }
+    const item = value as { name?: unknown; code?: unknown; message?: unknown; status?: unknown; statusCode?: unknown; cause?: unknown; errors?: unknown; failure?: { code?: unknown; detail?: unknown } }
     if (item.name === 'AbortError' || item.name === 'TimeoutError' || item.name === 'ProxyError') return false
     const code = typeof item.code === 'string' ? item.code : ''
+    if (code === 'network-storage-untrusted' || item.failure?.code === 'network-storage-untrusted') return false
     if (/CERT|TLS|SSL|AUTH|REJECT|SOCKS5_|PROXY_HANDSHAKE_TIMEOUT|ENOTFOUND|EAI_AGAIN|TIMEOUT|ETIMEDOUT/i.test(code)
       || item.status !== undefined || item.statusCode !== undefined) return false
     const message = typeof item.message === 'string' ? item.message : ''

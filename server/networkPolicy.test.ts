@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import { DEFAULT_MEDIA_NETWORK, type MediaNetworkOptions } from './mediaNetworkOptions'
+import { StreamFailureError } from './networkFailure'
 import { NetworkPolicy, parseProxyResult, routeCandidates, routeUsesRemoteDns, twitchDirectSegmentTarget, type DomesticRouting } from './networkPolicy'
 
 describe('twitch direct segment routing', () => {
@@ -177,6 +178,59 @@ describe('system proxy route policy', () => {
     await expect(policy.context('twitch').route('https://gql.twitch.tv/')).rejects.toMatchObject({ failure: { stage: 'proxy', code: 'proxy-resolution-failed' } })
     expect(await policy.context('twitch').route('https://gql.twitch.tv/')).toEqual({ kind: 'direct' })
     expect(resolve).toHaveBeenCalledTimes(2)
+  })
+
+  it.each([undefined, 'youtube', 'twitch', 'douyu'] as const)('fails context(%s) closed with network-storage-untrusted when the routing preference throws a plain error', async platform => {
+    const resolve = vi.fn(async () => 'DIRECT')
+    const policy = new NetworkPolicy(resolve, () => { throw new Error('private storage path https://private.invalid/?token=SECRET') })
+    const context = policy.context(platform)
+    for (const url of ['https://www.youtube.com/watch?v=fixture', 'https://api.douyu.com/room', 'https://gql.twitch.tv/gql']) {
+      await expect(context.route(url)).rejects.toMatchObject({ failure: { stage: 'proxy', code: 'network-storage-untrusted' } })
+    }
+    await expect(context.route('https://www.youtube.com/')).rejects.toBeInstanceOf(StreamFailureError)
+    expect(resolve).not.toHaveBeenCalled()
+  })
+
+  it('preserves an existing StreamFailureError from the routing preference instead of relabeling it', async () => {
+    const resolve = vi.fn(async () => 'DIRECT')
+    const refusal = new StreamFailureError({ stage: 'resolve', code: 'login-required', message: '平台要求登录' })
+    const policy = new NetworkPolicy(resolve, () => { throw refusal })
+    await expect(policy.context('youtube').route('https://www.youtube.com/')).rejects.toBe(refusal)
+    expect(resolve).not.toHaveBeenCalled()
+  })
+
+  it('fails mediaContext closed with network-storage-untrusted and strict security defaults when media options throw', async () => {
+    const resolve = vi.fn(async () => 'DIRECT')
+    const policy = new NetworkPolicy(resolve, () => 'system', undefined, undefined, undefined,
+      () => { throw new Error('private storage path https://private.invalid/?token=SECRET') })
+    for (const platform of ['youtube', 'twitch', 'douyu', undefined] as const) {
+      const context = policy.mediaContext(platform)
+      expect(context.media).toMatchObject({ allowPrivate: false, verifyTls: true, verifyProxyTls: true })
+      expect(Object.isFrozen(context.media)).toBe(true)
+      const url = platform === 'twitch' ? 'https://cdn-a.hls.ttvnw.net/live/segment.ts' : 'https://www.youtube.com/watch?v=fixture'
+      await expect(context.route(url)).rejects.toMatchObject({ failure: { stage: 'proxy', code: 'network-storage-untrusted' } })
+      await expect(context.route(url)).rejects.toBeInstanceOf(StreamFailureError)
+      if (platform === 'twitch') {
+        await expect(context.route(url, { resourceKind: 'segment' })).rejects.toMatchObject({ failure: { stage: 'proxy', code: 'network-storage-untrusted' } })
+      }
+    }
+    expect(resolve).not.toHaveBeenCalled()
+  })
+
+  it('preserves an existing StreamFailureError from media options with strict fail-closed defaults', async () => {
+    const resolve = vi.fn(async () => 'DIRECT')
+    const refusal = new StreamFailureError({ stage: 'proxy', code: 'proxy-type-unsupported', message: '取流代理地址无效' })
+    const policy = new NetworkPolicy(resolve, () => 'system', undefined, undefined, undefined, () => { throw refusal })
+    const context = policy.mediaContext('youtube')
+    expect(context.media).toMatchObject({ allowPrivate: false, verifyTls: true, verifyProxyTls: true })
+    await expect(context.route('https://www.youtube.com/')).rejects.toBe(refusal)
+    expect(resolve).not.toHaveBeenCalled()
+  })
+
+  it('keeps genuine unsupported proxy results as proxy-type-unsupported routes rather than storage failures', async () => {
+    const policy = new NetworkPolicy(async () => 'SOCKS7 hidden.invalid:1080', () => 'system')
+    expect(await policy.context('youtube').route('https://www.youtube.com/')).toEqual({ kind: 'unsupported', reason: 'proxy-type-unsupported' })
+    expect(await policy.mediaContext('youtube').route('https://www.youtube.com/')).toEqual({ kind: 'unsupported', reason: 'proxy-type-unsupported' })
   })
 
   it('reports a PAC summary when targets take different route types', async () => {

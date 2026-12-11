@@ -2,6 +2,7 @@ import { createPublicKey, generateKeyPairSync } from 'node:crypto'
 import { deflateSync } from 'node:zlib'
 import { describe, expect, it, vi } from 'vitest'
 import { DouyinHttpLogin, DouyinHttpLoginError } from './httpLogin'
+import { StreamFailureError } from '../networkFailure'
 import { parseDouyinSigningSnapshot } from './signingMaterial'
 import { douyinBrowserCookieFingerprint } from '../../electron/cookies'
 import { douyinHttpLoginFailureDetails, douyinHttpLoginFailureMessage } from './httpLoginFailure'
@@ -138,6 +139,22 @@ describe('pure HTTP passport login', () => {
       await expect(f.session.initialize()).rejects.toMatchObject({ code: 'douyin-http-login-network-unavailable', networkCode: 'dns-failed', requestStage: 'bootstrap', httpStatus: undefined })
       expect(f.transport).not.toHaveBeenCalled()
     } finally { f.session.dispose() }
+  })
+
+  it('keeps network-storage-untrusted distinct from upstream-request-failed and from genuine proxy-type-unsupported', async () => {
+    for (const code of ['network-storage-untrusted', 'proxy-type-unsupported'] as const) {
+      const f = fixture()
+      f.transport.mockRejectedValueOnce(new StreamFailureError({ stage: 'proxy', code, message: 'PRIVATE_STORAGE_DETAIL' }))
+      try {
+        const pending = f.session.initialize()
+        await expect(pending).rejects.toMatchObject({ code: 'douyin-http-login-network-unavailable', networkCode: code, requestStage: 'bootstrap' })
+        const error = await pending.catch(value => value)
+        expect(douyinHttpLoginFailureDetails(error).networkCode).toBe(code)
+        const message = douyinHttpLoginFailureMessage(error)
+        expect(message).toContain(code === 'network-storage-untrusted' ? '权限或所有者校验失败' : '系统代理类型不受支持')
+        expect(message).not.toContain('PRIVATE')
+      } finally { f.session.dispose() }
+    }
   })
 
   it('distinguishes an expired request deadline from a cancelled login attempt', async () => {
