@@ -22,6 +22,30 @@ export async function buildNetworkRuntime(write = true, outDir = 'dist/electron'
   })
 }
 
+/** Minimal immutable outer ASAR bootstrapper for Windows A/B core slots (zero third-party deps). */
+export async function buildCoreBootstrap(write = true, outDir = 'dist/bootstrap') {
+  const built = await build({
+    configFile: false, root: fileURLToPath(root),
+    build: {
+      ssr: fileURLToPath(new URL('electron/coreBootstrap.ts', root)), outDir,
+      emptyOutDir: true, minify: false, sourcemap: false, target: 'node24', write,
+      rollupOptions: {
+        external: ['electron', /^node:/],
+        output: { format: 'cjs', entryFileNames: 'bootstrap.cjs', codeSplitting: false },
+      },
+    },
+  })
+  if (write) {
+    const code = await readFile(new URL(`${outDir}/bootstrap.cjs`, root), 'utf8')
+    const staticRequires = [...code.matchAll(/\brequire\(\s*["']([^"']+)["']\s*\)/g)].map(match => match[1])
+    const forbidden = staticRequires.filter(spec => spec !== 'electron' && !spec.startsWith('node:'))
+    if (forbidden.length > 0) {
+      throw new Error(`bootstrap.cjs must have zero third-party requires, found: ${forbidden.join(', ')}`)
+    }
+  }
+  return built
+}
+
 export async function buildElectron(write = true) {
   if (write) await buildBrowserCredentials()
   const helper = process.platform === 'win32'
@@ -55,6 +79,7 @@ export async function buildElectron(write = true) {
     },
   })
   const runtime = await buildNetworkRuntime(write)
+  const bootstrap = await buildCoreBootstrap(write)
   const loginCard = await build({
     configFile: false, root: fileURLToPath(root),
     build: {
@@ -71,6 +96,7 @@ export async function buildElectron(write = true) {
     await writeFile(new URL('dist/package.json', root), JSON.stringify({ name, version, main: 'electron/main.cjs' }, null, 2) + '\n')
   }
   return [...(Array.isArray(result) ? result : [result]), ...(Array.isArray(preload) ? preload : [preload]),
-    ...(Array.isArray(runtime) ? runtime : [runtime]), ...(Array.isArray(loginCard) ? loginCard : [loginCard])]
+    ...(Array.isArray(runtime) ? runtime : [runtime]), ...(Array.isArray(bootstrap) ? bootstrap : [bootstrap]),
+    ...(Array.isArray(loginCard) ? loginCard : [loginCard])]
 }
 if (process.argv[1] === fileURLToPath(import.meta.url)) await buildElectron()

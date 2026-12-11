@@ -1,11 +1,17 @@
 import { createHash, generateKeyPairSync, sign } from 'node:crypto'
-import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises'
+import { createRequire } from 'node:module'
+import { tmpdir } from 'node:os'
 import path from 'node:path'
 import type { Page } from '@playwright/test'
-import type { ApplicationUpdateEntry, OnlineUpdateSource, OnlineUpdateSourceId, SignedUpdateCatalog } from '../electron/onlineUpdateContracts'
+import type { ApplicationUpdateEntry, CoreUpdateEntry, OnlineUpdateSource, OnlineUpdateSourceId, SignedUpdateCatalog } from '../electron/onlineUpdateContracts'
+import { packCoreContainer } from '../electron/coreUpdateContainer'
 import appPackage from '../package.json' with { type: 'json' }
 import { expect, launchApplication, test } from './electron'
 import { fixturesReady, invoke, openSettings } from './helpers'
+
+const require = createRequire(import.meta.url)
+const { createPackage } = require('@electron/asar') as { createPackage(src: string, dest: string): Promise<void> }
 
 interface WireOnlineUpdateCatalog {
   kind: 'fy1sync-update-catalog'
@@ -299,5 +305,175 @@ test('运行中定时检查发现新版自动覆盖弹窗并展示主要更新�
     await expect(prompt.getByRole('region', { name: '主要更新内容' })).toContainText('紧急修复高码率直播断流问题.')
   } finally {
     await running.close()
+  }
+})
+
+test('更新弹窗支持应用内直接下载增量核心包, 以及增量包缺失时自动回退为完整安装包', async ({}, testInfo) => {
+  const workDir = await mkdtemp(path.join(await realpath(tmpdir()), 'fy1sync-e2e-core-'))
+  const installDir = path.join(workDir, 'install')
+  const stageDir = path.join(workDir, 'stage')
+  await mkdir(path.join(installDir, 'resources', 'core', 'a'), { recursive: true })
+  await mkdir(stageDir, { recursive: true })
+  await writeFile(path.join(installDir, 'Fy1Sync.exe'), 'MZ-app')
+  await writeFile(path.join(installDir, 'Uninstall Fy1Sync.exe'), 'MZ-uninst')
+
+  const makeCoreAsar = async (ver: string) => {
+    const dir = path.join(stageDir, `asar-${ver}`)
+    await mkdir(path.join(dir, 'electron'), { recursive: true })
+    await writeFile(path.join(dir, 'package.json'), JSON.stringify({ name: 'fy1sync', version: ver, main: 'electron/main.cjs' }))
+    await writeFile(path.join(dir, 'electron', 'main.cjs'), `module.exports = { version: ${JSON.stringify(ver)} }\n`)
+    const out = path.join(stageDir, `app-${ver}.asar`)
+    await createPackage(dir, out)
+    return readFile(out)
+  }
+
+  const baseAsar = await makeCoreAsar(appPackage.version)
+  const baseRuntime = Buffer.from('// base runtime\n')
+  await writeFile(path.join(installDir, 'resources', 'core', 'a', 'app.asar'), baseAsar)
+  await writeFile(path.join(installDir, 'resources', 'core', 'a', 'network-runtime.cjs'), baseRuntime)
+  await writeFile(path.join(installDir, 'resources', 'core', 'state.json'), JSON.stringify({
+    schemaVersion: 1,
+    phase: 'committed',
+    activeSlot: 'a',
+    version: appPackage.version,
+    asarSha256: digest(baseAsar),
+    asarBytes: baseAsar.length,
+    networkRuntimeSha256: digest(baseRuntime),
+    networkRuntimeBytes: baseRuntime.length,
+  }))
+
+  const nextAsar = await makeCoreAsar('999.2.0')
+  const nextRuntime = Buffer.from('// next runtime 999.2.0\n')
+  const packedCore = packCoreContainer({ asarBytes: nextAsar, networkRuntimeBytes: nextRuntime })
+  const fullInstaller = Buffer.alloc(65_536, 0x4d)
+  const runtimeFingerprint = 'e'.repeat(64)
+
+  const keys = generateKeyPairSync('ed25519')
+  const source: OnlineUpdateSource = {
+    publicKey: keys.publicKey.export({ format: 'der', type: 'spki' }).toString('base64'),
+    mirrors: [
+      { id: 'github', manifestUrl: 'https://updates.example.org/manifest.txt' },
+      { id: 'gitcode', manifestUrl: 'https://gitcode.example.org/manifest.txt' },
+    ],
+  }
+  const signV2 = (catalog: Record<string, unknown>): SignedUpdateCatalog => {
+    const payload = Buffer.from(JSON.stringify(catalog))
+    return { payload: payload.toString('base64'), signature: sign(null, payload, keys.privateKey).toString('base64') }
+  }
+  const appEntry: ApplicationUpdateEntry = {
+    version: '999.2.0',
+    platform: 'win32',
+    arch: 'x64',
+    sha256: digest(fullInstaller),
+    bytes: fullInstaller.length,
+    notes: '## 更新内容\n\n- 支持应用内直接增量更新（约 9.5 MB）\n- 失败自动回退为完整安装包并保留原版本',
+    downloads: {
+      github: { url: 'https://updates.example.org/setup.exe', redirectOrigins: [] },
+      gitcode: { url: 'https://gitcode.example.org/setup.exe', redirectOrigins: [] },
+    },
+  }
+  const coreEntry: CoreUpdateEntry = {
+    version: '999.2.0',
+    platform: 'win32',
+    arch: 'x64',
+    runtimeFingerprint,
+    sha256: packedCore.sha256,
+    bytes: packedCore.bytes,
+    asar: packedCore.asar,
+    networkRuntime: packedCore.networkRuntime,
+    downloads: {
+      github: { url: 'https://updates.example.org/core.bin', redirectOrigins: [] },
+      gitcode: { url: 'https://gitcode.example.org/core.bin', redirectOrigins: [] },
+    },
+  }
+  const v2Signed = signV2({
+    kind: 'fy1sync-update-catalog',
+    schemaVersion: 2,
+    revision: 2,
+    application: appEntry,
+    core: coreEntry,
+  })
+  const baseResponses: Record<string, string> = {
+    'https://updates.example.org/manifest-v2.txt': encode(v2Signed),
+    'https://gitcode.example.org/manifest-v2.txt': encode(v2Signed),
+    'https://updates.example.org/core.bin': packedCore.container.toString('base64'),
+    'https://gitcode.example.org/core.bin': packedCore.container.toString('base64'),
+    'https://updates.example.org/setup.exe': fullInstaller.toString('base64'),
+    'https://gitcode.example.org/setup.exe': fullInstaller.toString('base64'),
+  }
+
+  // 1. Happy path: in-modal incremental core download -> ready "重启并更新"
+  const runningCore = await launchApplication('in-modal incremental core download', {
+    onlineUpdates: {
+      source,
+      responses: baseResponses,
+      autoCheck: true,
+      installSupported: true,
+      coreSupported: true,
+      installDir,
+      currentRuntimeFingerprint: runtimeFingerprint,
+      activeCoreSlot: 'a',
+      requireNsisRegistry: false,
+    },
+  })
+  try {
+    await expect(runningCore.page.locator('.studio')).toBeVisible()
+    await dismissOnboarding(runningCore.page)
+    const prompt = runningCore.page.getByRole('dialog', { name: '发现新版本' })
+    await expect(prompt).toBeVisible({ timeout: 10_000 })
+    await expect(prompt.getByText('增量更新', { exact: true })).toBeVisible()
+    const downloadBtn = prompt.getByRole('button', { name: /^立即更新/ })
+    await expect(downloadBtn).toBeVisible()
+    await runningCore.page.screenshot({ path: testInfo.outputPath('modal-incremental-available.png') })
+
+    await downloadBtn.click()
+    await expect.poll(async () => {
+      const current = await state(runningCore.page)
+      return current.phase === 'error' || current.application.phase === 'ready'
+    }, { timeout: 10_000 }).toBe(true)
+    const afterDownload = await state(runningCore.page)
+    if (afterDownload.phase === 'error') throw new Error(`Core download failed: ${JSON.stringify(afterDownload.errorDetail)}`)
+    expect(afterDownload).toMatchObject({
+      phase: 'idle',
+      application: { phase: 'ready', mode: 'core', version: '999.2.0' },
+    })
+    await expect(prompt.getByRole('button', { name: '重启并更新', exact: true })).toBeVisible({ timeout: 5_000 })
+    await runningCore.page.screenshot({ path: testInfo.outputPath('modal-incremental-ready.png') })
+  } finally {
+    await runningCore.close()
+  }
+
+  // 2. Fallback path: core.bin returns 404 -> seamlessly falls back in-modal to full NSIS installer
+  const runningFallback = await launchApplication('in-modal core to full auto-fallback', {
+    onlineUpdates: {
+      source,
+      responses: baseResponses,
+      statuses: { 'https://gitcode.example.org/core.bin': 404 },
+      autoCheck: true,
+      installSupported: true,
+      coreSupported: true,
+      installDir,
+      currentRuntimeFingerprint: runtimeFingerprint,
+      activeCoreSlot: 'a',
+      requireNsisRegistry: false,
+    },
+  })
+  try {
+    await expect(runningFallback.page.locator('.studio')).toBeVisible()
+    await dismissOnboarding(runningFallback.page)
+    const prompt = runningFallback.page.getByRole('dialog', { name: '发现新版本' })
+    await expect(prompt).toBeVisible({ timeout: 10_000 })
+    await prompt.getByRole('button', { name: /^立即更新/ }).click()
+    await expect(prompt.getByRole('button', { name: '退出并安装', exact: true })).toBeVisible({ timeout: 10_000 })
+    await expect(prompt.getByText('完整安装包', { exact: true })).toBeVisible()
+    await expect(prompt.getByText(/已自动切换为完整安装包/)).toBeVisible()
+    await runningFallback.page.screenshot({ path: testInfo.outputPath('modal-fallback-ready.png') })
+    expect(await state(runningFallback.page)).toMatchObject({
+      phase: 'idle',
+      application: { phase: 'ready', mode: 'full', version: '999.2.0' },
+    })
+  } finally {
+    await runningFallback.close()
+    await rm(workDir, { recursive: true, force: true })
   }
 })

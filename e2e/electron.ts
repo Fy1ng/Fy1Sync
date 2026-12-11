@@ -17,7 +17,7 @@ export interface RunningApplication {
   page: Page
   restart(): Promise<void>
   close(): Promise<void>
-  setOnlineUpdateResponses(responses: Record<string, string>, fail?: boolean): Promise<void>
+  setOnlineUpdateResponses(responses: Record<string, string>, fail?: boolean, statuses?: Record<string, number>): Promise<void>
 }
 
 /** Launch the built application with a disposable profile and data directory. */
@@ -25,7 +25,19 @@ export async function launchApplication(label: string, options: { softwareVideo?
   strictOffline?: boolean
   windowMode?: 'single' | 'split'
   extraEnv?: Record<string, string>
-  onlineUpdates?: { source: OnlineUpdateSource; responses: Record<string, string>; autoCheck?: boolean; checkIntervalMs?: number }
+  onlineUpdates?: {
+    source: OnlineUpdateSource
+    responses: Record<string, string>
+    statuses?: Record<string, number>
+    autoCheck?: boolean
+    checkIntervalMs?: number
+    installSupported?: boolean
+    coreSupported?: boolean
+    installDir?: string
+    currentRuntimeFingerprint?: string | null
+    activeCoreSlot?: 'a' | 'b' | null
+    requireNsisRegistry?: boolean
+  }
   seedUserData?: (userDataDir: string) => Promise<void> | void
 } = {}): Promise<RunningApplication> {
   const dataDir = path.join(testDataRoot, randomUUID().slice(0, 12))
@@ -60,14 +72,21 @@ export async function launchApplication(label: string, options: { softwareVideo?
       : (options.liveNetwork || process.env.STREAM_SYNC_LIVE_TESTS === '1' || process.env.STREAM_SYNC_YOUTUBE_ADAPTIVE === '1' ? '0' : '1'),
     TEMP: temporaryDir, TMP: temporaryDir, TMPDIR: temporaryDir,
   })
-  const setOnlineUpdateResponses = async (responses: Record<string, string>, fail = false) => {
+  const setOnlineUpdateResponses = async (responses: Record<string, string>, fail = false, statuses?: Record<string, number>) => {
     if (!options.onlineUpdates || env.STREAM_SYNC_OFFLINE_E2E !== '1') throw new Error('Online update fixture requires an offline test profile')
     const content = JSON.stringify({
       source: options.onlineUpdates.source,
       responses,
       fail,
+      ...(statuses ?? options.onlineUpdates.statuses ? { statuses: statuses ?? options.onlineUpdates.statuses } : {}),
       ...(options.onlineUpdates.autoCheck ? { autoCheck: true } : {}),
       ...(options.onlineUpdates.checkIntervalMs !== undefined ? { checkIntervalMs: options.onlineUpdates.checkIntervalMs } : {}),
+      ...(options.onlineUpdates.installSupported !== undefined ? { installSupported: options.onlineUpdates.installSupported } : {}),
+      ...(options.onlineUpdates.coreSupported !== undefined ? { coreSupported: options.onlineUpdates.coreSupported } : {}),
+      ...(options.onlineUpdates.installDir !== undefined ? { installDir: options.onlineUpdates.installDir } : {}),
+      ...(options.onlineUpdates.currentRuntimeFingerprint !== undefined ? { currentRuntimeFingerprint: options.onlineUpdates.currentRuntimeFingerprint } : {}),
+      ...(options.onlineUpdates.activeCoreSlot !== undefined ? { activeCoreSlot: options.onlineUpdates.activeCoreSlot } : {}),
+      ...(options.onlineUpdates.requireNsisRegistry !== undefined ? { requireNsisRegistry: options.onlineUpdates.requireNsisRegistry } : {}),
     })
     if (Buffer.byteLength(content) > 96 * 1_048_576) throw new Error('Online update fixture exceeds the offline transport limit')
     await mkdir(env.STREAM_SYNC_DATA_DIR!, { recursive: true })

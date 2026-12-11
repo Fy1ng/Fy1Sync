@@ -46,7 +46,7 @@ async function verifyLocalArtifacts(directory, version) {
   const expected = [...packages, CHECKSUMS_FILE].sort()
   const actual = (await readdir(directory)).sort()
   if (JSON.stringify(actual) !== JSON.stringify(expected)) {
-    throw new Error(`Artifact directory must contain exact 13 release files for ${version}`)
+    throw new Error(`Artifact directory must contain exact ${expected.length} release files for ${version}`)
   }
   // Always upload binary packages first and SHA256SUMS.txt last.
   const orderedNames = [...packages, CHECKSUMS_FILE]

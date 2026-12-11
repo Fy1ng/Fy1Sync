@@ -15,7 +15,9 @@ test('renderReleaseNotes places clickable multi-platform download links and onbo
   assert.ok(onboardingHeading > downloadHeading)
   assert.ok(changelogHeading > onboardingHeading)
 
-  for (const filename of [...expectedReleasePackages('0.5.1'), 'SHA256SUMS.txt']) {
+  const allPackages = expectedReleasePackages('0.5.1')
+  assert.ok(allPackages.includes('Fy1Sync-0.5.1-win-x64-core.bin'))
+  for (const filename of [...allPackages.filter(name => !name.endsWith('-win-x64-core.bin')), 'SHA256SUMS.txt']) {
     assert.ok(output.includes(`https://github.com/Fy1ng/Fy1Sync/releases/download/v0.5.1/${filename}`), `missing GitHub link for ${filename}`)
     assert.ok(output.includes(`https://gitcode.com/Fy1ng/Fy1Sync/releases/download/v0.5.1/${filename}`), `missing GitCode link for ${filename}`)
   }

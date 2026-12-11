@@ -1,10 +1,31 @@
 import { createHash, generateKeyPairSync, sign } from 'node:crypto'
-import { link, mkdir, mkdtemp, opendir, readFile, readdir, rename, rm, symlink, writeFile } from 'node:fs/promises'
+import fs from 'node:fs'
+import { link, mkdir, mkdtemp, opendir, readFile, readdir, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises'
+import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { cleanupLegacyFrontendUpdates, OnlineUpdateService, readVerifiedUpdateArchive, type OnlineUpdateServiceOptions } from './onlineUpdateService'
-import type { ApplicationUpdateEntry, OnlineUpdateSource, SignedUpdateCatalog } from './onlineUpdateContracts'
+import {
+  cleanupLegacyFrontendUpdates,
+  OnlineUpdateService,
+  readVerifiedUpdateArchive,
+  readVerifiedUpdateArchiveV2,
+  type OnlineUpdateServiceOptions,
+} from './onlineUpdateService'
+import {
+  acquireSlotLease,
+  coreSlotDir,
+  coreStatePath,
+  createMemoryLockProvider,
+  readCoreSlotStateSync,
+  recordFailedCoreVersionSync,
+} from './coreSlots'
+import { writeInstallCatalogWatermarkSync } from './coreCatalogWatermark'
+import { packCoreContainer } from './coreUpdateContainer'
+import type { ApplicationUpdateEntry, CoreUpdateEntry, OnlineUpdateSource, SignedUpdateCatalog } from './onlineUpdateContracts'
+
+const require = createRequire(import.meta.url)
+const { createPackage } = require('@electron/asar') as { createPackage(src: string, dest: string): Promise<void> }
 
 interface WireCatalog {
   kind: 'fy1sync-update-catalog'
@@ -114,7 +135,7 @@ describe('signed online update service', () => {
     expect(await f.service.check()).toMatchObject({ phase: 'idle', application: { phase: 'available', version: '0.3.0' } })
     expect(f.request.mock.calls.map(([url]) => String(url))).toEqual([primary, legacy])
     expect(readVerifiedUpdateArchive(f.root, f.source)?.latest.catalog).toEqual({
-      kind: 'fy1sync-update-catalog', schemaVersion: 1, revision: 3, hasLegacyFrontend: true, application: f.catalog.application,
+      kind: 'fy1sync-update-catalog', schemaVersion: 1, revision: 3, hasLegacyFrontend: true, application: f.catalog.application, core: null,
     })
 
     const { payload } = f.signCatalog({ ...latest, revision: 4 })
@@ -666,5 +687,314 @@ describe('legacy frontend cache background cleanup', () => {
     expect(timedOutDir.budgetExceeded).toBe(true)
     expect(timedOutDir.removedDirs).toBe(0)
     expect(await readdir(emptyAssets)).toEqual([])
+  })
+})
+
+describe('incremental core updates, v2 dual-archive isolation, and automatic fallback', () => {
+  async function createCoreFixture(overrides: Partial<OnlineUpdateServiceOptions> = {}) {
+    const root = await mkdtemp(path.join(await realpath(tmpdir()), 'fy1sync-online-tests-'))
+    roots.push(root)
+    const userDataDir = path.join(root, 'userData')
+    const installDir = path.join(root, 'install')
+    const stage = path.join(root, 'stage')
+    await mkdir(userDataDir, { recursive: true })
+    await mkdir(path.join(installDir, 'resources', 'core', 'a'), { recursive: true })
+    await mkdir(stage, { recursive: true })
+    await writeFile(path.join(installDir, 'Fy1Sync.exe'), 'MZ-app')
+    await writeFile(path.join(installDir, 'Uninstall Fy1Sync.exe'), 'MZ-uninst')
+
+    const makeAsar = async (ver: string) => {
+      const dir = path.join(stage, `asar-${ver}-${Math.random().toString(36).slice(2)}`)
+      await mkdir(path.join(dir, 'electron'), { recursive: true })
+      await writeFile(path.join(dir, 'package.json'), JSON.stringify({ name: 'fy1sync', version: ver, main: 'electron/main.cjs' }))
+      await writeFile(path.join(dir, 'electron', 'main.cjs'), `module.exports = { version: ${JSON.stringify(ver)} }\n`)
+      const out = path.join(stage, `app-${ver}-${Math.random().toString(36).slice(2)}.asar`)
+      await createPackage(dir, out)
+      return readFile(out)
+    }
+
+    const slotAAsar = await makeAsar('0.9.0')
+    const slotARuntime = Buffer.from('// runtime 0.9.0\n')
+    await writeFile(path.join(coreSlotDir(installDir, 'a'), 'app.asar'), slotAAsar)
+    await writeFile(path.join(coreSlotDir(installDir, 'a'), 'network-runtime.cjs'), slotARuntime)
+    await writeFile(coreStatePath(installDir), JSON.stringify({
+      schemaVersion: 1,
+      phase: 'committed',
+      activeSlot: 'a',
+      version: '0.9.0',
+      asarSha256: createHash('sha256').update(slotAAsar).digest('hex'),
+      asarBytes: slotAAsar.length,
+      networkRuntimeSha256: createHash('sha256').update(slotARuntime).digest('hex'),
+      networkRuntimeBytes: slotARuntime.length,
+    }))
+
+    const targetAsar = await makeAsar('0.9.1')
+    const targetRuntime = Buffer.from('// runtime 0.9.1\n')
+    const packedCore = packCoreContainer({ asarBytes: targetAsar, networkRuntimeBytes: targetRuntime })
+    const installer = Buffer.alloc(120_000, 0x42)
+    installer.write('MZ')
+    const installerHash = createHash('sha256').update(installer).digest('hex')
+    const runtimeFingerprint = 'f'.repeat(64)
+
+    const keys = generateKeyPairSync('ed25519')
+    const source: OnlineUpdateSource = {
+      publicKey: keys.publicKey.export({ type: 'spki', format: 'der' }).toString('base64'),
+      mirrors: [
+        { id: 'github', manifestUrl: 'https://updates.example.org/manifest.txt' },
+        { id: 'gitcode', manifestUrl: 'https://mirror.example.org/manifest.txt' },
+      ],
+    }
+    const signEnvelope = (wire: Record<string, unknown>): SignedUpdateCatalog => {
+      const payload = Buffer.from(JSON.stringify(wire))
+      return { payload: payload.toString('base64'), signature: sign(null, payload, keys.privateKey).toString('base64') }
+    }
+    const appEntry: ApplicationUpdateEntry = {
+      version: '0.9.1',
+      platform: 'win32',
+      arch: 'x64',
+      sha256: installerHash,
+      bytes: installer.length,
+      notes: '## 更新内容\n\n- 增量更新测试版本',
+      downloads: {
+        github: { url: 'https://downloads.example.org/github/setup.exe', redirectOrigins: [] },
+        gitcode: { url: 'https://downloads.example.org/gitcode/setup.exe', redirectOrigins: [] },
+      },
+    }
+    const coreEntry: CoreUpdateEntry = {
+      version: '0.9.1',
+      platform: 'win32',
+      arch: 'x64',
+      runtimeFingerprint,
+      sha256: packedCore.sha256,
+      bytes: packedCore.bytes,
+      asar: packedCore.asar,
+      networkRuntime: packedCore.networkRuntime,
+      downloads: {
+        github: { url: 'https://downloads.example.org/github/core.bin', redirectOrigins: [] },
+        gitcode: { url: 'https://downloads.example.org/gitcode/core.bin', redirectOrigins: [] },
+      },
+    }
+
+    const replies = new Map<string, () => Response | Promise<Response>>()
+    const serveV1 = (revision: number, app: ApplicationUpdateEntry | null = appEntry) => {
+      const env = signEnvelope({ kind: 'fy1sync-update-catalog', schemaVersion: 1, revision, frontend: null, application: app })
+      for (const mirror of source.mirrors) replies.set(mirror.manifestUrl, () => Response.json(env))
+      return env
+    }
+    const serveV2 = (revision: number, app: ApplicationUpdateEntry | null = appEntry, core: CoreUpdateEntry | null = coreEntry) => {
+      const env = signEnvelope({ kind: 'fy1sync-update-catalog', schemaVersion: 2, revision, application: app, core })
+      for (const mirror of source.mirrors) {
+        const v2Url = mirror.manifestUrl.replace(/\/manifest\.txt$/, '/manifest-v2.txt')
+        replies.set(v2Url, () => Response.json(env))
+      }
+      return env
+    }
+    for (const dl of Object.values(appEntry.downloads)) replies.set(dl.url, () => new Response(new Uint8Array(installer)))
+    for (const dl of Object.values(coreEntry.downloads)) replies.set(dl.url, () => new Response(new Uint8Array(packedCore.container)))
+
+    const lockProvider = createMemoryLockProvider()
+    const request = vi.fn(async (input: Parameters<typeof fetch>[0]) => {
+      const fn = replies.get(String(input))
+      if (!fn) return new Response('Not Found', { status: 404 })
+      return fn()
+    })
+    const options: OnlineUpdateServiceOptions = {
+      userDataDir,
+      installDir,
+      source,
+      currentAppVersion: '0.9.0',
+      installSupported: true,
+      coreSupported: true,
+      currentRuntimeFingerprint: runtimeFingerprint,
+      activeCoreSlot: 'a',
+      lockProvider,
+      requireNsisRegistry: false,
+      request,
+      resolve: async () => ['93.184.216.34'],
+      now: () => 1_795_000_000_000,
+      ...overrides,
+    }
+    const createService = (extra: Partial<OnlineUpdateServiceOptions> = {}) => {
+      const svc = new OnlineUpdateService({ ...options, ...extra })
+      services.push(svc)
+      return svc
+    }
+    return {
+      root, userDataDir, installDir, source, appEntry, coreEntry, packedCore, installer,
+      runtimeFingerprint, lockProvider, replies, request, signEnvelope, serveV1, serveV2, createService,
+    }
+  }
+
+  it('downloads, unpacks, and switches an incremental core update without overwriting v1 catalog.json', async () => {
+    const f = await createCoreFixture()
+    f.serveV1(1)
+    f.serveV2(1)
+    const service = f.createService()
+
+    const checked = await service.check()
+    expect(checked.phase).toBe('idle')
+    expect(checked.application).toMatchObject({ phase: 'available', mode: 'core', version: '0.9.1', totalBytes: f.packedCore.bytes, fallbackReason: null })
+    // v2 persists strictly in catalog-v2.json, leaving catalog.json untouched for downgrade safety
+    expect(readVerifiedUpdateArchive(f.userDataDir, f.source)).toBeNull()
+    expect(readVerifiedUpdateArchiveV2(f.userDataDir, f.source)?.latest.catalog.schemaVersion).toBe(2)
+
+    const downloaded = await service.download()
+    expect(downloaded.phase).toBe('idle')
+    expect(downloaded.application).toMatchObject({ phase: 'ready', mode: 'core', version: '0.9.1' })
+    expect(service.applyMode()).toBe('core')
+
+    // Occupied inactive slot B rejects cleanly without locking the version
+    const busyLease = acquireSlotLease(f.installDir, 'b', 'other-window', f.lockProvider)
+    const busyOutcome = await service.prepareAndSwitchCoreSlot()
+    expect(busyOutcome).toMatchObject({ ok: false, busy: true, fallbackToFull: false })
+    busyLease.release()
+
+    // Once free, switching writes slot B and transitions state.json to verifying
+    const switched = await service.prepareAndSwitchCoreSlot()
+    expect(switched).toMatchObject({ ok: true, targetSlot: 'b', version: '0.9.1' })
+    expect(readCoreSlotStateSync(f.installDir)).toMatchObject({ phase: 'verifying', activeSlot: 'b', previousSlot: 'a', targetVersion: '0.9.1' })
+  })
+
+  it('falls back to v1 ONLY on 404 before v2 verification, promotes equal-revision v1->v2, and refuses v2->v1 downgrade', async () => {
+    const f = await createCoreFixture()
+    f.serveV1(2)
+    // manifest-v2.txt returns 404 initially -> falls back cleanly to v1
+    const service = f.createService()
+    const v1State = await service.check()
+    expect(v1State.phase).toBe('idle')
+    expect(v1State.application).toMatchObject({ phase: 'available', mode: 'full', version: '0.9.1' })
+    expect(readVerifiedUpdateArchive(f.userDataDir, f.source)?.latest.catalog.revision).toBe(2)
+
+    // Equal-revision v1 -> v2 promotion succeeds when application projection matches
+    f.serveV2(2)
+    const promoted = await service.check()
+    expect(promoted.phase).toBe('idle')
+    expect(promoted.application).toMatchObject({ phase: 'available', mode: 'core', version: '0.9.1' })
+
+    // Once v2 has been verified, a 404 on manifest-v2.txt MUST NOT silently downgrade back to v1
+    for (const mirror of f.source.mirrors) {
+      f.replies.delete(mirror.manifestUrl.replace(/\/manifest\.txt$/, '/manifest-v2.txt'))
+    }
+    const deniedDowngrade = await service.check()
+    expect(deniedDowngrade.phase).toBe('error')
+  })
+
+  it('auto-falls back inline from core to full NSIS on 404 or corrupt core.bin, but never on network error or cancel', async () => {
+    const f = await createCoreFixture()
+    f.serveV2(1)
+    // Simulate mirror missing core.bin (HTTP 404) while setup.exe is available
+    f.replies.set(f.coreEntry.downloads.gitcode!.url, () => new Response('Not Found', { status: 404 }))
+    const service = f.createService()
+    await service.check()
+
+    const transitions: Array<{ phase: string; mode: string }> = []
+    service.subscribe(s => transitions.push({ phase: s.application.phase, mode: s.application.mode }))
+    const outcome = await service.download()
+    expect(outcome.phase).toBe('idle')
+    expect(outcome.application).toMatchObject({ phase: 'ready', mode: 'full', version: '0.9.1', totalBytes: f.installer.length })
+    expect(outcome.application.fallbackReason).toContain('自动切换为完整安装包')
+    expect(transitions.some(t => t.phase === 'downloading' && t.mode === 'core')).toBe(true)
+    expect(transitions.some(t => t.phase === 'downloading' && t.mode === 'full')).toBe(true)
+
+    // Network/transport failure (TypeError) must NOT auto-fallback to full NSIS
+    const fNet = await createCoreFixture()
+    fNet.serveV2(1)
+    fNet.replies.set(fNet.coreEntry.downloads.gitcode!.url, () => { throw new TypeError('network down') })
+    const netService = fNet.createService()
+    await netService.check()
+    const netOutcome = await netService.download()
+    expect(netOutcome.phase).toBe('error')
+    expect(netOutcome.application.mode).toBe('core')
+    expect(fNet.request.mock.calls.some(([u]) => String(u).endsWith('setup.exe'))).toBe(false)
+  })
+
+  it('falls back to full installer on runtimeFingerprint mismatch, rollback lock, and cross-profile withdrawal watermark', async () => {
+    // 1. Fingerprint mismatch
+    const f = await createCoreFixture({ currentRuntimeFingerprint: '0'.repeat(64) })
+    f.serveV2(1)
+    const fpService = f.createService({ currentRuntimeFingerprint: '0'.repeat(64) })
+    const fpChecked = await fpService.check()
+    expect(fpChecked.application).toMatchObject({ phase: 'available', mode: 'full', version: '0.9.1' })
+    expect(fpChecked.application.fallbackReason).toContain('运行环境')
+
+    // 2. Rollback lock in failed-versions.json surfaces one-time notice and selects full mode
+    const fRb = await createCoreFixture()
+    fRb.serveV2(1)
+    recordFailedCoreVersionSync(fRb.installDir, {
+      version: '0.9.1',
+      coreSha256: fRb.coreEntry.sha256,
+      txId: '11111111-1111-4111-8111-111111111111',
+      status: 'rolled-back',
+      reason: 'previous-attempt-crashed',
+      recordedAt: 1000,
+    })
+    const rbService = fRb.createService()
+    expect(rbService.state().message).toContain('自动回退')
+    const rbChecked = await rbService.check()
+    expect(rbChecked.application).toMatchObject({ phase: 'available', mode: 'full', version: '0.9.1' })
+
+    // 3. Cross-profile install-scoped higher-revision withdrawal watermark revokes core eligibility before switch
+    const fWm = await createCoreFixture()
+    fWm.serveV2(1)
+    const wmService = fWm.createService()
+    await wmService.check()
+    await wmService.download()
+    expect(wmService.applyMode()).toBe('core')
+    const v1Withdrawal = fWm.signEnvelope({ kind: 'fy1sync-update-catalog', schemaVersion: 1, revision: 2, frontend: null, application: null })
+    writeInstallCatalogWatermarkSync(fWm.installDir, fWm.source, { latestV1: v1Withdrawal }, fWm.lockProvider)
+    const switchResult = await wmService.prepareAndSwitchCoreSlot()
+    expect(switchResult.ok).toBe(false)
+    expect(readCoreSlotStateSync(fWm.installDir)?.phase).toBe('committed')
+  })
+
+  it('isolates v2 installer proof in installer-v2.json, preserves ready fallback installer across restarts, and closes in-flight/before-quit races', async () => {
+    // 1. Auto-fallback full installer from v2 writes installer-v2.json (never installer.json) and stays ready across restart
+    const f = await createCoreFixture()
+    f.serveV2(1)
+    f.replies.set(f.coreEntry.downloads.gitcode!.url, () => new Response('Not Found', { status: 404 }))
+    const svc1 = f.createService()
+    await svc1.check()
+    const downloaded = await svc1.download()
+    expect(downloaded.application).toMatchObject({ phase: 'ready', mode: 'full', version: '0.9.1' })
+    expect(fs.existsSync(path.join(f.userDataDir, 'online-updates', 'installer-v2.json'))).toBe(true)
+    expect(fs.existsSync(path.join(f.userDataDir, 'online-updates', 'installer.json'))).toBe(false)
+
+    // Simulate app restart (new service instance with fresh empty sessionFailedCores)
+    const svc2 = f.createService()
+    await vi.waitFor(() => {
+      expect(svc2.state().application).toMatchObject({ phase: 'ready', mode: 'full', version: '0.9.1' })
+    })
+    const verifiedPath = await svc2.installerPath()
+    expect(svc2.verifyInstallerStillAuthorizedSync(verifiedPath)).toBe(true)
+
+    // Even after dispose() during shutdown, a withdrawal arriving in catalog-watermark.json aborts installer launch
+    svc2.dispose()
+    expect(svc2.verifyInstallerStillAuthorizedSync(verifiedPath)).toBe(true)
+    const withdrawalV2 = f.signEnvelope({ kind: 'fy1sync-update-catalog', schemaVersion: 2, revision: 2, application: null, core: null })
+    writeInstallCatalogWatermarkSync(f.installDir, f.source, { latestV2: withdrawalV2 }, f.lockProvider)
+    expect(svc2.verifyInstallerStillAuthorizedSync(verifiedPath)).toBe(false)
+
+    // 2. In-flight v2 trust established by another profile blocks v1 fallback acceptance
+    const fRace = await createCoreFixture()
+    const v1Rev1 = fRace.signEnvelope({ kind: 'fy1sync-update-catalog', schemaVersion: 1, revision: 1, frontend: null, application: fRace.appEntry })
+    const v2Rev1 = fRace.signEnvelope({ kind: 'fy1sync-update-catalog', schemaVersion: 2, revision: 1, application: fRace.appEntry, core: fRace.coreEntry })
+    fRace.replies.set(fRace.source.mirrors[0]!.manifestUrl, () => {
+      // Simulate profile B establishing v2 trust in catalog-watermark.json while profile A's v1 fetch is in flight
+      writeInstallCatalogWatermarkSync(fRace.installDir, fRace.source, { latestV2: v2Rev1 }, fRace.lockProvider)
+      return new Response(JSON.stringify(v1Rev1), { status: 200 })
+    })
+    const raceSvc = fRace.createService()
+    const raceOutcome = await raceSvc.check()
+    expect(raceOutcome.phase).toBe('error')
+    expect(readVerifiedUpdateArchive(fRace.userDataDir, fRace.source)).toBeNull()
+
+    // 3. Corrupt catalog-watermark.json fails closed (never treated as missing)
+    const fCorrupt = await createCoreFixture()
+    fCorrupt.serveV2(1)
+    await writeFile(path.join(fCorrupt.installDir, 'resources', 'core', 'catalog-watermark.json'), '{corrupt')
+    const corruptSvc = fCorrupt.createService()
+    expect(corruptSvc.state().application.phase).toBe('error')
+    const corruptCheck = await corruptSvc.check()
+    expect(corruptCheck.phase).toBe('error')
   })
 })

@@ -9,7 +9,7 @@ import { AppUpdateSettings, StartupUpdatePrompt } from './AppUpdate'
 import { extractPrimaryReleaseNotes } from './releaseNotes'
 
 const empty: OnlineUpdateItemState = {
-  phase: 'unavailable', version: null, notes: null, downloadedBytes: 0, totalBytes: null,
+  phase: 'unavailable', mode: 'full', fallbackReason: null, version: null, notes: null, downloadedBytes: 0, totalBytes: null,
   message: '尚未读取签名清单.',
 }
 const base: OnlineUpdateState = {
@@ -78,8 +78,9 @@ describe('signed online update settings', () => {
   it.each(['available', 'ready', 'downloading', 'error'] as const)('offers one application action for phase %s', async applicationPhase => {
     current = { ...available, application: { ...available.application, phase: applicationPhase } }
     render(<AppUpdateSettings />)
-    const action = await screen.findByRole('button', { name: '更新到 0.3.0' })
-    expect(update().getAllByRole('button', { name: /^更新到 / })).toHaveLength(1)
+    const expectedLabel = applicationPhase === 'ready' ? '退出并安装' : '更新到 0.3.0'
+    const action = await screen.findByRole('button', { name: expectedLabel })
+    expect(update().getAllByRole('button', { name: /^(?:更新到 |退出并安装|重启并更新)/ })).toHaveLength(1)
     expect(screen.queryByText('已是最新版本')).toBeNull()
     if (applicationPhase === 'downloading') {
       expect(action).toBeDisabled()
@@ -219,7 +220,7 @@ describe('signed online update settings', () => {
     render(<AppUpdateSettings />)
     fireEvent.click(await screen.findByRole('button', { name: '更新到 0.3.0' }))
     await screen.findByText('已下载并校验')
-    const apply = screen.getByRole('button', { name: '更新到 0.3.0' })
+    const apply = screen.getByRole('button', { name: '退出并安装' })
     expect(screen.getByText('将结束播放、退出应用并打开安装向导')).toBeInTheDocument()
     expect(calls('downloadOnlineUpdate')).toEqual([['downloadOnlineUpdate', { kind: 'application' }]])
     expect(calls('applyOnlineUpdate')).toHaveLength(0)
@@ -343,7 +344,7 @@ describe('signed online update settings', () => {
     fireEvent.click(screen.getByRole('button', { name: '检查更新' }))
     publish({ ...available, application: { ...available.application, phase: 'ready' } })
     await act(async () => checked.resolve(success(base)))
-    expect(update().getByRole('button', { name: '更新到 0.3.0' })).toBeEnabled()
+    expect(update().getByRole('button', { name: '退出并安装' })).toBeEnabled()
     expect(screen.getByText('已下载并校验')).toBeInTheDocument()
     expect(calls('applyOnlineUpdate')).toHaveLength(0)
   })
@@ -358,7 +359,7 @@ describe('signed online update settings', () => {
     await screen.findByRole('alert')
     await waitFor(() => expect(calls('getOnlineUpdateState')).toHaveLength(2))
     expect(screen.getByRole('combobox', { name: '更新来源' })).toHaveValue('gitcode')
-    expect(update().getByRole('button', { name: '更新到 0.3.0' })).toBeEnabled()
+    expect(update().getByRole('button', { name: '退出并安装' })).toBeEnabled()
     expect(screen.getByRole('button', { name: '检查更新' })).toBeEnabled()
     expect(calls('setOnlineUpdateSource')).toHaveLength(0)
   })
@@ -405,11 +406,11 @@ describe('signed online update settings', () => {
     const confirmation = deferred<ApiResult<{ accepted: boolean }>>()
     handlers.set('applyOnlineUpdate', () => confirmation.promise)
     render(<AppUpdateSettings />)
-    const button = await screen.findByRole('button', { name: '更新到 0.3.0' })
+    const button = await screen.findByRole('button', { name: '退出并安装' })
     fireEvent.click(button)
     fireEvent.click(button)
     expect(button).toBeDisabled()
-    expect(update().getAllByRole('button', { name: /^更新到 / })).toHaveLength(1)
+    expect(update().getAllByRole('button', { name: /^(?:更新到 |退出并安装|重启并更新)/ })).toHaveLength(1)
     expect(screen.getByRole('button', { name: '检查更新' })).toBeDisabled()
     expect(calls('applyOnlineUpdate')).toHaveLength(1)
     await act(async () => confirmation.resolve(success({ accepted: true })))
@@ -559,5 +560,87 @@ describe('startup and periodic update prompt', () => {
     const parsed = extractPrimaryReleaseNotes(malformed)
     expect(parsed).toHaveLength(2)
     expect(parsed[1]).toEqual({ kind: 'list', items: [{ text: '正常条目', children: [] }] })
+  })
+
+  it('supports in-modal incremental download, progress, hide-without-cancelling, auto-fallback banner, and restart CTA', async () => {
+    const coreAvailable: OnlineUpdateState = {
+      ...available,
+      application: {
+        ...available.application,
+        phase: 'available',
+        mode: 'core',
+        fallbackReason: null,
+        version: '0.9.1',
+        totalBytes: 9_961_472,
+        notes: '## 更新内容\n\n- 支持应用内增量快速更新',
+      },
+    }
+    const downloadReq = deferred<ApiResult<OnlineUpdateState>>()
+    handlers.set('downloadOnlineUpdate', () => downloadReq.promise)
+    handlers.set('applyOnlineUpdate', () => Promise.resolve(success({ accepted: true })))
+
+    render(<StartupUpdatePrompt />)
+    emitStartupUpdate(coreAvailable)
+
+    const dialog = screen.getByRole('dialog', { name: '发现新版本' })
+    expect(within(dialog).getByText('增量更新')).toBeInTheDocument()
+    const downloadBtn = within(dialog).getByRole('button', { name: '立即更新（9.5 MB）' })
+    expect(within(dialog).getByRole('link', { name: '打开发布页' })).toHaveAttribute('href', 'https://gitcode.com/Fy1ng/Fy1Sync/releases')
+
+    // Trigger download directly inside modal
+    fireEvent.click(downloadBtn)
+    expect(calls('downloadOnlineUpdate')).toEqual([['downloadOnlineUpdate', { kind: 'application' }]])
+
+    // Live progress pushed via online-update topic
+    publish({
+      ...coreAvailable,
+      application: { ...coreAvailable.application, phase: 'downloading', downloadedBytes: 4_718_592 },
+    })
+    expect(within(dialog).getByRole('progressbar', { name: '更新下载进度' })).toBeInTheDocument()
+    expect(within(dialog).getByText('4.5 MB / 9.5 MB')).toBeInTheDocument()
+    expect(within(dialog).getByRole('button', { name: '取消下载' })).toBeEnabled()
+
+    // Dismissing with "稍后" hides modal WITHOUT cancelling the active download
+    fireEvent.click(within(dialog).getByRole('button', { name: '稍后' }))
+    expect(screen.queryByRole('dialog', { name: '发现新版本' })).toBeNull()
+    expect(calls('cancelOnlineUpdate')).toHaveLength(0)
+
+    // Reopen when core update is ready -> shows "重启并更新"
+    const coreReady: OnlineUpdateState = {
+      ...coreAvailable,
+      application: { ...coreAvailable.application, phase: 'ready', downloadedBytes: 9_961_472 },
+    }
+    await act(async () => downloadReq.resolve(success(coreReady)))
+    emitStartupUpdate(coreReady)
+    const readyDialog = screen.getByRole('dialog', { name: '发现新版本' })
+    const restartBtn = within(readyDialog).getByRole('button', { name: '重启并更新' })
+    fireEvent.click(restartBtn)
+    await waitFor(() => expect(calls('applyOnlineUpdate')).toEqual([['applyOnlineUpdate', { kind: 'application' }]]))
+
+    // Auto-fallback to full NSIS shows fallback banner and full-installer CTA
+    publish({
+      ...coreAvailable,
+      application: {
+        ...coreAvailable.application,
+        phase: 'available',
+        mode: 'full',
+        totalBytes: 197_132_288,
+        fallbackReason: '本次更新包含底层运行环境或组件升级，已自动切换为完整安装包',
+      },
+    })
+    expect(within(readyDialog).getByText('完整安装包')).toBeInTheDocument()
+    expect(within(readyDialog).getByText('本次更新包含底层运行环境或组件升级，已自动切换为完整安装包')).toBeInTheDocument()
+    expect(within(readyDialog).getByRole('button', { name: '完整更新（188.0 MB）' })).toBeEnabled()
+  })
+
+  it('keeps incompatible portable/non-Windows modal to release-page link only', () => {
+    render(<StartupUpdatePrompt />)
+    emitStartupUpdate({
+      ...available,
+      application: { ...available.application, phase: 'incompatible', mode: 'full', version: '0.9.1' },
+    })
+    const dialog = screen.getByRole('dialog', { name: '发现新版本' })
+    expect(within(dialog).getByRole('link', { name: '打开发布页' })).toBeInTheDocument()
+    expect(within(dialog).queryByRole('button', { name: /立即更新|完整更新|重启并更新|退出并安装/ })).toBeNull()
   })
 })

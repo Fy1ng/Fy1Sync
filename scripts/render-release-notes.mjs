@@ -23,6 +23,7 @@ export function validateReleaseVersion(version) {
 export function expectedReleasePackages(version) {
   validateReleaseVersion(version)
   return [
+    `Fy1Sync-${version}-win-x64-core.bin`,
     `Fy1Sync-${version}-win-x64-nsis.exe`,
     `Fy1Sync-${version}-win-x64-portable.zip`,
     ...['x64', 'arm64'].flatMap(arch => ['dmg', 'zip'].map(ext => `Fy1Sync-${version}-mac-${arch}.${ext}`)),
