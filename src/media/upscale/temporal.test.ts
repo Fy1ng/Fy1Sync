@@ -36,29 +36,37 @@ describe('camera temporal history', () => {
     const writeBuffer = vi.fn()
     const pass = { setPipeline: vi.fn(), setBindGroup: vi.fn(), dispatchWorkgroups: vi.fn(), draw: vi.fn(), end: vi.fn() }
     const pipeline = { getBindGroupLayout: () => ({}) }
+    const createBindGroup = vi.fn(() => ({}))
     const device = {
       createShaderModule: () => ({}), createComputePipelineAsync: async () => pipeline, createRenderPipelineAsync: async () => pipeline,
-      createBindGroup: () => ({}), queue: { writeBuffer },
+      createBindGroup, queue: { writeBuffer },
       createBuffer: () => { const buffer = { destroy: vi.fn() }; buffers.push(buffer); return buffer },
       createTexture: () => { const texture = { createView: vi.fn(() => ({})), destroy: vi.fn() }; textures.push(texture); return texture },
     } as unknown as GpuDevice
     const encoder = { beginComputePass: () => pass, beginRenderPass: () => pass, copyTextureToTexture: vi.fn() } as unknown as GpuEncoder
     const cleaner = await TemporalCleaner.create(device)
     cleaner.prepare({ width: 226, height: 128 })
-    const current = { createView: () => ({}), destroy: () => {} }
+    const currentCreateView = vi.fn(() => ({}))
+    const current = { createView: currentCreateView, destroy: () => {} }
     const first = cleaner.encode(encoder, current)
     expect(writeBuffer.mock.calls.at(-1)![2]).toEqual(new Uint32Array([226, 128, 0, 0]))
     const second = cleaner.encode(encoder, current)
     expect(first).not.toBe(second)
     expect(writeBuffer.mock.calls.at(-1)![2]).toEqual(new Uint32Array([226, 128, 1, 0]))
+    // Subsequent frames reuse cached views and bind groups instead of reallocating per frame.
+    expect(currentCreateView).toHaveBeenCalledTimes(1)
+    expect(createBindGroup).toHaveBeenCalledTimes(3)
     cleaner.prepare({ width: 226, height: 128 })
     expect(textures).toHaveLength(3)
     cleaner.invalidate()
     cleaner.encode(encoder, current)
     expect(writeBuffer.mock.calls.at(-1)![2][2]).toBe(0)
+    expect(createBindGroup).toHaveBeenCalledTimes(3)
     cleaner.prepare({ width: 227, height: 128 })
     expect(textures).toHaveLength(6)
     expect(textures.slice(0, 3).every(texture => texture.destroy.mock.calls.length === 1)).toBe(true)
+    cleaner.encode(encoder, current)
+    expect(createBindGroup).toHaveBeenCalledTimes(6)
     cleaner.releaseWorkingSet()
     expect(textures.slice(3, 6).every(texture => texture.destroy.mock.calls.length === 1)).toBe(true)
     cleaner.dispose()

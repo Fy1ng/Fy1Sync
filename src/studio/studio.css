@@ -727,7 +727,8 @@ button {
 }
 
 /* Drop idle backdrop-filter passes and blinking dots while chrome is hidden above fullscreen video. */
-.studio:fullscreen .theater[data-chrome='off']:not(:has(.pop[data-open])) :is(.topbar, .dock) :is(.btn-glass, .icon-btn.glass, .chip, .chip-swap) {
+.studio:fullscreen .theater[data-chrome='off']:not(:has(.pop[data-open])) :is(.topbar, .dock) :is(.btn-glass, .icon-btn.glass, .chip, .chip-swap, .capsule, .prompt),
+.studio:fullscreen .theater[data-chrome='off']:not(:has(.pop[data-open])) .quick-say[data-open='false']:not([data-dragging='true']) .quick-say-tab {
   backdrop-filter: none;
 }
 

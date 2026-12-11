@@ -127,7 +127,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   autoHighestQuality: true,
   preferAdaptive: true,
   youtubeDefaultQuality: 'highest',
-  cameraUpscale: 'performance',
+  cameraUpscale: 'off',
 }
 
 function clamp(value: unknown, min: number, max: number, fallback: number): number {

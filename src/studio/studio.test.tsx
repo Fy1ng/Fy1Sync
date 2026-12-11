@@ -17,7 +17,7 @@ import type { EmbeddedLoginState } from '../../electron/embeddedLoginContracts'
 import { primeMediaElement } from '../test/setup'
 import { sourceDanmakuRoom } from '../core/sourceDanmaku'
 import { parseRoomInput, roomFromInput, sourceTitle, SourceLoaderProvider } from './sources'
-import { Studio } from './Studio'
+import { shouldKeepParkedVideoLive, Studio } from './Studio'
 import { balanceOf, volumesFor } from './transport'
 import { AutoAlign, startAutoAlign } from './sync'
 import { Intake } from './Intake'
@@ -1801,5 +1801,82 @@ describe('the studio', () => {
       vi.useRealTimers()
       window.localStorage.removeItem('stream-syncer:topbar-collapsed')
     }
+  })
+
+  it('decides parked video live-paint policy cleanly across platforms, dual-stream sync, camera, popout, and split-screen states', () => {
+    const base = {
+      secondaryPopoutOpen: false,
+      showPreview: false,
+      secondaryInSplit: false,
+      otherEmpty: false,
+      mainEmpty: false,
+      pipPresentationReduced: false,
+      otherRole: 'commentary' as const,
+      framing: false,
+      cameraOverlayActive: true,
+    }
+    // Windows keeps hidden dual-stream and camera-only parked video off the live composited layer to avoid half-Hz throttling.
+    expect(shouldKeepParkedVideoLive({ ...base, windows: true })).toBe(false)
+    expect(shouldKeepParkedVideoLive({ ...base, windows: true, cameraOverlayActive: false })).toBe(false)
+    // macOS / Linux retain live paint for dual-stream rVFC matching and parked camera capture.
+    expect(shouldKeepParkedVideoLive({ ...base, windows: false })).toBe(true)
+    expect(shouldKeepParkedVideoLive({ ...base, windows: false, cameraOverlayActive: false })).toBe(true)
+    expect(shouldKeepParkedVideoLive({ ...base, windows: false, cameraOverlayActive: false, pipPresentationReduced: true })).toBe(false)
+    expect(shouldKeepParkedVideoLive({ ...base, windows: false, cameraOverlayActive: true, pipPresentationReduced: true })).toBe(true)
+    // Framing modal and independent secondary popout always keep live paint on every platform.
+    expect(shouldKeepParkedVideoLive({ ...base, windows: true, framing: true })).toBe(true)
+    expect(shouldKeepParkedVideoLive({ ...base, windows: true, secondaryPopoutOpen: true })).toBe(true)
+    // When secondary video is already mounted in PreviewPip, split-screen, or empty, parked host never paints live.
+    expect(shouldKeepParkedVideoLive({ ...base, windows: false, showPreview: true })).toBe(false)
+    expect(shouldKeepParkedVideoLive({ ...base, windows: false, secondaryInSplit: true })).toBe(false)
+    expect(shouldKeepParkedVideoLive({ ...base, windows: false, otherEmpty: true })).toBe(false)
+    // Non-Windows keeps hidden official video live for dual-stream frame matching unless presentation is reduced.
+    expect(shouldKeepParkedVideoLive({ ...base, windows: false, otherRole: 'official' })).toBe(true)
+    expect(shouldKeepParkedVideoLive({ ...base, windows: false, otherRole: 'official', pipPresentationReduced: true })).toBe(false)
+  })
+
+  it.each([
+    { platform: 'win32' as const, expectLiveDuringCamera: false },
+    { platform: 'darwin' as const, expectLiveDuringCamera: true },
+    { platform: 'linux' as const, expectLiveDuringCamera: true },
+  ])('on $platform keeps parked commentary video live during framing and avoids live-layer promotion on Windows', async ({ platform, expectLiveDuringCamera }) => {
+    vi.stubGlobal('streamSyncer', { ...window.streamSyncer, platform })
+    const session = makeSession()
+    renderStudio(session)
+    const commentary = session.engine.element('commentary')
+    Object.defineProperties(commentary, {
+      videoWidth: { configurable: true, value: 1280 },
+      videoHeight: { configurable: true, value: 720 },
+    })
+    await act(async () => {
+      await session.loadSource('official', { kind: 'test', url: '/test-sources/official.mp4', input: 'o', label: 'o', loop: true, viaProxy: false, platform: 'test' })
+      await session.loadSource('commentary', { kind: 'test', url: '/test-sources/commentary.mp4', input: `cam-${platform}`, label: 'c', loop: true, viaProxy: false, platform: 'test' })
+      primeMediaElement(session.engine.element('official'), { duration: 120, currentTime: 5 })
+      primeMediaElement(commentary, { duration: 120, currentTime: 5 })
+      session.flush()
+    })
+
+    fireEvent.click(screen.getByRole('button', { name: '隐藏小画面' }))
+    const parkedHost = commentary.parentElement
+    expect(parkedHost).toHaveClass('pip-parked')
+    expect(parkedHost?.classList.contains('is-live')).toBe(expectLiveDuringCamera)
+
+    const ctxSpy = vi.spyOn(HTMLCanvasElement.prototype, 'getContext')
+      .mockReturnValue({ drawImage: vi.fn() } as unknown as CanvasRenderingContext2D)
+    try {
+      fireEvent.click(screen.getByRole('button', { name: '框选主播摄像头' }))
+      const dialog = await screen.findByRole('dialog', { name: '摄像头小窗' })
+      expect(parkedHost).toHaveClass('is-live')
+
+      fireEvent.click(within(dialog).getByRole('button', { name: '保存' }))
+      await waitFor(() => expect(screen.queryByRole('dialog', { name: '摄像头小窗' })).toBeNull())
+    } finally {
+      ctxSpy.mockRestore()
+    }
+
+    expect(screen.getByRole('button', { name: '主播摄像头' })).toHaveClass('is-on')
+    expect(commentary.isConnected).toBe(true)
+    expect(commentary.parentElement).toBe(parkedHost)
+    expect(parkedHost?.classList.contains('is-live')).toBe(expectLiveDuringCamera)
   })
 })

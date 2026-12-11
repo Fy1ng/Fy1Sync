@@ -58,4 +58,35 @@ describe('camera load adaptation', () => {
     expect(forced.force('quality')).toBe(false)
     expect(forced.tier).toBe('performance')
   })
+
+  it('still downgrades when sustained overload has occasional single-frame clock jitter dips, without downgrading recovered bursts', () => {
+    // 90% overloaded (1 dip every 10 frames) previously reset consecutive=0 forever and never downgraded.
+    const jittery = new DegradeController('quality')
+    let downgraded: string | null = null
+    for (let i = 0; i < 65; i++) {
+      const ms = i % 10 === 5 ? 16.4 : 18.8
+      downgraded = jittery.observe(ms, 1000 / 60, { timing: 'timestamp-query', droppedFrame: false })
+      if (downgraded) break
+    }
+    expect(downgraded).toBe('performance')
+
+    // A burst that has already recovered for 12 frames MUST NOT downgrade even if full window is still 80% overloaded.
+    const recovered = new DegradeController('quality')
+    for (let i = 0; i < 48; i++) expect(recovered.observe(20, 1000 / 60)).toBeNull()
+    for (let i = 0; i < 12; i++) expect(recovered.observe(2, 1000 / 60)).toBeNull()
+    expect(recovered.tier).toBe('quality')
+
+    // Near-budget GPU time (>85%) coinciding with dropped frames triggers overload, whereas light GPU time (<85%) does not.
+    const nearBudgetDropping = new DegradeController('quality')
+    for (let i = 0; i < 59; i++) {
+      expect(nearBudgetDropping.observe(15, 1000 / 60, { timing: 'timestamp-query', droppedFrame: true })).toBeNull()
+    }
+    expect(nearBudgetDropping.observe(15, 1000 / 60, { timing: 'timestamp-query', droppedFrame: true })).toBe('performance')
+
+    const lightDropping = new DegradeController('quality')
+    for (let i = 0; i < 120; i++) {
+      expect(lightDropping.observe(8, 1000 / 60, { timing: 'timestamp-query', droppedFrame: true })).toBeNull()
+    }
+    expect(lightDropping.tier).toBe('quality')
+  })
 })
