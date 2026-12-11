@@ -283,6 +283,7 @@ describe('fullscreen danmaku compositing stylesheet invariants', () => {
     expect(renderersCss).toMatch(/\.danmaku-item\s*\{[^}]*will-change:\s*transform;[^}]*backface-visibility:\s*hidden;/s)
     expect(studioCss).toMatch(/\.studio\s+\.theater-main\s*\{[^}]*z-index:\s*0;[^}]*isolation:\s*isolate;/s)
     expect(studioCss).toMatch(/\.studio\s+\.theater\[data-chrome='off'\]:not\(:has\(\.pop\[data-open\]\)\)\s+\.danmaku-stage\s+\.danmaku-item:not\(\.is-held\)\s*\{[^}]*cursor:\s*none;/s)
+    expect(studioCss).toMatch(/\.studio:fullscreen\s+\.theater\[data-chrome='off'\]:not\(:has\(\.pop\[data-open\]\)\)\s+:is\(\.topbar,\s*\.dock\)\s+:is\([^)]*\.capsule[^)]*\.prompt[^)]*\),\s*\.studio:fullscreen\s+\.theater\[data-chrome='off'\]:not\(:has\(\.pop\[data-open\]\)\)\s+\.quick-say\[data-open='false'\]:not\(\[data-dragging='true'\]\)\s+\.quick-say-tab\s*\{[^}]*backdrop-filter:\s*none;/s)
     expect(pipCss).toMatch(/\.pip-page\s+\.pip-video\s*\{[^}]*z-index:\s*0;[^}]*isolation:\s*isolate;/s)
     expect(pipCss).toMatch(/\.pip-page\s+\.pip-danmaku\s*\{[^}]*z-index:\s*1;[^}]*isolation:\s*isolate;[^}]*contain:\s*layout style paint;[^}]*transform:\s*translateZ\(0\);[^}]*backface-visibility:\s*hidden;/s)
   })

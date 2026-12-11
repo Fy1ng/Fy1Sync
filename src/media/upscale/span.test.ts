@@ -2,7 +2,7 @@ import { createHash, webcrypto } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { SPAN_MODEL, SpanAllocationError, SpanModel, spanFitsDevice, spanHalf, spanMemoryBudget, spanWeights } from './span'
+import { SPAN_MODEL, SpanAllocationError, SpanModel, spanConvWgsl, spanFitsDevice, spanHalf, spanMemoryBudget, spanWeights } from './span'
 import type { Descriptor, GpuDevice, GpuEncoder, GpuLimits, GpuTexture } from './gpu'
 
 const binary = readFileSync(path.resolve('src/media/upscale/models/live-action-span.bin'))
@@ -91,17 +91,47 @@ describe('SPAN resource graph', () => {
     const dispatches: number[][] = []
     const pass = { setPipeline: vi.fn(), setBindGroup: vi.fn(), dispatchWorkgroups: (...args: number[]) => dispatches.push(args), end: vi.fn() }
     const encoder = { beginComputePass: () => pass } as unknown as GpuEncoder
-    model.encode(encoder, { createView: () => ({}), destroy: () => {} } as GpuTexture)
-    expect(dispatches).toHaveLength(24)
+    const sourceCreateView = vi.fn(() => ({}))
+    const sourceTex = { createView: sourceCreateView, destroy: () => {} } as GpuTexture
+    const bindingsBeforeEncode = bindings.length
+    model.encode(encoder, sourceTex)
+    model.encode(encoder, sourceTex)
+    expect(sourceCreateView).toHaveBeenCalledTimes(1)
+    expect(bindings.length).toBe(bindingsBeforeEncode + 1)
+    expect(dispatches).toHaveLength(48)
     expect(dispatches[0]).toEqual([3, 2])
-    expect(dispatches[1]).toEqual([5])
+    expect(dispatches[1]).toEqual([3, 2])
+    expect(dispatches[21]).toEqual([3])
+    expect(dispatches[22]).toEqual([3, 2])
     expect(dispatches[23]).toEqual([5, 3])
     model.releaseWorkingSet()
     const featureBuffers = buffers.filter(buffer => buffer.label !== 'span-weights')
     expect(featureBuffers.every(buffer => buffer.destroy.mock.calls.length === 1)).toBe(true)
     expect(buffers.find(buffer => buffer.label === 'span-weights')!.destroy).not.toHaveBeenCalled()
+    // Re-preparing recreates input buffer and invalidates cached input bind groups.
+    model.prepare(17, 9)
+    const bindingsAfterReprepare = bindings.length
+    model.encode(encoder, sourceTex)
+    expect(sourceCreateView).toHaveBeenCalledTimes(2)
+    expect(bindings.length).toBe(bindingsAfterReprepare + 1)
     model.dispose()
     expect(buffers.find(buffer => buffer.label === 'span-weights')!.destroy).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps generated WGSL workgroup storage within WebGPU 16 KiB minimum limit in both f16 and f32', () => {
+    for (const precision of ['f16', 'f32'] as const) {
+      const scalarBytes = precision === 'f16' ? 2 : 4
+      for (const layer of SPAN_MODEL.layers) {
+        const wgsl = spanConvWgsl(layer, precision)
+        let workgroupBytes = 0
+        for (const match of wgsl.matchAll(/var<workgroup>\s+\w+:\s*array<(Scalar|Quad),\s*(\d+)>/g)) {
+          const elemBytes = match[1] === 'Quad' ? scalarBytes * 4 : scalarBytes
+          workgroupBytes += elemBytes * Number(match[2])
+        }
+        expect(workgroupBytes).toBeGreaterThan(0)
+        expect(workgroupBytes).toBeLessThanOrEqual(16 * 1024)
+      }
+    }
   })
 
   it('rejects oversized inputs against WebGPU storage/buffer/workgroup/VRAM limits without allocating', async () => {

@@ -122,7 +122,10 @@ export class TemporalCleaner {
   private state: GpuBuffer
   private reset: GpuBuffer
   private previous: GpuTexture | null = null
+  private previousView: object | null = null
   private history: GpuTexture[] = []
+  private historyViews: object[] = []
+  private bindGroups = new WeakMap<GpuTexture, { scene: object; blend: [object, object] }>()
   private size: OutputSize = { width: 0, height: 0 }
   private index = 0
   private valid = false
@@ -164,6 +167,8 @@ export class TemporalCleaner {
       this.previous = create('camera-previous-raw')
       this.history.push(create('camera-history-a'))
       this.history.push(create('camera-history-b'))
+      this.previousView = this.previous.createView()
+      this.historyViews = [this.history[0]!.createView(), this.history[1]!.createView()]
       this.size = { width: size.width, height: size.height }
       this.invalidate()
     } catch (error) {
@@ -177,38 +182,61 @@ export class TemporalCleaner {
   releaseWorkingSet(): void {
     safeDestroy(this.previous)
     this.previous = null
+    this.previousView = null
     for (const texture of this.history) safeDestroy(texture)
     this.history = []
+    this.historyViews = []
+    this.bindGroups = new WeakMap()
     this.size = { width: 0, height: 0 }
     this.index = 0
     this.valid = false
   }
 
   encode(encoder: GpuEncoder, current: GpuTexture): GpuTexture {
-    if (this.disposed || !this.previous || this.history.length !== 2) throw new Error('TemporalCleaner not prepared')
+    if (this.disposed || !this.previous || !this.previousView || this.history.length !== 2 || this.historyViews.length !== 2) {
+      throw new Error('TemporalCleaner not prepared')
+    }
     const previous = this.previous
-    const input = this.history[this.index]!
-    const output = this.history[1 - this.index]!
+    const outputIndex = 1 - this.index
+    const output = this.history[outputIndex]!
+    let cached = this.bindGroups.get(current)
+    if (!cached) {
+      const currentView = current.createView()
+      const scene = this.device.createBindGroup({
+        layout: this.scene.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: this.state } },
+          { binding: 1, resource: currentView },
+          { binding: 2, resource: this.previousView },
+          { binding: 3, resource: { buffer: this.reset } },
+        ],
+      })
+      const makeBlend = (historyView: object) => this.device.createBindGroup({
+        layout: this.blend.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: this.state } },
+          { binding: 1, resource: currentView },
+          { binding: 2, resource: this.previousView! },
+          { binding: 3, resource: historyView },
+          { binding: 4, resource: { buffer: this.reset } },
+        ],
+      })
+      cached = { scene, blend: [makeBlend(this.historyViews[0]!), makeBlend(this.historyViews[1]!)] }
+      this.bindGroups.set(current, cached)
+    }
     this.device.queue.writeBuffer(this.state, 0, new Uint32Array([this.size.width, this.size.height, Number(this.valid), 0]))
     const detection = encoder.beginComputePass()
     detection.setPipeline(this.scene)
-    detection.setBindGroup(0, this.device.createBindGroup({ layout: this.scene.getBindGroupLayout(0), entries: [
-      { binding: 0, resource: { buffer: this.state } }, { binding: 1, resource: current.createView() },
-      { binding: 2, resource: previous.createView() }, { binding: 3, resource: { buffer: this.reset } },
-    ] }))
+    detection.setBindGroup(0, cached.scene)
     detection.dispatchWorkgroups(1)
     detection.end()
-    const blend = encoder.beginRenderPass({ colorAttachments: [{ view: output.createView(), loadOp: 'clear', storeOp: 'store' }] })
+    const blend = encoder.beginRenderPass({ colorAttachments: [{ view: this.historyViews[outputIndex]!, loadOp: 'clear', storeOp: 'store' }] })
     blend.setPipeline(this.blend)
-    blend.setBindGroup(0, this.device.createBindGroup({ layout: this.blend.getBindGroupLayout(0), entries: [
-      { binding: 0, resource: { buffer: this.state } }, { binding: 1, resource: current.createView() },
-      { binding: 2, resource: previous.createView() }, { binding: 3, resource: input.createView() },
-      { binding: 4, resource: { buffer: this.reset } },
-    ] }))
+    blend.setBindGroup(0, cached.blend[this.index]!)
     blend.draw(3)
     blend.end()
     encoder.copyTextureToTexture({ texture: current }, { texture: previous }, { ...this.size })
-    this.index = 1 - this.index
+    this.index = outputIndex
     this.valid = true
     return output
   }

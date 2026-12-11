@@ -10,6 +10,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { apiClient } from '../app/apiClient'
 import { useChromeInsets, useDockFold, useFullscreen, useOverlayVisibility, usePublishedHeight } from '../app/hooks'
+import { isWindows } from '../app/platform'
 import { useSession, useSessionSnapshot } from '../app/SessionContext'
 import { SEEK_SHORTCUT_STEPS, shortcutActionFor, shortcutTitle, type ShortcutAction } from '../app/shortcuts'
 import { useCamera } from '../app/useCamera'
@@ -157,6 +158,33 @@ function isInteractiveControlActivation(event: Pick<KeyboardEvent, 'code' | 'key
   if (event.code !== 'Space' && event.key !== ' ' && event.code !== 'Enter' && event.key !== 'Enter') return false
   const target = event.target
   return target instanceof Element && target.closest(INTERACTIVE_CONTROL_SELECTOR) !== null
+}
+
+/**
+ * Decide whether the hidden secondary video container needs the `is-live` composited paint pass.
+ * On Windows, exposing a second composited `<video>` (`opacity: 0.001; z-index: 1`) triggers
+ * Chromium's dual-video half-refresh throttling on high-Hz displays, whereas keeping it in the
+ * connected `opacity: 0` parked container still drives `requestVideoFrameCallback`, `createImageBitmap`
+ * frame matching, and camera overlay capture at full frame rate without halving display Hz.
+ */
+export function shouldKeepParkedVideoLive(input: {
+  secondaryPopoutOpen: boolean
+  showPreview: boolean
+  secondaryInSplit: boolean
+  otherEmpty: boolean
+  mainEmpty: boolean
+  pipPresentationReduced: boolean
+  otherRole: SourceRole
+  framing: boolean
+  cameraOverlayActive: boolean
+  windows: boolean
+}): boolean {
+  if (input.secondaryPopoutOpen) return true
+  if (input.showPreview || input.secondaryInSplit || input.otherEmpty) return false
+  if (input.otherRole === 'commentary' && input.framing) return true
+  if (input.windows) return false
+  return (!input.pipPresentationReduced && !input.mainEmpty)
+    || (input.otherRole === 'commentary' && input.cameraOverlayActive)
 }
 
 export function Studio({ windowMode = 'single' }: { windowMode?: WindowMode } = {}): React.ReactNode {
@@ -891,6 +919,18 @@ function StudioView({ settingsAt, setSettingsAt, giftOpen, setGiftOpen, giftBusy
     && !secondaryPopout.open
     && !secondaryInSplit
     && (quickSwitchControlsOfficialPreview ? !quickSwitch.previewDismissedDuringSwitch : !previewHidden)
+  const keepParkedVideoLive = shouldKeepParkedVideoLive({
+    secondaryPopoutOpen: secondaryPopout.open,
+    showPreview,
+    secondaryInSplit,
+    otherEmpty: otherMedia.status === 'empty',
+    mainEmpty: mainMedia.status === 'empty',
+    pipPresentationReduced: snapshot.pipPresentationReduced,
+    otherRole,
+    framing,
+    cameraOverlayActive: showCameraOverlay && Boolean(camera.config?.enabled),
+    windows: isWindows(),
+  })
   const mainCommercialBreak = isCommercialBreakActive({
     platform: mainMedia.descriptor?.platform,
     status: mainMedia.status,
@@ -1650,15 +1690,7 @@ function StudioView({ settingsAt, setSettingsAt, giftOpen, setGiftOpen, giftBusy
                 )}
                 {/* Always-connected parking container so toggling PreviewPip, popping out, or swapping roles never detaches a `<video>`. */}
                 <span
-                  className={
-                    secondaryPopout.open
-                    || (!showPreview && !secondaryInSplit && otherMedia.status !== 'empty' && (
-                      (!snapshot.pipPresentationReduced && mainMedia.status !== 'empty')
-                      || (otherRole === 'commentary' && (framing || (showCameraOverlay && Boolean(camera.config?.enabled))))
-                    ))
-                      ? 'pip-parked is-live'
-                      : 'pip-parked'
-                  }
+                  className={keepParkedVideoLive ? 'pip-parked is-live' : 'pip-parked'}
                   ref={parkedHostRef}
                   aria-hidden="true"
                 />
