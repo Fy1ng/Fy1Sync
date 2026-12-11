@@ -36,6 +36,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup()
+  window.localStorage.clear()
   vi.restoreAllMocks()
 })
 
@@ -562,5 +563,41 @@ describe('explicit Huya message composer', () => {
     } finally {
       session.dispose()
     }
+  })
+
+  it('loads Huya room colors, disables locked swatches, and forwards selected non-default color', async () => {
+    vi.spyOn(apiClient, 'getHuyaDanmakuColors').mockResolvedValueOnce({
+      ok: true,
+      value: {
+        platform: 'huya',
+        room: 'huya:660000',
+        verified: true,
+        defaultColor: -1,
+        options: [
+          { value: -1, name: '默认白色', hex: '#ffffff', unlocked: true, group: '基础' },
+          { value: 0x66ff99, name: '荧光绿', hex: '#66ff99', unlocked: true, group: '粉丝牌' },
+          { value: 0xffcc00, name: '璀璨金', hex: '#ffcc00', unlocked: false, group: '粉丝牌', hint: '需本房间粉丝牌 18 级' },
+        ],
+        checkedAt: Date.now(),
+      },
+    })
+    const { input, send } = await mount()
+    fireEvent.click(screen.getByRole('button', { name: '弹幕颜色' }))
+    const unlockedSwatch = await screen.findByRole('button', { name: '荧光绿' })
+    const lockedSwatch = screen.getByRole('button', { name: '璀璨金（需本房间粉丝牌 18 级）' })
+    expect(lockedSwatch).toHaveAttribute('aria-disabled', 'true')
+    fireEvent.click(lockedSwatch)
+    expect(lockedSwatch).toHaveAttribute('aria-pressed', 'false')
+    fireEvent.click(unlockedSwatch)
+    expect(input.style.color).toBe('rgb(102, 255, 153)')
+    fireEvent.change(input, { target: { value: '彩色虎牙' } })
+    fireEvent.click(send)
+    await waitFor(() => expect(apiClient.sendHuyaMessage).toHaveBeenCalledExactlyOnceWith({
+      room: 'huya:660000',
+      expectedUid: '54321',
+      expectedEpoch: 1,
+      text: '彩色虎牙',
+      color: 0x66ff99,
+    }))
   })
 })

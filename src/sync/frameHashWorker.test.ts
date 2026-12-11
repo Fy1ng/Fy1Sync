@@ -1,8 +1,44 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import type { HashFrame } from './frameHashCore.mjs'
+import { fingerprint, matchFrames, WIDTH, HEIGHT, type HashFrame } from './frameHashCore.mjs'
 import type { HashRequest, HashResponse } from './frameHashProtocol'
 
-describe('frameHash.worker peer-match isolation', () => {
+function renderDynamicRgba(phase: number, brightnessShift = 0): Uint8ClampedArray<ArrayBuffer> {
+  const out = new Uint8ClampedArray(new ArrayBuffer(WIDTH * HEIGHT * 4))
+  for (let y = 0; y < HEIGHT; y++) {
+    for (let x = 0; x < WIDTH; x++) {
+      const nx = x / WIDTH
+      const ny = y / HEIGHT
+      const wave1 = Math.sin((nx * 6 + phase * 0.65) * Math.PI) * 58
+      const wave2 = Math.cos((ny * 4.5 - phase * 0.45) * Math.PI) * 46
+      const bar = Math.abs(nx - ((phase * 0.13) % 1)) < 0.08 ? 42 : -12
+      const v = Math.max(0, Math.min(255, Math.round(128 + wave1 + wave2 + bar + brightnessShift)))
+      const i = (y * WIDTH + x) * 4
+      out[i] = v
+      out[i + 1] = v
+      out[i + 2] = v
+      out[i + 3] = 255
+    }
+  }
+  return out
+}
+
+function renderDynamicGray(phase: number, contrastScale = 1): Uint8Array {
+  const gray = new Uint8Array(WIDTH * HEIGHT)
+  for (let y = 0; y < HEIGHT; y++) {
+    for (let x = 0; x < WIDTH; x++) {
+      const nx = x / WIDTH
+      const ny = y / HEIGHT
+      const wave1 = Math.sin((nx * 6 + phase * 0.65) * Math.PI) * 58
+      const wave2 = Math.cos((ny * 4.5 - phase * 0.45) * Math.PI) * 46
+      const bar = Math.abs(nx - ((phase * 0.13) % 1)) < 0.08 ? 42 : -12
+      const v = Math.max(0, Math.min(255, Math.round(128 + (wave1 + wave2 + bar) * contrastScale)))
+      gray[y * WIDTH + x] = v
+    }
+  }
+  return gray
+}
+
+describe('frameHash.worker peer-match isolation and fallback acceptance', () => {
   afterEach(() => {
     vi.resetModules()
     vi.restoreAllMocks()
@@ -45,6 +81,152 @@ describe('frameHash.worker peer-match isolation', () => {
         localSpan: 0,
       })
       expect(posted[2]?.type).toBe('result')
+    } finally {
+      vi.stubGlobal('postMessage', origPostMessage)
+    }
+  })
+
+  it('falls back to 75s coarse history when 12s short buffer hits the ~11s edge-overlap dead zone', async () => {
+    const posted: HashResponse[] = []
+    const origPostMessage = globalThis.postMessage
+    vi.stubGlobal('postMessage', (msg: HashResponse) => { posted.push(msg) })
+    try {
+      await import('./frameHash.worker')
+      const handler = self.onmessage as ((event: MessageEvent<HashRequest>) => void) | null
+      expect(handler).toBeTypeOf('function')
+
+      // Feed 24 s of frames at 10 fps with commentary lagging 11.0 s behind official.
+      // In the 12 s short buffer, overlap is only ~1.0 s (< 1.25 s / < 20 pairs), so fine matchFrames
+      // returns status:'ok' with span ~1.0 s that fails final acceptance; worker MUST fall back to
+      // 75 s history where ~13 s overlaps cleanly.
+      let id = 1
+      const send = (data: HashRequest) => handler!(new MessageEvent('message', { data }))
+      for (let i = 0; i <= 240; i += 1) {
+        const t = 10 + i * 0.1
+        send({
+          type: 'frame',
+          id: id++,
+          role: 'official',
+          pts: t,
+          wall: t * 1000,
+          epoch: '1:0:0',
+          width: WIDTH,
+          height: HEIGHT,
+          pixels: renderDynamicRgba(t),
+          masks: [],
+        })
+        send({
+          type: 'frame',
+          id: id++,
+          role: 'commentary',
+          pts: t,
+          wall: t * 1000,
+          epoch: '1:0:0',
+          width: WIDTH,
+          height: HEIGHT,
+          pixels: renderDynamicRgba(t - 11.0),
+          masks: [],
+        })
+      }
+
+      posted.length = 0
+      send({ type: 'match', id: id++, fresh: false })
+      const result = posted.find((m): m is Extract<HashResponse, { type: 'result' }> => m.type === 'result')
+      expect(result).toBeDefined()
+      expect(result!.coarse).toBe(true)
+      expect(result!.match.status).toBe('ok')
+      expect(result!.match.pairs?.length ?? 0).toBeGreaterThanOrEqual(20)
+      expect(result!.match.span ?? 0).toBeGreaterThanOrEqual(1.25)
+      expect(result!.match.offset).toBeCloseTo(-11.0, 0)
+    } finally {
+      vi.stubGlobal('postMessage', origPostMessage)
+    }
+  })
+
+  it('scores relaxed coarse maxDetail candidates positively and bridges 2-frame history gaps with maxGap', () => {
+    const a: HashFrame[] = []
+    const b: HashFrame[] = []
+    // Add a uniform constant-sign per-pixel perturbation (~17/255 = 0.0667 detail) so EVERY matched
+    // pair has cost > 0.065 (old negative-score cliff) while staying strictly inside maxDetail 0.075.
+    const perturbedGray = (phase: number): Uint8Array => {
+      const base = renderDynamicGray(phase, 1.0)
+      const out = new Uint8Array(base.length)
+      for (let i = 0; i < base.length; i += 1) {
+        const delta = ((i & 1) === 0 ? 17 : -17)
+        out[i] = Math.max(0, Math.min(255, base[i]! + delta))
+      }
+      return out
+    }
+    for (let i = 0; i < 40; i += 1) {
+      const t = 10 + i * 0.2
+      // Drop 2 consecutive frames at i=15,16 on stream A (0.6 s gap > old 0.5 s cap, < 0.9 s).
+      if (i !== 15 && i !== 16) {
+        a.push({ pts: t, fp: fingerprint(renderDynamicGray(t, 1.0)) })
+      }
+      b.push({ pts: t + 20, fp: fingerprint(perturbedGray(t)) })
+    }
+    const matched = matchFrames(a, b, {
+      stepTolerance: 0.25,
+      maxDetail: 0.075,
+      minSpan: 1.5,
+      temporalStep: 3,
+      maxGap: 0.9,
+    })
+    expect(matched.status).toBe('ok')
+    expect(matched.offset).toBeCloseTo(-20, 1)
+    expect(matched.pairs?.length ?? 0).toBeGreaterThanOrEqual(30)
+  })
+
+  it('surfaces diagnostic coarse history rejections (e.g. ambiguous-sequence) instead of masking with short-buffer no-candidates', async () => {
+    const posted: HashResponse[] = []
+    const origPostMessage = globalThis.postMessage
+    vi.stubGlobal('postMessage', (msg: HashResponse) => { posted.push(msg) })
+    try {
+      await import('./frameHash.worker')
+      const handler = self.onmessage as ((event: MessageEvent<HashRequest>) => void) | null
+      expect(handler).toBeTypeOf('function')
+
+      // Feed 25 s where commentary is 18 s behind official (so 12 s buffers have zero overlap -> no-candidates)
+      // and both streams display the same static scene -> coarse history detects static-sequence.
+      const staticFrame = renderDynamicRgba(5.0)
+      const diffFrameA = renderDynamicRgba(100.0)
+      const diffFrameB = renderDynamicRgba(200.0)
+      let id = 1
+      const send = (data: HashRequest) => handler!(new MessageEvent('message', { data }))
+      for (let i = 0; i <= 125; i += 1) {
+        const t = 10 + i * 0.2
+        send({
+          type: 'frame',
+          id: id++,
+          role: 'official',
+          pts: t,
+          wall: t * 1000,
+          epoch: '1:0:0',
+          width: WIDTH,
+          height: HEIGHT,
+          pixels: t < 23 ? staticFrame.slice() : diffFrameA.slice(),
+          masks: [],
+        })
+        send({
+          type: 'frame',
+          id: id++,
+          role: 'commentary',
+          pts: t,
+          wall: t * 1000,
+          epoch: '1:0:0',
+          width: WIDTH,
+          height: HEIGHT,
+          pixels: t >= 28 ? staticFrame.slice() : diffFrameB.slice(),
+          masks: [],
+        })
+      }
+
+      posted.length = 0
+      send({ type: 'match', id: id++, fresh: false })
+      const result = posted.find((m): m is Extract<HashResponse, { type: 'result' }> => m.type === 'result')
+      expect(result).toBeDefined()
+      expect(result!.match.status).toBe('rejected')
+      expect(result!.match.reason).toBe('ambiguous-sequence')
     } finally {
       vi.stubGlobal('postMessage', origPostMessage)
     }

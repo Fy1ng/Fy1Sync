@@ -8,10 +8,10 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Fy1ng/Fy1Sync/releases/download/v0.8.0/Fy1Sync-0.8.0-win-x64-nsis.exe"><img src="https://img.shields.io/badge/Windows%20%E5%AE%89%E8%A3%85%E7%89%88-.exe%20%E7%9B%B4%E9%93%BE%E4%B8%8B%E8%BD%BD-6fd3a8?style=for-the-badge&labelColor=18181b" alt="下载 Windows 安装包 (.exe)"></a>
-  <a href="https://github.com/Fy1ng/Fy1Sync/releases/download/v0.8.0/Fy1Sync-0.8.0-win-x64-portable.zip"><img src="https://img.shields.io/badge/Windows%20%E5%85%8D%E5%AE%89%E8%A3%85-.zip%20%E4%BE%BF%E6%90%BA%E7%89%88-f3f0ea?style=for-the-badge&labelColor=18181b" alt="下载 Windows 便携包 (.zip)"></a><br>
-  <a href="https://github.com/Fy1ng/Fy1Sync/releases/download/v0.8.0/Fy1Sync-0.8.0-mac-arm64.dmg"><img src="https://img.shields.io/badge/macOS%20Apple%20%E8%8A%AF%E7%89%87-.dmg-f3f0ea?style=for-the-badge&labelColor=18181b" alt="下载 macOS Apple 芯片安装包 (.dmg)"></a>
-  <a href="https://github.com/Fy1ng/Fy1Sync/releases/download/v0.8.0/Fy1Sync-0.8.0-mac-x64.dmg"><img src="https://img.shields.io/badge/macOS%20Intel-.dmg-f3f0ea?style=for-the-badge&labelColor=18181b" alt="下载 macOS Intel 安装包 (.dmg)"></a>
+  <a href="https://github.com/Fy1ng/Fy1Sync/releases/download/v0.9.0/Fy1Sync-0.9.0-win-x64-nsis.exe"><img src="https://img.shields.io/badge/Windows%20%E5%AE%89%E8%A3%85%E7%89%88-.exe%20%E7%9B%B4%E9%93%BE%E4%B8%8B%E8%BD%BD-6fd3a8?style=for-the-badge&labelColor=18181b" alt="下载 Windows 安装包 (.exe)"></a>
+  <a href="https://github.com/Fy1ng/Fy1Sync/releases/download/v0.9.0/Fy1Sync-0.9.0-win-x64-portable.zip"><img src="https://img.shields.io/badge/Windows%20%E5%85%8D%E5%AE%89%E8%A3%85-.zip%20%E4%BE%BF%E6%90%BA%E7%89%88-f3f0ea?style=for-the-badge&labelColor=18181b" alt="下载 Windows 便携包 (.zip)"></a><br>
+  <a href="https://github.com/Fy1ng/Fy1Sync/releases/download/v0.9.0/Fy1Sync-0.9.0-mac-arm64.dmg"><img src="https://img.shields.io/badge/macOS%20Apple%20%E8%8A%AF%E7%89%87-.dmg-f3f0ea?style=for-the-badge&labelColor=18181b" alt="下载 macOS Apple 芯片安装包 (.dmg)"></a>
+  <a href="https://github.com/Fy1ng/Fy1Sync/releases/download/v0.9.0/Fy1Sync-0.9.0-mac-x64.dmg"><img src="https://img.shields.io/badge/macOS%20Intel-.dmg-f3f0ea?style=for-the-badge&labelColor=18181b" alt="下载 macOS Intel 安装包 (.dmg)"></a>
 </p>
 
 <p align="center">
@@ -162,7 +162,7 @@ Fy1Sync 把这两路直播放进同一个播放器:
 - 快捷键都可以在 **设置 → 通用 → 快捷键** 里改, 也可关闭 **启用快捷键** 总开关以停用全部播放器快捷键.
 - 账号支持应用内登录和独立浏览器窗口登录. Windows 可从 Chrome / Edge / Firefox / Brave / Chromium / Vivaldi / Opera (含 Opera GX) 导入已登录的账号. 各平台也支持手动导入 Cookie 请求头, JSON 或 Netscape `cookies.txt`.
 - Windows 全屏播放闪烁时, 可在 **设置 → 通用 → 解码** 开启 **防全屏闪烁兼容模式**, 重启后生效.
-- 启动后自动检查新版本并提示. 下载和安装由你决定, 也可手动 **检查更新**, 更新源可选 GitHub 或 GitCode.
+- 启动后自动检查新版本并提示. 下载和安装由你决定, 也可手动 **检查更新**, 更新源默认 GitCode, 也可切换至 GitHub.
 
 <p align="center">
   <img src="assets/readme/align-options.webp" width="49%" alt="对齐选项面板: 比赛中保持对齐开关, 基础模式和画面匹配两种识别模式, 以及仅测量按钮.">
@@ -173,7 +173,7 @@ Fy1Sync 把这两路直播放进同一个播放器:
 
 | 平台 | 当画面或解说 | 弹幕 | 登录 |
 | --- | --- | --- | --- |
-| 斗鱼 | 可以 | 可以看; 发送等操作是实验功能, 默认关闭 | 可选 |
+| 斗鱼 | 可以 | 可以看; 登录后可以发送弹幕, 送礼及使用账号任务等功能 | 可选 |
 | 哔哩哔哩 | 可以 | 可以看; 登录后可以发送文字弹幕与表情 | 可选 |
 | 虎牙 | 可以 | 可以看; 登录后可以发送普通文字弹幕 | 可选 |
 | 抖音 | 可以 | 可以看; 登录后可以发送文字弹幕 | 可选 |
@@ -291,7 +291,6 @@ Fy1Sync 把这两路直播放进同一个播放器:
 - 应用没有接入自己的统计或崩溃上报. 诊断报告只在你手动导出时生成, 并且只保存在本机.
 - 登录信息只保存在你的电脑上, 应用只把它发给对应的平台. 支持系统安全存储时, 登录 Cookie 优先由 `safeStorage` 加密保存在应用数据目录的 `login-cookies/` 下. 系统没有可用的安全存储时可能使用明文, 请勿分享该目录.
 - 应用会直接连接你观看的直播平台. 登录斗鱼并观看斗鱼直播间时, 应用会按平台的规则向斗鱼上报观看时长, 用于平台自己的观时统计.
-- 斗鱼的发送弹幕, 送礼, 签到任务这些主动操作账号的功能是实验性的, 默认关闭, 需要你在 **设置 → 账号 → 斗鱼 → 实验性** 里手动打开.
 - Windows 安装版正常卸载时, 会保留你的设置和登录信息.
 - CS2 赛程和队标经由项目维护者运行的中转服务器 `schedule.fy1ng.cn` 获取, 该服务器不记录访问日志.
 - 好友同步经由 `friend.fy1ng.cn` 的纯内存信令服务中转. 中转不记录访问日志, 房间码或昵称.

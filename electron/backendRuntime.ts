@@ -363,6 +363,7 @@ export function createBackendRuntime(options: BackendRuntimeOptions) {
     features: options.danmaku,
     moderation,
     tasks: options.tasks,
+    sender: options.sender,
     withAccount,
     openExternal: options.openExternal,
     deliveryScope: context => {
@@ -651,6 +652,7 @@ export function createBackendRuntime(options: BackendRuntimeOptions) {
       const invalidated = event.type === 'invalidated' || event.type === 'removed' ? event.accountId : previous !== next ? previous : null
       if (invalidated) {
         options.danmaku.deliveries.cancelAccount(invalidated)
+        options.sender?.invalidateAccount(invalidated)
         insights.invalidateAccount(invalidated); automations?.invalidateAccount(invalidated)
         gifts?.invalidate(invalidated); inventory?.invalidate(invalidated)
       }

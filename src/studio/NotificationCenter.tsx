@@ -809,6 +809,7 @@ export function NotificationRack({
       const target = event.target
       if (!(target instanceof HTMLElement)) return
       if (target === node || target.hasAttribute('data-notice-center')) return
+      if (target.classList.contains('studio-tooltip') || target.getAttribute('role') === 'tooltip') return
       if (!target.hasAttribute('popover')) return
       if ((event as ToggleEvent).newState === 'open') raise()
     }

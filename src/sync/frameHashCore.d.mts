@@ -40,7 +40,7 @@ export function median(values: readonly number[]): number
 export function fingerprint(gray: Uint8Array, masks?: MaskBox[]): FrameFingerprint
 export function detailDistance(a: FrameFingerprint, b: FrameFingerprint): number
 export function matchFrames(a: HashFrame[], b: HashFrame[], options?: {
-  minSpan?: number; stepTolerance?: number; maxCoarse?: number; maxDetail?: number; minTemporalCorrelation?: number; temporalStep?: number;
+  minSpan?: number; stepTolerance?: number; maxCoarse?: number; maxDetail?: number; maxGap?: number; minTemporalCorrelation?: number; temporalStep?: number;
 }): HashMatch
 export function comparePair(a: FrameFingerprint, b: FrameFingerprint, extraMasks?: MaskBox[]): {
   coarse: number; detail: number; luma: number; cost: number; blocks: number

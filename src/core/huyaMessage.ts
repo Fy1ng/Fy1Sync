@@ -1,4 +1,7 @@
 /** Plain text only. No paid messages, gifts, scheduling or automatic retries. */
+import { HUYA_DEFAULT_COLOR, isValidRgb24Color } from './danmakuColor'
+
+export { HUYA_DEFAULT_COLOR }
 export const HUYA_MESSAGE_LIMIT = 30
 export const HUYA_SEND_COOLDOWN_MS = 5_000
 
@@ -10,6 +13,12 @@ export function huyaMessageText(value: unknown): string | null {
 
 export function huyaMessageRoom(value: unknown): value is string {
   return typeof value === 'string' && /^huya:[1-9]\d{0,15}$/.test(value)
+}
+
+export function huyaMessageColor(value: unknown): number | null | undefined {
+  if (value === undefined) return undefined
+  if (value === HUYA_DEFAULT_COLOR) return HUYA_DEFAULT_COLOR
+  return isValidRgb24Color(value) ? value : null
 }
 
 export interface HuyaSendState {
@@ -32,6 +41,8 @@ export interface HuyaMessageInput {
   text: string
   expectedUid: string
   expectedEpoch: number
+  /** Optional Huya bullet color (`-1` default white, or 24-bit RGB `0..0xffffff`). */
+  color?: number
 }
 
 export interface HuyaMessageOutcome {
@@ -53,6 +64,7 @@ export interface HuyaMessageOutcome {
       | 'rate-limited'
       | 'room-locked'
       | 'channel-unavailable'
+      | 'color-not-unlocked'
       | 'platform-rejected'
       | 'invalid-receipt'
       | 'receipt-received'

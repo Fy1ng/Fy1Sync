@@ -4,6 +4,9 @@ import { HuyaTarsReader, HuyaTarsWriter } from '../platforms/huyaWup'
 import fixtures from './fixtures/huya-send-fixtures.json'
 import {
   decodeHuyaSendFrame,
+  encodeHuyaGetBadgeItemRequest,
+  encodeHuyaGetFansSignRequest,
+  encodeHuyaQueryBadgeInfoListRequest,
   encodeHuyaSendMessageRequest,
   encodeHuyaVerifyCookieRequest,
   HUYA_WS_CMD,
@@ -509,6 +512,113 @@ describe('Huya authenticated send TARS/WUP codec', () => {
     expect(decodedBom).toMatchObject({
       kind: 'send-message',
       notice: { messageId: '\ufeffmsg-bom-1' },
+    })
+  })
+
+  it('encodes custom fontColor strictly into BulletFormat tag 0 (leaving ContentFormat at -1) and encodes/decodes badge & fans-sign RPCs', () => {
+    const colored = encodeHuyaSendMessageRequest({
+      uid: 54321n,
+      cookie: 'udb_uid=54321; udb_biztoken=fixture',
+      topSid: 100001n,
+      subSid: 100002n,
+      presenterUid: 100003n,
+      content: '彩色弹幕',
+      requestId: 7,
+      fontColor: 0x66ff99,
+    })
+    const outer = readFields(colored)
+    const wup = outer.get(1) as Uint8Array
+    const reqPacket = readFields(wup.subarray(4))
+    const sBuffer = readFields(reqPacket.get(7) as Uint8Array)
+    const entries = sBuffer.get(0) as Array<[string, Uint8Array]>
+    const req = (readFields(entries[0]![1]).get(0) as Map<number, unknown>)
+    expect((req.get(5) as Map<number, unknown>).get(0)).toBe(-1n)
+    expect((req.get(6) as Map<number, unknown>).get(0)).toBe(BigInt(0x66ff99))
+
+    expect(() => encodeHuyaSendMessageRequest({
+      uid: 54321n,
+      cookie: 'udb_uid=54321; udb_biztoken=fixture',
+      topSid: 100001n,
+      subSid: 100002n,
+      presenterUid: 100003n,
+      content: '非法色',
+      requestId: 8,
+      fontColor: 0x1000000,
+    })).toThrow()
+
+    expect(readFields(encodeHuyaGetBadgeItemRequest({ uid: 54321n, cookie: 'udb_uid=54321; udb_biztoken=x', presenterUid: 100003n, requestId: 11 })).get(0)).toBe(BigInt(HUYA_WS_CMD.WUP_REQ))
+    expect(readFields(encodeHuyaQueryBadgeInfoListRequest({ uid: 54321n, cookie: 'udb_uid=54321; udb_biztoken=x', requestId: 12 })).get(0)).toBe(BigInt(HUYA_WS_CMD.WUP_REQ))
+    expect(readFields(encodeHuyaGetFansSignRequest({ uid: 54321n, cookie: 'udb_uid=54321; udb_biztoken=x', presenterUid: 100003n, requestId: 13 })).get(0)).toBe(BigInt(HUYA_WS_CMD.WUP_REQ))
+
+    const wrapRsp = (servant: string, func: string, requestId: number, tRsp: Uint8Array) => {
+      const map = new HuyaTarsWriter()
+      map.head(0, 8); map.int(0, 2)
+      const zero = new HuyaTarsWriter(); zero.int(0, 0)
+      map.string(0, ''); map.bytes(1, zero.finish())
+      map.string(0, 'tRsp'); map.bytes(1, tRsp)
+      const packet = new HuyaTarsWriter()
+      packet.int(1, 3); packet.int(2, 0); packet.int(3, 0); packet.int(4, requestId)
+      packet.string(5, servant); packet.string(6, func); packet.bytes(7, map.finish()); packet.int(8, 0)
+      packet.head(9, 8); packet.int(0, 0); packet.head(10, 8); packet.int(0, 0)
+      const body = packet.finish()
+      const len = Buffer.alloc(4); len.writeUInt32BE(body.length + 4)
+      const cmd = new HuyaTarsWriter()
+      cmd.int(0, HUYA_WS_CMD.WUP_RSP); cmd.bytes(1, Buffer.concat([len, body]))
+      return new Uint8Array(cmd.finish())
+    }
+
+    const badgeItemRsp = new HuyaTarsWriter()
+    badgeItemRsp.head(0, 10); badgeItemRsp.int64(5, 8801n); badgeItemRsp.head(0, 11)
+    expect(decodeHuyaSendFrame(wrapRsp('liveui', 'getBadgeItem', 11, badgeItemRsp.finish()))).toMatchObject({
+      kind: 'badge-item', requestId: 11, badgeId: 8801n,
+    })
+
+    const badgeListRsp = new HuyaTarsWriter()
+    badgeListRsp.head(0, 10)
+    badgeListRsp.head(0, 9); badgeListRsp.int(0, 1)
+    badgeListRsp.head(0, 10)
+    badgeListRsp.int64(1, 8801n)
+    badgeListRsp.int(4, 10)
+    badgeListRsp.int(12, 0)
+    badgeListRsp.head(19, 10); badgeListRsp.int(1, 1); badgeListRsp.int(3, 0); badgeListRsp.head(0, 11)
+    badgeListRsp.int(28, 1)
+    badgeListRsp.head(0, 11)
+    badgeListRsp.int64(1, 8801n)
+    badgeListRsp.head(0, 11)
+    expect(decodeHuyaSendFrame(wrapRsp('liveui', 'queryBadgeInfoList', 12, badgeListRsp.finish()))).toMatchObject({
+      kind: 'badge-info-list',
+      requestId: 12,
+      usingBadgeId: 8801n,
+      badges: [{ badgeId: 8801n, badgeLevel: 10, vFlag: 0, badgeCate: 1, sfFlag: 1, sfVariety: 0 }],
+    })
+
+    const fansSignRsp = new HuyaTarsWriter()
+    fansSignRsp.head(0, 10)
+    fansSignRsp.int(0, 0)
+    fansSignRsp.head(2, 10); fansSignRsp.int(0, 5); fansSignRsp.int64(2, 16n); fansSignRsp.head(0, 11)
+    fansSignRsp.head(0, 11)
+    expect(decodeHuyaSendFrame(wrapRsp('wupui', 'getFansSign', 13, fansSignRsp.finish()))).toMatchObject({
+      kind: 'fans-sign', requestId: 13, hasResponse: true, code: 0, pos: 5, signInFlag: 16n,
+    })
+
+    // Missing tRsp payload marks hasResponse=false so callers never mistake missing payload for zero privileges.
+    const wrapNoRsp = (servant: string, func: string, requestId: number) => {
+      const map = new HuyaTarsWriter()
+      map.head(0, 8); map.int(0, 1)
+      const zero = new HuyaTarsWriter(); zero.int(0, 0)
+      map.string(0, ''); map.bytes(1, zero.finish())
+      const packet = new HuyaTarsWriter()
+      packet.int(1, 3); packet.int(2, 0); packet.int(3, 0); packet.int(4, requestId)
+      packet.string(5, servant); packet.string(6, func); packet.bytes(7, map.finish()); packet.int(8, 0)
+      packet.head(9, 8); packet.int(0, 0); packet.head(10, 8); packet.int(0, 0)
+      const body = packet.finish()
+      const len = Buffer.alloc(4); len.writeUInt32BE(body.length + 4)
+      const cmd = new HuyaTarsWriter()
+      cmd.int(0, HUYA_WS_CMD.WUP_RSP); cmd.bytes(1, Buffer.concat([len, body]))
+      return new Uint8Array(cmd.finish())
+    }
+    expect(decodeHuyaSendFrame(wrapNoRsp('liveui', 'getBadgeItem', 14))).toMatchObject({
+      kind: 'badge-item', requestId: 14, hasResponse: false,
     })
   })
 })

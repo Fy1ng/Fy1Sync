@@ -3,15 +3,18 @@ import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, ran
 import { lstat, mkdir, open, readFile, readdir, readlink, realpath, rename, unlink, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+import { readAsarEmbeddedFileFromBuffer, unpackCoreUpdateBuffer } from './build-core-update.mjs'
 
 const projectRoot = fileURLToPath(new URL('../', import.meta.url))
 export const MAX_METADATA_BYTES = 256 * 1024
 const MAX_LEGACY_FRONTEND_BYTES = 48 * 1024 * 1024
 const MAX_INSTALLER_BYTES = 1024 * 1024 * 1024
+const MAX_CORE_ARCHIVE_BYTES = 64 * 1024 * 1024
 export const MAX_HISTORY_ENTRIES = 1024
 export const MAX_HISTORY_BYTES = 64 * 1024 * 1024
 const HISTORY_NAME = /^[1-9][0-9]{0,15}-[a-f0-9]{64}\.json$/
 export const MANIFEST_FILENAMES = ['manifest.json', 'manifest.txt']
+export const MANIFEST_V2_FILENAME = 'manifest-v2.txt'
 const object = value => !!value && typeof value === 'object' && !Array.isArray(value)
 const digest = bytes => createHash('sha256').update(bytes).digest('hex')
 const DATA_SIGNER_FINGERPRINT = '382f23c7d15a6bdb8a173d124028b86784b05f2c30ebbdf9547fc3af4183343a'
@@ -22,7 +25,12 @@ export async function loadOnlineUpdateValidators(workDir) {
   const entry = path.join(directory, `entry-${randomUUID()}.mjs`)
   const output = `validators-${randomUUID()}.cjs`
   const source = name => JSON.stringify(path.join(projectRoot, ...name.split('/')).replaceAll('\\', '/'))
-  await writeFile(entry, `export { parseOnlineUpdateSource, verifyOnlineUpdateCatalog } from ${source('electron/onlineUpdateManifest.ts')};\nexport { compareAppVersions } from ${source('electron/appUpdateService.ts')};\n`, { flag: 'wx' })
+  await writeFile(entry, [
+    `export { parseOnlineUpdateSource, verifyOnlineUpdateCatalog, verifyOnlineUpdateCatalogV1, verifyOnlineUpdateCatalogV2 } from ${source('electron/onlineUpdateManifest.ts')};`,
+    `export { compareAppVersions } from ${source('electron/appUpdateService.ts')};`,
+    `export { computeRuntimeFingerprint } from ${source('electron/coreUpdateContainer.ts')};`,
+    '',
+  ].join('\n'), { flag: 'wx' })
   await build({
     configFile: false, root: projectRoot, logLevel: 'warn', ssr: { noExternal: ['undici'] },
     build: {
@@ -122,6 +130,7 @@ function canonical(value) {
 const same = (left, right) => JSON.stringify(canonical(left)) === JSON.stringify(canonical(right))
 /** Matches `electron/onlineUpdateService.ts` exact comparison (including `downloads` key order). */
 const clientSameApplication = (left, right) => JSON.stringify(left) === JSON.stringify(right)
+const clientSameCore = (left, right) => JSON.stringify(left) === JSON.stringify(right)
 
 function publicKeyFor(key) {
   if (key.asymmetricKeyType !== 'ed25519') throw new Error('应用更新发布私钥必须使用 Ed25519.')
@@ -185,23 +194,56 @@ async function installerDigest(file, destination) {
   } finally { await handle.close(); await output?.close() }
 }
 
+/** Verify a FY1CORE1 core archive, check embedded ASAR package metadata, and compute exact digests. */
+async function coreArchiveDigest(file, expectedVersion) {
+  const bytes = await limitedFile(file, MAX_CORE_ARCHIVE_BYTES)
+  const unpacked = unpackCoreUpdateBuffer(bytes)
+  if (expectedVersion) {
+    const pkg = JSON.parse(readAsarEmbeddedFileFromBuffer(unpacked.asarBytes, 'package.json', 64 * 1024).toString('utf8'))
+    if (pkg.name !== 'fy1sync' || pkg.version !== expectedVersion || pkg.main !== 'electron/main.cjs') {
+      throw new Error('增量核心包内的应用标识或版本号与声明不符.')
+    }
+  }
+  return {
+    sha256: unpacked.sha256,
+    bytes: unpacked.bytes,
+    asar: unpacked.asar,
+    networkRuntime: unpacked.networkRuntime,
+    rawBytes: bytes,
+  }
+}
+
 async function assertPublicDestination(directory) {
   let names
   try { names = await readdir(directory) } catch (error) { if (error.code === 'ENOENT') return; throw error }
   // Retain read-only validation of legacy `frontends/` directories when reusing an existing output root.
-  if (names.some(name => !['manifest.json', 'manifest.txt', 'frontends', 'installers', 'history'].includes(name))) throw new Error('公开输出目录包含非更新发布文件, 请使用空目录或已有更新发布目录.')
-  if (names.includes('manifest.json')) await regularPath(path.join(directory, 'manifest.json'), false)
-  if (names.includes('manifest.txt')) await regularPath(path.join(directory, 'manifest.txt'), false)
-  if (names.includes('history')) await regularPath(path.join(directory, 'history'), true)
-  for (const kind of ['frontends', 'installers']) {
+  const allowed = ['manifest.json', 'manifest.txt', 'manifest-v2.txt', 'frontends', 'installers', 'cores', 'history', 'history-v2']
+  if (names.some(name => !allowed.includes(name))) throw new Error('公开输出目录包含非更新发布文件, 请使用空目录或已有更新发布目录.')
+  for (const manifestName of ['manifest.json', 'manifest.txt', 'manifest-v2.txt']) {
+    if (names.includes(manifestName)) await regularPath(path.join(directory, manifestName), false)
+  }
+  for (const histDir of ['history', 'history-v2']) {
+    if (names.includes(histDir)) await regularPath(path.join(directory, histDir), true)
+  }
+  for (const kind of ['frontends', 'installers', 'cores']) {
     if (!names.includes(kind)) continue
     const folder = await regularPath(path.join(directory, kind), true)
     const artifacts = await readdir(folder)
     if (artifacts.length > (kind === 'frontends' ? 1024 : 512)
       || new Set(artifacts.map(name => name.slice(0, 64))).size > 512) throw new Error('发布目录的历史文件过多, 请另建输出目录并关联 --previous.')
     for (const name of artifacts) {
-      if (!(kind === 'frontends' ? /^[a-f0-9]{64}\.(?:json|txt)$/ : /^[a-f0-9]{64}\.exe$/).test(name)) throw new Error('公开输出目录包含非内容寻址文件.')
-      const actual = kind === 'frontends' ? digest(await limitedFile(path.join(folder, name), MAX_LEGACY_FRONTEND_BYTES)) : (await installerDigest(path.join(folder, name))).sha256
+      const pattern = kind === 'frontends'
+        ? /^[a-f0-9]{64}\.(?:json|txt)$/
+        : kind === 'installers'
+          ? /^[a-f0-9]{64}\.exe$/
+          : /^[a-f0-9]{64}\.bin$/
+      if (!pattern.test(name)) throw new Error('公开输出目录包含非内容寻址文件.')
+      const filePath = path.join(folder, name)
+      const actual = kind === 'frontends'
+        ? digest(await limitedFile(filePath, MAX_LEGACY_FRONTEND_BYTES))
+        : kind === 'installers'
+          ? (await installerDigest(filePath)).sha256
+          : (await coreArchiveDigest(filePath)).sha256
       if (actual !== name.slice(0, 64)) throw new Error('已有发布文件已损坏, 不会覆盖或修改清单.')
     }
   }
@@ -227,18 +269,42 @@ async function immutableInstaller(directory, entry, input) {
   } finally { await removeTemporary(directory, temporary) }
 }
 
-function signedProof(bytes, directory, validators, source) {
+async function immutableCoreArchive(directory, entry, rawBytes) {
+  const target = path.join(directory, `${entry.sha256}.bin`)
+  await regularPath(target, false)
+  try {
+    const existing = await coreArchiveDigest(target, entry.version)
+    if (existing.sha256 !== entry.sha256 || existing.bytes !== entry.bytes) throw new Error('已有增量核心包内容不一致, 不会覆盖.')
+    return
+  } catch (error) { if (error.code !== 'ENOENT') throw error }
+  const temporary = path.join(directory, `.online-update-${randomUUID()}.tmp`)
+  try {
+    const handle = await open(temporary, 'wx', 0o644)
+    try { await handle.writeFile(rawBytes); await handle.sync() } finally { await handle.close() }
+    await regularPath(target, false)
+    await rename(temporary, target)
+  } finally { await removeTemporary(directory, temporary) }
+}
+
+function signedProof(bytes, directory, validators, source, expectedSchema = 1) {
   if (bytes.length > MAX_METADATA_BYTES) throw new Error('签名更新清单超过 256 KiB 上限.')
   let envelope
   try { envelope = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)) } catch { throw new Error('历史签名清单无法解析.') }
-  const catalog = validators.verifyOnlineUpdateCatalog(envelope, source)
+  const catalog = expectedSchema === 2 && validators.verifyOnlineUpdateCatalogV2
+    ? validators.verifyOnlineUpdateCatalogV2(envelope, source)
+    : expectedSchema === 1 && validators.verifyOnlineUpdateCatalogV1
+      ? validators.verifyOnlineUpdateCatalogV1(envelope, source)
+      : validators.verifyOnlineUpdateCatalog(envelope, source)
+  if (catalog.schemaVersion !== expectedSchema) {
+    throw new Error(`签名清单 schemaVersion 不符，预期 ${expectedSchema}，实际 ${catalog.schemaVersion}`)
+  }
   const name = `${catalog.revision}-${digest(Buffer.from(envelope.payload, 'base64'))}.json`
   // Preserve verified original bytes so compact historical manifests never bloat past MAX_METADATA_BYTES on archival.
   return { catalog, envelope, directory, name, bytes: Buffer.from(bytes) }
 }
 
-async function signedHistory(directory, validators, source, maxHistoryBytes = MAX_HISTORY_BYTES) {
-  const history = await regularPath(path.join(directory, 'history'), true)
+async function signedHistory(directory, validators, source, maxHistoryBytes = MAX_HISTORY_BYTES, subdir = 'history', expectedSchema = 1) {
+  const history = await regularPath(path.join(directory, subdir), true)
   let names
   try { names = await readdir(history) } catch (error) { if (error.code === 'ENOENT') return []; throw error }
   if (names.length > MAX_HISTORY_ENTRIES) throw new Error('签名发布历史超过 1024 条上限, 不会丢弃历史或继续签名.')
@@ -249,7 +315,7 @@ async function signedHistory(directory, validators, source, maxHistoryBytes = MA
     const bytes = await limitedFile(path.join(history, name), MAX_METADATA_BYTES)
     total += bytes.length
     if (total > maxHistoryBytes) throw new Error('签名发布历史超过 64 MiB 上限, 不会丢弃历史或继续签名.')
-    const proof = signedProof(bytes, directory, validators, source)
+    const proof = signedProof(bytes, directory, validators, source, expectedSchema)
     if (proof.name !== name) throw new Error('发布历史文件名与签名 revision 或 payload 哈希不一致.')
     proofs.push(proof)
   }
@@ -301,6 +367,54 @@ function assertHistory(proofs, compareVersions) {
   }
 }
 
+/**
+ * Enforces v2 core channel monotonicity:
+ * - Same-version core withdrawal (`core: null`) is allowed (emergency kill-switch while keeping `application`).
+ * - Once withdrawn for a version, `core` cannot be re-enabled for that same version.
+ * - Same-version core content/hash/fingerprint/downloads cannot be silently replaced.
+ */
+function assertCoreHistory(proofsV2, compareVersions) {
+  assertHistory(proofsV2, compareVersions)
+  let previous = null, coreHigh = null
+  const withdrawnVersions = new Set()
+  for (const proof of proofsV2) {
+    const current = proof.catalog
+    if (current.application === null && current.core !== null) {
+      throw new Error('v2 历史清单存在应用已撤回但核心通道仍开启的非法状态.')
+    }
+    if (current.application === null && previous?.application) {
+      withdrawnVersions.add(previous.application.version)
+    }
+    if (current.core === null && previous?.core && current.application?.version === previous.core.version) {
+      withdrawnVersions.add(previous.core.version)
+    }
+    if (current.core) {
+      if (!current.application || current.core.version !== current.application.version) {
+        throw new Error('v2 历史清单中增量核心版本与完整应用版本不一致.')
+      }
+      if (withdrawnVersions.has(current.core.version)) {
+        throw new Error('已撤回增量核心的版本不允许同版本重新启用，请提高应用版本号.')
+      }
+      const compared = coreHigh ? compareVersions(current.core.version, coreHigh.version) : 1
+      if (compared < 0 || (compared === 0 && !same(coreHigh, current.core))) {
+        throw new Error('历史增量核心包存在回退或同版本不同内容，请提高应用版本号或显式撤回.')
+      }
+      coreHigh = current.core
+    }
+    previous = current
+  }
+}
+
+function assertCrossVersionAlignment(proofsV1, proofsV2) {
+  const byRevV1 = new Map(proofsV1.map(proof => [proof.catalog.revision, proof]))
+  for (const proofV2 of proofsV2) {
+    const matchingV1 = byRevV1.get(proofV2.catalog.revision)
+    if (matchingV1 && !same(matchingV1.catalog.application, proofV2.catalog.application)) {
+      throw new Error(`同一 revision ${proofV2.catalog.revision} 的 v1 与 v2 清单 application 投影不一致.`)
+    }
+  }
+}
+
 async function immutableHistory(directory, proof) {
   if (proof.bytes.length > MAX_METADATA_BYTES) throw new Error('签名更新清单超过 256 KiB 上限.')
   const target = path.join(directory, proof.name)
@@ -320,8 +434,7 @@ async function immutableHistory(directory, proof) {
 
 /**
  * Shared full branch history & manifest verification used by both fast and slow publishing paths.
- * Does not apply `assertPublicDestination`'s strict output whitelist so branch directories with
- * `README.md` or `.git` remain valid. Reservation-only `history/` entries never become `existingCatalog`.
+ * Verifies both v1 (`manifest.json`/`manifest.txt`/`history/`) and v2 (`manifest-v2.txt`/`history-v2/`).
  */
 export async function loadVerifiedBranchHistory(branchDir, validators, source, maxHistoryBytes = MAX_HISTORY_BYTES) {
   const resolved = await regularPath(branchDir, true)
@@ -333,7 +446,7 @@ export async function loadVerifiedBranchHistory(branchDir, validators, source, m
     const name = MANIFEST_FILENAMES[index]
     const bytes = manifestBytesList[index]
     if (!bytes) continue
-    const verified = signedProof(bytes, resolved, validators, source)
+    const verified = signedProof(bytes, resolved, validators, source, 1)
     presentManifestNames.push(name)
     if (visibleProofs.length === 0) {
       previousManifest = path.join(resolved, name)
@@ -342,18 +455,37 @@ export async function loadVerifiedBranchHistory(branchDir, validators, source, m
     }
     visibleProofs.push(verified)
   }
-  const historyProofs = await signedHistory(resolved, validators, source, maxHistoryBytes)
+  const historyProofs = await signedHistory(resolved, validators, source, maxHistoryBytes, 'history', 1)
   const allProofs = uniqueHistory([...historyProofs, ...visibleProofs], maxHistoryBytes)
   assertHistory(allProofs, validators.compareAppVersions)
-  const maxRevision = allProofs.reduce((max, item) => Math.max(max, item.catalog.revision), 0)
+
+  const manifestV2Bytes = await optionalManifest(resolved, MANIFEST_V2_FILENAME)
+  const visibleProofsV2 = manifestV2Bytes ? [signedProof(manifestV2Bytes, resolved, validators, source, 2)] : []
+  const previousManifestV2 = manifestV2Bytes ? path.join(resolved, MANIFEST_V2_FILENAME) : undefined
+  const historyProofsV2 = await signedHistory(resolved, validators, source, maxHistoryBytes, 'history-v2', 2)
+  const allProofsV2 = uniqueHistory([...historyProofsV2, ...visibleProofsV2], maxHistoryBytes)
+  assertCoreHistory(allProofsV2, validators.compareAppVersions)
+  assertCrossVersionAlignment(allProofs, allProofsV2)
+
+  const maxV1Revision = allProofs.reduce((max, item) => Math.max(max, item.catalog.revision), 0)
+  const maxV2Revision = allProofsV2.reduce((max, item) => Math.max(max, item.catalog.revision), 0)
+  const maxRevision = Math.max(maxV1Revision, maxV2Revision)
   return {
     previousManifest,
     existingCatalog: visibleProofs[0]?.catalog ?? null,
     existingEnvelope: visibleProofs[0]?.envelope ?? null,
     presentManifestNames,
+    previousManifestV2,
+    existingCatalogV2: visibleProofsV2[0]?.catalog ?? null,
+    existingEnvelopeV2: visibleProofsV2[0]?.envelope ?? null,
+    hasV2Manifest: Boolean(manifestV2Bytes),
+    maxV1Revision,
+    maxV2Revision,
     maxRevision,
     historyProofs,
     allProofs,
+    historyProofsV2,
+    allProofsV2,
   }
 }
 
@@ -371,6 +503,10 @@ export async function prepareOnlineUpdateRelease(options) {
   }
   if (options.dropApplication && (options.applicationDescriptorPath || options.installerPath)) throw new Error('不能同时更新和撤回同一个通道.')
   if (!!options.applicationDescriptorPath !== !!options.installerPath) throw new Error('完整应用更新必须同时指定 --application 和 --installer.')
+  if (options.dropCore && (options.coreDescriptorPath || options.coreArchivePath)) throw new Error('不能同时更新和撤回增量核心通道.')
+  if (!!options.coreDescriptorPath !== !!options.coreArchivePath) throw new Error('增量核心更新必须同时指定 --core-descriptor 和 --core.')
+  if (options.dropApplication && (options.coreDescriptorPath || options.coreArchivePath)) throw new Error('撤回完整应用通道时不允许同时发布增量核心包.')
+
   let privateKey
   try { privateKey = createPrivateKey(await limitedFile(privateKeyPath, 16_384)) } catch { throw new Error('无法读取有效的应用更新发布私钥.') }
   const publicKey = publicKeyFor(privateKey)
@@ -380,39 +516,69 @@ export async function prepareOnlineUpdateRelease(options) {
   }
   if (!source || source.publicKey !== publicKey) throw new Error('发布私钥与来源配置的公钥不匹配.')
   await assertPublicDestination(destination)
+
   const destinationManifests = await optionalManifests(destination)
-  const destinationHistory = await signedHistory(destination, validators, source, maxHistoryBytes)
-  const visibleManifests = destinationManifests.filter(Boolean).map(bytes => signedProof(bytes, destination, validators, source))
+  const destinationManifestV2 = await optionalManifest(destination, MANIFEST_V2_FILENAME)
+  const destinationHistory = await signedHistory(destination, validators, source, maxHistoryBytes, 'history', 1)
+  const destinationHistoryV2 = await signedHistory(destination, validators, source, maxHistoryBytes, 'history-v2', 2)
+  const visibleManifests = destinationManifests.filter(Boolean).map(bytes => signedProof(bytes, destination, validators, source, 1))
+  const visibleManifestsV2 = destinationManifestV2 ? [signedProof(destinationManifestV2, destination, validators, source, 2)] : []
   const importedHistory = []
+  const importedHistoryV2 = []
   const importedHistoryDirs = new Set([destination])
+
   if (options.previousManifest) {
     const previousPath = await regularPath(options.previousManifest, false)
     const containingDirectory = path.dirname(previousPath), name = path.basename(previousPath)
     const previousDirectory = path.basename(containingDirectory) === 'history' && HISTORY_NAME.test(name) ? path.dirname(containingDirectory) : containingDirectory
     if (previousDirectory !== destination || !destinationManifests[MANIFEST_FILENAMES.indexOf(name)]) {
-      visibleManifests.push(signedProof(await limitedFile(previousPath, MAX_METADATA_BYTES), previousDirectory, validators, source))
+      visibleManifests.push(signedProof(await limitedFile(previousPath, MAX_METADATA_BYTES), previousDirectory, validators, source, 1))
     }
     if (!importedHistoryDirs.has(previousDirectory)) {
       importedHistoryDirs.add(previousDirectory)
       if (MANIFEST_FILENAMES.includes(name)) {
         const sibling = await optionalManifest(previousDirectory, MANIFEST_FILENAMES.find(filename => filename !== name))
-        if (sibling) visibleManifests.push(signedProof(sibling, previousDirectory, validators, source))
+        if (sibling) visibleManifests.push(signedProof(sibling, previousDirectory, validators, source, 1))
       }
-      importedHistory.push(...await signedHistory(previousDirectory, validators, source, maxHistoryBytes))
+      const prevV2 = await optionalManifest(previousDirectory, MANIFEST_V2_FILENAME)
+      if (prevV2) visibleManifestsV2.push(signedProof(prevV2, previousDirectory, validators, source, 2))
+      importedHistory.push(...await signedHistory(previousDirectory, validators, source, maxHistoryBytes, 'history', 1))
+      importedHistoryV2.push(...await signedHistory(previousDirectory, validators, source, maxHistoryBytes, 'history-v2', 2))
     }
   }
   if (options.previousHistoryDir) {
     const historyRoot = await regularPath(options.previousHistoryDir, true)
     if (!importedHistoryDirs.has(historyRoot)) {
       importedHistoryDirs.add(historyRoot)
-      importedHistory.push(...await signedHistory(historyRoot, validators, source, maxHistoryBytes))
+      const prevV2 = await optionalManifest(historyRoot, MANIFEST_V2_FILENAME)
+      if (prevV2) visibleManifestsV2.push(signedProof(prevV2, historyRoot, validators, source, 2))
+      importedHistory.push(...await signedHistory(historyRoot, validators, source, maxHistoryBytes, 'history', 1))
+      importedHistoryV2.push(...await signedHistory(historyRoot, validators, source, maxHistoryBytes, 'history-v2', 2))
     }
   }
+
   const previousCatalogs = uniqueHistory([...destinationHistory, ...importedHistory, ...visibleManifests], maxHistoryBytes)
+  const previousCatalogsV2 = uniqueHistory([...destinationHistoryV2, ...importedHistoryV2, ...visibleManifestsV2], maxHistoryBytes)
   assertHistory(previousCatalogs, validators.compareAppVersions)
-  if (previousCatalogs.some(proof => catalogRevision <= proof.catalog.revision)) throw new Error('新清单 revision 必须大于全部已签名历史清单, 包括未完成发布的预留版本.')
+  assertCoreHistory(previousCatalogsV2, validators.compareAppVersions)
+  assertCrossVersionAlignment(previousCatalogs, previousCatalogsV2)
+
+  if (previousCatalogs.some(proof => catalogRevision <= proof.catalog.revision)
+    || previousCatalogsV2.some(proof => catalogRevision <= proof.catalog.revision)) {
+    throw new Error('新清单 revision 必须大于全部已签名历史清单, 包括未完成发布的预留版本.')
+  }
+
+  const emitV2 = Boolean(
+    options.emitV2
+    || options.coreDescriptorPath
+    || options.coreArchivePath
+    || options.dropCore
+    || previousCatalogsV2.length > 0,
+  )
+
   // A signed reservation from a failed preparation must not resurrect an inactive channel.
   const previous = [...visibleManifests].sort((a, b) => a.catalog.revision - b.catalog.revision).at(-1)
+  const previousV2 = [...visibleManifestsV2].sort((a, b) => a.catalog.revision - b.catalog.revision).at(-1)
   let application = options.dropApplication ? null : previous?.catalog.application ?? null
   if (options.applicationDescriptorPath) {
     const descriptor = await jsonFile(options.applicationDescriptorPath)
@@ -423,13 +589,55 @@ export async function prepareOnlineUpdateRelease(options) {
     application = { ...descriptor, ...await installerDigest(options.installerPath) }
   }
   if (!previous && !application && !options.dropApplication) throw new Error('必须指定安装包或显式撤回通道, 不会误发布空清单.')
-  // Always serialize 5 wire keys with `frontend: null` so installed clients (<= v0.7.3) remain compatible.
-  const wireCatalog = { kind: 'fy1sync-update-catalog', schemaVersion: 1, revision: catalogRevision, frontend: null, application }
-  const payload = Buffer.from(JSON.stringify(canonical(wireCatalog)))
-  const envelope = { payload: payload.toString('base64'), signature: sign(null, payload, privateKey).toString('base64') }
-  const manifest = Buffer.from(`${JSON.stringify(envelope, null, 2)}\n`)
-  if (manifest.length > MAX_METADATA_BYTES) throw new Error('签名更新清单超过 256 KiB 上限.')
-  const newProof = signedProof(manifest, destination, validators, source)
+
+  let core = null
+  let coreRawBytes = null
+  if (emitV2) {
+    if (options.dropApplication || options.dropCore || !application) {
+      core = null
+    } else if (options.coreDescriptorPath) {
+      const descriptor = await jsonFile(options.coreDescriptorPath)
+      const allowedCoreKeys = ['version', 'platform', 'arch', 'runtimeFingerprint', 'downloads']
+      if (!object(descriptor) || Object.keys(descriptor).length !== allowedCoreKeys.length
+        || Object.keys(descriptor).some(key => !allowedCoreKeys.includes(key))) {
+        throw new Error('增量核心描述只允许 version, platform, arch, runtimeFingerprint, downloads; 哈希和大小由工具计算.')
+      }
+      if (!options.coreArchivePath.toLowerCase().endsWith('.bin')) throw new Error('增量核心包必须是 .bin 文件.')
+      if (descriptor.version !== application.version) throw new Error('增量核心版本必须与完整应用版本一致.')
+      const measured = await coreArchiveDigest(options.coreArchivePath, descriptor.version)
+      if (options.expectedCoreDigest) {
+        const expected = options.expectedCoreDigest
+        if (measured.sha256 !== expected.sha256
+          || measured.bytes !== expected.bytes
+          || !same(measured.asar, expected.asar)
+          || !same(measured.networkRuntime, expected.networkRuntime)) {
+          throw new Error('增量核心包在交叉校验后发生变化，拒绝签发.')
+        }
+      }
+      coreRawBytes = measured.rawBytes
+      core = {
+        version: descriptor.version,
+        platform: descriptor.platform,
+        arch: descriptor.arch,
+        runtimeFingerprint: descriptor.runtimeFingerprint,
+        sha256: measured.sha256,
+        bytes: measured.bytes,
+        asar: measured.asar,
+        networkRuntime: measured.networkRuntime,
+        downloads: descriptor.downloads,
+      }
+    } else if (previousV2?.catalog.core && application && previousV2.catalog.core.version === application.version) {
+      core = previousV2.catalog.core
+    }
+  }
+
+  // Always serialize 5 wire keys with `frontend: null` for v1 so existing clients (<= v0.9.0) remain compatible.
+  const wireCatalogV1 = { kind: 'fy1sync-update-catalog', schemaVersion: 1, revision: catalogRevision, frontend: null, application }
+  const payloadV1 = Buffer.from(JSON.stringify(canonical(wireCatalogV1)))
+  const envelopeV1 = { payload: payloadV1.toString('base64'), signature: sign(null, payloadV1, privateKey).toString('base64') }
+  const manifestV1 = Buffer.from(`${JSON.stringify(envelopeV1, null, 2)}\n`)
+  if (manifestV1.length > MAX_METADATA_BYTES) throw new Error('签名更新清单超过 256 KiB 上限.')
+  const newProof = signedProof(manifestV1, destination, validators, source, 1)
   if (newProof.catalog.application) {
     for (const old of previousCatalogs.map(item => item.catalog.application).filter(Boolean)) {
       const compared = validators.compareAppVersions(newProof.catalog.application.version, old.version)
@@ -442,37 +650,99 @@ export async function prepareOnlineUpdateRelease(options) {
   const nextHistory = uniqueHistory([...previousCatalogs, newProof], maxHistoryBytes)
   assertHistory(nextHistory, validators.compareAppVersions)
 
+  let manifestV2 = null
+  let newProofV2 = null
+  let nextHistoryV2 = []
+  if (emitV2) {
+    const wireCatalogV2 = {
+      kind: 'fy1sync-update-catalog',
+      schemaVersion: 2,
+      revision: catalogRevision,
+      application,
+      core,
+    }
+    const payloadV2 = Buffer.from(JSON.stringify(canonical(wireCatalogV2)))
+    const envelopeV2 = { payload: payloadV2.toString('base64'), signature: sign(null, payloadV2, privateKey).toString('base64') }
+    manifestV2 = Buffer.from(`${JSON.stringify(envelopeV2, null, 2)}\n`)
+    if (manifestV2.length > MAX_METADATA_BYTES) throw new Error('v2 签名更新清单超过 256 KiB 上限.')
+    newProofV2 = signedProof(manifestV2, destination, validators, source, 2)
+    if (newProofV2.catalog.core) {
+      for (const oldCore of previousCatalogsV2.map(item => item.catalog.core).filter(Boolean)) {
+        const compared = validators.compareAppVersions(newProofV2.catalog.core.version, oldCore.version)
+        if (compared < 0 || (compared === 0 && !clientSameCore(newProofV2.catalog.core, oldCore))) {
+          throw new Error('增量核心包变更或镜像键顺序与既有签名不一致时必须提高应用版本.')
+        }
+      }
+    }
+    nextHistoryV2 = uniqueHistory([...previousCatalogsV2, newProofV2], maxHistoryBytes)
+    assertCoreHistory(nextHistoryV2, validators.compareAppVersions)
+    assertCrossVersionAlignment(nextHistory, nextHistoryV2)
+  }
+
   await makeDirectory(destination)
   const lockPath = path.join(destination, '.online-update-release.lock')
   let lock
   try { lock = await open(lockPath, 'wx', 0o600) } catch { throw new Error('发布目录正被使用或残留发布锁, 请先检查原有任务.') }
   const temporaryManifests = MANIFEST_FILENAMES.map(() => path.join(destination, `.online-update-${randomUUID()}.tmp`))
+  const temporaryManifestV2 = emitV2 ? path.join(destination, `.online-update-${randomUUID()}.tmp`) : null
   try {
     const currentManifests = await optionalManifests(destination)
     if (currentManifests.some((current, index) => current === null ? destinationManifests[index] !== null : !destinationManifests[index]?.equals(current))) throw new Error('输出目录清单已被其他任务修改, 请重新检查发布版本.')
-    const currentHistory = await signedHistory(destination, validators, source, maxHistoryBytes)
+    const currentManifestV2 = await optionalManifest(destination, MANIFEST_V2_FILENAME)
+    if (currentManifestV2 === null ? destinationManifestV2 !== null : !destinationManifestV2?.equals(currentManifestV2)) throw new Error('输出目录 v2 清单已被其他任务修改, 请重新检查发布版本.')
+    const currentHistory = await signedHistory(destination, validators, source, maxHistoryBytes, 'history', 1)
     if (!same(currentHistory.map(proof => [proof.name, proof.envelope]), destinationHistory.map(proof => [proof.name, proof.envelope]))) throw new Error('输出目录签名历史已被其他任务修改, 请重新检查发布版本.')
+    const currentHistoryV2 = await signedHistory(destination, validators, source, maxHistoryBytes, 'history-v2', 2)
+    if (!same(currentHistoryV2.map(proof => [proof.name, proof.envelope]), destinationHistoryV2.map(proof => [proof.name, proof.envelope]))) throw new Error('输出目录 v2 签名历史已被其他任务修改, 请重新检查发布版本.')
+
     const historyDirectory = await makeDirectory(path.join(destination, 'history'))
-    // Signed versions are reserved before artifact or manifest publication can fail.
     for (const proof of nextHistory) await immutableHistory(historyDirectory, proof)
-    if (options.installerPath && newProof.catalog.application) await immutableInstaller(await makeDirectory(path.join(destination, 'installers')), newProof.catalog.application, options.installerPath)
+    if (emitV2) {
+      const historyV2Directory = await makeDirectory(path.join(destination, 'history-v2'))
+      for (const proof of nextHistoryV2) await immutableHistory(historyV2Directory, proof)
+    }
+    if (options.installerPath && newProof.catalog.application) {
+      await immutableInstaller(await makeDirectory(path.join(destination, 'installers')), newProof.catalog.application, options.installerPath)
+    }
+    if (options.coreArchivePath && newProofV2?.catalog.core && coreRawBytes) {
+      await immutableCoreArchive(await makeDirectory(path.join(destination, 'cores')), newProofV2.catalog.core, coreRawBytes)
+    }
+
     for (const temporary of temporaryManifests) {
       const handle = await open(temporary, 'wx', 0o644)
-      try { await handle.writeFile(manifest); await handle.sync() } finally { await handle.close() }
+      try { await handle.writeFile(manifestV1); await handle.sync() } finally { await handle.close() }
     }
+    if (temporaryManifestV2 && manifestV2) {
+      const handle = await open(temporaryManifestV2, 'wx', 0o644)
+      try { await handle.writeFile(manifestV2); await handle.sync() } finally { await handle.close() }
+    }
+
     const manifestPaths = MANIFEST_FILENAMES.map(name => path.join(destination, name))
     for (const target of manifestPaths) await regularPath(target, false)
     for (const [index, target] of manifestPaths.entries()) await rename(temporaryManifests[index], target)
+    if (temporaryManifestV2) {
+      const v2Path = path.join(destination, MANIFEST_V2_FILENAME)
+      await regularPath(v2Path, false)
+      await rename(temporaryManifestV2, v2Path)
+    }
   } finally {
     try {
       for (const temporary of temporaryManifests) await removeTemporary(destination, temporary)
+      if (temporaryManifestV2) await removeTemporary(destination, temporaryManifestV2)
     } finally {
       await lock.close()
       await regularPath(lockPath, false)
       await unlink(lockPath)
     }
   }
-  return { catalog: newProof.catalog, source, destination, manifestPath: path.join(destination, 'manifest.json') }
+  return {
+    catalog: newProof.catalog,
+    catalogV2: newProofV2?.catalog ?? null,
+    source,
+    destination,
+    manifestPath: path.join(destination, 'manifest.json'),
+    manifestV2Path: emitV2 ? path.join(destination, MANIFEST_V2_FILENAME) : null,
+  }
 }
 
 export const help = `应用更新离线发布工具
@@ -480,24 +750,27 @@ export const help = `应用更新离线发布工具
 生成独立的 Ed25519 应用发布密钥, 不覆盖已有密钥:
   node scripts/online-update-release.mjs keygen --out <private-dir>
 
-生成完整应用更新清单:
+生成完整应用更新清单 (可选同时签发 v2 增量核心清单):
   node scripts/online-update-release.mjs prepare --application <descriptor.json> --installer <setup.exe> --catalog-revision <n> --out <public-dir> --key <private-key.pem> --source <source.json>
 
 可选参数:
   --previous <manifest.json|manifest.txt> 前次签名清单, 所在目录须保留 history/
-  --drop-application                      显式撤回完整应用通道
+  --core-descriptor <core.json>           增量核心包描述 (version, platform, arch, runtimeFingerprint, downloads)
+  --core <Fy1Sync-*-win-x64-core.bin>     增量核心包二进制文件
+  --emit-v2                               同时签发 manifest-v2.txt 与 history-v2/
+  --drop-core                             显式撤回增量核心通道 (保留完整安装包通道)
+  --drop-application                      显式撤回完整应用通道 (同时撤回增量核心通道)
 
 完整安装包描述包含 version, platform, arch, notes, downloads.
-history/<revision>-<payload-sha256>.json 保留不可变签名历史, 撤回或准备失败不重置版本.
-新签清单始终保留 "frontend": null 以兼容旧版客户端, 先上传安装包附件并校验两源可下载, 最后发布字节一致的 manifest.txt 和 manifest.json.
+history/ 与 history-v2/ 分别保留不可变 v1/v2 签名历史, 撤回或准备失败不重置版本.
 本工具只生成本地文件, 不联网, 不上传, 不执行 Git 命令或安装包. 私钥不进入输出目录.
 `
 
 function argumentsFor(argv) {
-  const args = {}, flags = new Set(['--drop-application'])
+  const args = {}, flags = new Set(['--drop-application', '--drop-core', '--emit-v2'])
   for (let index = 0; index < argv.length; index++) {
     const name = argv[index]
-    if (!/^--[a-z-]+$/.test(name) || Object.hasOwn(args, name)) throw new Error('命令参数无效或重复.')
+    if (!/^--[a-z0-9-]+$/.test(name) || Object.hasOwn(args, name)) throw new Error('命令参数无效或重复.')
     if (flags.has(name)) { args[name] = true; continue }
     const value = argv[++index]
     if (!value || value.startsWith('--')) throw new Error('命令参数缺少值.')
@@ -516,13 +789,16 @@ export async function runOnlineUpdateRelease(argv) {
     return
   }
   if (command !== 'prepare') throw new Error('未知命令, 请使用 --help.')
-  const allowed = ['--catalog-revision', '--out', '--key', '--source', '--previous', '--application', '--installer', '--drop-application']
+  const allowed = ['--catalog-revision', '--out', '--key', '--source', '--previous', '--application', '--installer', '--core-descriptor', '--core', '--emit-v2', '--drop-application', '--drop-core']
   if (Object.keys(args).some(name => !allowed.includes(name)) || ['--out', '--key', '--source', '--catalog-revision'].some(name => typeof args[name] !== 'string')) throw new Error('prepare 参数缺失或包含未知选项, 请使用 --help.')
   if (!/^[1-9][0-9]*$/.test(args['--catalog-revision'])) throw new Error('revision 必须是正安全整数.')
   const result = await prepareOnlineUpdateRelease({
     destination: args['--out'], privateKeyPath: args['--key'], sourcePath: args['--source'], catalogRevision: Number(args['--catalog-revision']),
     previousManifest: args['--previous'], applicationDescriptorPath: args['--application'], installerPath: args['--installer'],
+    coreDescriptorPath: args['--core-descriptor'], coreArchivePath: args['--core'],
+    emitV2: args['--emit-v2'] === true,
     dropApplication: args['--drop-application'] === true,
+    dropCore: args['--drop-core'] === true,
   })
   process.stdout.write(`已离线生成应用更新清单 revision ${result.catalog.revision}. 尚未上传或发布.\n`)
 }

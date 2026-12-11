@@ -1,6 +1,6 @@
 import { execFileSync, spawn as spawnChild } from 'node:child_process'
 import { EventEmitter } from 'node:events'
-import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { PassThrough } from 'node:stream'
@@ -937,6 +937,132 @@ describe('BufferManager experimental LL-HLS pipeline', () => {
 
     const internal = manager as unknown as { roles: Map<string, { retention: number }> }
     expect(internal.roles.get('official')?.retention).toBe(45)
+
+    await manager.dispose()
+  })
+
+  it('isolates and rotates LL-HLS generation directory on HEVC -> AVC video codec downgrade and retires the old directory', async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), 'fy1-llhls-codec-rot-'))
+    tempDirs.push(root)
+
+    const children: Array<{ args: string[]; child: ReturnType<typeof fakeFfmpegChild> }> = []
+    const publishedCalls: Array<{ url: string; generation: string; containerRotated: boolean; lowLatency?: boolean }> = []
+    const resolveOptsSeen: Array<unknown> = []
+    let resolveCount = 0
+
+    const manager = new BufferManager({
+      userDataDir: root,
+      ffmpegPath: async () => 'ffmpeg',
+      backoffMs: [10, 10, 10],
+      pollIntervalMs: 30,
+      deleteGraceMs: 0,
+      spawn: (_tool, args) => {
+        const fake = fakeFfmpegChild()
+        children.push({ args, child: fake })
+        return fake.child
+      },
+      killTree: async child => { child.kill() },
+    })
+
+    await manager.start('official', async (_hlsOnly, opts) => {
+      resolveCount++
+      resolveOptsSeen.push(opts)
+      return {
+        url: 'https://live.example.com/stream.flv',
+        inputContainer: 'flv',
+        // Run 1 is HEVC LL-HLS (4K); Run 2 downgrades to H.264 LL-HLS (2K) while staying lowLatency fMP4.
+        ...(resolveCount === 1 ? { videoCodec: 'hevc' as const } : {}),
+        readBytes: () => 1_213_569,
+        network: {
+          media: { ...DEFAULT_MEDIA_NETWORK, lowLatencyLocalBuffer: true },
+          policy: {} as never,
+        } as never,
+        onRunPublished: info => { publishedCalls.push(info) },
+      }
+    })
+
+    // Run 1: publish HEVC LL-HLS segment
+    await vi.waitFor(() => expect(children).toHaveLength(1))
+    children[0]!.child.stdout.write(makeSyntheticInit())
+    children[0]!.child.stdout.write(makeSyntheticPart(0, true, 15))
+    children[0]!.child.stdout.write(makeSyntheticPart(45_000, true, 15))
+    await vi.waitFor(() => expect(publishedCalls).toHaveLength(1))
+    const hevcGeneration = publishedCalls[0]!.generation
+    const hevcUrl = publishedCalls[0]!.url
+    const [, sid] = /\/buffer\/([^/]+)\/official\//.exec(hevcUrl)!
+    const oldDir = path.join(root, 'buffer', sid!, 'official', hevcGeneration)
+
+    // Close Run 1 immediately (before poll/stable) -> Run 2 receives lastRun.observedMedia=true and rotates directory!
+    children[0]!.child.close(0)
+    await vi.waitFor(() => expect(children).toHaveLength(2))
+    expect(resolveOptsSeen[1]).toMatchObject({
+      lastRun: { published: true, stable: false, observedMedia: true, reason: 'upstream-ended' },
+    })
+
+    children[1]!.child.stdout.write(makeSyntheticInit())
+    children[1]!.child.stdout.write(makeSyntheticPart(0, true, 15))
+    children[1]!.child.stdout.write(makeSyntheticPart(45_000, true, 15))
+    await vi.waitFor(() => expect(publishedCalls).toHaveLength(2))
+    expect(publishedCalls[1]!.lowLatency).toBe(true)
+    expect(publishedCalls[1]!.containerRotated).toBe(true)
+    expect(publishedCalls[1]!.generation).not.toBe(hevcGeneration)
+    expect(publishedCalls[1]!.url).not.toBe(hevcUrl)
+    expect(manager.snapshot('official')?.segments).toHaveLength(1)
+
+    // Previous HEVC generation directory must be retired cleanly in the background.
+    await vi.waitFor(async () => {
+      const exists = await stat(oldDir).then(() => true, () => false)
+      expect(exists).toBe(false)
+    })
+
+    await manager.dispose()
+  })
+
+  it('samples final readBytes on fast pre-poll EOF so lastRun.observedMedia is true', async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), 'fy1-llhls-fast-eof-'))
+    tempDirs.push(root)
+
+    const resolveOptsSeen: Array<unknown> = []
+    let bytesNow = 0
+    let spawnCount = 0
+
+    const manager = new BufferManager({
+      userDataDir: root,
+      ffmpegPath: async () => 'ffmpeg',
+      backoffMs: [10, 10],
+      pollIntervalMs: 5_000, // Deliberately long so Run 1 exits long before the first poll tick.
+      deleteGraceMs: 0,
+      spawn: () => {
+        spawnCount++
+        const fake = fakeFfmpegChild()
+        if (spawnCount === 1) {
+          setImmediate(() => {
+            bytesNow = 1_213_569
+            fake.close(0)
+          })
+        }
+        return fake.child
+      },
+      killTree: async child => { child.kill() },
+    })
+
+    await manager.start('official', async (_hlsOnly, opts) => {
+      resolveOptsSeen.push(opts)
+      return {
+        url: 'https://live.example.com/stream.flv',
+        inputContainer: 'flv',
+        readBytes: () => bytesNow,
+        network: {
+          media: { ...DEFAULT_MEDIA_NETWORK, lowLatencyLocalBuffer: true },
+          policy: {} as never,
+        } as never,
+      }
+    })
+
+    await vi.waitFor(() => expect(resolveOptsSeen).toHaveLength(2))
+    expect(resolveOptsSeen[1]).toMatchObject({
+      lastRun: { published: false, stable: false, observedMedia: true, reason: 'upstream-ended' },
+    })
 
     await manager.dispose()
   })

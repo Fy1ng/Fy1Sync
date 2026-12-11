@@ -11,7 +11,7 @@ import type { DouyinMessageOutcome, DouyinSendState } from '../core/douyinMessag
 import type { HuyaSendState } from '../core/huyaMessage'
 import type { DouyuMessageOutcome } from '../../server/douyu/types'
 import { DanmakuLaunchController } from './danmakuLaunch'
-import { ScrollingLayer } from './danmakuLayer'
+import { LAUNCH_ARC_MS, ScrollingLayer } from './danmakuLayer'
 import {
   clearQuickDanmakuLayout,
   computeQuickDanmakuPlacedPosition,
@@ -31,6 +31,7 @@ import { Studio } from './Studio'
 interface MockAnim {
   node: Element
   keyframes: Keyframe[]
+  options?: KeyframeAnimationOptions | number
   pause: ReturnType<typeof vi.fn>
   play: ReturnType<typeof vi.fn>
   cancel: ReturnType<typeof vi.fn>
@@ -135,10 +136,11 @@ beforeEach(() => {
   vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(540)
   Object.defineProperty(HTMLElement.prototype, 'animate', {
     configurable: true,
-    value: vi.fn(function (this: Element, keyframes: Keyframe[]) {
+    value: vi.fn(function (this: Element, keyframes: Keyframe[], options?: KeyframeAnimationOptions | number) {
       const animation: MockAnim = {
         node: this,
         keyframes,
+        options,
         pause: vi.fn(),
         play: vi.fn(),
         cancel: vi.fn(() => { animation.playState = 'idle' }),
@@ -200,7 +202,6 @@ afterEach(() => {
 function mountStudio(options: {
   room?: string | null
   sidebarVisible?: boolean
-  douyuWrites?: boolean
   danmakuEnabled?: boolean
 } = {}) {
   const session = new Session({
@@ -210,7 +211,6 @@ function mountStudio(options: {
   sessions.push(session)
   session.updateSettings({
     sidebarVisible: options.sidebarVisible ?? false,
-    douyuWrites: options.douyuWrites ?? true,
     danmaku: { ...session.settings.danmaku, enabled: options.danmakuEnabled ?? true },
   })
   if (options.room) {
@@ -263,7 +263,7 @@ describe('QuickDanmakuBar & launch/boomerang orchestration', () => {
       value: { affixes: { enabled: true, prefix: '[加油] ', suffix: '' }, preferences: {} },
     })
 
-    const { container } = mountStudio({ room: '288016', sidebarVisible: false, douyuWrites: true })
+    const { container } = mountStudio({ room: '288016', sidebarVisible: false })
     // Open via T shortcut
     fireEvent.keyDown(window, { code: 'KeyT', key: 't' })
     const input = await screen.findByRole('textbox', { name: '快捷斗鱼弹幕内容' })
@@ -457,6 +457,15 @@ describe('QuickDanmakuBar & launch/boomerang orchestration', () => {
     })
     act(() => { vi.advanceTimersByTime(QUICK_DANMAKU_IDLE_MS + 1000) })
     expect(screen.getByRole('textbox', { name: '快捷虎牙弹幕内容' })).toBeInTheDocument()
+
+    // While pinned, clicking outside blank space MUST NOT collapse the bar.
+    fireEvent.pointerDown(document.body)
+    expect(screen.getByRole('textbox', { name: '快捷虎牙弹幕内容' })).toBeInTheDocument()
+
+    // Unpinning restores outside-click collapse.
+    fireEvent.click(screen.getByRole('button', { name: '取消固定展开' }))
+    fireEvent.pointerDown(document.body)
+    expect(screen.queryByRole('textbox', { name: '快捷虎牙弹幕内容' })).toBeNull()
   })
 
   it('preserves Huya draft seamlessly when toggling between QuickDanmakuBar and ChatDrawer', async () => {
@@ -615,7 +624,7 @@ describe('QuickDanmakuBar & launch/boomerang orchestration', () => {
     let resolveSend!: (result: { ok: true; value: DouyuMessageOutcome }) => void
     invokeHandlers.sendComposedDouyuMessage = () => new Promise(done => { resolveSend = done })
 
-    const { session } = mountStudio({ room: '288016', sidebarVisible: false, douyuWrites: true })
+    const { session } = mountStudio({ room: '288016', sidebarVisible: false })
     fireEvent.click(screen.getByRole('button', { name: '快捷发弹幕' }))
     const quickInput = await screen.findByRole('textbox', { name: '快捷斗鱼弹幕内容' })
     await waitFor(() => expect(quickInput).toBeEnabled())
@@ -683,7 +692,7 @@ describe('QuickDanmakuBar & launch/boomerang orchestration', () => {
     expect(screen.getByText('回复 @观众甲')).toBeInTheDocument()
   })
 
-  it('keeps the launched bullet lane reserved if scroll speed increases during the 340ms launch arc', () => {
+  it('keeps the launched bullet lane reserved if scroll speed increases during the launch arc and plays a smooth arc', () => {
     const host = document.createElement('div')
     const layer = new ScrollingLayer<{ id: string }>(host, { laneHeight: 30, areaHeight: 30, width: 400, speed: 120 })
     const makeNode = (text: string) => {
@@ -704,16 +713,31 @@ describe('QuickDanmakuBar & launch/boomerang orchestration', () => {
     }], 0)
     expect(launched).toHaveLength(1)
 
-    // 10ms into the 340ms fixed launch arc, user doubles scroll speed from 120 -> 240 px/s.
+    const launchAnim = animations.find(a => a.node === launched[0]!.node)
+    expect(launchAnim).toBeDefined()
+    expect(launchAnim!.options).toMatchObject({
+      duration: LAUNCH_ARC_MS,
+      easing: 'cubic-bezier(0.22, 0.61, 0.36, 1)',
+      fill: 'forwards',
+    })
+    expect(launchAnim!.keyframes.length).toBeGreaterThanOrEqual(5)
+    expect(launchAnim!.keyframes[0]).toMatchObject({ offset: 0 })
+    expect(launchAnim!.keyframes.at(-1)).toMatchObject({
+      transform: `translate3d(${launched[0]!.from}px, ${launched[0]!.top}px, 0) scale(1)`,
+      opacity: 1,
+      offset: 1,
+    })
+
+    // 10ms into the fixed launch arc, user doubles scroll speed from 120 -> 240 px/s.
     layer.setLayout({ laneHeight: 30, areaHeight: 30, width: 400, speed: 240 }, 10)
 
-    // At 300ms (launch arc STILL hasn't landed!), a regular bullet must NOT enter the same lane early.
+    // Near the end of the launch arc (still hasn't landed!), a regular bullet must NOT enter the same lane early.
     const earlyRegular = layer.spawn([{
       data: { id: 'other-1' },
       text: '普通弹幕',
       fontSize: 20,
       build: () => makeNode('普通弹幕'),
-    }], 300)
+    }], LAUNCH_ARC_MS - 40)
     expect(earlyRegular).toHaveLength(0)
   })
 
@@ -747,7 +771,7 @@ describe('QuickDanmakuBar & launch/boomerang orchestration', () => {
     let resolveSend!: (result: { ok: true; value: DouyuMessageOutcome }) => void
     invokeHandlers.sendComposedDouyuMessage = () => new Promise(done => { resolveSend = done })
 
-    const { session } = mountStudio({ room: '288016', sidebarVisible: false, douyuWrites: true })
+    const { session } = mountStudio({ room: '288016', sidebarVisible: false })
     fireEvent.click(screen.getByRole('button', { name: '快捷发弹幕' }))
     const quickInput = await screen.findByRole('textbox', { name: '快捷斗鱼弹幕内容' })
     await waitFor(() => expect(quickInput).toBeEnabled())
@@ -1144,7 +1168,6 @@ describe('QuickDanmakuBar & launch/boomerang orchestration', () => {
     await oldSend
     expect(session.bilibiliNextAllowedAt).toBeNull()
   })
-
   it('does not flash unconfirmed notice or break auto-collapse while Douyu send awaits room echo, and still shows refill on terminal non-observation', async () => {
     let echoState: 'pending' | 'observed' | 'not-observed' = 'pending'
     let currentDeliveryId = 'del-echo-1'
@@ -1173,7 +1196,7 @@ describe('QuickDanmakuBar & launch/boomerang orchestration', () => {
       },
     })
 
-    const { session } = mountStudio({ room: '288016', sidebarVisible: false, douyuWrites: true })
+    const { session } = mountStudio({ room: '288016', sidebarVisible: false })
     fireEvent.click(screen.getByRole('button', { name: '快捷发弹幕' }))
     const input = await screen.findByRole('textbox', { name: '快捷斗鱼弹幕内容' })
     await waitFor(() => expect(input).toBeEnabled())
@@ -1229,6 +1252,195 @@ describe('QuickDanmakuBar & launch/boomerang orchestration', () => {
       expect(input2).toHaveValue('最终未收到回显')
     } finally {
       vi.useRealTimers()
+    }
+  })
+
+  it('morphs directly between small tab and big panel on open/collapse without shell fade, cancels on reopen, and skips ghost on unmount', async () => {
+    const { container, unmount } = mountStudio({ room: 'bilibili:600001', sidebarVisible: false })
+    const theater = container.querySelector('.theater') as HTMLElement
+    vi.spyOn(theater, 'getBoundingClientRect').mockReturnValue({
+      left: 0, top: 0, width: 960, height: 540, right: 960, bottom: 540, x: 0, y: 0, toJSON: () => ({}),
+    } as DOMRect)
+
+    const initialTab = screen.getByRole('button', { name: '快捷发弹幕' })
+    vi.spyOn(initialTab, 'getBoundingClientRect').mockReturnValue({
+      left: 920, top: 374, width: 40, height: 40, right: 960, bottom: 414, x: 920, y: 374, toJSON: () => ({}),
+    } as DOMRect)
+
+    // Mock panel rect on prototype for `.quick-say-panel` so open morph reads live geometry on mount.
+    const origGetRect = HTMLElement.prototype.getBoundingClientRect
+    const rectSpy = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      if (this.classList.contains('theater')) {
+        return { left: 0, top: 0, width: 960, height: 540, right: 960, bottom: 540, x: 0, y: 0, toJSON: () => ({}) } as DOMRect
+      }
+      if (this.classList.contains('quick-say-panel')) {
+        return { left: 542, top: 340, width: 418, height: 74, right: 960, bottom: 414, x: 542, y: 340, toJSON: () => ({}) } as DOMRect
+      }
+      if (this.classList.contains('quick-say-tab')) {
+        if (this.dataset.expandedTab === 'true' && this.dataset.measureSmall !== 'true') {
+          return { left: 866, top: 374, width: 94, height: 40, right: 960, bottom: 414, x: 866, y: 374, toJSON: () => ({}) } as DOMRect
+        }
+        return { left: 920, top: 374, width: 40, height: 40, right: 960, bottom: 414, x: 920, y: 374, toJSON: () => ({}) } as DOMRect
+      }
+      return origGetRect.call(this)
+    })
+
+    try {
+      animations = []
+      fireEvent.click(initialTab)
+      await screen.findByRole('textbox', { name: '快捷哔哩哔哩弹幕内容' })
+
+      // Open morph: expands directly from 40x40 -> 418x74 with zero shell fade, holds the button
+      // face longer into the morph, and delays the composer reveal with pure opacity (no scale).
+      const panel = container.querySelector('.quick-say-panel') as HTMLElement
+      const form = panel.querySelector('.quick-say-form') as HTMLElement
+      const openTabFace = panel.querySelector('.quick-say-morph-tab-face') as HTMLElement | null
+      expect(openTabFace).not.toBeNull()
+
+      const openAnim = animations.find(a => a.node === panel)
+      expect(openAnim).toBeDefined()
+      expect(openAnim!.options).toMatchObject({
+        duration: 320,
+        easing: 'cubic-bezier(0.4, 0, 0.2, 1)',
+      })
+      expect(openAnim!.keyframes[0]).toMatchObject({ width: '40px', height: '40px' })
+      expect(openAnim!.keyframes[1]).toMatchObject({ width: '418px', height: '74px' })
+      expect(openAnim!.keyframes.every(frame => frame.opacity === undefined)).toBe(true)
+
+      const faceAnim = animations.find(a => a.node === openTabFace)
+      expect(faceAnim).toBeDefined()
+      expect(faceAnim!.keyframes[0]).toMatchObject({ opacity: 1, offset: 0 })
+      expect(faceAnim!.keyframes[1]).toMatchObject({ opacity: 0, offset: 0.22 })
+
+      const formAnim = animations.find(a => a.node === form)
+      expect(formAnim).toBeDefined()
+      expect(formAnim!.keyframes[1]).toMatchObject({ opacity: 0, offset: 0.58 })
+      expect(formAnim!.keyframes[2]).toMatchObject({ opacity: 1, offset: 0.94 })
+      expect(formAnim!.keyframes.every(frame => frame.transform === undefined)).toBe(true)
+
+      expect(panel.dataset.morphing).toBe('open')
+      openAnim!.onfinish?.()
+      expect(panel.dataset.morphing).toBeUndefined()
+      expect(panel.querySelector('.quick-say-morph-tab-face')).toBeNull()
+
+      // Case 1: pointer NOT over collapsed button rect -> shrinks directly to compact 40x40 button.
+      fireEvent.pointerMove(window, { clientX: 400, clientY: 200 })
+      animations = []
+      fireEvent.click(screen.getByRole('button', { name: '收起快捷发弹幕' }))
+      await act(async () => { await Promise.resolve() })
+
+      const ghost = container.querySelector('.quick-say.is-exiting-ghost') as HTMLElement | null
+      expect(ghost).not.toBeNull()
+      expect(ghost?.getAttribute('aria-hidden')).toBe('true')
+      const ghostShell = ghost?.querySelector('.quick-say-panel') as HTMLElement | null
+      expect(ghostShell).not.toBeNull()
+      expect(ghost?.querySelector('.quick-say-handles')).toBeNull()
+      const tabFace1 = ghostShell?.querySelector('.quick-say-morph-tab-face') as HTMLElement | null
+      expect(tabFace1).not.toBeNull()
+      expect(tabFace1?.dataset.expandedTab).toBeUndefined()
+
+      const tab = container.querySelector('.quick-say-tab') as HTMLElement
+      expect(tab.dataset.morphHidden).toBe('true')
+      expect(tab.dataset.expandedTab).toBeUndefined()
+
+      const collapseAnim = animations.find(a => a.node === ghostShell)
+      expect(collapseAnim).toBeDefined()
+      expect(collapseAnim!.options).toMatchObject({
+        duration: 340,
+        easing: 'cubic-bezier(0.4, 0, 0.2, 1)',
+        fill: 'forwards',
+      })
+      expect(collapseAnim!.keyframes[0]).toMatchObject({ width: '418px', height: '74px' })
+      expect(collapseAnim!.keyframes[1]).toMatchObject({ width: '40px', height: '40px' })
+      expect(collapseAnim!.keyframes.every(frame => frame.opacity === undefined)).toBe(true)
+
+      // Finish all collapse animations -> tab reveals cleanly with no expanded lock.
+      for (const a of animations) a.onfinish?.()
+      expect(container.querySelector('.quick-say.is-exiting-ghost')).toBeNull()
+      expect(tab.dataset.morphHidden).toBeUndefined()
+      expect(tab.dataset.expandedTab).toBeUndefined()
+
+      // Case 2: pointer IS hovering over collapsed button rect -> shrinks directly to expanded 94x40 button.
+      fireEvent.click(tab)
+      await screen.findByRole('textbox', { name: '快捷哔哩哔哩弹幕内容' })
+      fireEvent.pointerMove(window, { clientX: 938, clientY: 392 })
+      animations = []
+      fireEvent.click(screen.getByRole('button', { name: '收起快捷发弹幕' }))
+      await act(async () => { await Promise.resolve() })
+
+      const ghost2 = container.querySelector('.quick-say.is-exiting-ghost') as HTMLElement | null
+      const ghostShell2 = ghost2?.querySelector('.quick-say-panel') as HTMLElement | null
+      const tabFace2 = ghostShell2?.querySelector('.quick-say-morph-tab-face') as HTMLElement | null
+      const tab2 = container.querySelector('.quick-say-tab') as HTMLElement
+      expect(tabFace2?.dataset.expandedTab).toBe('true')
+      expect(tab2.dataset.expandedTab).toBe('true')
+
+      const collapseAnim2 = animations.find(a => a.node === ghostShell2)
+      expect(collapseAnim2).toBeDefined()
+      expect(collapseAnim2!.keyframes[0]).toMatchObject({ width: '418px', height: '74px' })
+      expect(collapseAnim2!.keyframes[1]).toMatchObject({ width: '94px', height: '40px' })
+      expect(collapseAnim2!.keyframes.every(frame => frame.opacity === undefined)).toBe(true)
+
+      // Finishing hands off directly in expanded state (zero snap), then releases lock after 2 rAFs.
+      for (const a of animations) a.onfinish?.()
+      expect(tab2.dataset.morphHidden).toBeUndefined()
+      expect(tab2.dataset.expandedTab).toBe('true')
+      act(() => { flushRaf(16) })
+      expect(tab2.dataset.expandedTab).toBe('true')
+      act(() => { flushRaf(32) })
+      expect(tab2.dataset.expandedTab).toBeUndefined()
+
+      // Rapid reopen mid-collapse cancels and removes the collapse morph shell cleanly.
+      fireEvent.click(tab2)
+      await screen.findByRole('textbox', { name: '快捷哔哩哔哩弹幕内容' })
+      fireEvent.click(screen.getByRole('button', { name: '收起快捷发弹幕' }))
+      await act(async () => { await Promise.resolve() })
+      expect(container.querySelector('.quick-say.is-exiting-ghost')).not.toBeNull()
+      fireEvent.click(container.querySelector('.quick-say-tab') as HTMLElement)
+      await screen.findByRole('textbox', { name: '快捷哔哩哔哩弹幕内容' })
+      expect(container.querySelector('.quick-say.is-exiting-ghost')).toBeNull()
+
+      // Unmounting the whole component while open must NOT leave a collapse morph ghost behind.
+      unmount()
+      await act(async () => { await Promise.resolve() })
+      expect(theater.querySelector('.quick-say.is-exiting-ghost')).toBeNull()
+    } finally {
+      rectSpy.mockRestore()
+    }
+  })
+
+  it('compensates post-measure vertical top shift on open when a saved layout is placed near the bottom', async () => {
+    // Save a right-docked layout at y=0.85: for stageH=540, tab (h=40) top=419, panel (h=74) top=391 (delta=+28px).
+    saveQuickDanmakuLayout({ anchor: 'right', x: 1, y: 0.85, width: 418, scale: 1 })
+    const origGetRect = HTMLElement.prototype.getBoundingClientRect
+    const rectSpy = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      if (this.classList.contains('theater')) {
+        return { left: 0, top: 0, width: 960, height: 540, right: 960, bottom: 540, x: 0, y: 0, toJSON: () => ({}) } as DOMRect
+      }
+      if (this.classList.contains('quick-say-tab')) {
+        return { left: 920, top: 419, width: 40, height: 40, right: 960, bottom: 459, x: 920, y: 419, toJSON: () => ({}) } as DOMRect
+      }
+      if (this.classList.contains('quick-say-panel')) {
+        // Stale pre-setElemSize rect (top still at tab's 419 before React flushes expanded height).
+        return { left: 542, top: 419, width: 418, height: 74, right: 960, bottom: 493, x: 542, y: 419, toJSON: () => ({}) } as DOMRect
+      }
+      return origGetRect.call(this)
+    })
+
+    try {
+      const { container } = mountStudio({ room: 'bilibili:600001', sidebarVisible: false })
+      animations = []
+      fireEvent.click(screen.getByRole('button', { name: '快捷发弹幕' }))
+      await screen.findByRole('textbox', { name: '快捷哔哩哔哩弹幕内容' })
+
+      const panel = container.querySelector('.quick-say-panel') as HTMLElement
+      const openAnim = animations.find(a => a.node === panel)
+      expect(openAnim).toBeDefined()
+      // Predicted post-flush panel top is Math.round(8 + 0.85 * (540 - 16 - 74)) = 391 -> dy = 419 - 391 = +28px!
+      expect(openAnim!.keyframes[0]?.transform).toBe('translate3d(0px, 28px, 0)')
+      expect(openAnim!.keyframes[1]?.transform).toBe('translate3d(0, 0, 0)')
+    } finally {
+      rectSpy.mockRestore()
     }
   })
 })

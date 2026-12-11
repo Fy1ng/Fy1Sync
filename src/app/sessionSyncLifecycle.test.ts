@@ -2953,4 +2953,260 @@ describe('manual sub-GOP smooth fine-tuning and keyframe-snap residual recovery'
     expect(session.flush().manualNudging).toBe(false)
     expect(Math.abs(session.flush().offsetSeconds - 1.5)).toBeLessThanOrEqual(0.05)
   })
+
+  it('reconciles physically impossible live appliedRewind before manual syncNow and on normal live-edge sync', async () => {
+    vi.useFakeTimers()
+    let clock = 10_000
+    const observedAppliedOffsets: number[] = []
+    const measureFrames = vi.fn(async (request: FrameMeasureRequest): Promise<FrameMeasurement> => {
+      observedAppliedOffsets.push(request.appliedOffsetSeconds)
+      return {
+        samples: { official: 40, commentary: 40 },
+        estimate: {
+          status: 'ok',
+          residualSeconds: 0,
+          totalOffsetSeconds: request.appliedOffsetSeconds,
+          direction: 'none',
+          rewindSeconds: 0,
+          confidence: 0.96,
+          officialAnchorSpread: 0.01,
+          commentaryAnchorSpread: 0.01,
+          officialEvents: 40,
+          commentaryEvents: 40,
+        },
+      }
+    })
+    session = new Session({
+      createSampler: () => null,
+      measureFrames,
+      now: () => clock,
+      monotonicNow: () => clock,
+    })
+    await session.loadSource('official', source)
+    await session.loadSource('commentary', source)
+    const official = session.engine.element('official')
+    const commentary = session.engine.element('commentary')
+    primeMediaElement(official, { duration: Infinity, seekableStart: 100, seekableEnd: 200, currentTime: 197 })
+    primeMediaElement(commentary, { duration: Infinity, seekableStart: 50, seekableEnd: 160, currentTime: 157 })
+    await session.setPlaying(true)
+
+    // Rewind official by 40 s (197 -> 157), then simulate an unrecorded live-edge snap back to 197
+    // (only 3 s behind seekableEnd=200, making applied.official=40 physically impossible).
+    await session.applyOffset(40)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(session.flush().appliedRewind.official).toBe(40)
+    primeMediaElement(official, { duration: Infinity, seekableStart: 100, seekableEnd: 200, currentTime: 197 })
+
+    // Manual syncNow() MUST reconcile applied.official down to <= 3 s before calling measureFrames,
+    // preventing stale applied=40 + real residual=30 from falsely failing >60s offset-out-of-range!
+    const running = session.syncNow()
+    for (let i = 0; i < 20; i += 1) {
+      clock += 100
+      primeMediaElement(official, { duration: Infinity, seekableStart: 100, seekableEnd: 200 + i * 0.1, currentTime: official.currentTime + 0.1 })
+      primeMediaElement(commentary, { duration: Infinity, seekableStart: 50, seekableEnd: 160 + i * 0.1, currentTime: commentary.currentTime + 0.1 })
+      await vi.advanceTimersByTimeAsync(100)
+    }
+    const result = await running
+    expect(result.phase).toBe('done')
+    expect(observedAppliedOffsets[0]).toBeLessThanOrEqual(3)
+    expect(session.flush().appliedRewind.official).toBeLessThanOrEqual(3)
+
+    // Repeated alignment-preserving normal syncPlaybackToLive when official's live tail stalls at
+    // currentTime MUST preserve alignment and never strip applied rewind to desync the pair!
+    primeMediaElement(official, { duration: Infinity, seekableStart: 100, seekableEnd: 210, currentTime: 207 })
+    primeMediaElement(commentary, { duration: Infinity, seekableStart: 50, seekableEnd: 170, currentTime: 167 })
+    await session.applyOffset(20)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(session.flush().appliedRewind.official).toBe(20)
+    // Simulate official's tail stalling at 190 while commentary keeps advancing to 180 (both remain aligned).
+    primeMediaElement(official, { duration: Infinity, seekableStart: 100, seekableEnd: 190, currentTime: 187 })
+    primeMediaElement(commentary, { duration: Infinity, seekableStart: 50, seekableEnd: 190, currentTime: 167 })
+    const commentaryBefore = commentary.currentTime
+    await session.syncPlaybackToLive('official', { immediate: true })
+    await session.syncPlaybackToLive('official', { immediate: true })
+    expect(session.flush().appliedRewind.official).toBe(20)
+    expect(commentary.currentTime).toBeCloseTo(commentaryBefore, 2)
+
+    // Independent live sync explicitly clears impossible stale rewind when already at live edge.
+    primeMediaElement(official, { duration: Infinity, seekableStart: 100, seekableEnd: 210, currentTime: 207 })
+    primeMediaElement(commentary, { duration: Infinity, seekableStart: 50, seekableEnd: 170, currentTime: 167 })
+    await session.syncPlaybackToLive('official', { immediate: true, independent: true })
+    expect(session.flush().appliedRewind.official).toBe(0)
+  })
+
+  it('cancels an in-flight auto-sync on onMediaReset so stale pre-reset appliedRewind cannot overwrite post-recovery reconciliation', async () => {
+    vi.useFakeTimers()
+    const { hlsLoader } = await import('../media/hlsController')
+    const originalLoad = hlsLoader.load
+    const fakeInstances: Array<{
+      handlers: Map<string, (...args: unknown[]) => void>
+      recoverMediaError: ReturnType<typeof vi.fn>
+    }> = []
+    class FakeHls {
+      static isSupported = () => true
+      static Events = {
+        MANIFEST_PARSED: 'manifestParsed',
+        LEVEL_LOADED: 'levelLoaded',
+        LEVEL_SWITCHING: 'levelSwitching',
+        LEVEL_SWITCHED: 'levelSwitched',
+        FRAG_CHANGED: 'fragChanged',
+        ERROR: 'error',
+      }
+      static ErrorTypes = { NETWORK_ERROR: 'networkError', MEDIA_ERROR: 'mediaError' }
+      handlers = new Map<string, (...args: unknown[]) => void>()
+      levels: unknown[] = []
+      media: HTMLVideoElement | null = null
+      currentLevel = -1
+      nextLevel = -1
+      liveSyncPosition: number | null = null
+      recoverMediaError = vi.fn()
+      destroy = vi.fn()
+      constructor() { fakeInstances.push(this) }
+      on(event: string, handler: (...args: unknown[]) => void) { this.handlers.set(event, handler) }
+      loadSource() {}
+      attachMedia(video: HTMLVideoElement) { this.media = video; video.src = 'blob:fake-hls' }
+    }
+    hlsLoader.load = async () => ({ default: FakeHls } as unknown as Awaited<ReturnType<typeof hlsLoader.load>>)
+    let clock = 10_000
+    let releaseVerify!: () => void
+    let measureCount = 0
+    const measureFrames = vi.fn(async (request: FrameMeasureRequest): Promise<FrameMeasurement> => {
+      measureCount += 1
+      if (measureCount === 1) {
+        return {
+          samples: { official: 40, commentary: 40 },
+          estimate: {
+            status: 'ok',
+            residualSeconds: 15,
+            totalOffsetSeconds: request.appliedOffsetSeconds + 15,
+            direction: 'official',
+            rewindSeconds: Math.abs(request.appliedOffsetSeconds + 15),
+            confidence: 0.96,
+            officialAnchorSpread: 0.01,
+            commentaryAnchorSpread: 0.01,
+            officialEvents: 40,
+            commentaryEvents: 40,
+          },
+        }
+      }
+      await new Promise<void>(resolve => { releaseVerify = resolve })
+      return { samples: { official: 0, commentary: 0 }, reason: 'interrupted', message: 'interrupted' }
+    })
+    try {
+      session = new Session({
+        createSampler: () => null,
+        measureFrames,
+        now: () => clock,
+        monotonicNow: () => clock,
+      })
+      const hlsSource = { ...source, kind: 'hls' as const, url: 'https://example.test/live.m3u8' }
+      await session.loadSource('official', hlsSource)
+      await session.loadSource('commentary', source)
+      const official = session.engine.element('official')
+      const commentary = session.engine.element('commentary')
+      primeMediaElement(official, { duration: Infinity, seekableStart: 100, seekableEnd: 200, currentTime: 197 })
+      primeMediaElement(commentary, { duration: Infinity, seekableStart: 50, seekableEnd: 160, currentTime: 157 })
+      await session.setPlaying(true)
+
+      const run = session.syncNow()
+      for (let i = 0; i < 12 && measureCount < 2; i += 1) {
+        clock += 100
+        primeMediaElement(official, { duration: Infinity, seekableStart: 100, seekableEnd: 200 + i * 0.1, currentTime: official.currentTime + 0.1 })
+        primeMediaElement(commentary, { duration: Infinity, seekableStart: 50, seekableEnd: 160 + i * 0.1, currentTime: commentary.currentTime + 0.1 })
+        await vi.advanceTimersByTimeAsync(100)
+      }
+      expect(measureCount).toBe(2)
+      expect(session.flush().appliedRewind.official).toBeCloseTo(15, 0)
+
+      // Fatal MEDIA_ERROR triggers onMediaReset (cancels in-flight syncNow) and recovers at live edge (199 of 202).
+      fakeInstances[0]!.handlers.get('error')?.('error', { type: 'mediaError', fatal: true, details: 'fragParsingError' })
+      primeMediaElement(official, { duration: Infinity, seekableStart: 100, seekableEnd: 202, currentTime: 199 })
+      official.dispatchEvent(new Event('playing'))
+      releaseVerify()
+      const res = await run
+      expect(res.failure?.kind).toBe('cancelled')
+      // Reconciled post-recovery rewind (<= 3 s) must NOT be overwritten back to pre-reset 15 s!
+      expect(session.flush().appliedRewind.official).toBeLessThanOrEqual(3)
+    } finally {
+      hlsLoader.load = originalLoad
+    }
+  })
+
+  it('defers media-reset live rewind reconciliation until seeked when onRecovered fires while seeking', async () => {
+    const { hlsLoader } = await import('../media/hlsController')
+    const originalLoad = hlsLoader.load
+    const fakeInstances: Array<{
+      handlers: Map<string, (...args: unknown[]) => void>
+      recoverMediaError: ReturnType<typeof vi.fn>
+    }> = []
+    class FakeHls {
+      static isSupported = () => true
+      static Events = {
+        MANIFEST_PARSED: 'manifestParsed',
+        LEVEL_LOADED: 'levelLoaded',
+        LEVEL_SWITCHING: 'levelSwitching',
+        LEVEL_SWITCHED: 'levelSwitched',
+        FRAG_CHANGED: 'fragChanged',
+        ERROR: 'error',
+      }
+      static ErrorTypes = { NETWORK_ERROR: 'networkError', MEDIA_ERROR: 'mediaError' }
+      handlers = new Map<string, (...args: unknown[]) => void>()
+      levels: unknown[] = []
+      media: HTMLVideoElement | null = null
+      currentLevel = -1
+      nextLevel = -1
+      liveSyncPosition: number | null = null
+      recoverMediaError = vi.fn()
+      destroy = vi.fn()
+      constructor() { fakeInstances.push(this) }
+      on(event: string, handler: (...args: unknown[]) => void) { this.handlers.set(event, handler) }
+      loadSource() {}
+      attachMedia(video: HTMLVideoElement) { this.media = video; video.src = 'blob:fake-hls' }
+    }
+    hlsLoader.load = async () => ({ default: FakeHls } as unknown as Awaited<ReturnType<typeof hlsLoader.load>>)
+    try {
+      session = new Session({ createSampler: () => null })
+      const hlsSource = { ...source, kind: 'hls' as const, url: 'https://example.test/live.m3u8' }
+      await session.loadSource('official', hlsSource)
+      const official = session.engine.element('official')
+      primeMediaElement(official, { duration: Infinity, seekableStart: 100, seekableEnd: 200, currentTime: 197 })
+      await session.seekPlaybackTo('official', 177)
+      expect(session.flush().appliedRewind.official).toBeCloseTo(20, 0)
+
+      // Fatal MEDIA_ERROR triggers onMediaReset, then HLS fires `canplay`/`playing` while `seeking` is still true.
+      fakeInstances[0]!.handlers.get('error')?.('error', { type: 'mediaError', fatal: true, details: 'fragParsingError' })
+      Object.defineProperty(official, 'seeking', { configurable: true, writable: true, value: true })
+      primeMediaElement(official, { duration: Infinity, seekableStart: 100, seekableEnd: 202, currentTime: 199 })
+      official.dispatchEvent(new Event('playing'))
+      await Promise.resolve()
+      // Still seeking -> reconciliation waits instead of dropping the pending reset flag.
+      expect(session.flush().appliedRewind.official).toBeCloseTo(20, 0)
+
+      // Once seeking settles and `seeked` fires, reconciliation clamps the impossible 20 s rewind to <= 3 s.
+      Object.defineProperty(official, 'seeking', { configurable: true, writable: true, value: false })
+      official.dispatchEvent(new Event('seeked'))
+      await Promise.resolve()
+      expect(session.flush().appliedRewind.official).toBeLessThanOrEqual(3)
+    } finally {
+      hlsLoader.load = originalLoad
+    }
+  })
+
+  it('reconciles stale impossible live rewind on queued unaligned syncPlaybackToLive', async () => {
+    session = new Session({ createSampler: () => null })
+    await session.loadSource('official', source)
+    const official = session.engine.element('official')
+    primeMediaElement(official, { duration: Infinity, seekableStart: 100, seekableEnd: 200, currentTime: 197 })
+    await session.seekPlaybackTo('official', 177)
+    expect(session.flush().appliedRewind.official).toBeCloseTo(20, 0)
+
+    // Unrecorded jump back to live edge leaves appliedRewind.official physically impossible.
+    primeMediaElement(official, { duration: Infinity, seekableStart: 100, seekableEnd: 202, currentTime: 199 })
+    // Queue a seek that becomes stale before dispatch, immediately followed by normal syncPlaybackToLive
+    // so syncPlaybackToLiveDetailed executes its queued unaligned no-seek branch.
+    const queuedSeek = session.seekPlaybackTo('official', 190)
+    const liveSync = session.syncPlaybackToLive('official')
+    await Promise.all([queuedSeek, liveSync])
+    expect(session.flush().appliedRewind.official).toBeLessThanOrEqual(3)
+  })
 })

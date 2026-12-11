@@ -9,11 +9,9 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { apiClient } from '../../app/apiClient'
 import { remember, useRemembered } from '../../app/remembered'
-import { useSession } from '../../app/SessionContext'
 import { displayError } from '../../core/errorDetails'
 import { ErrorText, useErrorState } from '../../ui/ErrorDetails'
 import type { DouyuGiftCatalog, DouyuGiftPlan, DouyuGiftResult, DouyuInventorySnapshot } from '../../../server/douyu/inventoryTypes'
-import { useDouyuWrites } from '../douyuWrites'
 import { Icon, Segmented, useSlidingIndicator } from '../kit'
 import { applyScrollOffsets, canAnimateElement, cancelSlotGhost, cloneVisualSubtree, EASE_EXIT, EASE_OUT, scheduleSlotGhost } from '../motion'
 import type { SettingsSection, SettingsTarget } from '../SettingsSheet'
@@ -56,9 +54,7 @@ export function GiftPanel({
   onBusyChange?: (busy: boolean) => void
   onReceiptChange?: (hasReceipt: boolean) => void
 }): React.ReactNode {
-  const session = useSession()
-  const writes = useDouyuWrites()
-  const data = useDouyu(() => session.snapshot.settings.douyuWrites)
+  const data = useDouyu()
   const active = data.active
   const accountId = active?.id ?? null
   const loggedIn = !!active?.login.loggedIn
@@ -69,7 +65,7 @@ export function GiftPanel({
   const roomConflict = Boolean(taskRoom && danmakuRoom && taskRoom !== danmakuRoom)
   const tasksAccountMatch = Boolean(data.tasks && accountId && data.tasks.activeAccountId === accountId)
   const authorizedGiftRoom = ready && tasksAccountMatch && taskRoom && !roomConflict ? taskRoom : null
-  const canGiftTarget = Boolean(writes && authorizedGiftRoom && targetRoom && targetRoom === authorizedGiftRoom)
+  const canGiftTarget = Boolean(authorizedGiftRoom && targetRoom && targetRoom === authorizedGiftRoom)
 
   const gift = useGiftPlan(accountId)
   const giving = gift.busy === 'give'
@@ -109,8 +105,7 @@ export function GiftPanel({
   quantityRef.current = quantity
   const prevResultRef = useRef<DouyuGiftResult | null>(null)
 
-  const activeTab: GiftTab = writes ? tab : 'inventory'
-  const { box: tabBox, animate: tabAnimate } = useSlidingIndicator(tabsRef, writes && ready ? activeTab : null, [writes, ready])
+  const { box: tabBox, animate: tabAnimate } = useSlidingIndicator(tabsRef, ready ? tab : null, [ready])
 
   useEffect(() => {
     mounted.current = true
@@ -145,8 +140,22 @@ export function GiftPanel({
       event.stopPropagation()
       if (!givingRef.current) onCloseRef.current()
     }
+    const onPointerDown = (event: PointerEvent): void => {
+      if (givingRef.current) return
+      const node = panelRef.current
+      const target = event.target
+      if (!node || !(target instanceof Element)) return
+      if (node.contains(target)) return
+      if (document.querySelector('dialog[open]')) return
+      if (target.closest('.dock-gift-btn, [data-notice-center], .studio-tooltip')) return
+      onCloseRef.current()
+    }
     window.addEventListener('keydown', onWindowKeyDown)
-    return () => window.removeEventListener('keydown', onWindowKeyDown)
+    document.addEventListener('pointerdown', onPointerDown, true)
+    return () => {
+      window.removeEventListener('keydown', onWindowKeyDown)
+      document.removeEventListener('pointerdown', onPointerDown, true)
+    }
   }, [])
 
   // Exit ghost inside `.theater` matching DanmakuPanel.
@@ -174,8 +183,8 @@ export function GiftPanel({
   }, [])
 
   useLayoutEffect(() => {
-    if (prevTabRef.current === activeTab) return
-    prevTabRef.current = activeTab
+    if (prevTabRef.current === tab) return
+    prevTabRef.current = tab
     const node = bodyRef.current
     if (!node || !canAnimateElement(node)) return
     bodyAnimRef.current?.cancel()
@@ -190,7 +199,7 @@ export function GiftPanel({
     const clear = (): void => { if (bodyAnimRef.current === anim) bodyAnimRef.current = null }
     anim.onfinish = clear
     anim.oncancel = clear
-  }, [activeTab])
+  }, [tab])
 
   useEffect(() => () => { bodyAnimRef.current?.cancel() }, [])
 
@@ -231,19 +240,8 @@ export function GiftPanel({
     setCatalogError('')
   }, [accountId, targetRoom, setInventoryError, setCatalogError])
 
-  // Turning off Douyu writes mid-execution must stop remaining submissions immediately.
-  const prevWritesRef = useRef(writes)
-  useEffect(() => {
-    const wasOn = prevWritesRef.current
-    prevWritesRef.current = writes
-    if (wasOn && !writes) {
-      if (gift.busy === 'give') void gift.stop()
-      else discardPending()
-    }
-  }, [writes, gift.busy, gift.stop, discardPending])
-
-  // Retire any unexecuted plan immediately when gifting authorization or write gate changes.
-  const authScope = writes && authorizedGiftRoom ? `${accountId ?? ''}:${authorizedGiftRoom}` : null
+  // Retire any unexecuted plan immediately when gifting authorization changes.
+  const authScope = authorizedGiftRoom ? `${accountId ?? ''}:${authorizedGiftRoom}` : null
   const prevAuthScope = useRef<string | null>(authScope)
   useLayoutEffect(() => {
     if (prevAuthScope.current === authScope) return
@@ -328,7 +326,7 @@ export function GiftPanel({
   }, [inventoryReadKey, giving, loadInventory])
 
   // Auto-read gift catalog when switching to 购买礼物 tab.
-  const catalogReadKey = writes && activeTab === 'purchase' && ready && targetRoom
+  const catalogReadKey = tab === 'purchase' && ready && targetRoom
     ? `${accountId ?? ''}:${targetRoom}`
     : null
   useEffect(() => {
@@ -463,7 +461,7 @@ export function GiftPanel({
     void gift.preview(() => apiClient.feature('previewDouyuPurchaseGift', { accountId, input }), accepts)
   }
 
-  const jumpToDouyuTab = (targetTab: 'accounts' | 'backpack' | 'experimental'): void => {
+  const jumpToDouyuTab = (targetTab: 'accounts' | 'backpack'): void => {
     if (giving) return
     remember('douyu:tab', targetTab)
     onClose()
@@ -471,7 +469,7 @@ export function GiftPanel({
   }
 
   const displayAccount = active ? (accountName(active) || active.label) : ''
-  const refreshing = activeTab === 'inventory' ? readingInventory : readingCatalog
+  const refreshing = tab === 'inventory' ? readingInventory : readingCatalog
 
   return (
     <aside
@@ -492,10 +490,10 @@ export function GiftPanel({
               type="button"
               className="icon-btn"
               disabled={refreshing || giving}
-              aria-label={activeTab === 'inventory' ? '刷新背包库存' : '刷新礼物目录'}
-              title={activeTab === 'inventory' ? '刷新背包库存' : '刷新礼物目录'}
+              aria-label={tab === 'inventory' ? '刷新背包库存' : '刷新礼物目录'}
+              title={tab === 'inventory' ? '刷新背包库存' : '刷新礼物目录'}
               onClick={() => {
-                if (activeTab === 'inventory') void loadInventory(true)
+                if (tab === 'inventory') void loadInventory(true)
                 else void loadCatalog()
               }}
             >
@@ -515,10 +513,10 @@ export function GiftPanel({
         </div>
       </header>
 
-      {writes && ready && (
+      {ready && (
         <nav ref={tabsRef} className="float-tabs is-two-tabs" role="tablist" aria-label="送礼方式" data-sliding={tabBox ? 'true' : undefined}>
           {PANEL_TABS.map((item) => {
-            const isActive = activeTab === item.id
+            const isActive = tab === item.id
             return (
               <button
                 key={item.id}
@@ -529,7 +527,7 @@ export function GiftPanel({
                 className={isActive ? 'is-on' : undefined}
                 data-slide-active={isActive ? 'true' : undefined}
                 onClick={() => {
-                  if (giving || activeTab === item.id) return
+                  if (giving || tab === item.id) return
                   discard()
                   setTab(item.id)
                 }}
@@ -552,7 +550,7 @@ export function GiftPanel({
         </nav>
       )}
 
-      <div ref={bodyRef} className="float-body gift-float-body" role="tabpanel" aria-label={activeTab === 'inventory' ? '背包道具' : '购买礼物'}>
+      <div ref={bodyRef} className="float-body gift-float-body" role="tabpanel" aria-label={tab === 'inventory' ? '背包道具' : '购买礼物'}>
         {!active || !loggedIn ? (
           <div className="gift-float-empty">
             <p className="muted">{!active ? '尚未设置斗鱼当前账号。' : '当前斗鱼账号未登录，登录后可查看背包并赠送礼物。'}</p>
@@ -562,7 +560,7 @@ export function GiftPanel({
           </div>
         ) : (
           <>
-            {writes && targetRoom && !canGiftTarget && (
+            {targetRoom && !canGiftTarget && (
               <p className="note-warn">
                 {roomConflict
                   ? '当前直播间状态同步中，请稍候再赠送'
@@ -574,22 +572,20 @@ export function GiftPanel({
               </p>
             )}
 
-            {activeTab === 'inventory' && (
+            {tab === 'inventory' && (
               <div className="gift-form">
-                {writes && (
-                  <Segmented<BackpackSource>
-                    label="赠送范围"
-                    value={source}
-                    disabled={locked}
-                    options={[{ value: 'pick', label: '指定道具' }, { value: 'all', label: '全部可赠' }]}
-                    onChange={(value) => edit(() => setSource(value))}
-                  />
-                )}
+                <Segmented<BackpackSource>
+                  label="赠送范围"
+                  value={source}
+                  disabled={locked}
+                  options={[{ value: 'pick', label: '指定道具' }, { value: 'all', label: '全部可赠' }]}
+                  onChange={(value) => edit(() => setSource(value))}
+                />
                 {inventoryError && (
                   <p className="form-error" role="alert"><ErrorText error={inventoryErrorDetail ?? inventoryError} message={inventoryError} /></p>
                 )}
 
-                {source === 'all' && writes ? (
+                {source === 'all' ? (
                   <p className="muted">赠送当前背包全部可赠道具，无法赠送的道具留在背包，请核对下方确认单。</p>
                 ) : !matchingInventory ? (
                   !inventoryError && <p className="muted">{readingInventory ? '正在读取背包…' : '尚未读取背包'}</p>
@@ -609,38 +605,36 @@ export function GiftPanel({
                           </div>
                           <div className="gift-float-item-bottom">
                             <span className="gift-float-item-meta muted num" title={metaText}>{metaText}</span>
-                            {writes && (
-                              <div className="gift-float-item-ctrl">
-                                <button
-                                  type="button"
-                                  className="gift-chip"
-                                  disabled={locked}
-                                  aria-label={`${item.name} 填入 1`}
-                                  onClick={() => setPickValue(item.propId, '1')}
-                                >
-                                  1
-                                </button>
-                                <button
-                                  type="button"
-                                  className="gift-chip"
-                                  disabled={locked}
-                                  aria-label={`${item.name} 全部`}
-                                  onClick={() => setPickValue(item.propId, String(item.quantity))}
-                                >
-                                  全部
-                                </button>
-                                <input
-                                  className="text-input num gift-qty-compact"
-                                  inputMode="numeric"
-                                  value={text}
-                                  placeholder="0"
-                                  disabled={locked}
-                                  aria-label={`${item.name} 赠送数量`}
-                                  aria-invalid={bad}
-                                  onChange={(event) => setPickValue(item.propId, event.target.value)}
-                                />
-                              </div>
-                            )}
+                            <div className="gift-float-item-ctrl">
+                              <button
+                                type="button"
+                                className="gift-chip"
+                                disabled={locked}
+                                aria-label={`${item.name} 填入 1`}
+                                onClick={() => setPickValue(item.propId, '1')}
+                              >
+                                1
+                              </button>
+                              <button
+                                type="button"
+                                className="gift-chip"
+                                disabled={locked}
+                                aria-label={`${item.name} 全部`}
+                                onClick={() => setPickValue(item.propId, String(item.quantity))}
+                              >
+                                全部
+                              </button>
+                              <input
+                                className="text-input num gift-qty-compact"
+                                inputMode="numeric"
+                                value={text}
+                                placeholder="0"
+                                disabled={locked}
+                                aria-label={`${item.name} 赠送数量`}
+                                aria-invalid={bad}
+                                onChange={(event) => setPickValue(item.propId, event.target.value)}
+                              />
+                            </div>
                           </div>
                         </li>
                       )
@@ -651,36 +645,27 @@ export function GiftPanel({
                 {ungiftableCount > 0 && (
                   <p className="muted">另有 {ungiftableCount} 项不可赠道具，可在「完整背包」查看。</p>
                 )}
-                {writes && source === 'pick' && badInventoryPick && (
+                {source === 'pick' && badInventoryPick && (
                   <p className="form-error"><ErrorText error="数量须为 1 到当前库存之间的整数" message="数量须为 1 到当前库存之间的整数" /></p>
                 )}
-                {writes && inventoryTooLong && (
+                {inventoryTooLong && (
                   <p className="form-error"><ErrorText error={`请求次数或总时长超出上限（${MAX_OPERATIONS} 次，24 小时），请减少数量`} /></p>
                 )}
 
-                {writes ? (
-                  <div className="gift-actions">
-                    <button
-                      type="button"
-                      className={gift.plan ? 'btn-quiet small' : 'btn-solid small'}
-                      disabled={!inventoryFormOk || locked || !!gift.busy}
-                      onClick={previewInventory}
-                    >
-                      {gift.busy === 'plan' ? '生成中…' : gift.plan ? '重新生成确认单' : '生成确认单'}
-                    </button>
-                  </div>
-                ) : (
-                  <div className="gift-float-gate" role="note" aria-label="斗鱼送礼提示">
-                    <p className="muted">斗鱼送礼默认关闭，需开启实验性写操作</p>
-                    <button type="button" className="btn-quiet small" onClick={() => jumpToDouyuTab('experimental')}>
-                      前往开启
-                    </button>
-                  </div>
-                )}
+                <div className="gift-actions">
+                  <button
+                    type="button"
+                    className={gift.plan ? 'btn-quiet small' : 'btn-solid small'}
+                    disabled={!inventoryFormOk || locked || !!gift.busy}
+                    onClick={previewInventory}
+                  >
+                    {gift.busy === 'plan' ? '生成中…' : gift.plan ? '重新生成确认单' : '生成确认单'}
+                  </button>
+                </div>
               </div>
             )}
 
-            {activeTab === 'purchase' && writes && (
+            {tab === 'purchase' && (
               <div className="gift-form">
                 <p className="muted">使用账号余额购买并赠送，不使用背包道具。价格单位为鱼翅或鱼丸。</p>
                 {catalogError && (
@@ -851,7 +836,7 @@ export function GiftPanel({
                 accountId={accountId}
                 accountLabel={displayAccount}
                 authorizedRoom={authorizedGiftRoom}
-                ready={ready && writes}
+                ready={ready}
                 inventory={matchingInventory}
                 compact
               />

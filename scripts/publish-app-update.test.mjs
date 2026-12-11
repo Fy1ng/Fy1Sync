@@ -1,11 +1,17 @@
 import assert from 'node:assert/strict'
 import { createHash, createPrivateKey, sign } from 'node:crypto'
 import { mkdtemp, mkdir, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises'
+import { createRequire } from 'node:module'
 import os from 'node:os'
 import path from 'node:path'
 import test, { after, before } from 'node:test'
+import { crc32 } from 'node:zlib'
+import { packCoreUpdateBuffer } from './build-core-update.mjs'
 import { generateOnlineUpdateKeys, isMacSystemRootLink, loadOnlineUpdateValidators } from './online-update-release.mjs'
 import { prepareAppUpdateBranch, probeDownloadMirror, sanitizeReleaseNotes } from './publish-app-update.mjs'
+
+const require = createRequire(import.meta.url)
+const { createPackage } = require('@electron/asar')
 
 let tempRoot
 let validators
@@ -456,4 +462,247 @@ test('prepareAppUpdateBranch publishes dual manifests, enforces full history on 
   assert.equal(retried.changed, true)
   assert.equal(retried.catalogRevision, 2)
   assert.equal((await readdir(retryHistoryDir)).length, 2)
+})
+
+function buildStoredZip(files) {
+  const localParts = []
+  const centralParts = []
+  let offset = 0
+  for (const [name, data] of Object.entries(files)) {
+    const nameBuf = Buffer.from(name, 'utf8')
+    const payload = Buffer.isBuffer(data) ? data : Buffer.from(data)
+    const sum = crc32(payload)
+    const local = Buffer.alloc(30 + nameBuf.length)
+    local.writeUInt32LE(0x04034b50, 0)
+    local.writeUInt16LE(20, 4)
+    local.writeUInt16LE(0x0800, 6)
+    local.writeUInt16LE(0, 8)
+    local.writeUInt32LE(sum >>> 0, 14)
+    local.writeUInt32LE(payload.length, 18)
+    local.writeUInt32LE(payload.length, 22)
+    local.writeUInt16LE(nameBuf.length, 26)
+    local.writeUInt16LE(0, 28)
+    nameBuf.copy(local, 30)
+    localParts.push(local, payload)
+
+    const central = Buffer.alloc(46 + nameBuf.length)
+    central.writeUInt32LE(0x02014b50, 0)
+    central.writeUInt16LE(20, 4)
+    central.writeUInt16LE(20, 6)
+    central.writeUInt16LE(0x0800, 8)
+    central.writeUInt16LE(0, 10)
+    central.writeUInt32LE(sum >>> 0, 16)
+    central.writeUInt32LE(payload.length, 20)
+    central.writeUInt32LE(payload.length, 24)
+    central.writeUInt16LE(nameBuf.length, 28)
+    central.writeUInt32LE(offset, 42)
+    nameBuf.copy(central, 46)
+    centralParts.push(central)
+    offset += local.length + payload.length
+  }
+  const centralDir = Buffer.concat(centralParts)
+  const eocd = Buffer.alloc(22)
+  eocd.writeUInt32LE(0x06054b50, 0)
+  eocd.writeUInt16LE(centralParts.length, 8)
+  eocd.writeUInt16LE(centralParts.length, 10)
+  eocd.writeUInt32LE(centralDir.length, 12)
+  eocd.writeUInt32LE(offset, 16)
+  return Buffer.concat([...localParts, centralDir, eocd])
+}
+
+test('prepareAppUpdateBranch publishes dual v1 + v2 manifests with verified core.bin, idempotency, and core withdrawal rules', async () => {
+  const work = await mkdtemp(path.join(tempRoot, 'v2-case-'))
+  const keys = await generateOnlineUpdateKeys(path.join(work, 'keys'))
+  const privateKeyPem = await readFile(keys.privatePath, 'utf8')
+  const sourcePath = path.join(work, 'config', 'source.json')
+  await mkdir(path.dirname(sourcePath), { recursive: true })
+  await writeFile(sourcePath, JSON.stringify({
+    mirrors: [
+      { id: 'github', manifestUrl: 'https://raw.githubusercontent.com/Fy1ng/Fy1Sync/refs/heads/app-updates/manifest.txt' },
+      { id: 'gitcode', manifestUrl: 'https://raw.gitcode.com/Fy1ng/Fy1Sync/raw/app-updates/manifest.txt' },
+    ],
+    publicKey: keys.publicKey,
+  }))
+
+  // Stage outer bootstrapper ASAR & core slot A ASAR
+  const bootStage = path.join(work, 'boot-stage')
+  await mkdir(bootStage)
+  await writeFile(path.join(bootStage, 'package.json'), JSON.stringify({ name: 'fy1sync', version: '0.9.1', main: 'bootstrap.cjs' }))
+  await writeFile(path.join(bootStage, 'bootstrap.cjs'), '// v1 bootstrapper code\n')
+  const bootAsarPath = path.join(work, 'outer.asar')
+  await createPackage(bootStage, bootAsarPath)
+
+  const coreStage = path.join(work, 'core-stage')
+  await mkdir(path.join(coreStage, 'electron'), { recursive: true })
+  await writeFile(path.join(coreStage, 'package.json'), JSON.stringify({ name: 'fy1sync', version: '0.9.1', main: 'electron/main.cjs' }))
+  await writeFile(path.join(coreStage, 'electron', 'main.cjs'), 'module.exports = {}\n')
+  const coreAsarPath = path.join(work, 'core-a.asar')
+  await createPackage(coreStage, coreAsarPath)
+
+  const coreAsarBytes = await readFile(coreAsarPath)
+  const coreRuntimeBytes = Buffer.from('// core network runtime\n')
+  const packed = packCoreUpdateBuffer(coreAsarBytes, coreRuntimeBytes)
+  const coreBinPath = path.join(work, 'Fy1Sync-0.9.1-win-x64-core.bin')
+  await writeFile(coreBinPath, packed.container)
+
+  const nativeExe = Buffer.from('native-helper-bytes')
+  const nativeJson = Buffer.from(JSON.stringify({
+    file: 'browser-credentials.exe',
+    protocolVersion: 1,
+    size: nativeExe.length,
+    sha256: createHash('sha256').update(nativeExe).digest('hex'),
+  }))
+  const toolsInv = Buffer.from(JSON.stringify([{ file: 'yt-dlp.exe', size: 12, sha256: '1'.repeat(64) }]))
+  const portableZipPath = path.join(work, 'Fy1Sync-0.9.1-win-x64-portable.zip')
+  await writeFile(portableZipPath, buildStoredZip({
+    'resources/app.asar': await readFile(bootAsarPath),
+    'resources/core/a/app.asar': coreAsarBytes,
+    'resources/core/a/network-runtime.cjs': coreRuntimeBytes,
+    'resources/native/browser-credentials.exe': nativeExe,
+    'resources/native/browser-credentials.json': nativeJson,
+    'resources/tools/inventory.json': toolsInv,
+  }))
+
+  const installer = await createFakeInstaller(work, 'Fy1Sync-0.9.1-win-x64-nsis.exe', 80_000)
+  const notes = path.join(work, '0.9.1.md')
+  await writeFile(notes, '# Fy1Sync 0.9.1\n\n## 更新内容\n\n- 支持应用内增量更新')
+  const branchDir = path.join(work, 'branch')
+
+  const fetchImpl = async url => {
+    if (url.endsWith('-win-x64-nsis.exe')) {
+      return new Response(new Uint8Array([0x4d]), { status: 206, headers: { 'content-range': `bytes 0-0/${installer.bytes.length}` } })
+    }
+    if (url.endsWith('-win-x64-core.bin')) {
+      return new Response(new Uint8Array([0x46]), { status: 206, headers: { 'content-range': `bytes 0-0/${packed.bytes}` } })
+    }
+    return new Response('Not Found', { status: 404 })
+  }
+
+  // 1. Publish v1 + v2 together
+  const published = await prepareAppUpdateBranch({
+    version: '0.9.1',
+    installerPath: installer.filePath,
+    coreArchivePath: coreBinPath,
+    portableZipPath,
+    electronVersion: '44.9.3',
+    notesPath: notes,
+    sourcePath,
+    privateKeyPem,
+    branchDir,
+    requireGitcode: true,
+    fetchImpl,
+    retries: 1,
+    retryDelayMs: 0,
+    validators,
+  })
+  assert.equal(published.changed, true)
+  assert.equal(published.catalogRevision, 1)
+  assert.deepEqual([...published.coreMirrors].sort(), ['gitcode', 'github'])
+  assert.deepEqual((await readdir(branchDir)).sort(), ['README.md', 'history', 'history-v2', 'manifest-v2.txt', 'manifest.json', 'manifest.txt'])
+
+  // Verify v1 stays strictly 5 keys (<= v0.9.0 compatible) and v2 carries core
+  const v1Env = JSON.parse(await readFile(path.join(branchDir, 'manifest.txt'), 'utf8'))
+  const v2Env = JSON.parse(await readFile(path.join(branchDir, 'manifest-v2.txt'), 'utf8'))
+  const v1Wire = JSON.parse(Buffer.from(v1Env.payload, 'base64').toString('utf8'))
+  const v2Wire = JSON.parse(Buffer.from(v2Env.payload, 'base64').toString('utf8'))
+  assert.deepEqual(Object.keys(v1Wire).sort(), ['application', 'frontend', 'kind', 'revision', 'schemaVersion'])
+  assert.equal(v1Wire.schemaVersion, 1)
+  assert.equal(v2Wire.schemaVersion, 2)
+  assert.equal(v2Wire.core.sha256, packed.sha256)
+  assert.equal(v2Wire.core.bytes, packed.bytes)
+
+  // 2. Idempotent rerun produces changed: false across both v1 & v2
+  const rerun = await prepareAppUpdateBranch({
+    version: '0.9.1',
+    installerPath: installer.filePath,
+    coreArchivePath: coreBinPath,
+    portableZipPath,
+    electronVersion: '44.9.3',
+    notesPath: notes,
+    sourcePath,
+    privateKeyPem,
+    branchDir,
+    requireGitcode: true,
+    fetchImpl,
+    retries: 1,
+    retryDelayMs: 0,
+    validators,
+  })
+  assert.equal(rerun.changed, false)
+  assert.equal(rerun.catalogRevision, 1)
+
+  // 3. Emergency same-version core withdrawal (--drop-core) keeps application intact at revision 2
+  const withdrawn = await prepareAppUpdateBranch({
+    version: '0.9.1',
+    installerPath: installer.filePath,
+    dropCore: true,
+    notesPath: notes,
+    sourcePath,
+    privateKeyPem,
+    branchDir,
+    requireGitcode: true,
+    fetchImpl,
+    retries: 1,
+    retryDelayMs: 0,
+    validators,
+  })
+  assert.equal(withdrawn.changed, true)
+  assert.equal(withdrawn.catalogRevision, 2)
+  assert.equal(withdrawn.catalogV2.core, null)
+  assert.equal(withdrawn.catalogV2.application.version, '0.9.1')
+
+  // 4. Re-enabling core on the same withdrawn version MUST be rejected
+  await assert.rejects(() => prepareAppUpdateBranch({
+    version: '0.9.1',
+    installerPath: installer.filePath,
+    coreArchivePath: coreBinPath,
+    portableZipPath,
+    electronVersion: '44.9.3',
+    notesPath: notes,
+    sourcePath,
+    privateKeyPem,
+    branchDir,
+    requireGitcode: true,
+    fetchImpl,
+    retries: 1,
+    retryDelayMs: 0,
+    validators,
+  }), /不允许同版本重新启用/)
+
+  // 5. prepareOnlineUpdateRelease rejects when expectedCoreDigest mismatches core.bin on disk
+  const { prepareOnlineUpdateRelease } = await import('./online-update-release.mjs')
+  const appDesc = path.join(work, 'app-desc.json')
+  const coreDesc = path.join(work, 'core-desc.json')
+  await writeFile(appDesc, JSON.stringify({
+    version: '0.9.1',
+    platform: 'win32',
+    arch: 'x64',
+    notes: 'test',
+    downloads: { github: { url: 'https://github.com/Fy1ng/Fy1Sync/releases/download/v0.9.1/Fy1Sync-0.9.1-win-x64-nsis.exe', redirectOrigins: ['https://release-assets.githubusercontent.com'] } },
+  }), 'utf8')
+  await writeFile(coreDesc, JSON.stringify({
+    version: '0.9.1',
+    platform: 'win32',
+    arch: 'x64',
+    runtimeFingerprint: 'a'.repeat(64),
+    downloads: { github: { url: 'https://github.com/Fy1ng/Fy1Sync/releases/download/v0.9.1/Fy1Sync-0.9.1-win-x64-core.bin', redirectOrigins: ['https://release-assets.githubusercontent.com'] } },
+  }), 'utf8')
+  await assert.rejects(() => prepareOnlineUpdateRelease({
+    destination: path.join(work, 'mismatch-stage'),
+    privateKeyPath: keys.privatePath,
+    sourcePath,
+    catalogRevision: 1,
+    applicationDescriptorPath: appDesc,
+    installerPath: installer.filePath,
+    coreDescriptorPath: coreDesc,
+    coreArchivePath: coreBinPath,
+    expectedCoreDigest: {
+      sha256: '0'.repeat(64),
+      bytes: 123,
+      asar: { sha256: '0'.repeat(64), bytes: 10 },
+      networkRuntime: { sha256: '0'.repeat(64), bytes: 10 },
+    },
+    emitV2: true,
+    validators,
+  }), /交叉校验后发生变化/)
 })

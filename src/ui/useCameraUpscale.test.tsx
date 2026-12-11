@@ -30,6 +30,7 @@ interface PendingRenderer {
   update: ReturnType<typeof vi.fn>
   dispose: ReturnType<typeof vi.fn>
   setCompareOriginal: ReturnType<typeof vi.fn>
+  setInteracting: ReturnType<typeof vi.fn>
   diagnostics: ReturnType<typeof vi.fn>
   resolve(initialDiag?: Partial<UpscaleDiagnostics>): Promise<void>
   reject(error: Error): Promise<void>
@@ -45,19 +46,24 @@ function Probe({
   camera = config,
   width = 600,
   height = 400,
+  deferResize = false,
   mountCanvas = true,
   withMenu = false,
   onNotifyPainted,
+  onSetInteraction,
 }: {
   camera?: CameraConfig
   width?: number
   height?: number
+  deferResize?: boolean
   mountCanvas?: boolean
   withMenu?: boolean
   onNotifyPainted?: (fn: () => void) => void
+  onSetInteraction?: (fn: (next: { dragging: boolean; resizing: boolean }) => void) => void
 }): React.ReactNode {
-  const upscale = useCameraUpscale(camera, width, height)
+  const upscale = useCameraUpscale(camera, width, height, deferResize)
   onNotifyPainted?.(upscale.notifyFallbackPainted)
+  onSetInteraction?.(upscale.setInteraction)
   const cameraControls: CameraControls = {
     available: true,
     config: camera,
@@ -136,17 +142,19 @@ beforeEach(() => {
     const update = vi.fn()
     const dispose = vi.fn()
     const setCompareOriginal = vi.fn()
+    const setInteracting = vi.fn()
     const diagnostics = vi.fn(() => presentedDiag({ presented: false }))
     pending.push({
       config: options,
       update,
       dispose,
       setCompareOriginal,
+      setInteracting,
       diagnostics,
       resolve: async (initialDiag?: Partial<UpscaleDiagnostics>) => {
         if (initialDiag) diagnostics.mockReturnValue(presentedDiag(initialDiag))
         await act(async () => {
-          resolve({ update, dispose, setCompareOriginal, diagnostics } as unknown as CameraUpscaler)
+          resolve({ update, dispose, setCompareOriginal, setInteracting, diagnostics } as unknown as CameraUpscaler)
           await promise
         })
       },
@@ -554,5 +562,39 @@ describe('camera GPU ownership', () => {
     expect(pending[3]!.config.options.tier).toBe('quality')
     await pending[3]!.resolve({ presented: true, tier: 'quality', effectiveTier: 'quality' })
     expect(screen.getByTestId('state')).toHaveAttribute('data-mode', 'webgpu')
+  })
+
+  it('defers ResizeObserver and renderer.update while resizing, then applies final geometry once on release and forwards setInteracting', async () => {
+    const observers: { cb: () => void; disconnect: ReturnType<typeof vi.fn> }[] = []
+    class FakeResizeObserver {
+      disconnect = vi.fn()
+      observe = vi.fn()
+      constructor(cb: () => void) { observers.push({ cb, disconnect: this.disconnect }) }
+    }
+    vi.stubGlobal('ResizeObserver', FakeResizeObserver)
+
+    let setInteraction!: (next: { dragging: boolean; resizing: boolean }) => void
+    const view = render(<Probe width={320} height={180} onSetInteraction={(fn) => { setInteraction = fn }} />)
+    await waitFor(() => expect(pending).toHaveLength(1))
+    await pending[0]!.resolve({ presented: true, tier: 'quality', effectiveTier: 'quality' })
+    pending[0]!.update.mockClear()
+    const observerCountBefore = observers.length
+
+    // Enter resize interaction: ResizeObserver fires repeatedly, props change -> zero renderer.update calls.
+    act(() => setInteraction({ dragging: true, resizing: true }))
+    expect(pending[0]!.setInteracting).toHaveBeenCalledWith(true)
+    view.rerender(<Probe width={500} height={280} deferResize onSetInteraction={(fn) => { setInteraction = fn }} />)
+    act(() => { observers.at(-1)?.cb() })
+    view.rerender(<Probe width={720} height={405} deferResize onSetInteraction={(fn) => { setInteraction = fn }} />)
+    act(() => { observers.at(-1)?.cb() })
+    expect(pending[0]!.update).not.toHaveBeenCalled()
+    expect(observers).toHaveLength(observerCountBefore)
+
+    // End resize interaction -> single final renderer.update and setInteracting(false).
+    act(() => setInteraction({ dragging: false, resizing: false }))
+    expect(pending[0]!.setInteracting).toHaveBeenLastCalledWith(false)
+    view.rerender(<Probe width={720} height={405} deferResize={false} onSetInteraction={(fn) => { setInteraction = fn }} />)
+    expect(pending[0]!.update).toHaveBeenCalledTimes(1)
+    expect(pending[0]!.update).toHaveBeenLastCalledWith(expect.objectContaining({ cssWidth: 720, cssHeight: 405 }))
   })
 })

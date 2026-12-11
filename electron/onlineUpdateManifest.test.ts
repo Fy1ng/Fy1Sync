@@ -1,8 +1,8 @@
 import { generateKeyPairSync, sign } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
-import { parseOnlineUpdateSource, secureUpdateUrl, updateBase64, verifyOnlineUpdateCatalog } from './onlineUpdateManifest'
-import { UPDATE_LIMITS, type OnlineUpdateCatalog, type OnlineUpdateSource } from './onlineUpdateContracts'
+import { parseOnlineUpdateSource, secureUpdateUrl, updateBase64, verifyOnlineUpdateCatalog, verifyOnlineUpdateCatalogV1, verifyOnlineUpdateCatalogV2 } from './onlineUpdateManifest'
+import { UPDATE_LIMITS, type CoreUpdateEntry, type OnlineUpdateCatalog, type OnlineUpdateSource } from './onlineUpdateContracts'
 
 const keys = generateKeyPairSync('ed25519')
 const source: OnlineUpdateSource = { publicKey: keys.publicKey.export({ type: 'spki', format: 'der' }).toString('base64'), mirrors: [
@@ -24,6 +24,7 @@ const expectedCatalog: OnlineUpdateCatalog = {
   revision: 1,
   hasLegacyFrontend: false,
   application: wireCatalog.application,
+  core: null,
 }
 const signed = (value: unknown) => {
   const payload = Buffer.from(JSON.stringify(value))
@@ -49,6 +50,7 @@ describe('signed executable update metadata', () => {
       revision: 1,
       hasLegacyFrontend: false,
       application: null,
+      core: null,
     })
     const legacy = verifyOnlineUpdateCatalog(signed({
       ...wireCatalog,
@@ -66,7 +68,7 @@ describe('signed executable update metadata', () => {
     const shippedRaw = JSON.parse(readFileSync(new URL('../packaging/online-update-source.json', import.meta.url), 'utf8'))
     const shipped = parseOnlineUpdateSource(shippedRaw)
     expect(shipped).not.toBeNull()
-    expect(shipped?.mirrors.map(item => item.id)).toEqual(['github', 'gitcode'])
+    expect(shipped?.mirrors.map(item => item.id)).toEqual(['gitcode', 'github'])
     for (const mirror of shipped?.mirrors ?? []) {
       expect(mirror.manifestUrl.endsWith('/manifest.txt')).toBe(true)
     }
@@ -106,5 +108,62 @@ describe('signed executable update metadata', () => {
   it('allows signed CDN query strings, but never URL credentials', () => {
     expect(secureUpdateUrl('https://cdn.example.org/setup.exe?signature=public', true).hostname).toBe('cdn.example.org')
     expect(() => secureUpdateUrl('https://name:password@cdn.example.org/setup.exe', true)).toThrow()
+  })
+
+  it('strictly validates v2 catalogs with core entries and separates v1/v2 verifiers', () => {
+    const validCore: CoreUpdateEntry = {
+      version: '0.3.0',
+      platform: 'win32',
+      arch: 'x64',
+      runtimeFingerprint: '1'.repeat(64),
+      sha256: '2'.repeat(64),
+      bytes: 1024,
+      asar: { sha256: '3'.repeat(64), bytes: 2048 },
+      networkRuntime: { sha256: '4'.repeat(64), bytes: 512 },
+      downloads: {
+        github: { url: 'https://github.com/example/project/releases/download/v0.3.0/core.bin', redirectOrigins: ['https://release-assets.githubusercontent.com'] },
+      },
+    }
+    const wireV2 = {
+      kind: 'fy1sync-update-catalog' as const,
+      schemaVersion: 2 as const,
+      revision: 2,
+      application: wireCatalog.application,
+      core: validCore,
+    }
+    const signedV2 = signed(wireV2)
+    expect(verifyOnlineUpdateCatalogV2(signedV2, source)).toEqual({
+      kind: 'fy1sync-update-catalog',
+      schemaVersion: 2,
+      revision: 2,
+      hasLegacyFrontend: false,
+      application: wireCatalog.application,
+      core: validCore,
+    })
+    expect(() => verifyOnlineUpdateCatalogV1(signedV2, source)).toThrow()
+    expect(() => verifyOnlineUpdateCatalogV2(signed(wireCatalog), source)).toThrow()
+
+    // Withdrawn application MUST have core === null
+    expect(() => verifyOnlineUpdateCatalogV2(signed({ ...wireV2, application: null, core: validCore }), source)).toThrow()
+    expect(verifyOnlineUpdateCatalogV2(signed({ ...wireV2, application: null, core: null }), source)).toMatchObject({
+      schemaVersion: 2, application: null, core: null,
+    })
+    // Version mismatch between core and application rejected
+    expect(() => verifyOnlineUpdateCatalogV2(signed({ ...wireV2, core: { ...validCore, version: '0.3.1' } }), source)).toThrow()
+    // Core downloads must be a subset of application downloads
+    expect(() => verifyOnlineUpdateCatalogV2(signed({
+      ...wireV2,
+      core: {
+        ...validCore,
+        downloads: { gitcode: { url: 'https://gitcode.com/example/core.bin', redirectOrigins: [] } },
+      },
+    }), source)).toThrow()
+    // Oversized core archive rejected
+    expect(() => verifyOnlineUpdateCatalogV2(signed({
+      ...wireV2,
+      core: { ...validCore, bytes: UPDATE_LIMITS.coreArchiveBytes + 1 },
+    }), source)).toThrow()
+    // v2 requires frontend === null (never legacy object)
+    expect(() => verifyOnlineUpdateCatalogV2(signed({ ...wireV2, frontend: { legacy: true } }), source)).toThrow()
   })
 })

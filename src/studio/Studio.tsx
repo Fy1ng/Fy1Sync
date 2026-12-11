@@ -10,6 +10,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { apiClient } from '../app/apiClient'
 import { useChromeInsets, useDockFold, useFullscreen, useOverlayVisibility, usePublishedHeight } from '../app/hooks'
+import { isWindows } from '../app/platform'
 import { useSession, useSessionSelector, useSessionSnapshot } from '../app/SessionContext'
 import { SEEK_SHORTCUT_STEPS, shortcutActionFor, shortcutTitle, type ShortcutAction } from '../app/shortcuts'
 import { useCamera } from '../app/useCamera'
@@ -95,6 +96,21 @@ const DRAWER_EXPAND_Y_KEY = 'stream-syncer:drawer-expand-y'
 const DRAWER_EXPAND_DEFAULT_Y = 0.36
 const DRAWER_EXPAND_MIN_RATIO = 0.12
 const DRAWER_EXPAND_MAX_RATIO = 0.88
+const TOPBAR_COLLAPSED_KEY = 'stream-syncer:topbar-collapsed'
+
+function loadTopbarCollapsed(): boolean {
+  try {
+    return window.localStorage.getItem(TOPBAR_COLLAPSED_KEY) === 'true'
+  } catch { /* ignore storage errors */ }
+  return false
+}
+
+function saveTopbarCollapsed(collapsed: boolean): void {
+  try {
+    if (collapsed) window.localStorage.setItem(TOPBAR_COLLAPSED_KEY, 'true')
+    else window.localStorage.removeItem(TOPBAR_COLLAPSED_KEY)
+  } catch { /* ignore storage errors */ }
+}
 
 function clampDrawerExpandRatio(value: number): number {
   return Math.min(DRAWER_EXPAND_MAX_RATIO, Math.max(DRAWER_EXPAND_MIN_RATIO, value))
@@ -142,6 +158,33 @@ function isInteractiveControlActivation(event: Pick<KeyboardEvent, 'code' | 'key
   if (event.code !== 'Space' && event.key !== ' ' && event.code !== 'Enter' && event.key !== 'Enter') return false
   const target = event.target
   return target instanceof Element && target.closest(INTERACTIVE_CONTROL_SELECTOR) !== null
+}
+
+/**
+ * Decide whether the hidden secondary video container needs the `is-live` composited paint pass.
+ * On Windows, exposing a second composited `<video>` (`opacity: 0.001; z-index: 1`) triggers
+ * Chromium's dual-video half-refresh throttling on high-Hz displays, whereas keeping it in the
+ * connected `opacity: 0` parked container still drives `requestVideoFrameCallback`, `createImageBitmap`
+ * frame matching, and camera overlay capture at full frame rate without halving display Hz.
+ */
+export function shouldKeepParkedVideoLive(input: {
+  secondaryPopoutOpen: boolean
+  showPreview: boolean
+  secondaryInSplit: boolean
+  otherEmpty: boolean
+  mainEmpty: boolean
+  pipPresentationReduced: boolean
+  otherRole: SourceRole
+  framing: boolean
+  cameraOverlayActive: boolean
+  windows: boolean
+}): boolean {
+  if (input.secondaryPopoutOpen) return true
+  if (input.showPreview || input.secondaryInSplit || input.otherEmpty) return false
+  if (input.otherRole === 'commentary' && input.framing) return true
+  if (input.windows) return false
+  return (!input.pipPresentationReduced && !input.mainEmpty)
+    || (input.otherRole === 'commentary' && input.cameraOverlayActive)
 }
 
 export function Studio({ windowMode = 'single' }: { windowMode?: WindowMode } = {}): React.ReactNode {
@@ -347,6 +390,10 @@ function StudioView({ settingsAt, setSettingsAt, giftOpen, setGiftOpen, giftBusy
   usePlaybackHeartbeat()
   const theater = useRef<HTMLDivElement | null>(null)
   const topbar = useRef<HTMLElement | null>(null)
+  const topbarCollapse = useRef<HTMLButtonElement | null>(null)
+  const topbarExpand = useRef<HTMLButtonElement | null>(null)
+  const [topbarCollapsed, setTopbarCollapsed] = useState<boolean>(loadTopbarCollapsed)
+  const [topbarExpandFocused, setTopbarExpandFocused] = useState(false)
   const primary = useRef<HTMLDivElement | null>(null)
   const dock = useRef<HTMLElement | null>(null)
   const drawerExpand = useRef<HTMLButtonElement | null>(null)
@@ -377,7 +424,14 @@ function StudioView({ settingsAt, setSettingsAt, giftOpen, setGiftOpen, giftBusy
     if (!node) return
     // Closing a top-layer popover under the pointer hides the child without firing pointerleave on its bar.
     const syncHover = (event: Event): void => {
-      if ((event as ToggleEvent).newState === 'closed' && !topbar.current?.matches(':hover') && !dock.current?.matches(':hover') && !drawerExpand.current?.matches(':hover') && !node.querySelector('.quick-say-tab:hover')) {
+      if (
+        (event as ToggleEvent).newState === 'closed'
+        && !topbar.current?.matches(':hover')
+        && !topbarExpand.current?.matches(':hover')
+        && !dock.current?.matches(':hover')
+        && !drawerExpand.current?.matches(':hover')
+        && !node.querySelector('.quick-say-tab:hover')
+      ) {
         setOnChrome(false)
       }
     }
@@ -434,8 +488,42 @@ function StudioView({ settingsAt, setSettingsAt, giftOpen, setGiftOpen, giftBusy
     || (scheduleOpen && onboarding.step?.dialogLabel !== '赛程')
     || (framing && onboarding.step?.dialogLabel !== '摄像头小窗')
 
+  const topbarCollapsedView = topbarCollapsed && !onboarding.forceChromeVisible
+  const topbarHidden = intakeBlocking || topbarCollapsedView
+  useEffect(() => {
+    if (!topbarCollapsedView || intakeBlocking) setTopbarExpandFocused(false)
+  }, [topbarCollapsedView, intakeBlocking])
+  const handleCollapseTopbar = useCallback((event: React.MouseEvent<HTMLButtonElement>) => {
+    const fromKeyboard = event.detail === 0
+    setAddingStream(false)
+    const topNode = topbar.current
+    if (topNode) {
+      try {
+        for (const openPop of topNode.querySelectorAll<HTMLElement>('[popover]:popover-open')) {
+          try { openPop.hidePopover() } catch { /* ignore */ }
+        }
+      } catch { /* ignore in environments without :popover-open */ }
+    }
+    setTopbarCollapsed(true)
+    saveTopbarCollapsed(true)
+    setOnChrome(false)
+    if (fromKeyboard) {
+      requestAnimationFrame(() => topbarExpand.current?.focus({ preventScroll: true }))
+    }
+  }, [])
+  const handleExpandTopbar = useCallback((event: React.MouseEvent<HTMLButtonElement>) => {
+    const fromKeyboard = event.detail === 0
+    setTopbarCollapsed(false)
+    saveTopbarCollapsed(false)
+    setTopbarExpandFocused(false)
+    setOnChrome(false)
+    if (fromKeyboard) {
+      requestAnimationFrame(() => topbarCollapse.current?.focus({ preventScroll: true }))
+    }
+  }, [])
+
   const overlayOpen = embeddedLogin !== null || browserImportOpen || intakeBlocking || favorites || searchOpen || scheduleOpen || settingsAt !== null || framing || tuning || giftOpen || addingStream || onboarding.active
-  const busyChrome = empty || draggingDrawerExpand || favorites || searchOpen || browserImportOpen || intakeBlocking || tuning || giftOpen || settingsAt !== null || addingStream || scheduleOpen || onChrome || switchingQuality || embeddedLogin !== null || onboarding.forceChromeVisible
+  const busyChrome = empty || draggingDrawerExpand || favorites || searchOpen || browserImportOpen || intakeBlocking || tuning || giftOpen || settingsAt !== null || addingStream || scheduleOpen || onChrome || topbarExpandFocused || switchingQuality || embeddedLogin !== null || onboarding.forceChromeVisible
   const autoSyncRunning = snapshot.autoSync.phase !== 'idle' && snapshot.autoSync.phase !== 'done' && snapshot.autoSync.phase !== 'failed'
   const alignWorking = autoSyncRunning || session.offsetBusy || snapshot.manualNudging || snapshot.liveSyncingForAlign
   const chrome = useOverlayVisibility(3200, !snapshot.playing || busyChrome, alignWorking)
@@ -851,6 +939,18 @@ function StudioView({ settingsAt, setSettingsAt, giftOpen, setGiftOpen, giftBusy
     && !secondaryPopout.open
     && !secondaryInSplit
     && (quickSwitchControlsOfficialPreview ? !quickSwitch.previewDismissedDuringSwitch : !previewHidden)
+  const keepParkedVideoLive = shouldKeepParkedVideoLive({
+    secondaryPopoutOpen: secondaryPopout.open,
+    showPreview,
+    secondaryInSplit,
+    otherEmpty: otherMedia.status === 'empty',
+    mainEmpty: mainMedia.status === 'empty',
+    pipPresentationReduced: snapshot.pipPresentationReduced,
+    otherRole,
+    framing,
+    cameraOverlayActive: showCameraOverlay && Boolean(camera.config?.enabled),
+    windows: isWindows(),
+  })
   const mainCommercialBreak = isCommercialBreakActive({
     platform: mainMedia.descriptor?.platform,
     status: mainMedia.status,
@@ -1292,15 +1392,32 @@ function StudioView({ settingsAt, setSettingsAt, giftOpen, setGiftOpen, giftBusy
         <DanmakuActionsProvider onOpenRecords={openRecords} getClipboardWindow={() => chatPopout.childWindow}>
         <main className="theater" ref={theater} data-chrome={chrome.visible ? 'on' : 'off'} {...chrome.handlers}
           onPointerMove={(event) => {
-            if (onChrome && !(event.target instanceof Element && event.target.closest('.topbar, .dock, .drawer-expand, .quick-say-tab'))) setOnChrome(false)
+            if (onChrome && !(event.target instanceof Element && event.target.closest('.topbar, .topbar-expand, .dock, .drawer-expand, .quick-say-tab'))) setOnChrome(false)
             chrome.handlers.onPointerMove()
           }}
           onKeyDown={(event) => {
             if (event.target instanceof Element && event.target.closest('.quick-say-panel')) return
             if (!isSilentAlignKey(event)) chrome.handlers.onKeyDown()
           }}>
-          <header className="topbar" ref={topbar} aria-hidden={intakeBlocking || undefined} inert={intakeBlocking} {...chromeHover}>
+          <header
+            className="topbar"
+            ref={topbar}
+            data-collapsed={topbarCollapsedView ? 'true' : undefined}
+            aria-hidden={topbarHidden || undefined}
+            inert={topbarHidden}
+            {...chromeHover}
+          >
             <div className="topbar-sources">
+              <button
+                ref={topbarCollapse}
+                type="button"
+                className="icon-btn glass small"
+                aria-label="收起顶部工具栏"
+                title="收起顶部工具栏"
+                onClick={handleCollapseTopbar}
+              >
+                <Icon name="collapseUp" />
+              </button>
               {splitWindow && (
                 <button type="button" className="icon-btn glass small" aria-label="开始菜单" title="开始菜单" onClick={openStartMenu}><Icon name="home" /></button>
               )}
@@ -1417,6 +1534,22 @@ function StudioView({ settingsAt, setSettingsAt, giftOpen, setGiftOpen, giftBusy
               </div>
             )}
           </header>
+
+          {topbarCollapsedView && !intakeBlocking && (
+            <button
+              ref={topbarExpand}
+              type="button"
+              className="topbar-expand"
+              onClick={handleExpandTopbar}
+              onFocus={() => setTopbarExpandFocused(true)}
+              onBlur={() => setTopbarExpandFocused(false)}
+              aria-label="展开顶部工具栏"
+              title="展开顶部工具栏"
+              {...chromeHover}
+            >
+              <Icon name="expandDown" />
+            </button>
+          )}
 
           {!chatOpen && !chatPopout.open && hasSidebar && !intakeBlocking && (
             <button
@@ -1577,7 +1710,7 @@ function StudioView({ settingsAt, setSettingsAt, giftOpen, setGiftOpen, giftBusy
                 )}
                 {/* Always-connected parking container so toggling PreviewPip, popping out, or swapping roles never detaches a `<video>`. */}
                 <span
-                  className={secondaryPopout.open || (!showPreview && !secondaryInSplit && otherRole === 'commentary' && (framing || (showCameraOverlay && Boolean(camera.config?.enabled)))) ? 'pip-parked is-live' : 'pip-parked'}
+                  className={keepParkedVideoLive ? 'pip-parked is-live' : 'pip-parked'}
                   ref={parkedHostRef}
                   aria-hidden="true"
                 />

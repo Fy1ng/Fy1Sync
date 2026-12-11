@@ -692,6 +692,213 @@ describe('private cookie storage', () => {
     expect(fs.existsSync(path.join(dyProfile, 'KeepState'))).toBe(true)
     expect(fs.existsSync(path.join(root, LOGIN_COOKIES_DIR, 'youtube.txt'))).toBe(true)
   })
+
+  it('completes YouTube logout and allocates a clean fallback profile when the old profile directory is locked', async () => {
+    const manager = store()
+    manager.write('youtube', [cookie({ name: 'LOGIN_INFO' }), cookie()])
+    const chromeProfile = manager.prepareProfile('youtube', 'chrome')
+    const edgeProfile = manager.prepareProfile('youtube', 'edge')
+    const lockedFile = path.join(chromeProfile, 'lockfile')
+    const unlockedFile = path.join(chromeProfile, 'Default', 'Cookies')
+    fs.mkdirSync(path.dirname(unlockedFile), { recursive: true })
+    fs.writeFileSync(lockedFile, 'held')
+    fs.writeFileSync(unlockedFile, 'secret-session')
+    fs.writeFileSync(path.join(edgeProfile, 'edge-state'), 'old')
+
+    const originalRm = fs.rmSync
+    const originalUnlink = fs.unlinkSync
+    let profileLocked = true
+    vi.spyOn(fs, 'rmSync').mockImplementation((target, options) => {
+      if (profileLocked && path.resolve(String(target)) === path.resolve(chromeProfile)) {
+        throw Object.assign(new Error('busy'), { code: 'EBUSY' })
+      }
+      return originalRm(target, options)
+    })
+    vi.spyOn(fs, 'unlinkSync').mockImplementation(target => {
+      if (profileLocked && path.resolve(String(target)) === path.resolve(lockedFile)) {
+        throw Object.assign(new Error('busy'), { code: 'EBUSY' })
+      }
+      return originalUnlink(target)
+    })
+
+    const listenersBefore = process.listenerCount('exit')
+    manager.logout('youtube')
+    expect(fs.existsSync(path.join(root, LOGIN_COOKIES_DIR, 'youtube.txt'))).toBe(false)
+    expect(fs.existsSync(unlockedFile)).toBe(false)
+    expect(fs.existsSync(edgeProfile)).toBe(false)
+    expect((await manager.status()).youtube.loggedIn).toBe(false)
+
+    // Subsequent resetProfile allocates an isolated sibling instead of failing with cookie-storage-failed.
+    const fallback = manager.resetProfile('youtube', 'chrome')
+    expect(path.dirname(fallback)).toBe(path.dirname(chromeProfile))
+    expect(path.basename(fallback)).toMatch(/^youtube-[0-9a-f-]{36}$/)
+    expect(fs.existsSync(fallback)).toBe(true)
+    expect(process.listenerCount('exit')).toBe(listenersBefore + 1)
+
+    // Once the lock clears, logout sweeps both canonical and fallback directories and detaches the exit hook.
+    profileLocked = false
+    manager.logout('youtube')
+    expect(fs.existsSync(chromeProfile)).toBe(false)
+    expect(fs.existsSync(fallback)).toBe(false)
+    expect(process.listenerCount('exit')).toBe(listenersBefore)
+  })
+
+  it('retries transient unlink EBUSY during logout and still fails closed if credentials remain undeleted', async () => {
+    const manager = store()
+    manager.write('youtube', [cookie({ name: 'LOGIN_INFO' }), cookie()])
+    const file = path.join(root, LOGIN_COOKIES_DIR, 'youtube.txt')
+    const originalUnlink = fs.unlinkSync
+    let failOnce = true
+    vi.spyOn(fs, 'unlinkSync').mockImplementation(target => {
+      if (failOnce && path.resolve(String(target)) === path.resolve(file)) {
+        failOnce = false
+        throw Object.assign(new Error('busy'), { code: 'EBUSY' })
+      }
+      return originalUnlink(target)
+    })
+    manager.logout('youtube')
+    expect(fs.existsSync(file)).toBe(false)
+    expect((await manager.status()).youtube.loggedIn).toBe(false)
+
+    // Persistent unlink failure on the credential file itself must still throw.
+    manager.write('youtube', [cookie({ name: 'LOGIN_INFO' }), cookie()])
+    vi.spyOn(fs, 'unlinkSync').mockImplementation(target => {
+      if (path.resolve(String(target)) === path.resolve(file)) {
+        throw Object.assign(new Error('busy'), { code: 'EBUSY' })
+      }
+      return originalUnlink(target)
+    })
+    expect(() => manager.logout('youtube')).toThrow('账号数据读写失败，未返回任何 cookie 数据')
+    expect(fs.existsSync(file)).toBe(true)
+  })
+
+  it('retries transient Windows delete-pending EPERM on status read right after logout', async () => {
+    const manager = store()
+    const file = path.join(root, LOGIN_COOKIES_DIR, 'youtube.txt')
+    fs.mkdirSync(path.dirname(file), { recursive: true })
+    const originalLstat = fs.lstatSync
+    let remaining = 2
+    vi.spyOn(fs, 'lstatSync').mockImplementation(((target: fs.PathLike, options?: fs.StatSyncOptions) => {
+      if (remaining > 0 && path.resolve(String(target)) === path.resolve(file)) {
+        remaining--
+        throw Object.assign(new Error('delete pending'), { code: 'EPERM' })
+      }
+      return originalLstat(target, options as never)
+    }) as typeof fs.lstatSync)
+    const status = await manager.status()
+    expect(status.youtube.loggedIn).toBe(false)
+    expect(remaining).toBe(0)
+  })
+
+  it('still refuses a symlinked YouTube profile on resetProfile and logout without touching external files', () => {
+    const manager = store()
+    const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'youtube-profile-outside-'))
+    const profile = manager.prepareProfile('youtube')
+    try {
+      fs.writeFileSync(path.join(outside, 'sentinel.txt'), 'preserve')
+      fs.rmdirSync(profile)
+      fs.symlinkSync(outside, profile, process.platform === 'win32' ? 'junction' : 'dir')
+      expect(() => manager.resetProfile('youtube')).toThrow('账号数据读写失败，未返回任何 cookie 数据')
+      expect(() => manager.logout('youtube')).toThrow('账号数据读写失败，未返回任何 cookie 数据')
+      expect(fs.readFileSync(path.join(outside, 'sentinel.txt'), 'utf8')).toBe('preserve')
+    } finally { fs.rmSync(outside, { recursive: true, force: true }) }
+  })
+
+  it('fails closed if a profile directory is swapped to a junction during removal retries or fallback wipe', () => {
+    const manager = store()
+    const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'youtube-swap-outside-'))
+    const profile = manager.prepareProfile('youtube')
+    try {
+      fs.writeFileSync(path.join(outside, 'sentinel.txt'), 'preserve')
+      fs.writeFileSync(path.join(profile, 'sentinel.txt'), 'inside')
+      const originalRm = fs.rmSync
+      let swaps = 0
+      vi.spyOn(fs, 'rmSync').mockImplementation((target, options) => {
+        if (path.resolve(String(target)) === path.resolve(profile)) {
+          swaps++
+          if (swaps === 5) {
+            // Simulate another process replacing the profile directory with an external junction on the final failing attempt.
+            originalRm(profile, { recursive: true, force: true })
+            fs.symlinkSync(outside, profile, process.platform === 'win32' ? 'junction' : 'dir')
+          }
+          throw Object.assign(new Error('busy'), { code: 'EBUSY' })
+        }
+        return originalRm(target, options)
+      })
+      expect(() => manager.resetProfile('youtube')).toThrow('账号数据读写失败，未返回任何 cookie 数据')
+      expect(fs.readFileSync(path.join(outside, 'sentinel.txt'), 'utf8')).toBe('preserve')
+
+      // Also verify mid-wipe ancestor swap right after readdirSync fails closed without deleting external files.
+      vi.restoreAllMocks()
+      if (fs.lstatSync(profile).isSymbolicLink()) {
+        try { fs.unlinkSync(profile) } catch { fs.rmdirSync(profile) }
+      }
+      fs.mkdirSync(profile, { recursive: true })
+      fs.writeFileSync(path.join(profile, 'sentinel.txt'), 'inside-2')
+      const originalReaddir = fs.readdirSync
+      vi.spyOn(fs, 'rmSync').mockImplementation((target, options) => {
+        if (path.resolve(String(target)) === path.resolve(profile)) {
+          throw Object.assign(new Error('busy'), { code: 'EBUSY' })
+        }
+        return originalRm(target, options)
+      })
+      vi.spyOn(fs, 'readdirSync').mockImplementation(((target: fs.PathLike, options?: unknown) => {
+        const list = originalReaddir(target, options as never)
+        if (path.resolve(String(target)) === path.resolve(profile)) {
+          originalRm(profile, { recursive: true, force: true })
+          fs.symlinkSync(outside, profile, process.platform === 'win32' ? 'junction' : 'dir')
+        }
+        return list
+      }) as typeof fs.readdirSync)
+      expect(() => manager.logout('youtube')).toThrow('账号数据读写失败，未返回任何 cookie 数据')
+      expect(fs.readFileSync(path.join(outside, 'sentinel.txt'), 'utf8')).toBe('preserve')
+
+      // Also verify post-rmSync junction swap fails closed instead of treating the directory as busy.
+      vi.restoreAllMocks()
+      if (fs.lstatSync(profile).isSymbolicLink()) {
+        try { fs.unlinkSync(profile) } catch { fs.rmdirSync(profile) }
+      }
+      fs.mkdirSync(profile, { recursive: true })
+      vi.spyOn(fs, 'rmSync').mockImplementation((target, options) => {
+        originalRm(target, options)
+        if (path.resolve(String(target)) === path.resolve(profile)) {
+          fs.symlinkSync(outside, profile, process.platform === 'win32' ? 'junction' : 'dir')
+        }
+      })
+      expect(() => manager.resetProfile('youtube')).toThrow('账号数据读写失败，未返回任何 cookie 数据')
+      expect(fs.readFileSync(path.join(outside, 'sentinel.txt'), 'utf8')).toBe('preserve')
+    } finally {
+      vi.restoreAllMocks()
+      try { fs.unlinkSync(profile) } catch { try { fs.rmdirSync(profile) } catch { /* ignore */ } }
+      fs.rmSync(outside, { recursive: true, force: true })
+    }
+  })
+
+  it('keeps non-YouTube logout fail-closed when a reusable browser profile remains locked', async () => {
+    const manager = store()
+    manager.write('twitch', [cookie({ domain: '.twitch.tv', name: 'auth-token', value: '0123456789abcdefghijklmnopqrst' })])
+    const twitchProfile = manager.prepareProfile('twitch', 'firefox')
+    const lockedDb = path.join(twitchProfile, 'cookies.sqlite')
+    fs.writeFileSync(lockedDb, 'locked-session-db')
+    const originalRm = fs.rmSync
+    const originalUnlink = fs.unlinkSync
+    vi.spyOn(fs, 'rmSync').mockImplementation((target, options) => {
+      if (path.resolve(String(target)) === path.resolve(twitchProfile)) {
+        throw Object.assign(new Error('busy'), { code: 'EBUSY' })
+      }
+      return originalRm(target, options)
+    })
+    vi.spyOn(fs, 'unlinkSync').mockImplementation(target => {
+      if (path.resolve(String(target)) === path.resolve(lockedDb)) {
+        throw Object.assign(new Error('busy'), { code: 'EBUSY' })
+      }
+      return originalUnlink(target)
+    })
+    expect(() => manager.logout('twitch')).toThrow('账号数据读写失败，未返回任何 cookie 数据')
+    // Credential file was still removed before reporting the locked profile failure.
+    expect(fs.existsSync(path.join(root, LOGIN_COOKIES_DIR, 'twitch.txt'))).toBe(false)
+    expect((await manager.status()).twitch.loggedIn).toBe(false)
+  })
 })
 
 describe('domestic platform cookie isolation', () => {
@@ -1328,5 +1535,176 @@ describe('display identity of a saved login', () => {
     } finally {
       fs.rmSync(dir, { recursive: true, force: true })
     }
+  })
+
+  it('guards persisted YouTube LOGIN_INFO against unauthorized auth loss while keeping credentialRevision stable on freshness rotations', async () => {
+    const manager = store()
+    manager.write('youtube', [
+      cookie({ name: 'LOGIN_INFO', value: 'stable-login-info', httpOnly: true }),
+      cookie({ name: 'SAPISID', value: 'stable-sapisid', httpOnly: false }),
+      cookie({ name: '__Secure-1PSIDTS', value: 'ts-v1', httpOnly: true }),
+    ], undefined, 'official')
+    const revAfterLogin = manager.credentialRevision('youtube')
+
+    // 1. setAllowAuthLoss(false) refuses to commit an auth-less temp file even if yt-dlp strips LOGIN_INFO.
+    await manager.withTemporaryCookies('youtube', async (file, controls) => {
+      controls?.setAllowAuthLoss?.(false)
+      expect(file).toBeTruthy()
+      fs.writeFileSync(file!, '# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t0\tVISITOR_INFO1_LIVE\tabc\n', 'utf8')
+      const outcome = controls?.sync()
+      expect(outcome).toEqual({ hadAuth: true, hasAuth: true })
+    })
+    expect((await manager.status()).youtube).toMatchObject({ loggedIn: true, loginSource: 'official' })
+    expect(manager.credentialRevision('youtube')).toBe(revAfterLogin)
+
+    // 2. When auth stays intact, freshness cookie updates persist WITHOUT bumping credentialRevision.
+    await manager.withTemporaryCookies('youtube', async (file, controls) => {
+      controls?.setAllowAuthLoss?.(false)
+      const currentText = fs.readFileSync(file!, 'utf8')
+      fs.writeFileSync(file!, currentText.replace('ts-v1', 'ts-v2'), 'utf8')
+    })
+    expect(manager.credentialRevision('youtube')).toBe(revAfterLogin)
+    const afterFreshnessSync = await manager.withTemporaryCookies('youtube', async file => (file ? fs.readFileSync(file, 'utf8') : ''))
+    expect(afterFreshnessSync).toContain('ts-v2')
+    expect(afterFreshnessSync).toContain('stable-login-info')
+
+    // 3. beforeMaterialize rotates and persists inside the same queue turn before temp cookies.txt is written.
+    const materialized = await manager.withTemporaryCookies('youtube', async file => (file ? fs.readFileSync(file, 'utf8') : ''), () => true, undefined, async ({ cookies: current, loginSource }) => {
+      expect(loginSource).toBe('official')
+      return current.map(item => item.name === '__Secure-1PSIDTS' ? { ...item, value: 'ts-v3-rotated' } : item)
+    })
+    expect(materialized).toContain('ts-v3-rotated')
+    expect(manager.credentialRevision('youtube')).toBe(revAfterLogin)
+
+    // 3b. beforeMaterialize tolerates transient rename EBUSY without aborting extraction.
+    const originalRename = fs.renameSync
+    let busyCount = 0
+    const renameSpy = vi.spyOn(fs, 'renameSync').mockImplementation((oldPath, newPath) => {
+      if (String(newPath).endsWith('youtube.txt') && busyCount < 10) {
+        busyCount++
+        throw Object.assign(new Error('EBUSY'), { code: 'EBUSY' })
+      }
+      return originalRename(oldPath, newPath)
+    })
+    try {
+      const stillMaterialized = await manager.withTemporaryCookies('youtube', async file => (file ? fs.readFileSync(file, 'utf8') : ''), () => true, undefined, async ({ cookies: current }) =>
+        current.map(item => item.name === '__Secure-1PSIDTS' ? { ...item, value: 'ts-v3-busy' } : item))
+      expect(stillMaterialized).toContain('stable-login-info')
+      expect(manager.credentialRevision('youtube')).toBe(revAfterLogin)
+    } finally {
+      renameSpy.mockRestore()
+    }
+
+    // 4. rotateYoutubeCookies skips when queue is busy and rotates when idle without bumping credentialRevision.
+    let releaseHolder!: () => void
+    let holderEntered!: () => void
+    const entered = new Promise<void>(resolve => { holderEntered = resolve })
+    const held = manager.withTemporaryCookies('youtube', async () => {
+      holderEntered()
+      await new Promise<void>(resolve => { releaseHolder = resolve })
+    })
+    await entered
+    const skippedRotate = vi.fn(async () => null)
+    expect(await manager.rotateYoutubeCookies(skippedRotate, { skipIfBusy: true })).toBe('skipped')
+    expect(skippedRotate).not.toHaveBeenCalled()
+    releaseHolder()
+    await held
+
+    expect(await manager.rotateYoutubeCookies(async ({ cookies: current, loginSource }) => {
+      expect(loginSource).toBe('official')
+      return current.map(item => item.name === '__Secure-1PSIDTS' ? { ...item, value: 'ts-v4-bg' } : item)
+    }, { skipIfBusy: true })).toBe('rotated')
+    expect(manager.credentialRevision('youtube')).toBe(revAfterLogin)
+    expect(await manager.withTemporaryCookies('youtube', async file => (file ? fs.readFileSync(file, 'utf8') : ''))).toContain('ts-v4-bg')
+
+    // 4b. status() retries cleanly when a metadata-only rotation interleaves with its read,
+    // without failing or breaking Acquisition's auth snapshot, while still failing on a real write/logout.
+    const realOpen = fs.promises.open
+    const releasePaused = pauseOpen()
+    const statusReading = manager.status()
+    await new Promise<void>(resolve => setImmediate(resolve))
+    expect(await manager.rotateYoutubeCookies(async ({ cookies: current }) =>
+      current.map(item => item.name === '__Secure-1PSIDTS' ? { ...item, value: 'ts-v5-interleaved' } : item),
+    )).toBe('rotated')
+    releasePaused()
+    expect((await statusReading).youtube).toMatchObject({ loggedIn: true, loginSource: 'official' })
+    expect(manager.credentialRevision('youtube')).toBe(revAfterLogin)
+    vi.restoreAllMocks()
+
+    // Real credential replacement racing with status() still throws immediately.
+    const releasePausedReal = pauseOpen()
+    const statusRacingReal = manager.status()
+    await new Promise<void>(resolve => setImmediate(resolve))
+    manager.write('youtube', [
+      cookie({ name: 'LOGIN_INFO', value: 'stable-login-info', httpOnly: true }),
+      cookie({ name: 'SAPISID', value: 'stable-sapisid', httpOnly: false }),
+      cookie({ name: '__Secure-1PSIDTS', value: 'ts-v5-real-write', httpOnly: true }),
+    ], undefined, 'official')
+    releasePausedReal()
+    await expect(statusRacingReal).rejects.toThrow('账号数据读写失败')
+    const revAfterRealWrite = manager.credentialRevision('youtube')
+    expect(revAfterRealWrite).toBe(revAfterLogin + 1)
+    vi.restoreAllMocks()
+
+    // 4c. beforeMaterialize uses the committed snapshot directly (no follow-up disk read required) so transient post-commit open locks can never feed stale pre-rotation tokens to yt-dlp.
+    let blockNextOpen = false
+    const openSpy = vi.spyOn(fs.promises, 'open').mockImplementation(async (...args) => {
+      if (blockNextOpen) {
+        blockNextOpen = false
+        throw Object.assign(new Error('EBUSY'), { code: 'EBUSY' })
+      }
+      return realOpen(...args)
+    })
+    try {
+      const committedMaterialized = await manager.withTemporaryCookies('youtube', async file => (file ? fs.readFileSync(file, 'utf8') : ''), () => true, undefined, async ({ cookies: current }) => {
+        blockNextOpen = true
+        return current.map(item => item.name === '__Secure-1PSIDTS' ? { ...item, value: 'ts-v6-committed-direct' } : item)
+      })
+      expect(committedMaterialized).toContain('ts-v6-committed-direct')
+      expect(committedMaterialized).not.toContain('ts-v5-real-write')
+    } finally {
+      openSpy.mockRestore()
+    }
+
+    // 4d. Concurrent logout/re-login in the microtask between beforeMaterialize commit and await resumption
+    // MUST abort extraction rather than pairing the pre-logout snapshot with the newer revision.
+    const realRenameForRace = fs.renameSync
+    let triggeredPostCommitLogout = false
+    const raceRenameSpy = vi.spyOn(fs, 'renameSync').mockImplementation((oldPath, newPath) => {
+      realRenameForRace(oldPath, newPath)
+      if (!triggeredPostCommitLogout && String(newPath).endsWith('youtube.txt')) {
+        triggeredPostCommitLogout = true
+        queueMicrotask(() => {
+          manager.logout('youtube')
+        })
+      }
+    })
+    const callbackAfterRace = vi.fn(async () => 'should-not-run')
+    try {
+      await expect(manager.withTemporaryCookies('youtube', callbackAfterRace, () => true, undefined, async ({ cookies: current }) =>
+        current.map(item => item.name === '__Secure-1PSIDTS' ? { ...item, value: 'ts-v7-raced' } : item),
+      )).rejects.toThrow('账号数据读写失败')
+      expect(triggeredPostCommitLogout).toBe(true)
+      expect(callbackAfterRace).not.toHaveBeenCalled()
+      expect((await manager.status()).youtube.loggedIn).toBe(false)
+    } finally {
+      raceRenameSpy.mockRestore()
+    }
+
+    // Re-seed YouTube auth before testing explicit invalidate().
+    manager.write('youtube', [
+      cookie({ name: 'LOGIN_INFO', value: 'stable-login-info', httpOnly: true }),
+      cookie({ name: 'SAPISID', value: 'stable-sapisid', httpOnly: false }),
+    ], undefined, 'official')
+    const revBeforeInvalidate = manager.credentialRevision('youtube')
+
+    // 5. Explicit invalidate() authorizes auth loss and bumps credentialRevision.
+    await manager.withTemporaryCookies('youtube', async (file, controls) => {
+      controls?.setAllowAuthLoss?.(false)
+      fs.writeFileSync(file!, '# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t0\tVISITOR_INFO1_LIVE\tabc\n', 'utf8')
+      controls?.invalidate()
+    })
+    expect((await manager.status()).youtube.loggedIn).toBe(false)
+    expect(manager.credentialRevision('youtube')).toBe(revBeforeInvalidate + 1)
   })
 })

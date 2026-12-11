@@ -1,6 +1,6 @@
 import { test } from '@playwright/test'
 import { expect, launchApplication } from './electron'
-import { invoke, openDouyuTab, openPlayerWithDouyuWrites, openTaskForm, setCheckedByLabel } from './helpers'
+import { invoke, openDouyuTab, openPlayer, openTaskForm, setCheckedByLabel } from './helpers'
 
 test('本房间鱼吧签到与批量鱼吧签到入口区分, 房间任务通过受限 IPC 并在重启后保持暂停', async ({}, testInfo) => {
   test.setTimeout(90_000)
@@ -14,7 +14,7 @@ test('本房间鱼吧签到与批量鱼吧签到入口区分, 房间任务通过
       main.__streamSyncerTest!.setDouyuToolsFixture()
       main.__streamSyncerTest!.setDouyuRoomFixture({ '9999': '9999' })
     })
-    await openPlayerWithDouyuWrites(running.page)
+    await openPlayer(running.page)
     const tools = await openDouyuTab(running.page, '账号')
     const account = tools.getByRole('group', { name: '斗鱼账号 默认账号', exact: true })
     await account.getByRole('button', { name: '登录鱼吧', exact: true }).click()

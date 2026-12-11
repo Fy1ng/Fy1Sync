@@ -177,7 +177,7 @@ function huyaCodecRank(option: Pick<QualityOption, 'videoCodec' | 'hdr'>): numbe
 /**
  * Rank Huya qualities for automatic selection and 401/403 fallback:
  * skip VIP (and 4K/2160p unless `allow4k` is true) first; within primary tiers rank by
- * clarity/bitrate band first (when `allow4k`: 4K > 2K > original `0` / >=8M; conservatively:
+ * clarity/bitrate band first (when `preferHigherRes`: 4K > 2K > original `0` / >=8M; conservatively:
  * original `0` and >=8M share tier 5 so AVC/SDR outranks HDR HEVC), preferring
  * AVC > SDR HEVC > HDR HEVC only within the same clarity tier, and preserving
  * Huya's advertised bitrate order on ties.
@@ -187,6 +187,7 @@ export function orderHuyaFallbackQualities<T extends QualityOption>(
   excludedIds: ReadonlySet<string> = new Set(),
   includeRestricted = false,
   allow4k = false,
+  preferHigherRes = allow4k,
   compact = false,
 ): T[] {
   const isCompactPreferred = (option: T): boolean => {
@@ -198,7 +199,7 @@ export function orderHuyaFallbackQualities<T extends QualityOption>(
     .sort((a, b) =>
       (compact ? Number(isCompactPreferred(b.option)) - Number(isCompactPreferred(a.option)) : 0)
       || (compact ? huyaCodecRank(b.option) - huyaCodecRank(a.option) : 0)
-      || huyaClarityTier(b.option, allow4k) - huyaClarityTier(a.option, allow4k)
+      || huyaClarityTier(b.option, preferHigherRes) - huyaClarityTier(a.option, preferHigherRes)
       || huyaCodecRank(b.option) - huyaCodecRank(a.option)
       || a.index - b.index,
     )
@@ -464,12 +465,14 @@ export async function resolveHuya(input: string, deps: ResolverDeps): Promise<Re
   } catch (error) { if (error instanceof StreamFailureError) throw error; return failure('upstream-error', '请求虎牙房间页面失败', MANUAL_URL_HINT, error) }
   if (!page.ok) return page
   const displayRoom = inputRoom !== page.room ? inputRoom : undefined
+  const allow4k = deps.preferHighestQuality === true && !deps.compactStream
   const selected = requestedQuality === undefined
     ? orderHuyaFallbackQualities(
         page.qualities,
         undefined,
         true,
-        deps.preferHighestQuality === true && !deps.compactStream,
+        allow4k,
+        allow4k,
         deps.compactStream === true,
       )[0]
     : page.qualities.find(option => option.id === requestedQuality)

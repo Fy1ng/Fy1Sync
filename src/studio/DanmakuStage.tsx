@@ -62,8 +62,8 @@ const MENU_HEIGHT = 36
 /** The menu starts a little left of the pointer, so the pointer lands on its first entries. */
 const MENU_POINTER_INSET = 24
 const MENU_MARGIN = 8
-const OFF_MODE_POP_FADE_MS = 460
-const BOOMERANG_FLIGHT_MS = 330
+const OFF_MODE_POP_FADE_MS = 580
+const BOOMERANG_FLIGHT_MS = 420
 const LAUNCH_RECORD_TTL_MS = 25_000
 /** Soft cap on concurrent scrolling DOM bullets in extreme performance mode (self-sent launches bypass). */
 export const PERF_MODE_MAX_ACTIVE_DANMAKU = 48
@@ -96,19 +96,17 @@ function countLabel(message: DanmakuMessage): string {
 
 export function DanmakuStage({ onReply }: { onReply: () => void }): React.ReactNode {
   const session = useSession()
-  const { danmaku, verticalGapPx, danmakuRoom, douyuWrites, performanceMode } = useSessionSelector(
+  const { danmaku, verticalGapPx, danmakuRoom, performanceMode } = useSessionSelector(
     (snapshot) => ({
       danmaku: snapshot.settings.danmaku,
       verticalGapPx: snapshot.danmakuPreferences.verticalGapPx,
       danmakuRoom: snapshot.danmaku.room,
-      douyuWrites: snapshot.settings.douyuWrites,
       performanceMode: snapshot.settings.performanceMode,
     }),
     (a, b) =>
       a.danmaku === b.danmaku
       && a.verticalGapPx === b.verticalGapPx
       && a.danmakuRoom === b.danmakuRoom
-      && a.douyuWrites === b.douyuWrites
       && a.performanceMode === b.performanceMode,
   )
   const composer = useComposer()
@@ -517,11 +515,11 @@ export function DanmakuStage({ onReply }: { onReply: () => void }): React.ReactN
     }
     const anim = node.animate(
       [
-        { transform: `translate3d(${origin.x}px, ${origin.y}px, 0) scale(0.86)`, opacity: 0.94, offset: 0 },
-        { transform: `translate3d(${peakX}px, ${peakY + 14}px, 0) scale(1.03)`, opacity: 1, offset: 0.45 },
+        { transform: `translate3d(${origin.x}px, ${origin.y}px, 0) scale(0.86)`, opacity: 0.92, offset: 0 },
+        { transform: `translate3d(${peakX}px, ${peakY + 14}px, 0) scale(1.03)`, opacity: 1, offset: 0.55 },
         { transform: `translate3d(${peakX - 8}px, ${peakY}px, 0) scale(0.98)`, opacity: 0, offset: 1 },
       ],
-      { duration: OFF_MODE_POP_FADE_MS, easing: 'cubic-bezier(0.2, 0.85, 0.25, 1)', fill: 'forwards' },
+      { duration: OFF_MODE_POP_FADE_MS, easing: 'cubic-bezier(0.22, 0.61, 0.36, 1)', fill: 'forwards' },
     )
     const cleanup = (): void => {
       if (record.fadeGhost?.node !== node) return
@@ -998,7 +996,6 @@ export function DanmakuStage({ onReply }: { onReply: () => void }): React.ReactN
 
   const message = menu?.item.data
   const readOnly = isReadOnlyDanmakuPlatform(message?.platform) || isReadOnlyDanmakuRoom(danmakuRoom)
-  const writes = douyuWrites
   const repeatProblem = message ? composer.repeatProblem(message.text) : null
   const canBilibiliRepeat = Boolean(platformComposer && canRepeatBilibiliMessage(danmakuRoom, message))
   const bilibiliRepeatProblem = canBilibiliRepeat && message && platformComposer ? platformComposer.repeatProblem(message.text) : null
@@ -1020,10 +1017,10 @@ export function DanmakuStage({ onReply }: { onReply: () => void }): React.ReactN
           onPointerEnter={() => { inMenuRef.current = true; clearAim(); cancelLeave() }}
           onPointerLeave={() => { inMenuRef.current = false; scheduleLeave(LEAVE_DELAY_MS) }}>
           <span className="dm-menu-user" title={message.user}>{message.user}</span>
-          {writes && !readOnly && <button type="button" disabled={!!repeatProblem} title={repeatProblem ?? '发送相同内容'}
+          {!readOnly && <button type="button" disabled={!!repeatProblem} title={repeatProblem ?? '发送相同内容'}
             onClick={() => { void composer.repeat(message.text); release() }}>+1</button>}
-          {writes && !readOnly && repeatProblem && composer.repeatErrorDetail(message.text) && <ErrorDetailsButton error={composer.repeatErrorDetail(message.text)} />}
-          {writes && !readOnly && <button type="button" disabled={!composer.canEdit} title={composer.canEdit ? `回复 ${message.user}` : '连接弹幕并登录斗鱼后可回复'}
+          {!readOnly && repeatProblem && composer.repeatErrorDetail(message.text) && <ErrorDetailsButton error={composer.repeatErrorDetail(message.text)} />}
+          {!readOnly && <button type="button" disabled={!composer.canEdit} title={composer.canEdit ? `回复 ${message.user}` : '连接弹幕并登录斗鱼后可回复'}
             onClick={() => { composer.reply(message.user, message.text); onReply(); release() }}>回复</button>}
           {canBilibiliRepeat && platformComposer && <button type="button" disabled={!!bilibiliRepeatProblem} title={bilibiliRepeatProblem ?? '发送相同内容'}
             onClick={() => { void platformComposer.repeat(message.text); release() }}>+1</button>}
@@ -1039,7 +1036,7 @@ export function DanmakuStage({ onReply }: { onReply: () => void }): React.ReactN
             <button type="button" title="查看用户详情" onClick={() => { actions.showDetails?.(message); release() }}>详情</button>
           )}
           {!readOnly && uid && <button type="button" title="查询该用户的历史弹幕" onClick={() => { actions.history(uid); release() }}>历史</button>}
-          {writes && !readOnly && uid && <button type="button" title="在当前房间禁言该用户" onClick={() => { actions.mute(message); release() }}>禁言</button>}
+          {!readOnly && uid && <button type="button" title="在当前房间禁言该用户" onClick={() => { actions.mute(message); release() }}>禁言</button>}
           {note && <span className="dm-menu-note" role="status">{typeof note === 'string' ? note : <ErrorText error={note.detail ?? note} message={note.message} />}</span>}
         </div>
       )}

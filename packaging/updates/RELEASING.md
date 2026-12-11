@@ -28,8 +28,8 @@ node scripts/online-update-release.mjs keygen --out C:/private/fy1sync-applicati
 ```json
 {
   "mirrors": [
-    { "id": "github", "manifestUrl": "https://raw.githubusercontent.com/Fy1ng/Fy1Sync/refs/heads/app-updates/manifest.txt" },
-    { "id": "gitcode", "manifestUrl": "https://raw.gitcode.com/Fy1ng/Fy1Sync/raw/app-updates/manifest.txt" }
+    { "id": "gitcode", "manifestUrl": "https://raw.gitcode.com/Fy1ng/Fy1Sync/raw/app-updates/manifest.txt" },
+    { "id": "github", "manifestUrl": "https://raw.githubusercontent.com/Fy1ng/Fy1Sync/refs/heads/app-updates/manifest.txt" }
   ],
   "publicKey": "public-key.spki.txt 中的单行 Base64 公钥"
 }

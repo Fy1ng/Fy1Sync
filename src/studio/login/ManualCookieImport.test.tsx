@@ -429,4 +429,50 @@ describe('manual cookie import dialog', () => {
     fireEvent.click(within(dialog).getByRole('button', { name: '完成' }))
     expect(screen.queryByRole('dialog')).toBeNull()
   })
+
+  it('always displays YouTube risk warning and incognito robots.txt guidance when signed out and hides it on result', async () => {
+    const candidateId = 'd'.repeat(32)
+    vi.mocked(apiClient.previewManualCookies).mockImplementation(async (args) => ({
+      ok: true,
+      value: {
+        id: args.requestId,
+        platform: 'youtube',
+        format: 'netscape',
+        expiresAt: Date.now() + 300_000,
+        account: { id: candidateId, platform: 'youtube', state: 'ready', username: '无痕导出号', cookieCount: 4 },
+        skippedCount: 0,
+      },
+    }))
+    vi.mocked(apiClient.importBrowserLogins).mockResolvedValue({
+      ok: true,
+      value: { outcomes: [{ platform: 'youtube', imported: true, username: '无痕导出号', message: '已导入账号' }] },
+    })
+
+    render(
+      <BrowserLoginImportProvider>
+        <ManualCookieImportButton platform="youtube" />
+      </BrowserLoginImportProvider>,
+    )
+
+    fireEvent.click(screen.getByRole('button', { name: '导入 Cookie' }))
+    const dialog = await screen.findByRole('dialog', { name: '导入 YouTube Cookie' })
+    const note = within(dialog).getByRole('note')
+    expect(note).toHaveTextContent('独立窗口登录')
+    expect(note).toHaveTextContent('https://www.youtube.com/robots.txt')
+    expect(note).toHaveTextContent('无痕/隐私窗口')
+    expect(note).toHaveTextContent('代理出口')
+
+    fireEvent.change(within(dialog).getByLabelText('Cookie 内容'), { target: { value: 'LOGIN_INFO=a; SAPISID=b' } })
+    fireEvent.click(within(dialog).getByRole('button', { name: '验证 Cookie' }))
+    await within(dialog).findByText('无痕导出号')
+    // Guidance stays visible during preview.
+    expect(within(dialog).getByRole('note')).toHaveTextContent('https://www.youtube.com/robots.txt')
+
+    // Signed-out import stays checked without secondary overwrite confirmation.
+    const importButton = within(dialog).getByRole('button', { name: '导入账号' })
+    expect(importButton).toBeEnabled()
+    fireEvent.click(importButton)
+    await within(dialog).findByText(/已导入账号/)
+    expect(within(dialog).queryByRole('note')).toBeNull()
+  })
 })

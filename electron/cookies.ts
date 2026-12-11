@@ -3,7 +3,7 @@ import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { messageCredentialStatus } from '../server/douyu/messageProtocol'
 import { bilibiliCredentialStatus } from '../src/core/bilibiliMessage'
-import { assertRegularPath, containedPath, LOGIN_COOKIES_DIR, MAX_COOKIE_PAYLOAD_BYTES, MAX_COOKIE_PLAINTEXT_BYTES, migrateLegacyCookieDirectory, privateDirectory } from './privateStorage'
+import { assertRegularPath, containedPath, LOGIN_COOKIES_DIR, MAX_COOKIE_PAYLOAD_BYTES, MAX_COOKIE_PLAINTEXT_BYTES, migrateLegacyCookieDirectory, privateDirectory, sleepSync } from './privateStorage'
 import { douyinCookieFingerprint } from '../server/douyin/signingMaterial'
 import type { CookiesSetDetails } from 'electron'
 
@@ -35,9 +35,16 @@ export interface TemporaryCookieControls {
   reset?(): void
   /** Snapshot the current temporary cookie copy before an optional secondary extraction. */
   checkpoint?(): (options?: { keep?: boolean; allowAuthLoss?: boolean }) => void
+  /** Gate whether an implicit LOGIN_INFO loss in the temporary file may overwrite persisted auth. */
+  setAllowAuthLoss?(allowed: boolean): void
   /** Aborts when the owning account logs out, switches, or disposes while holding the cookie lock. */
   signal?: AbortSignal
 }
+export type YoutubeCookieRotationHook = (context: {
+  cookies: readonly BrowserCookie[]
+  loginSource: LoginSource
+  signal?: AbortSignal
+}) => Promise<BrowserCookie[] | null | undefined>
 export type LoginStatus = Record<LoginPlatform, PlatformLoginStatus>
 export interface BrowserCookie {
   domain: string
@@ -166,6 +173,21 @@ function platformHeader(cookies: StoredCookie[], target: URL): string {
     .map(cookie => `${cookie.name}=${cookie.value}`).join('; ')
 }
 
+/** RFC 6265 domain/path/host-only Cookie header builder shared by main-process YouTube keepalive. */
+export function scopedCookieHeader(cookies: readonly BrowserCookie[], target: URL, now = Date.now() / 1000): string {
+  const eligible = cookies.filter(cookie => cookie
+    && typeof cookie.domain === 'string' && typeof cookie.name === 'string' && typeof cookie.value === 'string'
+    && (cookie.session || cookie.expirationDate === undefined || (Number.isFinite(cookie.expirationDate) && cookie.expirationDate > now)))
+  return selectedCookies(eligible, target)
+    .filter(cookie => !/[^\x21-\x7e]|;/.test(cookie.value))
+    .map(cookie => `${cookie.name}=${cookie.value}`).join('; ')
+}
+
+/** Legacy YouTube cookie files predate Fy1Sync-Login-Source: only browser imports recorded an account header. */
+export function effectiveYoutubeLoginSource(loginSource?: LoginSource, identity?: BrowserAccountIdentity): LoginSource {
+  return loginSource ?? (identity ? 'browser-import' : 'official')
+}
+
 /** Bind the same domain/path selection that the persisted current-user request will use. */
 export function douyinBrowserCookieFingerprint(cookies: BrowserCookie[], now=Date.now()/1000): string {
   const eligible=cookies.filter(cookie => cookieDomainAllowed(cookie.domain,'douyin')
@@ -225,7 +247,7 @@ const HEADER_HOSTS: Record<CookieHeaderPlatform, readonly string[]> = {
   douyin: ['live.douyin.com'],
   douyu: ['douyu.com', 'www.douyu.com', 'yuba.douyu.com', 'mapi-yuba.douyu.com', 'passport.douyu.com'],
   bilibili: ['bilibili.com', 'www.bilibili.com', 'api.bilibili.com', 'passport.bilibili.com', 'live.bilibili.com', 'api.live.bilibili.com'],
-  huya: ['huya.com', 'www.huya.com', 'l.huya.com', 'udblgn.huya.com', 'cdnws.api.huya.com'],
+  huya: ['huya.com', 'www.huya.com', 'l.huya.com', 'udblgn.huya.com', 'cdnws.api.huya.com', 'match.huya.com'],
 }
 const ATTRIBUTE_PREFIX = '# Fy1Sync-Cookie-Attributes\t'
 const SAME_SITES = ['unspecified', 'no_restriction', 'lax', 'strict'] as const
@@ -288,11 +310,140 @@ export function authenticationCookieUserId(cookies: BrowserCookie[], platform: C
 
 const STORAGE_FAILURE_MESSAGE = '账号数据读写失败，未返回任何 cookie 数据'
 const storageFailure = () => new Error(STORAGE_FAILURE_MESSAGE)
+const TRANSIENT_FS_CODES = new Set(['EBUSY', 'EPERM', 'EACCES', 'ENOTEMPTY'])
+const TRANSIENT_FS_RETRY_DELAYS_MS = [25, 50, 100, 200] as const
+const MAX_SYNC_RETRY_BUDGET_MS = 400
+const MAX_PROFILE_WIPE_ENTRIES = 4096
+const MAX_FALLBACK_SWEEP_DIRS = 16
+const MAX_FALLBACK_SWEEP_MS = 150
+const YOUTUBE_FALLBACK_PROFILE_RE = /^youtube-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
+const SENSITIVE_PROFILE_ENTRY_RE = /^(?:default|network|profile \d+|cookies(?:-journal|-wal|-shm)?|cookies\.sqlite(?:-wal|-shm)?|local state|login data(?:-journal)?|web data(?:-journal)?)$/i
 const VALID_COOKIE_NAME_RE = /^[!#$%&'*+.^_`|~a-z0-9-]+$/i
 const ENCRYPTED_COOKIE_SCHEMA_VERSION = 1
 const ENCRYPTED_COOKIE_BASE64_RE = /^[A-Za-z0-9+/]+={0,2}$/
+interface SyncRetryBudget { remainingMs: number }
 class CookieReplacementBusy extends Error {
   constructor() { super(STORAGE_FAILURE_MESSAGE) }
+}
+function isTransientFsError(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException | null | undefined)?.code
+  return typeof code === 'string' && TRANSIENT_FS_CODES.has(code)
+}
+function retryTransientSync<T>(operation: () => T, budget: SyncRetryBudget = { remainingMs: MAX_SYNC_RETRY_BUDGET_MS }): T {
+  let attempt = 0
+  for (;;) {
+    try {
+      return operation()
+    } catch (error) {
+      const delay = TRANSIENT_FS_RETRY_DELAYS_MS[attempt++]
+      if (!isTransientFsError(error) || delay === undefined || budget.remainingMs < delay) throw error
+      budget.remainingMs -= delay
+      sleepSync(delay)
+    }
+  }
+}
+function sameDirectory(before: fs.Stats, after: fs.Stats): boolean {
+  return after.isDirectory() && !after.isSymbolicLink() && before.ino === after.ino && before.dev === after.dev
+}
+function assertContainedRegularDirectory(root: string, directory: string, expected?: fs.Stats): fs.Stats {
+  const stat = fs.lstatSync(directory)
+  if (stat.isSymbolicLink() || !stat.isDirectory()) throw storageFailure()
+  if (expected && !sameDirectory(expected, stat)) throw storageFailure()
+  containedPath(root, directory)
+  return stat
+}
+function wipeUnlockedProfileContents(
+  root: string,
+  directory: string,
+  expectedDirStat: fs.Stats,
+  remaining = { entries: MAX_PROFILE_WIPE_ENTRIES },
+  depth = 0,
+): void {
+  if (depth > 32 || remaining.entries <= 0) return
+  let entries: string[]
+  try {
+    assertContainedRegularDirectory(root, directory, expectedDirStat)
+    entries = fs.readdirSync(directory)
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException)?.code
+    if (code === 'ENOENT' || isTransientFsError(error)) return
+    throw error
+  }
+  entries.sort((a, b) => Number(SENSITIVE_PROFILE_ENTRY_RE.test(b)) - Number(SENSITIVE_PROFILE_ENTRY_RE.test(a)))
+  for (const name of entries) {
+    if (remaining.entries <= 0) return
+    remaining.entries--
+    // Re-verify the ancestor directory identity and containment before touching every child.
+    try {
+      assertContainedRegularDirectory(root, directory, expectedDirStat)
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException)?.code
+      if (code === 'ENOENT' || isTransientFsError(error)) return
+      throw error
+    }
+    const child = path.join(directory, name)
+    let stat: fs.Stats
+    try { stat = fs.lstatSync(child) } catch (error) {
+      const code = (error as NodeJS.ErrnoException)?.code
+      if (code === 'ENOENT' || isTransientFsError(error)) continue
+      throw error
+    }
+    if (stat.isSymbolicLink()) continue
+    if (stat.isDirectory()) {
+      try {
+        containedPath(root, child)
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException)?.code
+        if (code === 'ENOENT' || isTransientFsError(error)) continue
+        throw error
+      }
+      wipeUnlockedProfileContents(root, child, stat, remaining, depth + 1)
+      try {
+        assertContainedRegularDirectory(root, directory, expectedDirStat)
+        assertContainedRegularDirectory(root, child, stat)
+        fs.rmdirSync(child)
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException)?.code
+        if (code === 'ENOENT' || isTransientFsError(error)) continue
+        throw error
+      }
+      continue
+    }
+    if (!stat.isFile()) continue
+    try {
+      assertContainedRegularDirectory(root, directory, expectedDirStat)
+      containedPath(root, child)
+      fs.unlinkSync(child)
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException)?.code
+      if (code === 'ENOENT') continue
+      if (code === 'EPERM' || code === 'EACCES') {
+        try {
+          assertContainedRegularDirectory(root, directory, expectedDirStat)
+          containedPath(root, child)
+          fs.chmodSync(child, 0o600)
+          assertContainedRegularDirectory(root, directory, expectedDirStat)
+          containedPath(root, child)
+          fs.unlinkSync(child)
+        } catch (retryError) {
+          const retryCode = (retryError as NodeJS.ErrnoException)?.code
+          if (retryCode === 'ENOENT' || isTransientFsError(retryError)) continue
+          throw retryError
+        }
+        continue
+      }
+      if (isTransientFsError(error)) continue
+      throw error
+    }
+  }
+  try {
+    assertContainedRegularDirectory(root, directory, expectedDirStat)
+    fs.rmdirSync(directory)
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException)?.code
+    if (code === 'ENOENT' || isTransientFsError(error)) return
+    throw error
+  }
 }
 const sameFile = (before: fs.Stats, after: fs.Stats): boolean => after.isFile() && !after.isSymbolicLink()
   && before.ino === after.ino && before.dev === after.dev && before.size === after.size && before.mtimeMs === after.mtimeMs
@@ -318,7 +469,7 @@ export function isStorableBrowserCookie(cookie: BrowserCookie, platform: LoginPl
   for (const key of ['hostOnly', 'secure', 'httpOnly', 'session'] as const) {
     if (cookie[key] !== undefined && typeof cookie[key] !== 'boolean') return false
   }
-  if (cookie.expirationDate !== undefined && (!Number.isFinite(cookie.expirationDate) || cookie.expirationDate < 0)) return false
+  if (cookie.expirationDate !== undefined && (!Number.isFinite(cookie.expirationDate) || cookie.expirationDate < 0 || !Number.isSafeInteger(Math.floor(cookie.expirationDate)))) return false
   if (cookie.sameSite !== undefined && !SAME_SITES.includes(cookie.sameSite)) return false
   return true
 }
@@ -467,7 +618,30 @@ export class CookieStore {
   private readonly protection?: CookieProtection
   private readonly revisions: Record<LoginPlatform, number> = { youtube: 0, twitch: 0, douyu: 0, bilibili: 0, huya: 0, douyin: 0 }
   private readonly credentialRevisions: Record<LoginPlatform, number> = { youtube: 0, twitch: 0, douyu: 0, bilibili: 0, huya: 0, douyin: 0 }
+  private readonly deferredProfileCleanups = new Set<string>()
+  private readonly onExitCleanup = (): void => {
+    for (const target of [...this.deferredProfileCleanups]) {
+      try {
+        const parent = path.dirname(target)
+        if (!this.existingProfileParent(parent)) {
+          this.deferredProfileCleanups.delete(target)
+          continue
+        }
+        const stat = fs.lstatSync(target)
+        if (stat.isSymbolicLink() || !stat.isDirectory()) {
+          this.deferredProfileCleanups.delete(target)
+          continue
+        }
+        containedPath(this.root, target)
+        fs.rmSync(target, { recursive: true, force: true, maxRetries: 2, retryDelay: 25 })
+        this.deferredProfileCleanups.delete(target)
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') this.deferredProfileCleanups.delete(target)
+      }
+    }
+  }
   private youtubeCookieQueue: Promise<void> = Promise.resolve()
+  private youtubeCookieQueueDepth = 0
   readonly root: string
 
   constructor(userDataDirectory: string, options: CookieStoreOptions = {}) {
@@ -489,6 +663,170 @@ export class CookieStore {
       : path.join(this.root, 'browser-profile', browser, platform)
   }
 
+  private scheduleDeferredProfileCleanup(target: string): void {
+    const wasEmpty = this.deferredProfileCleanups.size === 0
+    this.deferredProfileCleanups.add(target)
+    if (wasEmpty) process.once('exit', this.onExitCleanup)
+  }
+
+  private clearDeferredProfileCleanup(target: string): void {
+    if (!this.deferredProfileCleanups.delete(target)) return
+    if (this.deferredProfileCleanups.size === 0) process.removeListener('exit', this.onExitCleanup)
+  }
+
+  private existingProfileParent(parent: string): boolean {
+    const safe = containedPath(this.root, parent)
+    let stat: fs.Stats
+    try {
+      stat = fs.lstatSync(safe)
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') return false
+      throw error
+    }
+    if (stat.isSymbolicLink() || !stat.isDirectory()) throw storageFailure()
+    return true
+  }
+
+  private removeProfileDirectory(
+    parent: string,
+    name: string,
+    options: { budget?: SyncRetryBudget; wipeRemaining?: { entries: number } } = {},
+  ): 'removed' | 'busy' {
+    const budget = options.budget ?? { remainingMs: MAX_SYNC_RETRY_BUDGET_MS }
+    const wipeRemaining = options.wipeRemaining ?? { entries: MAX_PROFILE_WIPE_ENTRIES }
+    const profile = path.join(parent, name)
+    const verifyRemainingOrRemoved = (): 'removed' | 'busy' => {
+      let remaining: fs.Stats
+      try {
+        remaining = fs.lstatSync(profile)
+      } catch (statError) {
+        if ((statError as NodeJS.ErrnoException)?.code === 'ENOENT') {
+          this.clearDeferredProfileCleanup(profile)
+          return 'removed'
+        }
+        if (isTransientFsError(statError)) {
+          this.scheduleDeferredProfileCleanup(profile)
+          return 'busy'
+        }
+        throw statError
+      }
+      if (remaining.isSymbolicLink() || !remaining.isDirectory()) throw storageFailure()
+      containedPath(this.root, profile)
+      this.scheduleDeferredProfileCleanup(profile)
+      return 'busy'
+    }
+    let stat: fs.Stats | undefined
+    try {
+      stat = retryTransientSync(() => {
+        try { return fs.lstatSync(profile) }
+        catch (error) {
+          if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') return undefined
+          throw error
+        }
+      }, budget)
+    } catch (error) {
+      if (isTransientFsError(error)) {
+        this.scheduleDeferredProfileCleanup(profile)
+        return 'busy'
+      }
+      throw error
+    }
+    if (!stat) {
+      this.clearDeferredProfileCleanup(profile)
+      return 'removed'
+    }
+    if (stat.isSymbolicLink() || !stat.isDirectory()) throw storageFailure()
+    containedPath(this.root, profile)
+    try {
+      retryTransientSync(() => {
+        let current: fs.Stats
+        try { current = fs.lstatSync(profile) }
+        catch (error) {
+          if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') return
+          throw error
+        }
+        if (current.isSymbolicLink() || !current.isDirectory()) throw storageFailure()
+        containedPath(this.root, profile)
+        fs.rmSync(profile, { recursive: true, force: true })
+      }, budget)
+    } catch (error) {
+      if (!isTransientFsError(error)) throw error
+      let remaining: fs.Stats
+      try {
+        remaining = fs.lstatSync(profile)
+      } catch (statError) {
+        if ((statError as NodeJS.ErrnoException)?.code === 'ENOENT') {
+          this.clearDeferredProfileCleanup(profile)
+          return 'removed'
+        }
+        if (isTransientFsError(statError)) {
+          this.scheduleDeferredProfileCleanup(profile)
+          return 'busy'
+        }
+        throw statError
+      }
+      // Fail closed if the profile was replaced by a symlink/junction during failed removal retries.
+      if (remaining.isSymbolicLink() || !remaining.isDirectory()) throw storageFailure()
+      containedPath(this.root, profile)
+      if (wipeRemaining.entries > 0) {
+        wipeUnlockedProfileContents(this.root, profile, remaining, wipeRemaining)
+      }
+      return verifyRemainingOrRemoved()
+    }
+    // Wait briefly if Windows NTFS leaves a just-removed directory in delete-pending state.
+    try {
+      const gone = retryTransientSync(() => {
+        let after: fs.Stats
+        try {
+          after = fs.lstatSync(profile)
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') return true
+          throw error
+        }
+        if (after.isSymbolicLink() || !after.isDirectory()) throw storageFailure()
+        containedPath(this.root, profile)
+        return false
+      }, budget)
+      if (gone) {
+        this.clearDeferredProfileCleanup(profile)
+        return 'removed'
+      }
+      return verifyRemainingOrRemoved()
+    } catch (error) {
+      if (isTransientFsError(error)) {
+        this.scheduleDeferredProfileCleanup(profile)
+        return 'busy'
+      }
+      throw error
+    }
+  }
+
+  private sweepFallbackYoutubeProfiles(parent: string, wipeRemaining: { entries: number }): void {
+    let entries: string[]
+    try {
+      entries = fs.readdirSync(parent)
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') return
+      throw error
+    }
+    let securityError: unknown
+    // Keep fallback sweeps non-blocking and bounded so accumulated locked siblings cannot stall the main thread.
+    const sweepBudget: SyncRetryBudget = { remainingMs: 0 }
+    const deadline = Date.now() + MAX_FALLBACK_SWEEP_MS
+    let swept = 0
+    for (const entry of entries) {
+      if (!YOUTUBE_FALLBACK_PROFILE_RE.test(entry)) continue
+      if (swept >= MAX_FALLBACK_SWEEP_DIRS || (swept > 0 && Date.now() >= deadline)) break
+      swept++
+      try {
+        this.removeProfileDirectory(parent, entry, { budget: sweepBudget, wipeRemaining })
+      } catch (error) {
+        securityError ??= error
+      }
+    }
+    if (securityError) throw securityError
+  }
+
   prepareProfile(platform: LoginPlatform, browser: LoginBrowserKind = 'chrome'): string {
     try {
       return privateDirectory(this.root, this.profileDirectory(platform, browser))
@@ -498,13 +836,56 @@ export class CookieStore {
   resetProfile(platform: 'youtube', browser: LoginBrowserKind = 'chrome'): string {
     try {
       if (platform !== 'youtube') throw storageFailure()
-      const profile = containedPath(this.root, this.profileDirectory(platform, browser))
-      if (fs.existsSync(profile)) {
-        assertRegularPath(profile, true)
-        fs.rmSync(profile, { recursive: true, force: true })
+      const budget: SyncRetryBudget = { remainingMs: MAX_SYNC_RETRY_BUDGET_MS }
+      const wipeRemaining = { entries: MAX_PROFILE_WIPE_ENTRIES }
+      const canonical = this.profileDirectory(platform, browser)
+      const parent = privateDirectory(this.root, path.dirname(canonical))
+      this.sweepFallbackYoutubeProfiles(parent, wipeRemaining)
+      const status = this.removeProfileDirectory(parent, 'youtube', { budget, wipeRemaining })
+      if (status === 'removed') {
+        try {
+          return retryTransientSync(() => {
+            fs.mkdirSync(canonical, { mode: 0o700 })
+            containedPath(this.root, canonical)
+            assertRegularPath(canonical, true)
+            return canonical
+          }, budget)
+        } catch (error) {
+          const code = (error as NodeJS.ErrnoException)?.code
+          if (code === 'EEXIST') {
+            try {
+              const stat = fs.lstatSync(canonical)
+              if (stat.isSymbolicLink() || !stat.isDirectory()) throw storageFailure()
+              containedPath(this.root, canonical)
+            } catch (statError) {
+              const statCode = (statError as NodeJS.ErrnoException)?.code
+              if (statCode !== 'ENOENT' && !isTransientFsError(statError)) throw statError
+            }
+          } else if (!isTransientFsError(error)) {
+            throw error
+          }
+        }
       }
-      return privateDirectory(this.root, profile)
+      // Canonical profile is held by an external lock or delete-pending handle; allocate a clean sibling.
+      const fallback = containedPath(this.root, path.join(parent, `youtube-${randomUUID()}`))
+      return privateDirectory(this.root, fallback)
     } catch { throw storageFailure() }
+  }
+
+  /** Best-effort cleanup of a disposable YouTube login profile after browser exit. */
+  cleanupYoutubeProfile(profile: string): void {
+    try {
+      const resolved = path.resolve(profile)
+      const parent = path.dirname(resolved)
+      const name = path.basename(resolved)
+      if (name !== 'youtube' && !YOUTUBE_FALLBACK_PROFILE_RE.test(name)) return
+      const normalize = (value: string) => process.platform === 'win32' ? value.toLowerCase() : value
+      const allowedParents = (['chrome', 'edge', 'firefox'] as const)
+        .map(browser => normalize(path.resolve(path.dirname(this.profileDirectory('youtube', browser)))))
+      if (!allowedParents.includes(normalize(parent))) return
+      if (!this.existingProfileParent(parent)) return
+      this.removeProfileDirectory(parent, name, { budget: { remainingMs: MAX_SYNC_RETRY_BUDGET_MS } })
+    } catch { /* Never mask a completed login or login error with profile cleanup failures. */ }
   }
 
   private get directory(): string {
@@ -516,6 +897,35 @@ export class CookieStore {
     return containedPath(this.root, path.join(this.root, LOGIN_COOKIES_DIR, `${platform}.txt`))
   }
 
+  private removeCredentialFile(platform: LoginPlatform, budget: SyncRetryBudget): void {
+    const dir = containedPath(this.root, path.join(this.root, LOGIN_COOKIES_DIR))
+    try {
+      const dirStat = fs.lstatSync(dir)
+      if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) throw storageFailure()
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') return
+      throw error
+    }
+    const file = path.join(dir, `${platform}.txt`)
+    retryTransientSync(() => {
+      let stat: fs.Stats
+      try {
+        stat = fs.lstatSync(file)
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') return
+        throw error
+      }
+      if (stat.isSymbolicLink() || !stat.isFile()) throw storageFailure()
+      containedPath(this.root, file)
+      try {
+        fs.unlinkSync(file)
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') return
+        throw error
+      }
+    }, budget)
+  }
+
   private async read(platform: LoginPlatform): Promise<{
     text: string
     cookies: StoredCookie[]
@@ -525,9 +935,33 @@ export class CookieStore {
   } | undefined> {
     try {
       const revision = this.revisions[platform]
-      const file = this.target(platform)
-      if (!fs.existsSync(file)) return undefined
-      const before = fs.lstatSync(file)
+      if (!isLoginPlatform(platform)) throw storageFailure()
+      const dir = containedPath(this.root, path.join(this.root, LOGIN_COOKIES_DIR))
+      try {
+        const dirStat = fs.lstatSync(dir)
+        if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) throw storageFailure()
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') return undefined
+        throw error
+      }
+      const file = path.join(dir, `${platform}.txt`)
+      let before: fs.Stats
+      for (let attempt = 0; ; attempt++) {
+        if (revision !== this.revisions[platform]) throw storageFailure()
+        try {
+          before = fs.lstatSync(file)
+          break
+        } catch (error) {
+          const code = (error as NodeJS.ErrnoException)?.code
+          if (code === 'ENOENT') return undefined
+          const delay = TRANSIENT_FS_RETRY_DELAYS_MS[attempt]
+          if (delay !== undefined && isTransientFsError(error)) {
+            await new Promise<void>(resolve => setTimeout(resolve, delay))
+            continue
+          }
+          throw error
+        }
+      }
       if (!before.isFile() || before.isSymbolicLink() || before.size > MAX_COOKIE_PAYLOAD_BYTES) throw storageFailure()
       if (revision !== this.revisions[platform]) throw storageFailure()
       containedPath(this.root, file)
@@ -578,6 +1012,7 @@ export class CookieStore {
     loginSource: LoginSource | undefined,
     cookieScope: CookieScopeProvenance | undefined,
     metadataOnly: boolean,
+    onCommitted?: (snapshot: NonNullable<Awaited<ReturnType<CookieStore['read']>>>) => void,
   ): LoginResult {
     let temporary: string | undefined
     let descriptor: number | undefined
@@ -638,6 +1073,13 @@ export class CookieStore {
       }
       temporary = undefined
       assertRegularPath(target, false)
+      onCommitted?.({
+        text,
+        cookies: selected,
+        identity: readAccountIdentity(text),
+        loginSource: readLoginSource(text),
+        cookieScope: readCookieScope(text),
+      })
       const { cookieCount, authKeysPresent } = this.summary(platform, selected, identity, loginSource, cookieScope)
       return { cookieCount, authKeysPresent }
     } catch (error) { throw error instanceof CookieReplacementBusy ? error : storageFailure() }
@@ -657,6 +1099,20 @@ export class CookieStore {
     loginSource?: LoginSource,
     cookieScope?: CookieScopeProvenance,
   ): Promise<LoginResult> {
+    return this.writeAsyncInternal(platform, cookies, signal, current, identity, loginSource, cookieScope, false)
+  }
+
+  private async writeAsyncInternal(
+    platform: LoginPlatform,
+    cookies: BrowserCookie[],
+    signal: AbortSignal | undefined,
+    current: () => boolean,
+    identity: BrowserAccountIdentity | undefined,
+    loginSource: LoginSource | undefined,
+    cookieScope: CookieScopeProvenance | undefined,
+    metadataOnly: boolean,
+    onCommitted?: (snapshot: NonNullable<Awaited<ReturnType<CookieStore['read']>>>) => void,
+  ): Promise<LoginResult> {
     if (!isLoginPlatform(platform) || !Array.isArray(cookies) || cookies.length > 50_000
       || (loginSource !== undefined && loginSource !== 'official' && loginSource !== 'browser-import')
       || (cookieScope !== undefined && cookieScope !== 'verified' && cookieScope !== 'unverified')) throw storageFailure()
@@ -665,7 +1121,7 @@ export class CookieStore {
     let revision = this.revisions[platform]
     for (let attempt = 0; attempt < 6; attempt++) {
       if (signal?.aborted || !current() || revision !== this.revisions[platform]) throw storageFailure()
-      try { return this.write(platform, snapshot, identity, loginSource, cookieScope) }
+      try { return this.writeInternal(platform, snapshot, identity, loginSource, cookieScope, metadataOnly, onCommitted) }
       catch (error) {
         if (!(error instanceof CookieReplacementBusy) || attempt === 5) throw error
         revision++
@@ -866,9 +1322,29 @@ export class CookieStore {
       ...(platform === 'douyu' && loggedIn ? douyuNickname(cookies) : {}) }
   }
 
+  /** Retry boundedly when only a metadata-only write (e.g. freshness rotation) interleaved with status read. */
+  private async readStableForStatus(platform: LoginPlatform): Promise<Awaited<ReturnType<CookieStore['read']>>> {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const fileRevision = this.revisions[platform]
+      const credRevision = this.credentialRevisions[platform]
+      try {
+        const loaded = await this.read(platform)
+        if (credRevision !== this.credentialRevisions[platform]) throw storageFailure()
+        if (fileRevision === this.revisions[platform]) return loaded
+      } catch (error) {
+        if (attempt < 2 && credRevision === this.credentialRevisions[platform] && fileRevision !== this.revisions[platform]) {
+          continue
+        }
+        throw error
+      }
+      if (attempt === 2) throw storageFailure()
+    }
+    throw storageFailure()
+  }
+
   async status(): Promise<LoginStatus> {
     return Object.fromEntries(await Promise.all((Object.keys(LOGIN_PLATFORMS) as LoginPlatform[]).map(async platform => {
-      const loaded = await this.read(platform)
+      const loaded = await this.readStableForStatus(platform)
       return [platform, this.summary(platform, loaded?.cookies ?? [], loaded?.identity, loaded?.loginSource, loaded?.cookieScope)]
     }))) as LoginStatus
   }
@@ -1019,7 +1495,7 @@ export class CookieStore {
     const revision = this.revisions[platform]
     const loaded = await this.read(platform)
     if (revision !== this.revisions[platform]) throw storageFailure()
-    if (platform === 'huya' && target.hostname === 'cdnws.api.huya.com'
+    if (platform === 'huya' && (target.hostname === 'cdnws.api.huya.com' || target.hostname === 'match.huya.com')
       && !huyaSendScopeTrusted(loaded?.loginSource, loaded?.cookieScope)) {
       return ''
     }
@@ -1039,31 +1515,19 @@ export class CookieStore {
     return token ? `OAuth ${token}` : ''
   }
 
-  async withTemporaryCookies<T>(
-    platform: 'youtube',
-    callback: (file?: string, controls?: TemporaryCookieControls) => Promise<T>,
-    currentOrSignal: (() => boolean) | AbortSignal = () => true,
-    signalArg?: AbortSignal,
-  ): Promise<T> {
-    const current = typeof currentOrSignal === 'function' ? currentOrSignal : () => true
-    const signal = typeof currentOrSignal === 'function' ? signalArg : currentOrSignal
-    if (platform !== 'youtube') throw storageFailure()
-    if (signal?.aborted) throw new DOMException('Aborted', 'AbortError')
-    if (!current()) throw storageFailure()
-
-    // Serialize authenticated YouTube extractions so rotated cookies chain cleanly
-    // instead of racing on the same Gaia session tokens or dropping write-backs.
+  private async acquireYoutubeCookieQueue(signal?: AbortSignal): Promise<() => void> {
     let release!: () => void
     const tail = new Promise<void>(resolve => { release = resolve })
     const previous = this.youtubeCookieQueue
     this.youtubeCookieQueue = tail
+    this.youtubeCookieQueueDepth++
     let released = false
     const releaseLock = () => {
       if (released) return
       released = true
+      this.youtubeCookieQueueDepth = Math.max(0, this.youtubeCookieQueueDepth - 1)
       release()
     }
-
     try {
       if (signal) {
         await new Promise<void>((resolve, reject) => {
@@ -1091,6 +1555,79 @@ export class CookieStore {
       if (!signal?.aborted) releaseLock()
       throw error
     }
+    return releaseLock
+  }
+
+  /**
+   * Serialized YouTube freshness-cookie rotation for background keepalive.
+   * When `skipIfBusy` is true, immediately skips if any extraction or rotation owns/waits on the queue.
+   * Never deletes authentication cookies and never bumps credentialRevision.
+   */
+  async rotateYoutubeCookies(
+    rotate: YoutubeCookieRotationHook,
+    options: { skipIfBusy?: boolean; current?: () => boolean; signal?: AbortSignal } = {},
+  ): Promise<'rotated' | 'unchanged' | 'skipped'> {
+    const current = options.current ?? (() => true)
+    const signal = options.signal
+    if (signal?.aborted || !current()) return 'skipped'
+    if (options.skipIfBusy && this.youtubeCookieQueueDepth > 0) return 'skipped'
+    let releaseLock: () => void
+    try {
+      releaseLock = await this.acquireYoutubeCookieQueue(signal)
+    } catch {
+      return 'skipped'
+    }
+    try {
+      if (signal?.aborted || !current()) return 'skipped'
+      const revision = this.revisions.youtube
+      let loaded: Awaited<ReturnType<CookieStore['read']>>
+      try {
+        loaded = await this.read('youtube')
+      } catch {
+        return 'skipped'
+      }
+      if (!loaded || revision !== this.revisions.youtube || signal?.aborted || !current()) return 'skipped'
+      const now = this.now()
+      if (!hasAuthenticationCookies(loaded.cookies, 'youtube', now)) return 'skipped'
+      const loginSource = effectiveYoutubeLoginSource(loaded.loginSource, loaded.identity)
+      const updated = await rotate({
+        cookies: loaded.cookies.map(cookie => ({ ...cookie })),
+        loginSource,
+        signal,
+      })
+      if (!updated || !Array.isArray(updated) || signal?.aborted || !current() || revision !== this.revisions.youtube) {
+        return 'unchanged'
+      }
+      const afterNow = this.now()
+      if (!hasAuthenticationCookies(updated, 'youtube', afterNow)) return 'unchanged'
+      if (cookieListSignature(updated) === cookieListSignature(loaded.cookies)) return 'unchanged'
+      try {
+        await this.writeAsyncInternal('youtube', updated, signal, () => current() && !signal?.aborted, loaded.identity, loaded.loginSource, loaded.cookieScope, true)
+        return 'rotated'
+      } catch {
+        return 'unchanged'
+      }
+    } finally {
+      releaseLock()
+    }
+  }
+
+  async withTemporaryCookies<T>(
+    platform: 'youtube',
+    callback: (file?: string, controls?: TemporaryCookieControls) => Promise<T>,
+    currentOrSignal: (() => boolean) | AbortSignal = () => true,
+    signalArg?: AbortSignal,
+    beforeMaterialize?: YoutubeCookieRotationHook,
+  ): Promise<T> {
+    const current = typeof currentOrSignal === 'function' ? currentOrSignal : () => true
+    const signal = typeof currentOrSignal === 'function' ? signalArg : currentOrSignal
+    if (platform !== 'youtube') throw storageFailure()
+    if (signal?.aborted) throw new DOMException('Aborted', 'AbortError')
+    if (!current()) throw storageFailure()
+
+    // Serialize authenticated YouTube extractions so rotated cookies chain cleanly
+    // instead of racing on the same Gaia session tokens or dropping write-backs.
+    const releaseLock = await this.acquireYoutubeCookieQueue(signal)
 
     let revision = this.revisions.youtube
     const cleanupRetryMs = [25, 50, 100, 200, 400] as const
@@ -1099,8 +1636,17 @@ export class CookieStore {
     let temporary: string | undefined
     let loaded: Awaited<ReturnType<CookieStore['read']>>
     let invalidated = false
+    let allowAuthLoss = true
     let syncedOutcome: { hadAuth: boolean; hasAuth: boolean; stale?: boolean } | undefined
-    let pendingRetry: { cookies: BrowserCookie[]; identity?: BrowserAccountIdentity; loginSource?: LoginSource; cookieScope?: CookieScopeProvenance; expectedRevision: number } | undefined
+    let pendingRetry: {
+      cookies: BrowserCookie[]
+      identity?: BrowserAccountIdentity
+      loginSource?: LoginSource
+      cookieScope?: CookieScopeProvenance
+      expectedRevision: number
+      metadataOnly: boolean
+      allowAuthLoss: boolean
+    } | undefined
     const cleanupSync = () => {
       if (!directory) return
       try {
@@ -1189,11 +1735,11 @@ export class CookieStore {
           if (invalidated && revision === this.revisions.youtube && current()) {
             const stripped = loaded.cookies.filter(cookie => cookie.name !== 'LOGIN_INFO')
             try {
-              this.write('youtube', stripped)
+              this.writeInternal('youtube', stripped, undefined, undefined, undefined, false)
               revision = this.revisions.youtube
             } catch (error) {
               if (error instanceof CookieReplacementBusy) {
-                pendingRetry = { cookies: stripped, expectedRevision: this.revisions.youtube }
+                pendingRetry = { cookies: stripped, expectedRevision: this.revisions.youtube, metadataOnly: false, allowAuthLoss: true }
               }
             }
             hasAuth = false
@@ -1202,17 +1748,31 @@ export class CookieStore {
           return syncedOutcome
         }
         hasAuth = hasAuthenticationCookies(merged, 'youtube', now)
+        // Refuse to commit an auth-losing temp file when the caller did not authorize auth loss.
+        if (hadAuth && !hasAuth && !invalidated && !allowAuthLoss) {
+          syncedOutcome = { hadAuth, hasAuth: true }
+          return syncedOutcome
+        }
         if ((invalidated || cookieListSignature(merged) !== cookieListSignature(loaded.cookies))
           && revision === this.revisions.youtube && current()) {
           const nextIdentity = hasAuth ? loaded.identity : undefined
           const nextSource = hasAuth ? loaded.loginSource : undefined
           const nextScope = hasAuth ? loaded.cookieScope : undefined
+          const authPreserved = hadAuth && hasAuth
           try {
-            this.write('youtube', merged, nextIdentity, nextSource, nextScope)
+            this.writeInternal('youtube', merged, nextIdentity, nextSource, nextScope, authPreserved)
             revision = this.revisions.youtube
           } catch (error) {
             if (error instanceof CookieReplacementBusy) {
-              pendingRetry = { cookies: merged, identity: nextIdentity, loginSource: nextSource, cookieScope: nextScope, expectedRevision: this.revisions.youtube }
+              pendingRetry = {
+                cookies: merged,
+                identity: nextIdentity,
+                loginSource: nextSource,
+                cookieScope: nextScope,
+                expectedRevision: this.revisions.youtube,
+                metadataOnly: authPreserved,
+                allowAuthLoss: invalidated || allowAuthLoss,
+              }
             }
           }
         }
@@ -1240,7 +1800,7 @@ export class CookieStore {
         if (finished || snapshot === undefined || !temporary || !loaded) return
         finished = true
         const keep = options?.keep ?? true
-        const allowAuthLoss = options?.allowAuthLoss ?? false
+        const checkpointAllowAuthLoss = options?.allowAuthLoss ?? false
         const restore = () => {
           try {
             containedPath(this.root, temporary!)
@@ -1250,7 +1810,7 @@ export class CookieStore {
           } catch { /* Keep extraction non-fatal if the temporary file is already gone. */ }
         }
         if (!keep) { restore(); return }
-        if (!allowAuthLoss && snapshotHasAuth) {
+        if (!checkpointAllowAuthLoss && snapshotHasAuth) {
           try {
             containedPath(this.root, temporary)
             assertRegularPath(temporary, false)
@@ -1274,6 +1834,62 @@ export class CookieStore {
         if (revision !== this.revisions.youtube) throw storageFailure()
         if (signal?.aborted) throw new DOMException('Aborted', 'AbortError')
         if (!current()) throw storageFailure()
+        if (beforeMaterialize && loaded && hasAuthenticationCookies(loaded.cookies, 'youtube', this.now())) {
+          const loginSource = effectiveYoutubeLoginSource(loaded.loginSource, loaded.identity)
+          let rotated: BrowserCookie[] | null | undefined
+          try {
+            rotated = await beforeMaterialize({
+              cookies: loaded.cookies.map(cookie => ({ ...cookie })),
+              loginSource,
+              signal,
+            })
+          } catch {
+            if (signal?.aborted) throw new DOMException('Aborted', 'AbortError')
+            if (!current()) throw storageFailure()
+            rotated = undefined
+          }
+          if (signal?.aborted) throw new DOMException('Aborted', 'AbortError')
+          if (revision !== this.revisions.youtube || !current()) throw storageFailure()
+          if (rotated && Array.isArray(rotated)
+            && hasAuthenticationCookies(rotated, 'youtube', this.now())
+            && cookieListSignature(rotated) !== cookieListSignature(loaded.cookies)) {
+            const credRevBefore = this.credentialRevisions.youtube
+            let committedSnapshot: Awaited<ReturnType<CookieStore['read']>>
+            let committedRevision: number | undefined
+            try {
+              await this.writeAsyncInternal(
+                'youtube',
+                rotated,
+                signal,
+                () => current() && !signal?.aborted,
+                loaded.identity,
+                loaded.loginSource,
+                loaded.cookieScope,
+                true,
+                snapshot => {
+                  committedSnapshot = snapshot
+                  committedRevision = this.revisions.youtube
+                },
+              )
+              if (!committedSnapshot || committedRevision === undefined) throw storageFailure()
+              if (signal?.aborted) throw new DOMException('Aborted', 'AbortError')
+              if (!current() || committedRevision !== this.revisions.youtube || credRevBefore !== this.credentialRevisions.youtube) {
+                throw storageFailure()
+              }
+              revision = committedRevision
+              loaded = committedSnapshot
+            } catch (error) {
+              if (signal?.aborted) throw new DOMException('Aborted', 'AbortError')
+              if (committedSnapshot) throw storageFailure()
+              if (!current() || credRevBefore !== this.credentialRevisions.youtube) throw storageFailure()
+              if (error instanceof CookieReplacementBusy) {
+                revision = this.revisions.youtube
+              } else {
+                throw storageFailure()
+              }
+            }
+          }
+        }
         if (loaded?.cookies.length) {
           const parent = this.directory
           directory = fs.mkdtempSync(path.join(parent, 'yt-dlp-'))
@@ -1301,18 +1917,31 @@ export class CookieStore {
         return await callback(undefined, undefined)
       }
       const controls: TemporaryCookieControls = {
-        invalidate: () => { invalidated = true; syncedOutcome = undefined },
+        invalidate: () => { invalidated = true; allowAuthLoss = true; syncedOutcome = undefined },
         sync: syncTemporary,
         reset: resetTemporary,
         checkpoint,
+        setAllowAuthLoss: (allowed: boolean) => { allowAuthLoss = allowed; syncedOutcome = undefined },
       }
       return await callback(temporary, controls)
     } finally {
       process.removeListener('exit', onExit)
       syncTemporary()
-      if (pendingRetry && pendingRetry.expectedRevision === this.revisions.youtube && current()) {
+      if (pendingRetry
+        && pendingRetry.expectedRevision === this.revisions.youtube
+        && current()
+        && (pendingRetry.allowAuthLoss || hasAuthenticationCookies(pendingRetry.cookies, 'youtube', this.now()))) {
         try {
-          await this.writeAsync('youtube', pendingRetry.cookies, undefined, current, pendingRetry.identity, pendingRetry.loginSource, pendingRetry.cookieScope)
+          await this.writeAsyncInternal(
+            'youtube',
+            pendingRetry.cookies,
+            undefined,
+            current,
+            pendingRetry.identity,
+            pendingRetry.loginSource,
+            pendingRetry.cookieScope,
+            pendingRetry.metadataOnly,
+          )
         } catch { /* Never mask extraction results on transient storage errors. */ }
       }
       try { await cleanupAsync() } finally { releaseLock() }
@@ -1324,18 +1953,25 @@ export class CookieStore {
       if (!isLoginPlatform(platform)) throw storageFailure()
       this.revisions[platform]++
       this.credentialRevisions[platform]++
-      const file = this.target(platform)
-      if (fs.existsSync(file)) {
-        assertRegularPath(file, false)
-        fs.unlinkSync(file)
-      }
+      const budget: SyncRetryBudget = { remainingMs: MAX_SYNC_RETRY_BUDGET_MS }
+      const wipeRemaining = { entries: MAX_PROFILE_WIPE_ENTRIES }
+      this.removeCredentialFile(platform, budget)
+      let failure: unknown
+      // Only platforms that isolate/reset their profile on next login can safely tolerate a busy profile directory.
+      const allowDeferredProfileLock = platform === 'youtube'
       for (const browser of ['chrome', 'edge', 'firefox'] as const) {
-        const profile = containedPath(this.root, this.profileDirectory(platform, browser))
-        if (fs.existsSync(profile)) {
-          assertRegularPath(profile, true)
-          fs.rmSync(profile, { recursive: true, force: true })
+        const canonical = this.profileDirectory(platform, browser)
+        const parent = path.dirname(canonical)
+        try {
+          if (!this.existingProfileParent(parent)) continue
+          if (platform === 'youtube') this.sweepFallbackYoutubeProfiles(parent, wipeRemaining)
+          const status = this.removeProfileDirectory(parent, platform, { budget, wipeRemaining })
+          if (status === 'busy' && !allowDeferredProfileLock) failure ??= storageFailure()
+        } catch (error) {
+          failure ??= error
         }
       }
+      if (failure) throw failure
     } catch { throw storageFailure() }
   }
 }

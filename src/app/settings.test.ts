@@ -148,12 +148,13 @@ describe('mergeSettings', () => {
   })
 
   it('normalizes the camera upscaler without breaking older settings', () => {
-    expect(mergeSettings({ volume: { commentary: 0.4 } }).cameraUpscale).toBe('performance')
+    expect(DEFAULT_SETTINGS.cameraUpscale).toBe('off')
+    expect(mergeSettings({ volume: { commentary: 0.4 } }).cameraUpscale).toBe('off')
     for (const tier of ['off', 'performance', 'quality'] as const) {
       expect(mergeSettings({ cameraUpscale: tier }).cameraUpscale).toBe(tier)
     }
     for (const value of [null, true, 4, 'auto', {}, []]) {
-      expect(mergeSettings({ cameraUpscale: value }).cameraUpscale).toBe('performance')
+      expect(mergeSettings({ cameraUpscale: value }).cameraUpscale).toBe('off')
     }
   })
 
@@ -273,6 +274,18 @@ describe('mergeSettings', () => {
     expect(mergeSettings({ autoHighestQuality: false, youtubeDefaultQuality: 'highest', preferAdaptive: true })).toMatchObject({
       autoHighestQuality: false, preferAdaptive: false, youtubeDefaultQuality: '1080p',
     })
+  })
+
+  it('drops removed douyuWrites from legacy stored settings without re-persisting it', () => {
+    expect(DEFAULT_SETTINGS).not.toHaveProperty('douyuWrites')
+    expect(mergeSettings({ douyuWrites: false })).not.toHaveProperty('douyuWrites')
+    expect(mergeSettings({ douyuWrites: true })).not.toHaveProperty('douyuWrites')
+    const storage = fakeStorage(JSON.stringify({ douyuWrites: false, sidebarVisible: false }))
+    const settings = loadSettings(storage)
+    expect(settings).not.toHaveProperty('douyuWrites')
+    expect(settings.sidebarVisible).toBe(false)
+    saveSettings(settings, storage)
+    expect(JSON.parse(storage.value!)).not.toHaveProperty('douyuWrites')
   })
 
   it('drops removed visual preferences while preserving existing danmaku settings', () => {

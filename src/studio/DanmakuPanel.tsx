@@ -43,7 +43,6 @@ export function DanmakuPanel({ onClose, stageRef }: {
   const { settings, danmakuPreferences: prefs, danmaku: connection } = useSessionSnapshot()
   const readOnly = isReadOnlyDanmakuRoom(connection.room)
   const danmaku = settings.danmaku
-  const writes = settings.douyuWrites
   const composer = useComposer()
   const panelRef = useRef<HTMLElement | null>(null)
   const tabsRef = useRef<HTMLElement | null>(null)
@@ -55,6 +54,35 @@ export function DanmakuPanel({ onClose, stageRef }: {
   const { box: tabBox, animate: tabAnimate } = useSlidingIndicator(tabsRef, tab)
   const [stageHeight, setStageHeight] = useState<number>(fallbackStageHeight)
   const [problem, setProblem, problemDetail] = useErrorState(null)
+
+  const onCloseRef = useRef(onClose)
+  onCloseRef.current = onClose
+
+  // Light-dismiss when clicking blank areas outside the panel (or pressing Escape).
+  useEffect(() => {
+    const onPointerDown = (event: PointerEvent): void => {
+      const node = panelRef.current
+      const target = event.target
+      if (!node || !(target instanceof Element)) return
+      if (node.contains(target)) return
+      if (document.querySelector('dialog[open]')) return
+      if (target.closest('.dm-tune-btn, [data-notice-center], .studio-tooltip')) return
+      onCloseRef.current()
+    }
+    const onWindowKeyDown = (event: KeyboardEvent): void => {
+      if (event.key !== 'Escape' || event.defaultPrevented) return
+      if (document.querySelector('dialog[open]')) return
+      event.preventDefault()
+      event.stopPropagation()
+      onCloseRef.current()
+    }
+    document.addEventListener('pointerdown', onPointerDown, true)
+    window.addEventListener('keydown', onWindowKeyDown)
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown, true)
+      window.removeEventListener('keydown', onWindowKeyDown)
+    }
+  }, [])
 
   // Keep the exit ghost inside `.theater` (ordinary z-index 45, never top-layer) so it never covers open modals.
   useLayoutEffect(() => {
@@ -236,10 +264,8 @@ export function DanmakuPanel({ onClose, stageRef }: {
           {!readOnly && <>
             <Switch label="在弹幕菜单显示用户详情"
               checked={prefs.showUserDetails} onChange={(showUserDetails) => setPrefs({ showUserDetails })} />
-            {writes && <>
-              <h3 className="float-sub">发送</h3>
-              <Affixes value={composer.affixes} onProblem={setProblem} />
-            </>}
+            <h3 className="float-sub">发送</h3>
+            <Affixes value={composer.affixes} onProblem={setProblem} />
           </>}
         </>}
 

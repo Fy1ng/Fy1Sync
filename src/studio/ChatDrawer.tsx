@@ -18,7 +18,7 @@ import { shortcutTitle } from '../app/shortcuts'
 import type { DanmakuMessage } from '../core/danmakuTimeline'
 import { sourceDanmakuRoom } from '../core/sourceDanmaku'
 import { useComposer } from './composer'
-import { useDouyuWrites } from './douyuWrites'
+import { DanmakuColorPicker, danmakuInputTextStyle, type ColorPopoverControl } from './DanmakuColorPicker'
 import { useDanmakuActions } from './danmakuActions'
 import { useDanmakuRate } from './insights/RoomInsights'
 import type { RecordsTab } from './records/DanmakuRecords'
@@ -74,8 +74,8 @@ export const ChatDrawer = memo(function ChatDrawer({ onClose, onPopout, poppedOu
   const roomMenu = usePopover()
   const connectionFailure = danmaku as typeof danmaku & { errorDetail?: unknown; detail?: unknown }
   const readOnly = isReadOnlyDanmakuRoom(danmaku.room) || (!danmaku.room && restrictedChatSources.length > 0)
-  const writes = useDouyuWrites()
   const composer = useComposer()
+  const douyuColorControl = useRef<ColorPopoverControl | null>(null)
   const platformComposer = usePlatformComposer()
   const huyaComposer = useHuyaComposer()
   const douyinComposer = useDouyinComposer()
@@ -213,7 +213,7 @@ export const ChatDrawer = memo(function ChatDrawer({ onClose, onPopout, poppedOu
     )}
     {!message.system && !message.gift && !message.huyaGift && !message.bilibiliGift && (
       <span className="msg-actions">
-        {writes && !readOnly && !isReadOnlyDanmakuPlatform(message.platform) && <button type="button" className="msg-plus" disabled={!composer.canSendText(message.text)}
+        {!readOnly && !isReadOnlyDanmakuPlatform(message.platform) && <button type="button" className="msg-plus" disabled={!composer.canSendText(message.text)}
           aria-label={`+1：${message.text}`} title={composer.repeatProblem(message.text) ?? '发送相同内容'}
           onClick={() => void composer.repeat(message.text)}>+1</button>}
         {platformComposer && canRepeatBilibiliMessage(danmaku.room, message) && <button type="button" className="msg-plus" disabled={!platformComposer.canSendText(message.text)}
@@ -397,7 +397,7 @@ export const ChatDrawer = memo(function ChatDrawer({ onClose, onPopout, poppedOu
       {danmaku.room?.startsWith('huya:') && <HuyaComposer key={danmaku.room} room={danmaku.room} connected={danmaku.connected}
         onLogin={() => onOpenSettings('accounts', 'huya')} />}
       {isBilibiliSendRoom(danmaku.room) && <PlatformComposer onLogin={() => onOpenSettings('accounts', 'bilibili')} />}
-      {writes && !readOnly && <form className="say"
+      {!readOnly && <form className={`say${composer.room && /^[1-9]\d{0,11}$/.test(composer.room) ? ' has-color' : ''}`}
         onKeyDown={(event) => {
           if (event.repeat && (event.key === 'Enter' || (event.key === ' ' && (event.target as HTMLElement | null)?.tagName === 'BUTTON'))) {
             event.preventDefault()
@@ -407,17 +407,41 @@ export const ChatDrawer = memo(function ChatDrawer({ onClose, onPopout, poppedOu
         <textarea ref={box} rows={1} value={composer.draft} disabled={!composer.canEdit} aria-label="弹幕内容"
           placeholder={composer.canEdit ? '发送弹幕' : '弹幕内容'}
           spellCheck={false}
+          style={danmakuInputTextStyle('douyu', composer.selectedColor, composer.selectedColorHex)}
           onChange={(event) => composer.setDraft(event.target.value)}
           onFocus={() => { void composer.refreshAccounts() }}
           onCompositionStart={() => { composing.current = true }}
           onCompositionEnd={() => { composing.current = false }}
           onKeyDown={(event) => {
+            if (event.key === 'Escape' && douyuColorControl.current?.isOpen()) {
+              event.preventDefault()
+              event.stopPropagation()
+              douyuColorControl.current.close()
+              return
+            }
             if (event.key !== 'Enter') return
             if (event.repeat) { event.preventDefault(); return }
             if (event.shiftKey || composing.current || event.nativeEvent.isComposing || event.keyCode === 229) return
             event.preventDefault()
             void composer.sendDraft()
           }} />
+        {composer.room && /^[1-9]\d{0,11}$/.test(composer.room) && (
+          <DanmakuColorPicker
+            platform="douyu"
+            room={composer.room}
+            canLoad={danmaku.connected && composer.account?.loggedIn === true && !composer.account.busy && composer.account.canSend !== false}
+            canSelect={composer.canEdit}
+            selectedColor={composer.selectedColor}
+            selectedColorHex={composer.selectedColorHex}
+            palette={composer.colorPalette}
+            loading={composer.colorLoading}
+            saving={composer.colorSaving}
+            error={composer.colorError}
+            controlRef={douyuColorControl}
+            onLoadPalette={composer.loadColorPalette}
+            onSelectColor={composer.selectColor}
+          />
+        )}
         <button
           type="submit"
           className="say-send"
@@ -450,20 +474,6 @@ export const ChatDrawer = memo(function ChatDrawer({ onClose, onPopout, poppedOu
         )}
         {composer.configurationError && <p className="say-note is-warn" role="alert"><ErrorText error={composer.configurationDetail ?? composer.configurationError} message={composer.configurationError} /></p>}
       </form>}
-      {!writes && !readOnly && Boolean(danmaku.room) && (
-        <div className="say-hint" role="note" aria-label="斗鱼发弹幕提示">
-          <p className="muted">斗鱼发弹幕默认关闭，需开启实验性写操作</p>
-          <button
-            type="button"
-            className="btn-quiet small"
-            title="前往「设置 > 账号 > 斗鱼 > 实验性」"
-            onClick={() => { remember('douyu:tab', 'experimental'); onOpenSettings('accounts', 'douyu') }}
-          >
-            前往开启
-          </button>
-          {rate !== null && <span className="num muted say-hint-rate" title="每分钟收到的弹幕数">{Math.round(rate)} 条/分</span>}
-        </div>
-      )}
     </aside>
   )
 })
@@ -482,13 +492,12 @@ function RowActions({ message, note, setNote, close, onReply }: {
   const danmakuRoom = useSessionSelector((s) => s.danmaku.room)
   const readOnly = isReadOnlyDanmakuPlatform(message.platform) || isReadOnlyDanmakuRoom(danmakuRoom)
   const bilibiliReply = platformComposer ? bilibiliReplyTargetFor(danmakuRoom, message) : null
-  const writes = useDouyuWrites()
   const uid = message.sender?.uid
   const favoriteRevision = useRef(0)
   return (
     <>
       <span className="row-menu-user">{message.user}{!readOnly && uid && <span className="num muted"> {uid}</span>}</span>
-      {writes && !readOnly && <button type="button" className="menu-item" disabled={!composer.canEdit} onClick={onReply}>回复</button>}
+      {!readOnly && <button type="button" className="menu-item" disabled={!composer.canEdit} onClick={onReply}>回复</button>}
       {platformComposer && bilibiliReply && (
         <button type="button" className="menu-item" disabled={!platformComposer.canEdit}
           onClick={() => { platformComposer.startReply(bilibiliReply); close() }}>回复</button>
@@ -499,7 +508,7 @@ function RowActions({ message, note, setNote, close, onReply }: {
         <button type="button" className="menu-item" onClick={() => { actions.showDetails?.(message); close() }}>用户详情</button>
       )}
       {!readOnly && uid && <button type="button" className="menu-item" onClick={() => { actions.history(uid); close() }}>历史弹幕</button>}
-      {writes && !readOnly && uid && <button type="button" className="menu-item" onClick={() => { actions.mute(message); close() }}>禁言</button>}
+      {!readOnly && uid && <button type="button" className="menu-item" onClick={() => { actions.mute(message); close() }}>禁言</button>}
       <button type="button" className="menu-item is-danger" onClick={() => { actions.block(message.user); close() }}>屏蔽此用户</button>
       {note && <p className="lane" role="status">{typeof note === 'string' ? note : <ErrorText error={note.detail ?? note} message={note.message} />}</p>}
     </>

@@ -143,7 +143,7 @@ function initErrorReason(error: unknown): UpscaleInitFailureReason | null {
   return null
 }
 
-export function useCameraUpscale(config: CameraConfig, cssWidth: number, cssHeight: number) {
+export function useCameraUpscale(config: CameraConfig, cssWidth: number, cssHeight: number, deferResize = false) {
   const session = useSession()
   const snapshot = useSessionSnapshot()
   const choice = snapshot.settings.cameraUpscale
@@ -168,6 +168,8 @@ export function useCameraUpscale(config: CameraConfig, cssWidth: number, cssHeig
   const displayCanvas = useRef<HTMLCanvasElement | null>(null)
   const renderer = useRef<CameraUpscaler | null>(null)
   const comparison = useRef(false)
+  const interactionRef = useRef({ dragging: false, resizing: false })
+  const deferResizeRef = useRef(deferResize)
   const attemptRef = useRef(0)
   const minAcceptedGenRef = useRef({ attemptId: 0, minGen: 0 })
   const pendingDeviceLossRetry = useRef<{ session: object; video: HTMLVideoElement; choice: CameraUpscaleTier; playbackKey: string } | null>(null)
@@ -197,7 +199,8 @@ export function useCameraUpscale(config: CameraConfig, cssWidth: number, cssHeig
   const committedRef = useRef({ config, cssWidth, cssHeight, tier, video })
   useLayoutEffect(() => {
     committedRef.current = { config, cssWidth, cssHeight, tier, video }
-  }, [config, cssWidth, cssHeight, tier, video])
+    deferResizeRef.current = deferResize
+  }, [config, cssWidth, cssHeight, tier, video, deferResize])
 
   const readCommittedOptions = useCallback(() => {
     const value = committedRef.current
@@ -433,6 +436,7 @@ export function useCameraUpscale(config: CameraConfig, cssWidth: number, cssHeig
       }
       owned = instance
       renderer.current = instance
+      if (interactionRef.current.dragging) instance.setInteracting?.(true)
       instance.update(readCommittedOptions())
       const initialDiag = latestDiagnostics ?? (typeof instance.diagnostics === 'function' ? instance.diagnostics() : null)
       if (initialDiag) publishDiagnostics(initialDiag)
@@ -464,26 +468,42 @@ export function useCameraUpscale(config: CameraConfig, cssWidth: number, cssHeig
     }
   }, [active, hasSource, playbackKey, video, session, choice, revision, canvasNode, readCommittedOptions, resolvePendingReconfigure])
 
-  useEffect(() => {
-    const update = () => {
-      renderer.current?.update(readCommittedOptions())
-      const next = readCommittedGeometry()
-      setGeometry(previous => (sameGeometry(previous, next) ? previous : next))
+  const syncOptions = useCallback(() => {
+    if (deferResizeRef.current || interactionRef.current.resizing) return
+    renderer.current?.update(readCommittedOptions())
+    const next = readCommittedGeometry()
+    setGeometry(previous => (sameGeometry(previous, next) ? previous : next))
+  }, [readCommittedOptions, readCommittedGeometry])
+
+  const setInteraction = useCallback((next: { dragging: boolean; resizing: boolean }) => {
+    const prev = interactionRef.current
+    interactionRef.current = next
+    if (prev.dragging !== next.dragging) {
+      renderer.current?.setInteracting?.(next.dragging)
     }
-    update()
-    const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(update)
+    if (prev.resizing && !next.resizing && !deferResizeRef.current) {
+      syncOptions()
+    }
+  }, [syncOptions])
+
+  useEffect(() => {
+    syncOptions()
+  }, [config.crop, cssWidth, cssHeight, tier, video, session, active, canvasKey, canvasNode, deferResize, syncOptions])
+
+  useEffect(() => {
+    const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(syncOptions)
     if (canvasNode && canvasRef.current === canvasNode) observer?.observe(canvasNode)
     if (displayCanvas.current) observer?.observe(displayCanvas.current)
-    window.addEventListener('resize', update)
-    video.addEventListener('resize', update)
-    video.addEventListener('loadedmetadata', update)
+    window.addEventListener('resize', syncOptions)
+    video.addEventListener('resize', syncOptions)
+    video.addEventListener('loadedmetadata', syncOptions)
     return () => {
       observer?.disconnect()
-      window.removeEventListener('resize', update)
-      video.removeEventListener('resize', update)
-      video.removeEventListener('loadedmetadata', update)
+      window.removeEventListener('resize', syncOptions)
+      video.removeEventListener('resize', syncOptions)
+      video.removeEventListener('loadedmetadata', syncOptions)
     }
-  }, [config.crop, cssWidth, cssHeight, tier, video, session, active, canvasKey, canvasNode, readCommittedOptions, readCommittedGeometry])
+  }, [video, active, canvasKey, canvasNode, syncOptions])
 
   const retry = useCallback(() => {
     const entry = ensureLimit(session, choice)
@@ -540,5 +560,6 @@ export function useCameraUpscale(config: CameraConfig, cssWidth: number, cssHeig
     notifyFallbackPainted,
     state: displayState,
     setCompareOriginal,
+    setInteraction,
   }
 }

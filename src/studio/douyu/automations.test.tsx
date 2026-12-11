@@ -65,7 +65,7 @@ beforeEach(() => {
 afterEach(() => { cleanup(); vi.useRealTimers(); vi.unstubAllGlobals() })
 
 function Harness({ showing = true }: { showing?: boolean }): React.ReactNode {
-  const data = useDouyu(() => true)
+  const data = useDouyu()
   const state = useAutomations(showing)
   return showing ? <Automations data={data} state={state} /> : null
 }

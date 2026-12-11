@@ -40,6 +40,18 @@ function extractUnambiguousNonCriticalType(payload: string): string | null {
   if (!found || CRITICAL_GATEWAY_TYPES.has(found)) return null
   return found
 }
+function isUnambiguousFdmPayload(payload: string): boolean {
+  if (!payload.endsWith('/') || payload.includes('\0')) return false
+  const segments = payload.slice(0, -1).split('/')
+  if (segments.length > 1_024) return false
+  let found: string | null = null
+  for (const segment of segments) {
+    if (!segment.startsWith('type@=')) continue
+    if (found !== null) return false
+    found = segment.slice(6)
+  }
+  return found === 'fdm'
+}
 const object = (value: unknown): Record<string, unknown> | null => value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : null
 
 export function unsigned(value: unknown, maximum: number): number | null {
@@ -228,15 +240,21 @@ export function parseMessagePayload(payload: string): GatewayMessage {
   return fields
 }
 
+export interface DouyuFdmColorEntry {
+  color: number
+  unlocked: boolean
+  unlockLevel?: number
+}
+
 /**
  * Current gateway fdm.list is an STT array of STT records, with col/ul/ubl.
  * Official ChatToolBarServices (02d75) maps ul to the unlocked status. Only the
- * ordinary 1..6 palette with an explicit ul=1 is supported here; 0 stays default.
+ * ordinary 1..6 palette with an explicit ul=1 is unlocked here; 0 stays default.
  */
-export function messageColorPalette(encoded: unknown): ReadonlySet<number> {
+export function messageColorPaletteDetails(encoded: unknown): ReadonlyMap<number, DouyuFdmColorEntry> {
   if (typeof encoded !== 'string' || encoded.length > 8_192) return invalid()
-  const palette = new Set([0])
-  if (!encoded) return palette
+  const details = new Map<number, DouyuFdmColorEntry>()
+  if (!encoded) return details
   if (!encoded.endsWith('/')) return invalid()
   const rows = encoded.slice(0, -1).split('/')
   if (rows.length > 32) return invalid()
@@ -245,9 +263,25 @@ export function messageColorPalette(encoded: unknown): ReadonlySet<number> {
     const fields = parseSttFields(unescape(row))
     const color = unsigned(fields.col, 255)
     const unlocked = unsigned(fields.ul, 255)
+    const unlockLevel = fields.ubl === undefined ? undefined : (unsigned(fields.ubl, 1_000) ?? undefined)
     if (color === null || unlocked === null || seen.has(color)) return invalid()
     seen.add(color)
-    if (color >= 1 && color <= 6 && unlocked === 1) palette.add(color)
+    if (color >= 1 && color <= 6) {
+      details.set(color, {
+        color,
+        unlocked: unlocked === 1,
+        ...(unlockLevel !== undefined && unlockLevel > 0 ? { unlockLevel } : {}),
+      })
+    }
+  }
+  return details
+}
+
+export function messageColorPalette(encoded: unknown): ReadonlySet<number> {
+  const details = messageColorPaletteDetails(encoded)
+  const palette = new Set([0])
+  for (const entry of details.values()) {
+    if (entry.unlocked) palette.add(entry.color)
   }
   return palette
 }
@@ -258,9 +292,11 @@ export class MessageFrameDecoder {
   private frames = 0
   private readonly decoder = new TextDecoder('utf-8', { fatal: true })
   private readonly tolerateNonCritical: boolean
+  private readonly tolerateMalformedFdm: boolean
 
-  constructor(options: { tolerateNonCritical?: boolean } = {}) {
+  constructor(options: { tolerateNonCritical?: boolean; tolerateMalformedFdm?: boolean } = {}) {
     this.tolerateNonCritical = options.tolerateNonCritical === true
+    this.tolerateMalformedFdm = options.tolerateMalformedFdm === true
   }
 
   feed(value: unknown): GatewayMessage[] {
@@ -284,7 +320,8 @@ export class MessageFrameDecoder {
         messages.push(parseMessagePayload(text))
       } catch {
         const skippable = this.tolerateNonCritical ? extractUnambiguousNonCriticalType(text) : null
-        if (!skippable) {
+        const skippableFdm = !skippable && this.tolerateMalformedFdm && isUnambiguousFdmPayload(text)
+        if (!skippable && !skippableFdm) {
           const match = /^type@=([A-Za-z_][A-Za-z0-9_]{0,31})\//.exec(text)
           return invalid('stt-parse', match?.[1])
         }

@@ -38,6 +38,10 @@ test.describe('摄像头超分', () => {
       await loadBothFixtures(page)
       await frameCamera(page)
       const overlay = page.locator('.camera-overlay')
+      if (unavailable === 'device-failed') {
+        await expect(overlay).toHaveAttribute('data-upscale-reason', 'off')
+        await selectTier(page, '省电')
+      }
       await expect(overlay).toHaveAttribute('data-upscale-reason', 'unsupported')
       await expect(overlay).toHaveAttribute('data-upscale-mode', '2d')
       await expect(overlay.locator('canvas')).toHaveCount(1)

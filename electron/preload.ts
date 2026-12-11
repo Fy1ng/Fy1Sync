@@ -15,7 +15,7 @@ const methods = new Set<DesktopMethod>([
   ...BROWSER_IMPORT_METHODS,
   'windowControl', 'getWindowState',
   'listDouyuAccounts', 'addDouyuAccount', 'loginDouyuAccount', 'loginDouyuYubaAccount', 'activateDouyuAccount', 'logoutDouyuAccount', 'removeDouyuAccount',
-  'sendDouyuMessage', 'openDouyuTaskRoom', 'getDouyinSendState', 'sendDouyinMessage', 'getHuyaSendState', 'sendHuyaMessage', 'getPlatformSendState', 'sendPlatformMessage',
+  'sendDouyuMessage', 'openDouyuTaskRoom', 'getDouyinSendState', 'sendDouyinMessage', 'getHuyaSendState', 'getHuyaDanmakuColors', 'sendHuyaMessage', 'getPlatformSendState', 'getBilibiliDanmakuColors', 'setBilibiliDanmakuColor', 'sendPlatformMessage',
   'getDouyuRenewalTargets', 'previewDouyuRenewal', 'executeDouyuRenewal', 'cancelDouyuRenewal',
   'getDouyuTasks', 'createDouyuTask', 'setDouyuTaskPolicy', 'startDouyuTask', 'pauseDouyuTask', 'removeDouyuTask', 'retainDouyuTaskRoom', 'closeDouyuTaskRoom',
   'resolveDouyuRoom', 'health', 'resolve', 'switchQuality', 'stopBuffer', 'reconnectDanmaku', 'login', 'loginStatus', 'logout',
@@ -25,6 +25,21 @@ const methods = new Set<DesktopMethod>([
   'getToolsStatus', 'getAcquisitionDiagnostics', 'updateYtdlp', 'cancelYtdlpUpdate', 'restoreYtdlp',
 ])
 let nextSubscription = 0
+const featureListeners = new Set<(event: FeatureEvent) => void>()
+let pendingStartupUpdate: FeatureEvent | null = null
+let startupUpdateFlushQueued = false
+
+ipcRenderer.on('stream-syncer:features', (_event: unknown, event: FeatureEvent) => {
+  if (!event || typeof event.topic !== 'string') return
+  if (featureListeners.size === 0) {
+    if (event.topic === 'startup-update') pendingStartupUpdate = event
+    return
+  }
+  pendingStartupUpdate = null
+  for (const listener of [...featureListeners]) {
+    try { listener(event) } catch { /* Isolate subscriber failures. */ }
+  }
+})
 
 const bridge: StreamSyncerBridge = {
   platform: process.platform === 'win32' || process.platform === 'darwin' || process.platform === 'linux' ? process.platform : 'unknown',
@@ -96,12 +111,20 @@ const bridge: StreamSyncerBridge = {
     return () => { active = false; ipcRenderer.removeListener('stream-syncer:douyu-tasks', receive) }
   },
   subscribeFeatures(listener) {
-    let active = true
-    const receive = (_event: unknown, event: FeatureEvent) => {
-      if (active && event && typeof event.topic === 'string') listener(event)
+    featureListeners.add(listener)
+    if (pendingStartupUpdate && !startupUpdateFlushQueued) {
+      startupUpdateFlushQueued = true
+      queueMicrotask(() => {
+        const queued = pendingStartupUpdate
+        pendingStartupUpdate = null
+        startupUpdateFlushQueued = false
+        if (!queued || featureListeners.size === 0) return
+        for (const subscriber of [...featureListeners]) {
+          try { subscriber(queued) } catch { /* Isolate subscriber failures. */ }
+        }
+      })
     }
-    ipcRenderer.on('stream-syncer:features', receive)
-    return () => { active = false; ipcRenderer.removeListener('stream-syncer:features', receive) }
+    return () => { featureListeners.delete(listener) }
   },
   subscribeEmbeddedLogin(listener) {
     let active = true

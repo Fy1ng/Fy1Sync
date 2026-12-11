@@ -17,7 +17,7 @@ import type { EmbeddedLoginState } from '../../electron/embeddedLoginContracts'
 import { primeMediaElement } from '../test/setup'
 import { sourceDanmakuRoom } from '../core/sourceDanmaku'
 import { parseRoomInput, roomFromInput, sourceTitle, SourceLoaderProvider } from './sources'
-import { Studio } from './Studio'
+import { shouldKeepParkedVideoLive, Studio } from './Studio'
 import { balanceOf, volumesFor } from './transport'
 import { AutoAlign, startAutoAlign } from './sync'
 import { Intake } from './Intake'
@@ -1107,7 +1107,15 @@ describe('the studio', () => {
     await flush()
     const giftTrigger = screen.getByRole('button', { name: '礼物' })
 
-    // Opening 弹幕设置 then 礼物 closes 弹幕设置 cleanly.
+    // Opening 弹幕设置 then clicking blank space outside closes 弹幕设置 cleanly.
+    fireEvent.click(screen.getByRole('button', { name: '弹幕设置' }))
+    await flush()
+    expect(screen.getByRole('complementary', { name: '弹幕设置' })).toBeInTheDocument()
+    fireEvent.pointerDown(document.body)
+    await flush()
+    expect(screen.queryByRole('complementary', { name: '弹幕设置' })).toBeNull()
+
+    // Opening 弹幕设置 then 礼物 closes 弹幕设置 cleanly; clicking blank space outside closes 礼物.
     fireEvent.click(screen.getByRole('button', { name: '弹幕设置' }))
     await flush()
     expect(screen.getByRole('complementary', { name: '弹幕设置' })).toBeInTheDocument()
@@ -1115,6 +1123,14 @@ describe('the studio', () => {
     fireEvent.click(giftTrigger)
     await flush()
     expect(screen.queryByRole('complementary', { name: '弹幕设置' })).toBeNull()
+    expect(screen.getByRole('complementary', { name: '斗鱼礼物' })).toBeInTheDocument()
+
+    fireEvent.pointerDown(document.body)
+    await flush()
+    expect(screen.queryByRole('complementary', { name: '斗鱼礼物' })).toBeNull()
+
+    fireEvent.click(giftTrigger)
+    await flush()
     expect(screen.getByRole('complementary', { name: '斗鱼礼物' })).toBeInTheDocument()
 
     // Single-key shortcuts are suppressed while 斗鱼礼物 is open.
@@ -1213,7 +1229,6 @@ describe('the studio', () => {
     }) as StreamSyncerBridge['invoke'])
 
     const session = makeSession()
-    session.updateSettings({ douyuWrites: true })
     for (const role of ['official', 'commentary'] as const) {
       await session.loadSource(role, { kind: 'progressive', url: `https://example.test/${role}.mp4`,
         input: `${role}.mp4`, label: role, loop: false, viaProxy: false })
@@ -1601,6 +1616,20 @@ describe('the studio', () => {
     expect(officialVideo.isConnected).toBe(true)
     expect(commentaryVideo.isConnected).toBe(true)
     expect(commentaryVideo.parentElement?.classList.contains('pip-parked')).toBe(true)
+    // Dual-stream hidden preview stays live-painted so Chromium keeps driving rVFC frame matching.
+    expect(commentaryVideo.parentElement?.classList.contains('is-live')).toBe(true)
+
+    // Low-power PiP disables live-paint on the hidden parked host.
+    await act(async () => {
+      session.setPresentationReduced(true)
+      session.flush()
+    })
+    expect(commentaryVideo.parentElement?.classList.contains('is-live')).toBe(false)
+    await act(async () => {
+      session.setPresentationReduced(false)
+      session.flush()
+    })
+    expect(commentaryVideo.parentElement?.classList.contains('is-live')).toBe(true)
 
     // Simulate auto-switch taking over mainRole to commentary & returning to official.
     await act(async () => {
@@ -1683,5 +1712,171 @@ describe('the studio', () => {
     expect(session.engine.element('official').muted).toBe(false)
     expect(session.settings.muted.official).toBe(false)
     expect(screen.getByRole('button', { name: '画面静音' })).toHaveAttribute('aria-pressed', 'false')
+  })
+
+  it('places a collapse button to the left of 收藏直播间, collapses/expands the upper toolbar, closes open topbar popovers, and persists state', async () => {
+    window.localStorage.removeItem('stream-syncer:topbar-collapsed')
+    try {
+      const session = makeSession()
+      const { container, unmount } = renderStudio(session)
+      await flush()
+      fireEvent.click(screen.getByRole('button', { name: '跳过' }))
+      await flush()
+
+      const topbar = container.querySelector('header.topbar') as HTMLElement
+      const sources = topbar.querySelector('.topbar-sources') as HTMLElement
+      const directButtons = Array.from(sources.children).filter((el): el is HTMLButtonElement => el.tagName === 'BUTTON')
+      const collapseIndex = directButtons.findIndex(btn => btn.getAttribute('aria-label') === '收起顶部工具栏')
+      const favIndex = directButtons.findIndex(btn => btn.getAttribute('aria-label') === '收藏直播间')
+      expect(collapseIndex).toBeGreaterThanOrEqual(0)
+      expect(favIndex).toBe(collapseIndex + 1)
+      expect(topbar).not.toHaveAttribute('data-collapsed')
+      expect(container.querySelector('.topbar-expand')).toBeNull()
+
+      // Open a topbar popover (同屏观看) then click collapse: popover closes and topbar collapses.
+      fireEvent.click(within(topbar).getByRole('button', { name: '同屏观看其他直播间' }))
+      const addStreamDialog = screen.getByRole('dialog', { name: '同屏观看' })
+      expect(addStreamDialog).toHaveAttribute('data-open', 'true')
+
+      fireEvent.click(directButtons[collapseIndex]!)
+      expect(topbar).toHaveAttribute('data-collapsed', 'true')
+      expect(topbar).toHaveAttribute('aria-hidden', 'true')
+      expect(topbar).toHaveAttribute('inert')
+      expect(addStreamDialog).not.toHaveAttribute('data-open')
+      expect(window.localStorage.getItem('stream-syncer:topbar-collapsed')).toBe('true')
+
+      const expandBtn = screen.getByRole('button', { name: '展开顶部工具栏' })
+      expect(expandBtn).toHaveClass('topbar-expand')
+      expect(expandBtn).toHaveAttribute('title', '展开顶部工具栏')
+
+      // Collapsed state persists across remount (`studio:entered` is already remembered so Intake does not block).
+      unmount()
+      const remounted = renderStudio(session)
+      await flush()
+      const remountedTopbar = remounted.container.querySelector('header.topbar') as HTMLElement
+      expect(remountedTopbar).toHaveAttribute('data-collapsed', 'true')
+      const remountedExpand = screen.getByRole('button', { name: '展开顶部工具栏' })
+
+      // Expanding restores the topbar and clears persisted collapse flag.
+      fireEvent.click(remountedExpand)
+      expect(remountedTopbar).not.toHaveAttribute('data-collapsed')
+      expect(remountedTopbar).not.toHaveAttribute('aria-hidden')
+      expect(remountedTopbar).not.toHaveAttribute('inert')
+      expect(remounted.container.querySelector('.topbar-expand')).toBeNull()
+      expect(window.localStorage.getItem('stream-syncer:topbar-collapsed')).toBeNull()
+    } finally {
+      window.localStorage.removeItem('stream-syncer:topbar-collapsed')
+    }
+  })
+
+  it('keeps the collapsed topbar expand handle visible while keyboard-focused during playback', async () => {
+    window.localStorage.removeItem('stream-syncer:topbar-collapsed')
+    vi.useFakeTimers()
+    try {
+      const session = makeSession()
+      const { container } = renderStudio(session)
+      await act(async () => {
+        await session.loadSource('official', {
+          kind: 'test', url: '/test-sources/official.mp4', input: 'official', label: 'official', loop: true, viaProxy: false, platform: 'test',
+        })
+        await session.setPlaying(true)
+        session.flush()
+      })
+      const dismissIntake = screen.queryByRole('button', { name: /^(跳过|开始观看)$/ })
+      if (dismissIntake) fireEvent.click(dismissIntake)
+
+      const theater = container.querySelector('main.theater') as HTMLElement
+      const collapseBtn = screen.getByRole('button', { name: '收起顶部工具栏' })
+      fireEvent.click(collapseBtn, { detail: 0 })
+
+      const expandBtn = screen.getByRole('button', { name: '展开顶部工具栏' })
+      fireEvent.focus(expandBtn)
+      await act(async () => { vi.advanceTimersByTime(4000) })
+      expect(theater).toHaveAttribute('data-chrome', 'on')
+
+      fireEvent.blur(expandBtn)
+      await act(async () => { vi.advanceTimersByTime(3500) })
+      expect(theater).toHaveAttribute('data-chrome', 'off')
+    } finally {
+      vi.useRealTimers()
+      window.localStorage.removeItem('stream-syncer:topbar-collapsed')
+    }
+  })
+
+  it('decides parked video live-paint policy cleanly across platforms, dual-stream sync, camera, popout, and split-screen states', () => {
+    const base = {
+      secondaryPopoutOpen: false,
+      showPreview: false,
+      secondaryInSplit: false,
+      otherEmpty: false,
+      mainEmpty: false,
+      pipPresentationReduced: false,
+      otherRole: 'commentary' as const,
+      framing: false,
+      cameraOverlayActive: true,
+    }
+    // Windows keeps hidden dual-stream and camera-only parked video off the live composited layer to avoid half-Hz throttling.
+    expect(shouldKeepParkedVideoLive({ ...base, windows: true })).toBe(false)
+    expect(shouldKeepParkedVideoLive({ ...base, windows: true, cameraOverlayActive: false })).toBe(false)
+    // macOS / Linux retain live paint for dual-stream rVFC matching and parked camera capture.
+    expect(shouldKeepParkedVideoLive({ ...base, windows: false })).toBe(true)
+    expect(shouldKeepParkedVideoLive({ ...base, windows: false, cameraOverlayActive: false })).toBe(true)
+    expect(shouldKeepParkedVideoLive({ ...base, windows: false, cameraOverlayActive: false, pipPresentationReduced: true })).toBe(false)
+    expect(shouldKeepParkedVideoLive({ ...base, windows: false, cameraOverlayActive: true, pipPresentationReduced: true })).toBe(true)
+    // Framing modal and independent secondary popout always keep live paint on every platform.
+    expect(shouldKeepParkedVideoLive({ ...base, windows: true, framing: true })).toBe(true)
+    expect(shouldKeepParkedVideoLive({ ...base, windows: true, secondaryPopoutOpen: true })).toBe(true)
+    // When secondary video is already mounted in PreviewPip, split-screen, or empty, parked host never paints live.
+    expect(shouldKeepParkedVideoLive({ ...base, windows: false, showPreview: true })).toBe(false)
+    expect(shouldKeepParkedVideoLive({ ...base, windows: false, secondaryInSplit: true })).toBe(false)
+    expect(shouldKeepParkedVideoLive({ ...base, windows: false, otherEmpty: true })).toBe(false)
+    // Non-Windows keeps hidden official video live for dual-stream frame matching unless presentation is reduced.
+    expect(shouldKeepParkedVideoLive({ ...base, windows: false, otherRole: 'official' })).toBe(true)
+    expect(shouldKeepParkedVideoLive({ ...base, windows: false, otherRole: 'official', pipPresentationReduced: true })).toBe(false)
+  })
+
+  it.each([
+    { platform: 'win32' as const, expectLiveDuringCamera: false },
+    { platform: 'darwin' as const, expectLiveDuringCamera: true },
+    { platform: 'linux' as const, expectLiveDuringCamera: true },
+  ])('on $platform keeps parked commentary video live during framing and avoids live-layer promotion on Windows', async ({ platform, expectLiveDuringCamera }) => {
+    vi.stubGlobal('streamSyncer', { ...window.streamSyncer, platform })
+    const session = makeSession()
+    renderStudio(session)
+    const commentary = session.engine.element('commentary')
+    Object.defineProperties(commentary, {
+      videoWidth: { configurable: true, value: 1280 },
+      videoHeight: { configurable: true, value: 720 },
+    })
+    await act(async () => {
+      await session.loadSource('official', { kind: 'test', url: '/test-sources/official.mp4', input: 'o', label: 'o', loop: true, viaProxy: false, platform: 'test' })
+      await session.loadSource('commentary', { kind: 'test', url: '/test-sources/commentary.mp4', input: `cam-${platform}`, label: 'c', loop: true, viaProxy: false, platform: 'test' })
+      primeMediaElement(session.engine.element('official'), { duration: 120, currentTime: 5 })
+      primeMediaElement(commentary, { duration: 120, currentTime: 5 })
+      session.flush()
+    })
+
+    fireEvent.click(screen.getByRole('button', { name: '隐藏小画面' }))
+    const parkedHost = commentary.parentElement
+    expect(parkedHost).toHaveClass('pip-parked')
+    expect(parkedHost?.classList.contains('is-live')).toBe(expectLiveDuringCamera)
+
+    const ctxSpy = vi.spyOn(HTMLCanvasElement.prototype, 'getContext')
+      .mockReturnValue({ drawImage: vi.fn() } as unknown as CanvasRenderingContext2D)
+    try {
+      fireEvent.click(screen.getByRole('button', { name: '框选主播摄像头' }))
+      const dialog = await screen.findByRole('dialog', { name: '摄像头小窗' })
+      expect(parkedHost).toHaveClass('is-live')
+
+      fireEvent.click(within(dialog).getByRole('button', { name: '保存' }))
+      await waitFor(() => expect(screen.queryByRole('dialog', { name: '摄像头小窗' })).toBeNull())
+    } finally {
+      ctxSpy.mockRestore()
+    }
+
+    expect(screen.getByRole('button', { name: '主播摄像头' })).toHaveClass('is-on')
+    expect(commentary.isConnected).toBe(true)
+    expect(commentary.parentElement).toBe(parkedHost)
+    expect(parkedHost?.classList.contains('is-live')).toBe(expectLiveDuringCamera)
   })
 })

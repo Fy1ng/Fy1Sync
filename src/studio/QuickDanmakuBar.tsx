@@ -28,6 +28,7 @@ import {
   type ResizeHandle,
 } from '../ui/floatingWindow'
 import { BilibiliEmotePicker, type EmotePopoverControl } from './BilibiliEmotePicker'
+import { DanmakuColorPicker, danmakuInputTextStyle, type ColorPopoverControl } from './DanmakuColorPicker'
 import { useComposer } from './composer'
 import {
   useDanmakuLaunch,
@@ -37,11 +38,19 @@ import {
   type UnrecoveredSendNotice,
 } from './danmakuLaunch'
 import { DOUYIN_MESSAGE_LIMIT, useDouyinComposer } from './douyinComposerContext'
-import { useDouyuWrites } from './douyuWrites'
 import { HUYA_MESSAGE_LIMIT, useHuyaComposer } from './huyaComposerContext'
 import { Icon } from './kit'
 import { BrowserImportButton } from './login/BrowserLoginImport'
-import { canAnimateElement, EASE_OUT, EASE_SPRING } from './motion'
+import {
+  applyScrollOffsets,
+  canAnimateElement,
+  cancelSlotGhost,
+  cloneVisualChildrenInto,
+  cloneVisualSubtree,
+  EASE_SPRING,
+  scheduleSlotGhost,
+  type ScrollPair,
+} from './motion'
 import { isBilibiliSendRoom } from './platformChatSupport'
 import { usePlatformComposer } from './platformComposerContext'
 import {
@@ -70,6 +79,93 @@ const EXPANDED_ESTIMATE_HEIGHT = 74
 const COLLAPSED_ESTIMATE_WIDTH = 92
 const COLLAPSED_ESTIMATE_HEIGHT = 40
 const PANEL_DRAG_IGNORE_SELECTOR = 'textarea, input, button, a, select, label, [role="button"], .quick-say-handle, .say-note'
+const QUICK_SAY_COLLAPSE_GHOST_SLOT = 'quick-say-collapse'
+const QUICK_OPEN_MORPH_MS = 320
+const QUICK_OPEN_MORPH_EASE = 'cubic-bezier(0.4, 0, 0.2, 1)'
+const QUICK_COLLAPSE_MORPH_MS = 340
+const QUICK_COLLAPSE_MORPH_EASE = 'cubic-bezier(0.4, 0, 0.2, 1)'
+const QUICK_INITIAL_TAB_MS = 260
+const QUICK_INITIAL_TAB_EASE = 'cubic-bezier(0.4, 0, 0.2, 1)'
+
+interface QuickMorphBox {
+  rect: DOMRect
+  borderRadius: string
+  appearance: QuickShellAppearance
+  tabFace: HTMLElement | null
+  anchor: QuickDanmakuAnchor
+  scale: number
+}
+
+interface QuickShellAppearance {
+  backgroundColor: string
+  borderTopColor: string
+  borderRightColor: string
+  borderBottomColor: string
+  borderLeftColor: string
+  boxShadow: string
+}
+
+interface PendingCollapseMorph {
+  clone: HTMLElement
+  scrollPairs: ScrollPair[]
+  panelRect: DOMRect
+  panelRadius: string
+  panelAppearance: QuickShellAppearance
+  contentWidth: number
+  anchor: QuickDanmakuAnchor
+  scale: number
+}
+
+function readShellAppearance(el: HTMLElement): QuickShellAppearance {
+  const cs = window.getComputedStyle(el)
+  return {
+    backgroundColor: cs.backgroundColor || '',
+    borderTopColor: cs.borderTopColor || '',
+    borderRightColor: cs.borderRightColor || '',
+    borderBottomColor: cs.borderBottomColor || '',
+    borderLeftColor: cs.borderLeftColor || '',
+    boxShadow: cs.boxShadow || '',
+  }
+}
+
+function assignAppearanceKeyframe(frame: Keyframe, from: QuickShellAppearance, to: QuickShellAppearance, which: 'from' | 'to'): void {
+  const src = which === 'from' ? from : to
+  if (from.backgroundColor && to.backgroundColor) frame.backgroundColor = src.backgroundColor
+  if (from.borderTopColor && to.borderTopColor) frame.borderTopColor = src.borderTopColor
+  if (from.borderRightColor && to.borderRightColor) frame.borderRightColor = src.borderRightColor
+  if (from.borderBottomColor && to.borderBottomColor) frame.borderBottomColor = src.borderBottomColor
+  if (from.borderLeftColor && to.borderLeftColor) frame.borderLeftColor = src.borderLeftColor
+  if (from.boxShadow && to.boxShadow && from.boxShadow !== 'none' && to.boxShadow !== 'none') {
+    frame.boxShadow = src.boxShadow
+  }
+}
+
+function quickTabBorderRadius(anchor: QuickDanmakuAnchor, scale: number): string {
+  const r = `${Math.round(12 * scale * 100) / 100}px`
+  if (anchor === 'left') return `0px ${r} ${r} 0px`
+  if (anchor === 'free') return `${Math.round(20 * scale * 100) / 100}px`
+  return `${r} 0px 0px ${r}`
+}
+
+function quickPanelBorderRadius(anchor: QuickDanmakuAnchor, scale: number): string {
+  const r = `${Math.round(14 * scale * 100) / 100}px`
+  if (anchor === 'left') return `0px ${r} ${r} 0px`
+  if (anchor === 'free') return r
+  return `${r} 0px 0px ${r}`
+}
+
+function quickAnchorTransformOrigin(anchor: QuickDanmakuAnchor): string {
+  if (anchor === 'left') return 'left center'
+  if (anchor === 'free') return 'center center'
+  return 'right center'
+}
+
+function measurePanelInnerWidth(panel: HTMLElement, panelWidth: number): number {
+  const cs = window.getComputedStyle(panel)
+  const padX = (parseFloat(cs.paddingLeft) || 0) + (parseFloat(cs.paddingRight) || 0)
+  const borderX = (parseFloat(cs.borderLeftWidth) || 0) + (parseFloat(cs.borderRightWidth) || 0)
+  return Math.max(0, panelWidth - padX - borderX)
+}
 
 export function quickDanmakuPlatformForRoom(room: string | null | undefined): QuickDanmakuPlatform | null {
   if (!room) return null
@@ -106,6 +202,145 @@ function readCurrentTranslateX(node: HTMLElement): number {
 
 const NOOP_SUBSCRIBE = () => () => {}
 
+/**
+ * Wraps the collapsed pull-tab button so its layout-effect cleanup captures the exact live tab box
+ * right before React unmounts it on open (`open: false -> true`), enabling a seamless container
+ * morph directly from the small button into the expanded floating bar.
+ */
+function QuickTabHost({
+  tabRef,
+  activeAnchorRef,
+  renderMetricsRef,
+  gestureRef,
+  unmountingRef,
+  hasPlatformRef,
+  onCaptureOpenMorph,
+  children,
+  ...buttonProps
+}: React.ButtonHTMLAttributes<HTMLButtonElement> & {
+  tabRef: React.MutableRefObject<HTMLButtonElement | null>
+  activeAnchorRef: React.RefObject<QuickDanmakuAnchor>
+  renderMetricsRef: React.RefObject<{ width: number; scale: number }>
+  gestureRef: React.RefObject<{ started: boolean } | null>
+  unmountingRef: React.RefObject<boolean>
+  hasPlatformRef: React.RefObject<boolean>
+  onCaptureOpenMorph: (snapshot: QuickMorphBox) => void
+}): React.ReactNode {
+  const localRef = useRef<HTMLButtonElement | null>(null)
+  const setNodeRef = useCallback((node: HTMLButtonElement | null) => {
+    localRef.current = node
+    tabRef.current = node
+  }, [tabRef])
+
+  useLayoutEffect(() => {
+    const tab = localRef.current
+    return () => {
+      if (unmountingRef.current || !hasPlatformRef.current || gestureRef.current?.started) return
+      if (!tab || !tab.isConnected) return
+      const rect = tab.getBoundingClientRect()
+      if (rect.width <= 0 || rect.height <= 0) return
+      const anchor = activeAnchorRef.current
+      const scale = renderMetricsRef.current.scale
+      const borderRadius = window.getComputedStyle(tab).borderRadius || quickTabBorderRadius(anchor, scale)
+      const labelNode = tab.querySelector<HTMLElement>('.quick-say-tab-label')
+      const labelVisible = labelNode ? parseFloat(window.getComputedStyle(labelNode).opacity) > 0.1 : false
+      const expandedLabel = anchor === 'free'
+        || tab.dataset.expandedTab === 'true'
+        || tab.matches(':hover')
+        || labelVisible
+        || rect.width > rect.height + 12
+      const tabFace = document.createElement('div')
+      tabFace.className = 'quick-say-morph-tab-face'
+      if (expandedLabel) tabFace.dataset.expandedTab = 'true'
+      cloneVisualChildrenInto(tab, tabFace, {
+        skipChild: node => node instanceof Element && node.classList.contains('quick-say-draft-dot'),
+      })
+      onCaptureOpenMorph({ rect, borderRadius, appearance: readShellAppearance(tab), tabFace, anchor, scale })
+    }
+  }, [activeAnchorRef, gestureRef, hasPlatformRef, onCaptureOpenMorph, renderMetricsRef, unmountingRef])
+
+  return (
+    <button ref={setNodeRef} {...buttonProps}>
+      {children}
+    </button>
+  )
+}
+
+/**
+ * Wraps the expanded quick-danmaku panel so its layout-effect cleanup runs right before React
+ * detaches the DOM node on collapse (`open: true -> false`), capturing live geometry and a visual
+ * clone so the parent can smoothly morph the big bar directly down into the small button.
+ */
+function QuickPanelHost({
+  panelRef,
+  activeAnchorRef,
+  renderMetricsRef,
+  gestureRef,
+  unmountingRef,
+  hasPlatformRef,
+  onCaptureCollapseMorph,
+  children,
+  ...divProps
+}: React.HTMLAttributes<HTMLDivElement> & {
+  panelRef: React.MutableRefObject<HTMLDivElement | null>
+  activeAnchorRef: React.RefObject<QuickDanmakuAnchor>
+  renderMetricsRef: React.RefObject<{ width: number; scale: number }>
+  gestureRef: React.RefObject<{ started: boolean } | null>
+  unmountingRef: React.RefObject<boolean>
+  hasPlatformRef: React.RefObject<boolean>
+  onCaptureCollapseMorph: (snapshot: PendingCollapseMorph) => void
+}): React.ReactNode {
+  const localRef = useRef<HTMLDivElement | null>(null)
+  const setNodeRef = useCallback((node: HTMLDivElement | null) => {
+    localRef.current = node
+    panelRef.current = node
+  }, [panelRef])
+
+  useLayoutEffect(() => {
+    const panel = localRef.current
+    return () => {
+      if (unmountingRef.current || !hasPlatformRef.current || gestureRef.current?.started) return
+      if (!panel || !panel.isConnected || !canAnimateElement(panel)) return
+      const panelRect = panel.getBoundingClientRect()
+      if (panelRect.width <= 0 || panelRect.height <= 0) return
+
+      const anchor = activeAnchorRef.current
+      const scale = renderMetricsRef.current.scale
+      const panelRadius = window.getComputedStyle(panel).borderRadius || quickPanelBorderRadius(anchor, scale)
+      const panelAppearance = readShellAppearance(panel)
+      const content = panel.querySelector<HTMLElement>('.quick-say-form')
+      const lockedWidth = content ? parseFloat(content.style.width) : NaN
+      const contentWidth = Number.isFinite(lockedWidth) && lockedWidth > 0
+        ? lockedWidth
+        : measurePanelInnerWidth(panel, panelRect.width)
+
+      const { clone, scrollPairs } = cloneVisualSubtree(panel, {
+        skipChild: node =>
+          node instanceof Element
+          && (node.classList.contains('quick-say-countdown-track')
+            || node.classList.contains('quick-say-handles')
+            || node.classList.contains('quick-say-morph-tab-face')),
+      })
+      onCaptureCollapseMorph({
+        clone,
+        scrollPairs,
+        panelRect,
+        panelRadius,
+        panelAppearance,
+        contentWidth,
+        anchor,
+        scale,
+      })
+    }
+  }, [activeAnchorRef, gestureRef, hasPlatformRef, onCaptureCollapseMorph, renderMetricsRef, unmountingRef])
+
+  return (
+    <div ref={setNodeRef} {...divProps}>
+      {children}
+    </div>
+  )
+}
+
 export function QuickDanmakuBar({
   open,
   focusToken,
@@ -123,7 +358,6 @@ export function QuickDanmakuBar({
 }): React.ReactNode {
   const { danmaku, settings } = useSessionSnapshot()
   const platform = quickDanmakuPlatformForRoom(danmaku.room)
-  const writes = useDouyuWrites()
   const douyu = useComposer()
   const bilibili = usePlatformComposer()
   const huya = useHuyaComposer()
@@ -135,7 +369,17 @@ export function QuickDanmakuBar({
   const panelRef = useRef<HTMLDivElement | null>(null)
   const boxRef = useRef<HTMLTextAreaElement | null>(null)
   const emoteControlRef = useRef<EmotePopoverControl | null>(null)
+  const colorControlRef = useRef<ColorPopoverControl | null>(null)
   const enterAnimRef = useRef<Animation | null>(null)
+  const enterContentAnimRef = useRef<Animation | null>(null)
+  const enterTabFaceAnimRef = useRef<Animation | null>(null)
+  const cleanupOpenMorphRef = useRef<(() => void) | null>(null)
+  const morphingRef = useRef(false)
+  const pendingOpenMorphRef = useRef<QuickMorphBox | null>(null)
+  const pendingCollapseMorphRef = useRef<PendingCollapseMorph | null>(null)
+  const activeCollapseGhostRef = useRef<{ shell: HTMLElement } | null>(null)
+  const pointerPosRef = useRef<{ x: number; y: number } | null>(null)
+  const expandedTabReleaseRafRef = useRef<number | null>(null)
   const snapAnimRef = useRef<Animation | null>(null)
   const catchAnimRef = useRef<Animation | null>(null)
   const hasEnteredRef = useRef(false)
@@ -144,6 +388,7 @@ export function QuickDanmakuBar({
   const [pinned, setPinned] = useState(false)
   const [sentSinceOpen, setSentSinceOpen] = useState(false)
   const [emoteOpen, setEmoteOpen] = useState(false)
+  const [colorOpen, setColorOpen] = useState(false)
   const [countdownSeq, setCountdownSeq] = useState(0)
   const [stage, setStage] = useState({ width: 0, height: 0 })
   const [elemSize, setElemSize] = useState({ width: 0, height: 0 })
@@ -194,7 +439,7 @@ export function QuickDanmakuBar({
   roomRef.current = danmaku.room
 
   const activeDraft = platform === 'douyu'
-    ? (writes ? douyu.draft : '')
+    ? douyu.draft
     : platform === 'bilibili'
       ? (bilibili?.draft ?? '')
       : platform === 'huya'
@@ -204,7 +449,7 @@ export function QuickDanmakuBar({
           : ''
 
   const activePending = platform === 'douyu'
-    ? (writes && douyu.pending)
+    ? douyu.pending
     : platform === 'bilibili'
       ? Boolean(bilibili?.pending)
       : platform === 'huya'
@@ -216,7 +461,7 @@ export function QuickDanmakuBar({
   const activeReplyTarget = platform === 'bilibili' ? (bilibili?.replyTarget ?? null) : null
 
   const activeNoticeStatus = platform === 'douyu'
-    ? (writes ? douyu.notice?.status ?? null : null)
+    ? (douyu.notice?.status ?? null)
     : platform === 'bilibili'
       ? (bilibili?.notice?.status ?? null)
       : platform === 'huya'
@@ -228,15 +473,16 @@ export function QuickDanmakuBar({
   const hasBlockingFeedback = activeNoticeStatus === 'failed'
     || activeNoticeStatus === 'waiting-user'
     || unrestoredFailure !== null
-    || (platform === 'douyu' && !writes)
-    || (platform === 'douyu' && writes && !douyu.canEdit)
+    || (platform === 'douyu' && !douyu.canEdit)
     || (platform === 'bilibili' && !bilibili?.canEdit)
     || (platform === 'huya' && !huya?.editable)
     || (platform === 'douyin' && !douyin?.editable)
 
   const collapseBar = useCallback((returnFocusToStage = false) => {
     emoteControlRef.current?.close()
+    colorControlRef.current?.close()
     setEmoteOpen(false)
+    setColorOpen(false)
     setSentSinceOpen(false)
     onOpenChange(false)
     if (returnFocusToStage) {
@@ -381,7 +627,7 @@ export function QuickDanmakuBar({
 
   // Measure our own untransformed layout box so collapsed <-> expanded and error banners stay clamped in-bounds.
   const measureOwnSize = useCallback((): void => {
-    if (gestureRef.current?.started) return
+    if (gestureRef.current?.started || morphingRef.current) return
     const node = rootRef.current
     if (!node) return
     const width = node.offsetWidth
@@ -398,7 +644,7 @@ export function QuickDanmakuBar({
 
   useLayoutEffect(() => {
     measureOwnSize()
-  }, [measureOwnSize, open, platform, writes, activeReplyTarget, unrestoredFailure, savedLayout, stage.width, stage.height])
+  }, [measureOwnSize, open, platform, activeReplyTarget, unrestoredFailure, savedLayout, stage.width, stage.height])
 
   useEffect(() => {
     const node = rootRef.current
@@ -413,6 +659,7 @@ export function QuickDanmakuBar({
     finishGesture(false)
     setSentSinceOpen(false)
     setEmoteOpen(false)
+    setColorOpen(false)
     if (open) {
       onPointerHoverChange?.(false)
     } else {
@@ -433,46 +680,476 @@ export function QuickDanmakuBar({
     return () => cancelAnimationFrame(frame)
   }, [open, focusToken, platform])
 
-  // One-shot WAAPI entry animation strictly on open/collapse transitions (never re-triggered by anchor snaps or drag end).
+  // Track live pointer coordinates so collapse can decide upfront whether the collapsed button sits
+  // under the cursor (morph directly into the expanded hover button vs the compact icon button).
   const hasPlatform = platform !== null
-  useLayoutEffect(() => {
+  useEffect(() => {
+    if (!hasPlatform) {
+      pointerPosRef.current = null
+      return
+    }
+    const updatePointer = (event: PointerEvent): void => {
+      pointerPosRef.current = { x: event.clientX, y: event.clientY }
+    }
+    const clearPointer = (): void => {
+      pointerPosRef.current = null
+    }
+    window.addEventListener('pointermove', updatePointer, { passive: true })
+    window.addEventListener('pointerdown', updatePointer, { passive: true })
+    document.addEventListener('mouseleave', clearPointer)
+    window.addEventListener('blur', clearPointer)
+    return () => {
+      window.removeEventListener('pointermove', updatePointer)
+      window.removeEventListener('pointerdown', updatePointer)
+      document.removeEventListener('mouseleave', clearPointer)
+      window.removeEventListener('blur', clearPointer)
+    }
+  }, [hasPlatform])
+
+  // One-shot WAAPI container morph strictly on open/collapse transitions (never re-triggered by anchor snaps or drag end).
+  const hasPlatformRef = useRef(hasPlatform)
+  hasPlatformRef.current = hasPlatform
+  const unmountingRef = useRef(false)
+
+  const cancelExpandedTabRelease = useCallback(() => {
+    if (expandedTabReleaseRafRef.current !== null) {
+      cancelAnimationFrame(expandedTabReleaseRafRef.current)
+      expandedTabReleaseRafRef.current = null
+    }
+  }, [])
+
+  const captureOpenMorph = useCallback((snapshot: QuickMorphBox) => {
+    pendingOpenMorphRef.current = snapshot
+  }, [])
+
+  const captureCollapseMorph = useCallback((snapshot: PendingCollapseMorph) => {
+    pendingCollapseMorphRef.current = snapshot
+  }, [])
+
+  const finishOpenMorphSync = useCallback((remeasure = false) => {
+    const cleanup = cleanupOpenMorphRef.current
+    cleanupOpenMorphRef.current = null
+    cleanup?.()
     enterAnimRef.current?.cancel()
     enterAnimRef.current = null
+    enterContentAnimRef.current?.cancel()
+    enterContentAnimRef.current = null
+    enterTabFaceAnimRef.current?.cancel()
+    enterTabFaceAnimRef.current = null
+    morphingRef.current = false
+    if (remeasure) measureOwnSize()
+  }, [measureOwnSize])
+
+  useLayoutEffect(() => {
+    unmountingRef.current = false
+    const stageAtMount = resolveStageNode()
+    return () => {
+      unmountingRef.current = true
+      pendingOpenMorphRef.current = null
+      pendingCollapseMorphRef.current = null
+      cancelExpandedTabRelease()
+      finishOpenMorphSync(false)
+      cancelSlotGhost(resolveStageNode() ?? stageAtMount, QUICK_SAY_COLLAPSE_GHOST_SLOT)
+    }
+  }, [cancelExpandedTabRelease, finishOpenMorphSync, resolveStageNode])
+
+  useLayoutEffect(() => {
+    cancelExpandedTabRelease()
+    finishOpenMorphSync(false)
     snapAnimRef.current?.cancel()
     snapAnimRef.current = null
+    const host = resolveStageNode()
     if (!hasPlatform) {
       hasEnteredRef.current = false
+      pendingOpenMorphRef.current = null
+      pendingCollapseMorphRef.current = null
+      cancelSlotGhost(host, QUICK_SAY_COLLAPSE_GHOST_SLOT)
       return
     }
     const isInitial = !hasEnteredRef.current
     hasEnteredRef.current = true
-    if (gestureRef.current?.started) return
-    if (!open && resolveStageNode()?.getAttribute('data-chrome') === 'off') return
-    const target = open ? panelRef.current : tabRef.current
-    if (!target || !canAnimateElement(target)) return
+    if (gestureRef.current?.started) {
+      pendingOpenMorphRef.current = null
+      pendingCollapseMorphRef.current = null
+      return
+    }
+
+    if (open) {
+      pendingCollapseMorphRef.current = null
+      let fromMorph = pendingOpenMorphRef.current
+      pendingOpenMorphRef.current = null
+
+      // If reopening mid-collapse, seamlessly reverse directly from the shrinking shell's live box!
+      const liveCollapseShell = activeCollapseGhostRef.current?.shell
+      if (liveCollapseShell && liveCollapseShell.isConnected) {
+        const liveRect = liveCollapseShell.getBoundingClientRect()
+        if (liveRect.width > 0 && liveRect.height > 0) {
+          const anchor = activeAnchorRef.current
+          const scale = renderMetricsRef.current.scale
+          const existingFace = liveCollapseShell.querySelector<HTMLElement>('.quick-say-morph-tab-face')
+          let tabFace: HTMLElement | null = null
+          if (existingFace) {
+            tabFace = document.createElement('div')
+            tabFace.className = 'quick-say-morph-tab-face'
+            if (existingFace.dataset.expandedTab === 'true') tabFace.dataset.expandedTab = 'true'
+            cloneVisualChildrenInto(existingFace, tabFace, {
+              skipChild: node => node instanceof Element && node.classList.contains('quick-say-draft-dot'),
+            })
+          }
+          fromMorph = {
+            rect: liveRect,
+            borderRadius: window.getComputedStyle(liveCollapseShell).borderRadius || quickTabBorderRadius(anchor, scale),
+            appearance: readShellAppearance(liveCollapseShell),
+            tabFace,
+            anchor,
+            scale,
+          }
+        }
+      }
+      cancelSlotGhost(host, QUICK_SAY_COLLAPSE_GHOST_SLOT)
+
+      const panel = panelRef.current
+      if (!panel || !canAnimateElement(panel)) return
+      const anchor = activeAnchorRef.current
+      const scale = renderMetricsRef.current.scale
+      const panelRect = panel.getBoundingClientRect()
+
+      if (fromMorph && panelRect.width > 0 && panelRect.height > 0) {
+        const saved = savedLayoutRef.current
+        const pinnedRight = anchor === 'right'
+        const pinnedBottom = !saved
+        let targetLeft = panelRect.left
+        let targetRight = panelRect.right
+        let targetTop = panelRect.top
+        const targetBottom = panelRect.bottom
+
+        // When a saved layout exists, `measureOwnSize()` just queued a synchronous `setElemSize`
+        // update for the expanded box; predict the exact post-flush top/left so frame 0 starts
+        // glued onto `fromMorph.rect` with zero upward/horizontal teleport!
+        if (saved && host && host.isConnected) {
+          const hostRect = host.getBoundingClientRect()
+          const stageW = host.clientWidth > 0 ? host.clientWidth : hostRect.width
+          const stageH = host.clientHeight > 0 ? host.clientHeight : hostRect.height
+          if (stageW > 0 && stageH > 0) {
+            const rootNode = rootRef.current
+            const finalElemW = rootNode && rootNode.offsetWidth > 0 ? rootNode.offsetWidth : Math.round(panelRect.width)
+            const finalElemH = rootNode && rootNode.offsetHeight > 0 ? rootNode.offsetHeight : Math.round(panelRect.height)
+            const finalPos = computeQuickDanmakuPlacedPosition(
+              saved,
+              { width: stageW, height: stageH },
+              { width: finalElemW, height: finalElemH },
+            )
+            const originX = hostRect.left + host.clientLeft
+            const originY = hostRect.top + host.clientTop
+            targetTop = originY + finalPos.top
+            if (finalPos.left !== undefined) {
+              targetLeft = originX + finalPos.left
+              targetRight = targetLeft + panelRect.width
+            } else if (finalPos.right !== undefined) {
+              targetRight = originX + stageW - finalPos.right
+              targetLeft = targetRight - panelRect.width
+            }
+          }
+        }
+
+        const dx = pinnedRight ? (fromMorph.rect.right - targetRight) : (fromMorph.rect.left - targetLeft)
+        const dy = pinnedBottom ? (fromMorph.rect.bottom - targetBottom) : (fromMorph.rect.top - targetTop)
+        const content = panel.querySelector<HTMLElement>('.quick-say-form')
+        const measuredContentWidth = content?.getBoundingClientRect().width ?? 0
+        const contentWidth = measuredContentWidth > 0 ? measuredContentWidth : measurePanelInnerWidth(panel, panelRect.width)
+
+        morphingRef.current = true
+        panel.dataset.morphing = 'open'
+        if (content && contentWidth > 0) {
+          content.style.width = `${contentWidth}px`
+          content.style.flex = 'none'
+        }
+        const tabFace = fromMorph.tabFace
+        if (tabFace) {
+          panel.appendChild(tabFace)
+        }
+
+        const cleanupDom = (): void => {
+          panel.removeAttribute('data-morphing')
+          if (content) {
+            content.style.width = ''
+            content.style.flex = ''
+          }
+          tabFace?.remove()
+        }
+        cleanupOpenMorphRef.current = cleanupDom
+
+        const panelAppearance = readShellAppearance(panel)
+        const openStartFrame: Keyframe = {
+          width: `${fromMorph.rect.width}px`,
+          height: `${fromMorph.rect.height}px`,
+          borderRadius: fromMorph.borderRadius,
+          transform: `translate3d(${dx}px, ${dy}px, 0)`,
+        }
+        const openEndFrame: Keyframe = {
+          width: `${panelRect.width}px`,
+          height: `${panelRect.height}px`,
+          borderRadius: quickPanelBorderRadius(anchor, scale),
+          transform: 'translate3d(0, 0, 0)',
+        }
+        assignAppearanceKeyframe(openStartFrame, fromMorph.appearance, panelAppearance, 'from')
+        assignAppearanceKeyframe(openEndFrame, fromMorph.appearance, panelAppearance, 'to')
+
+        const anim = panel.animate(
+          [openStartFrame, openEndFrame],
+          { duration: QUICK_OPEN_MORPH_MS, easing: QUICK_OPEN_MORPH_EASE },
+        )
+        enterAnimRef.current = anim
+
+        // Clear the "发弹幕" button face right as expansion starts, and delay the composer reveal
+        // until late in the morph via pure opacity (no transform scale) so the input border never snaps.
+        if (tabFace && canAnimateElement(tabFace)) {
+          const faceAnim = tabFace.animate(
+            [
+              { opacity: 1, offset: 0 },
+              { opacity: 0, offset: 0.22 },
+              { opacity: 0, offset: 1 },
+            ],
+            { duration: QUICK_OPEN_MORPH_MS, easing: QUICK_OPEN_MORPH_EASE, fill: 'forwards' },
+          )
+          enterTabFaceAnimRef.current = faceAnim
+          const clearFace = (): void => { if (enterTabFaceAnimRef.current === faceAnim) enterTabFaceAnimRef.current = null }
+          faceAnim.onfinish = clearFace
+          faceAnim.oncancel = clearFace
+        }
+
+        if (content && canAnimateElement(content)) {
+          const contentAnim = content.animate(
+            [
+              { opacity: 0, offset: 0 },
+              { opacity: 0, offset: 0.58 },
+              { opacity: 1, offset: 0.94 },
+              { opacity: 1, offset: 1 },
+            ],
+            { duration: QUICK_OPEN_MORPH_MS, easing: QUICK_OPEN_MORPH_EASE, fill: 'backwards' },
+          )
+          enterContentAnimRef.current = contentAnim
+          const clearContent = (): void => { if (enterContentAnimRef.current === contentAnim) enterContentAnimRef.current = null }
+          contentAnim.onfinish = clearContent
+          contentAnim.oncancel = clearContent
+        }
+
+        const clear = (): void => {
+          if (enterAnimRef.current === anim) enterAnimRef.current = null
+          if (cleanupOpenMorphRef.current === cleanupDom) {
+            cleanupOpenMorphRef.current = null
+            enterContentAnimRef.current?.cancel()
+            enterContentAnimRef.current = null
+            enterTabFaceAnimRef.current?.cancel()
+            enterTabFaceAnimRef.current = null
+            cleanupDom()
+            morphingRef.current = false
+            measureOwnSize()
+          }
+        }
+        anim.onfinish = clear
+        anim.oncancel = clear
+        return
+      }
+
+      // Fallback when opened without a prior tab rect (e.g. initial open mount or unmeasured jsdom):
+      // crisp anchor-origin zoom-in with zero opacity fade.
+      const anim = panel.animate(
+        [{ transform: 'scale(0.84)' }, { transform: 'scale(1)' }],
+        { duration: QUICK_OPEN_MORPH_MS, easing: QUICK_OPEN_MORPH_EASE },
+      )
+      enterAnimRef.current = anim
+      const clear = (): void => { if (enterAnimRef.current === anim) enterAnimRef.current = null }
+      anim.onfinish = clear
+      anim.oncancel = clear
+      return
+    }
+
+    // Collapsed (`open === false`): morph the big panel directly down into the small button (zero shell fade).
+    pendingOpenMorphRef.current = null
+    const fromPanel = pendingCollapseMorphRef.current
+    pendingCollapseMorphRef.current = null
+    const tab = tabRef.current
+
+    if (fromPanel && tab && host && host.isConnected && canAnimateElement(tab)) {
+      scheduleSlotGhost(host, QUICK_SAY_COLLAPSE_GHOST_SLOT, () => {
+        if (!tab.isConnected || !host.isConnected) return null
+        const hostRect = host.getBoundingClientRect()
+        if (hostRect.width <= 0 || hostRect.height <= 0) return null
+
+        const { clone, scrollPairs, panelRect, panelRadius, panelAppearance, contentWidth, anchor, scale } = fromPanel
+
+        // Hide live tab via `visibility: hidden` (never `opacity: 0`, which triggers a 300ms opacity
+        // fade-in transition when revealed) and deterministically measure the unhovered small tab box.
+        tab.dataset.morphHidden = 'true'
+        tab.removeAttribute('data-expanded-tab')
+        if (anchor !== 'free') tab.dataset.measureSmall = 'true'
+        const smallRect = tab.getBoundingClientRect()
+        if (anchor !== 'free') tab.removeAttribute('data-measure-small')
+        if (smallRect.width <= 0 || smallRect.height <= 0) {
+          tab.removeAttribute('data-morph-hidden')
+          return null
+        }
+
+        const ptr = pointerPosRef.current
+        const pointerOverSmallTab = (ptr !== null
+          && ptr.x >= smallRect.left
+          && ptr.x <= smallRect.right
+          && ptr.y >= smallRect.top
+          && ptr.y <= smallRect.bottom)
+          || (ptr === null && tab.matches(':hover'))
+
+        if (pointerOverSmallTab) {
+          tab.dataset.expandedTab = 'true'
+        }
+        const targetRect = pointerOverSmallTab ? tab.getBoundingClientRect() : smallRect
+        if (targetRect.width <= 0 || targetRect.height <= 0) {
+          tab.removeAttribute('data-expanded-tab')
+          tab.removeAttribute('data-morph-hidden')
+          return null
+        }
+        const targetRadius = window.getComputedStyle(tab).borderRadius || quickTabBorderRadius(anchor, scale)
+        const targetAppearance = readShellAppearance(tab)
+
+        clone.dataset.morphing = 'collapse'
+        clone.style.width = `${panelRect.width}px`
+        clone.style.height = `${panelRect.height}px`
+
+        const contentClone = clone.querySelector<HTMLElement>('.quick-say-form')
+        if (contentClone && contentWidth > 0) {
+          contentClone.style.width = `${contentWidth}px`
+          contentClone.style.flex = 'none'
+          contentClone.style.transformOrigin = quickAnchorTransformOrigin(anchor)
+        }
+
+        const tabFace = document.createElement('div')
+        tabFace.className = 'quick-say-morph-tab-face'
+        if (pointerOverSmallTab) tabFace.dataset.expandedTab = 'true'
+        cloneVisualChildrenInto(tab, tabFace)
+        clone.appendChild(tabFace)
+
+        const ghostRoot = document.createElement('div')
+        ghostRoot.className = 'quick-say is-exiting-ghost'
+        ghostRoot.dataset.anchor = anchor
+        ghostRoot.setAttribute('aria-hidden', 'true')
+        ;(ghostRoot as HTMLElement & { inert?: boolean }).inert = true
+        ghostRoot.style.setProperty('--qs-scale', String(scale))
+        ghostRoot.style.left = `${panelRect.left - hostRect.left - host.clientLeft + host.scrollLeft}px`
+        ghostRoot.style.top = `${panelRect.top - hostRect.top - host.clientTop + host.scrollTop}px`
+        ghostRoot.style.right = 'auto'
+        ghostRoot.style.bottom = 'auto'
+        ghostRoot.appendChild(clone)
+
+        host.appendChild(ghostRoot)
+        applyScrollOffsets(scrollPairs)
+        activeCollapseGhostRef.current = { shell: clone }
+
+        const dx = targetRect.left - panelRect.left
+        const dy = targetRect.top - panelRect.top
+
+        const startFrame: Keyframe = {
+          width: `${panelRect.width}px`,
+          height: `${panelRect.height}px`,
+          borderRadius: panelRadius,
+          transform: 'translate3d(0, 0, 0)',
+        }
+        const endFrame: Keyframe = {
+          width: `${targetRect.width}px`,
+          height: `${targetRect.height}px`,
+          borderRadius: targetRadius,
+          transform: `translate3d(${dx}px, ${dy}px, 0)`,
+        }
+        assignAppearanceKeyframe(startFrame, panelAppearance, targetAppearance, 'from')
+        assignAppearanceKeyframe(endFrame, panelAppearance, targetAppearance, 'to')
+
+        const animations: Animation[] = [
+          clone.animate(
+            [startFrame, endFrame],
+            {
+              duration: QUICK_COLLAPSE_MORPH_MS,
+              easing: QUICK_COLLAPSE_MORPH_EASE,
+              fill: 'forwards',
+            },
+          ),
+        ]
+
+        if (contentClone && canAnimateElement(contentClone)) {
+          animations.push(
+            contentClone.animate(
+              [
+                { transform: 'scale(1)', opacity: 1, offset: 0 },
+                { transform: 'scale(0.92)', opacity: 1, offset: 0.42 },
+                { transform: 'scale(0.84)', opacity: 0, offset: 0.72 },
+                { transform: 'scale(0.84)', opacity: 0, offset: 1 },
+              ],
+              { duration: QUICK_COLLAPSE_MORPH_MS, easing: QUICK_COLLAPSE_MORPH_EASE, fill: 'forwards' },
+            ),
+          )
+        }
+
+        if (canAnimateElement(tabFace)) {
+          animations.push(
+            tabFace.animate(
+              [
+                { transform: 'scale(0.84)', opacity: 0, offset: 0 },
+                { transform: 'scale(0.84)', opacity: 0, offset: 0.48 },
+                { transform: 'scale(1)', opacity: 1, offset: 0.86 },
+                { transform: 'scale(1)', opacity: 1, offset: 1 },
+              ],
+              { duration: QUICK_COLLAPSE_MORPH_MS, easing: QUICK_COLLAPSE_MORPH_EASE, fill: 'forwards' },
+            ),
+          )
+        }
+
+        return {
+          root: ghostRoot,
+          animations,
+          timeoutMs: QUICK_COLLAPSE_MORPH_MS,
+          onCleanup: () => {
+            tab.removeAttribute('data-morph-hidden')
+            if (activeCollapseGhostRef.current?.shell === clone) {
+              activeCollapseGhostRef.current = null
+            }
+            if (pointerOverSmallTab && tab.isConnected) {
+              // Hold the expanded state across the reveal paint so Chromium's live :hover hit-test
+              // settles before dropping data-expanded-tab (preventing a snap back and re-expand).
+              cancelExpandedTabRelease()
+              expandedTabReleaseRafRef.current = requestAnimationFrame(() => {
+                expandedTabReleaseRafRef.current = requestAnimationFrame(() => {
+                  expandedTabReleaseRafRef.current = null
+                  tab.removeAttribute('data-expanded-tab')
+                })
+              })
+            } else {
+              tab.removeAttribute('data-expanded-tab')
+            }
+          },
+        }
+      })
+      return
+    }
+
+    // Initial mount while collapsed: clean edge slide without opacity fade.
+    if (!isInitial) return
+    if (host?.getAttribute('data-chrome') === 'off') return
+    if (!tab || !canAnimateElement(tab)) return
     const anchor = activeAnchorRef.current
-    const keyframes: Keyframe[] = open
-      ? anchor === 'right'
-        ? [{ opacity: 0, transform: 'translate3d(28px, 0, 0) scale(0.97)' }, { opacity: 1, transform: 'translate3d(0, 0, 0) scale(1)' }]
-        : anchor === 'left'
-          ? [{ opacity: 0, transform: 'translate3d(-28px, 0, 0) scale(0.97)' }, { opacity: 1, transform: 'translate3d(0, 0, 0) scale(1)' }]
-          : [{ opacity: 0, transform: 'scale(0.94)' }, { opacity: 1, transform: 'scale(1)' }]
-      : anchor === 'right'
-        ? [{ opacity: 0, transform: 'translateX(100%)' }, { opacity: 1, transform: 'translateX(0)' }]
-        : anchor === 'left'
-          ? [{ opacity: 0, transform: 'translateX(-100%)' }, { opacity: 1, transform: 'translateX(0)' }]
-          : [{ opacity: 0, transform: 'scale(0.92)' }, { opacity: 1, transform: 'scale(1)' }]
-    const anim = target.animate(
-      keyframes,
-      open
-        ? { duration: 200, easing: EASE_SPRING }
-        : { duration: 190, easing: EASE_OUT, delay: isInitial ? 70 : 0, fill: isInitial ? 'backwards' : 'none' },
-    )
+    const keyframes: Keyframe[] = anchor === 'right'
+      ? [{ transform: 'translate3d(100%, 0, 0)' }, { transform: 'translate3d(0, 0, 0)' }]
+      : anchor === 'left'
+        ? [{ transform: 'translate3d(-100%, 0, 0)' }, { transform: 'translate3d(0, 0, 0)' }]
+        : [{ transform: 'scale(0.84)' }, { transform: 'scale(1)' }]
+    const anim = tab.animate(keyframes, {
+      duration: QUICK_INITIAL_TAB_MS,
+      easing: QUICK_INITIAL_TAB_EASE,
+      delay: 70,
+      fill: 'backwards',
+    })
     enterAnimRef.current = anim
     const clear = (): void => { if (enterAnimRef.current === anim) enterAnimRef.current = null }
     anim.onfinish = clear
     anim.oncancel = clear
-  }, [open, hasPlatform, resolveStageNode])
+  }, [cancelExpandedTabRelease, finishOpenMorphSync, hasPlatform, measureOwnSize, open, resolveStageNode])
 
   // Cancel any entry/snap/catch animations or active drag gesture on unmount.
   useEffect(() => () => {
@@ -663,7 +1340,7 @@ export function QuickDanmakuBar({
 
   const beginMove = useCallback((event: React.PointerEvent<HTMLElement>, captureTarget: HTMLElement | null, fromTab: boolean): void => {
     if (event.button !== 0 || gestureRef.current) return
-    enterAnimRef.current?.cancel()
+    finishOpenMorphSync(false)
     catchAnimRef.current?.cancel()
     const measured = readStageAndOriginRect()
     if (!measured) return
@@ -695,7 +1372,7 @@ export function QuickDanmakuBar({
 
   const beginResize = useCallback((handle: ResizeHandle) => (event: React.PointerEvent<HTMLElement>): void => {
     if (event.button !== 0 || gestureRef.current) return
-    enterAnimRef.current?.cancel()
+    finishOpenMorphSync(false)
     snapAnimRef.current?.cancel()
     catchAnimRef.current?.cancel()
     const measured = readStageAndOriginRect()
@@ -896,6 +1573,7 @@ export function QuickDanmakuBar({
     && !composing
     && !activePending
     && !emoteOpen
+    && !colorOpen
     && !activeReplyTarget
     && !hasBlockingFeedback
 
@@ -907,9 +1585,9 @@ export function QuickDanmakuBar({
     return () => window.clearTimeout(timer)
   }, [autoCollapseArmed, countdownSeq, collapseBar])
 
-  // Outside click collapses immediately (except clicks inside top-layer popovers or hover danmaku menu).
+  // Outside click collapses immediately when unpinned (except clicks inside top-layer popovers or hover danmaku menu).
   useEffect(() => {
-    if (!open) return
+    if (!open || pinned) return
     const onPointerDown = (event: PointerEvent): void => {
       const target = event.target
       if (!(target instanceof Element)) return
@@ -919,7 +1597,7 @@ export function QuickDanmakuBar({
     }
     document.addEventListener('pointerdown', onPointerDown, true)
     return () => document.removeEventListener('pointerdown', onPointerDown, true)
-  }, [open, collapseBar])
+  }, [open, pinned, collapseBar])
 
   // Global Escape while expanded (never intercept Escape when a modal dialog/sheet is open above).
   useEffect(() => {
@@ -927,6 +1605,12 @@ export function QuickDanmakuBar({
     const onKeyDown = (event: KeyboardEvent): void => {
       if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing || event.keyCode === 229) return
       if (document.querySelector('dialog[open], [aria-modal="true"], [role="alertdialog"]')) return
+      if (colorControlRef.current?.isOpen()) {
+        event.preventDefault()
+        event.stopPropagation()
+        colorControlRef.current.close()
+        return
+      }
       if (emoteControlRef.current?.isOpen()) {
         event.preventDefault()
         event.stopPropagation()
@@ -956,7 +1640,7 @@ export function QuickDanmakuBar({
     const originRect = readOriginRect()
     launch?.clearRecovery()
     if (platform === 'douyu') {
-      if (!writes || douyu.blockedReason || douyu.draftProblem) return
+      if (douyu.blockedReason || douyu.draftProblem) return
       setSentSinceOpen(true)
       setCountdownSeq(seq => seq + 1)
       void douyu.sendDraft({ originRect, clearOnDispatch: true })
@@ -1052,7 +1736,7 @@ export function QuickDanmakuBar({
   // Compute platform-specific input props, status & diagnostics cleanly.
   const douyuDelivery = platform === 'douyu' ? deliveryText(douyu.delivery) : null
   const editable = platform === 'douyu'
-    ? (writes && douyu.canEdit)
+    ? douyu.canEdit
     : platform === 'bilibili'
       ? Boolean(bilibili?.canEdit)
       : platform === 'huya'
@@ -1060,7 +1744,7 @@ export function QuickDanmakuBar({
         : Boolean(douyin?.editable)
 
   const sendDisabled = platform === 'douyu'
-    ? (!writes || Boolean(douyu.blockedReason) || Boolean(douyu.draftProblem))
+    ? (Boolean(douyu.blockedReason) || Boolean(douyu.draftProblem))
     : platform === 'bilibili'
       ? !bilibili?.canSendDraft
       : platform === 'huya'
@@ -1151,8 +1835,14 @@ export function QuickDanmakuBar({
       style={rootStyle}
     >
       {!open ? (
-        <button
-          ref={tabRef}
+        <QuickTabHost
+          tabRef={tabRef}
+          activeAnchorRef={activeAnchorRef}
+          renderMetricsRef={renderMetricsRef}
+          gestureRef={gestureRef}
+          unmountingRef={unmountingRef}
+          hasPlatformRef={hasPlatformRef}
+          onCaptureOpenMorph={captureOpenMorph}
           type="button"
           className="quick-say-tab"
           aria-label="快捷发弹幕"
@@ -1174,10 +1864,16 @@ export function QuickDanmakuBar({
           <Icon name="send" />
           <span className="quick-say-tab-label">发弹幕</span>
           {hasUnsentDraft && <span className="quick-say-draft-dot" aria-hidden="true" />}
-        </button>
+        </QuickTabHost>
       ) : (
-        <div
-          ref={panelRef}
+        <QuickPanelHost
+          panelRef={panelRef}
+          activeAnchorRef={activeAnchorRef}
+          renderMetricsRef={renderMetricsRef}
+          gestureRef={gestureRef}
+          unmountingRef={unmountingRef}
+          hasPlatformRef={hasPlatformRef}
+          onCaptureCollapseMorph={captureCollapseMorph}
           className="quick-say-panel"
           role="region"
           aria-label="快捷发弹幕"
@@ -1206,56 +1902,13 @@ export function QuickDanmakuBar({
             </div>
           )}
 
-          {platform === 'douyu' && !writes ? (
-            <div className="quick-say-gate">
-              <button
-                type="button"
-                className="icon-btn quick-say-grip"
-                aria-label="拖动移动快捷发弹幕位置"
-                title="拖动移动位置 · 双击恢复默认位置与大小"
-                onMouseDown={event => event.preventDefault()}
-                onPointerDown={event => {
-                  event.stopPropagation()
-                  beginMove(event, event.currentTarget, false)
-                }}
-                onLostPointerCapture={event => finishGesture(true, event.pointerId)}
-                onDoubleClick={resetLayout}
-              >
-                <Icon name="grip" />
-              </button>
-              <span className="muted">斗鱼发弹幕默认关闭，需开启实验性写操作</span>
-              <div className="quick-say-gate-actions">
-                <button
-                  type="button"
-                  className="btn-solid small"
-                  title="前往「设置 > 账号 > 斗鱼 > 实验性」"
-                  onClick={() => {
-                    remember('douyu:tab', 'experimental')
-                    collapseBar(false)
-                    onOpenSettings('accounts', 'douyu')
-                  }}
-                >
-                  前往开启
-                </button>
-                <button
-                  type="button"
-                  className="icon-btn quick-say-tool quick-say-collapse"
-                  aria-label="收起快捷发弹幕"
-                  title="收起（Esc）"
-                  onClick={() => collapseBar(true)}
-                >
-                  <Icon name="collapseRight" />
-                </button>
-              </div>
-            </div>
-          ) : (
-            <form
-              className={`quick-say-form${platform === 'bilibili' ? ' has-emote' : ''}`}
-              onSubmit={event => {
-                event.preventDefault()
-                dispatchSend()
-              }}
-            >
+          <form
+            className={`quick-say-form${platform === 'bilibili' ? ' has-emote' : ''}`}
+            onSubmit={event => {
+              event.preventDefault()
+              dispatchSend()
+            }}
+          >
               {platform === 'bilibili' && bilibili?.replyTarget && (
                 <div className="say-reply quick-say-reply" role="status">
                   <span className="say-reply-label">回复 @{bilibili.replyTarget.username}</span>
@@ -1285,11 +1938,11 @@ export function QuickDanmakuBar({
                   className={`icon-btn quick-say-tool${pinned ? ' is-active' : ''}`}
                   aria-pressed={pinned}
                   aria-label={pinned ? '取消固定展开' : '固定展开'}
-                  title={pinned ? '已固定展开（发完不自动收起），点击取消' : '固定展开（发完不自动收起）'}
+                  title={pinned ? '已固定展开（发送或点击空白处不收起），点击取消' : '固定展开（发送或点击空白处不收起）'}
                   onMouseDown={event => event.preventDefault()}
                   onClick={() => setPinned(current => !current)}
                 >
-                  <Icon name="pin" />
+                  <Icon name={pinned ? 'pinFilled' : 'pin'} />
                 </button>
 
                 <textarea
@@ -1299,6 +1952,15 @@ export function QuickDanmakuBar({
                   value={activeDraft}
                   disabled={!editable}
                   spellCheck={false}
+                  style={
+                    platform === 'douyu'
+                      ? danmakuInputTextStyle('douyu', douyu.selectedColor, douyu.selectedColorHex)
+                      : platform === 'bilibili' && bilibili
+                        ? danmakuInputTextStyle('bilibili', bilibili.selectedColor, bilibili.selectedColorHex)
+                        : platform === 'huya' && huya
+                          ? danmakuInputTextStyle('huya', huya.selectedColor, huya.selectedColorHex)
+                          : undefined
+                  }
                   placeholder={placeholder}
                   onFocus={handleInputFocus}
                   onChange={event => handleInputChange(event.target.value)}
@@ -1307,20 +1969,76 @@ export function QuickDanmakuBar({
                   onKeyDown={handleTextareaKeyDown}
                 />
 
+                {platform === 'douyu' && douyu.room && /^[1-9]\d{0,11}$/.test(douyu.room) && (
+                  <DanmakuColorPicker
+                    platform="douyu"
+                    room={douyu.room}
+                    canLoad={danmaku.connected && douyu.account?.loggedIn === true && !douyu.account.busy && douyu.account.canSend !== false}
+                    canSelect={douyu.canEdit}
+                    selectedColor={douyu.selectedColor}
+                    selectedColorHex={douyu.selectedColorHex}
+                    palette={douyu.colorPalette}
+                    loading={douyu.colorLoading}
+                    saving={douyu.colorSaving}
+                    error={douyu.colorError}
+                    controlRef={colorControlRef}
+                    onOpenChange={setColorOpen}
+                    onLoadPalette={douyu.loadColorPalette}
+                    onSelectColor={douyu.selectColor}
+                  />
+                )}
+
                 {platform === 'bilibili' && bilibili?.room && (
-                  <BilibiliEmotePicker
-                    room={bilibili.room}
-                    canEdit={bilibili.canEdit}
-                    canSendEmote={canSendBilibiliEmote}
-                    controlRef={emoteControlRef}
-                    onOpenChange={setEmoteOpen}
-                    onInsertText={insertBilibiliEmoteText}
-                    onSendEmote={(unique, emote) => {
-                      const originRect = readOriginRect()
-                      setSentSinceOpen(true)
-                      setCountdownSeq(seq => seq + 1)
-                      void bilibili.sendEmote(unique, emote, { originRect })
-                    }}
+                  <>
+                    <DanmakuColorPicker
+                      platform="bilibili"
+                      room={bilibili.room}
+                      canLoad={bilibili.connected && bilibili.account?.loggedIn === true}
+                      canSelect={bilibili.canEdit}
+                      selectedColor={bilibili.selectedColor}
+                      selectedColorHex={bilibili.selectedColorHex}
+                      palette={bilibili.colorPalette}
+                      loading={bilibili.colorLoading}
+                      saving={bilibili.colorSaving}
+                      error={bilibili.colorError}
+                      controlRef={colorControlRef}
+                      onOpenChange={setColorOpen}
+                      onLoadPalette={bilibili.loadColorPalette}
+                      onSelectColor={bilibili.selectColor}
+                    />
+                    <BilibiliEmotePicker
+                      room={bilibili.room}
+                      canEdit={bilibili.canEdit}
+                      canSendEmote={canSendBilibiliEmote}
+                      controlRef={emoteControlRef}
+                      onOpenChange={setEmoteOpen}
+                      onInsertText={insertBilibiliEmoteText}
+                      onSendEmote={(unique, emote) => {
+                        const originRect = readOriginRect()
+                        setSentSinceOpen(true)
+                        setCountdownSeq(seq => seq + 1)
+                        void bilibili.sendEmote(unique, emote, { originRect })
+                      }}
+                    />
+                  </>
+                )}
+
+                {platform === 'huya' && huya?.room && (
+                  <DanmakuColorPicker
+                    platform="huya"
+                    room={huya.room}
+                    canLoad={huya.connected && huya.account?.loggedIn === true}
+                    canSelect={huya.editable}
+                    selectedColor={huya.selectedColor}
+                    selectedColorHex={huya.selectedColorHex}
+                    palette={huya.colorPalette}
+                    loading={huya.colorLoading}
+                    saving={huya.colorSaving}
+                    error={huya.colorError}
+                    controlRef={colorControlRef}
+                    onOpenChange={setColorOpen}
+                    onLoadPalette={huya.loadColorPalette}
+                    onSelectColor={huya.selectColor}
                   />
                 )}
 
@@ -1513,8 +2231,7 @@ export function QuickDanmakuBar({
                   </p>
                 )}
               </>}
-            </form>
-          )}
+          </form>
 
           <div className="quick-say-handles" aria-hidden="true">
             {activeResizeHandles.map(handle => (
@@ -1527,7 +2244,7 @@ export function QuickDanmakuBar({
               />
             ))}
           </div>
-        </div>
+        </QuickPanelHost>
       )}
     </div>
   )

@@ -47,6 +47,7 @@ interface Anchor { media: number; wall: number; rate: number }
 interface CaptureRevision {
   sourceGeneration: number
   attachmentGeneration?: number
+  mediaResetRevision?: number
   observationRevision: number
   continuity: string
   seekRevision: number
@@ -147,6 +148,10 @@ const WORKER_RESTART_BACKOFF_MS = [250, 1_000, 3_000, 8_000] as const
 const MAX_WORKER_RESTARTS = 5
 const WORKER_STABILITY_MS = 30_000
 const SOFT_ERROR_COOLDOWN_MS = 500
+const ASYNC_GRAB_FALLBACK_THRESHOLD = 3
+const SYNC_GRAB_FALLBACK_MS = 10_000
+const FINE_MAX_RESIDUAL_SECONDS = 0.045
+const COARSE_MAX_RESIDUAL_SECONDS = 0.1
 const BOUNDARY_CORRELATION_WINDOW_MS = 5_000
 const MAX_LIVE_SCENE_EVIDENCE_AGE_MS = 1_500
 const SCENE_CHECK_TIMEOUT_MS = 1_500
@@ -179,6 +184,8 @@ export class FrameHashSampler {
   private verifiedMapping: VerifiedMappingRecord | null = null
   private sceneRequestInFlightId: number | null = null
   private readonly lastCapture = { official: -Infinity, commentary: -Infinity }
+  private readonly consecutiveGrabFailures = { official: 0, commentary: 0 }
+  private readonly syncFallbackUntil = { official: -Infinity, commentary: -Infinity }
   private readonly anchors: Partial<Record<SourceRole, Anchor>> = {}
   private readonly pending = new Map<number, (response: HashResponse | null) => void>()
   private id = 0
@@ -201,8 +208,11 @@ export class FrameHashSampler {
         const presented = timing ? wall + timing.expectedDisplayTime - timing.callbackTime : wall
         const observation = this.observe(role, media, presented)
         this.anchors[role] = observation
+        const inSyncFallback = wall < this.syncFallbackUntil[role] && typeof this.grabbers[role].grabScaled === 'function'
         // Solo capture only needs the history cadence. A backward seek must resume at the new PTS.
-        const interval = this.active ? 0 : allowed.length === 1 ? 0.19 : 1 / 15
+        const interval = inSyncFallback
+          ? (this.active ? 0.1 : 0.19)
+          : (this.active ? 0 : allowed.length === 1 ? 0.19 : 1 / 15)
         if (media < this.lastCapture[role] - 0.05) this.lastCapture[role] = -Infinity
         if (media - this.lastCapture[role] < interval || this.inFlight[role] !== null || this.grabbers[role].busy) return
         this.lastCapture[role] = media
@@ -215,8 +225,8 @@ export class FrameHashSampler {
         const seekRevision = observation.seekRevision
         const nativeSeekRevision = observation.nativeSeekRevision
         const readinessDropRevision = observation.readinessDropRevision
-        void this.grabbers[role].grabScaledAsync(video, roi, 128, media).then(result => {
-          if (!result.ok || !this.canCapture(role) || this.fatalError || !this.worker
+        const dispatchFrame = (width: number, height: number, pixels: Uint8ClampedArray): void => {
+          if (!this.canCapture(role) || this.fatalError || !this.worker
             || !(options.activeRoles?.() ?? SOURCE_ROLES).includes(role)) return
           const latest = this.captureEpochs(role)
           if (
@@ -242,9 +252,42 @@ export class FrameHashSampler {
           }
           const sent = this.post({
             type: 'frame', id, role, pts: media, wall: presented, capturedAt, epoch: observation.shortEpoch, seq,
-            width: result.frame.width, height: result.frame.height, pixels: result.frame.pixels, masks,
-          }, [result.frame.pixels.buffer as ArrayBuffer])
+            width, height, pixels, masks,
+          }, [pixels.buffer as ArrayBuffer])
           if (!sent && this.inFlight[role]?.seq === seq) this.inFlight[role] = null
+        }
+        if (inSyncFallback) {
+          const syncResult = this.grabbers[role].grabScaled(video, roi, 128, media)
+          if (syncResult.ok) {
+            dispatchFrame(syncResult.frame.width, syncResult.frame.height, syncResult.frame.pixels)
+          } else if (syncResult.reason === 'canvas-tainted') {
+            this.softError = syncResult.detail ?? '画布被跨域视频污染，无法读取像素。请通过本地代理载入该源。'
+            this.softErrorUntil = performance.now() + SOFT_ERROR_COOLDOWN_MS
+            this.options.onStatus(this.softError)
+          }
+          return
+        }
+        void this.grabbers[role].grabScaledAsync(video, roi, 128, media).then(result => {
+          if (!result.ok) {
+            if ('skipped' in result && result.reason === 'cancelled') return
+            if (result.reason === 'canvas-tainted') {
+              this.softError = result.detail ?? '画布被跨域视频污染，无法读取像素。请通过本地代理载入该源。'
+              this.softErrorUntil = performance.now() + SOFT_ERROR_COOLDOWN_MS
+              this.options.onStatus(this.softError)
+              return
+            }
+            if (result.reason === 'backpressure' || result.reason === 'decode-failed') {
+              this.consecutiveGrabFailures[role] += 1
+              if (this.consecutiveGrabFailures[role] >= ASYNC_GRAB_FALLBACK_THRESHOLD
+                && typeof this.grabbers[role].grabScaled === 'function') {
+                this.syncFallbackUntil[role] = performance.now() + SYNC_GRAB_FALLBACK_MS
+              }
+            }
+            return
+          }
+          this.consecutiveGrabFailures[role] = 0
+          this.syncFallbackUntil[role] = -Infinity
+          dispatchFrame(result.frame.width, result.frame.height, result.frame.pixels)
         })
       }))
     }
@@ -266,6 +309,9 @@ export class FrameHashSampler {
       try { this.worker.terminate() } catch { /* ignore */ }
       this.worker = null
     }
+    // Reset stability timestamp before constructing a new worker so synchronous constructor
+    // failures never inherit an old >30s workerStartedAt and loop infinitely at 250 ms.
+    this.workerStartedAt = 0
     for (const role of SOURCE_ROLES) {
       delete this.observations[role]
       this.pendingExternalJump[role] = null
@@ -386,6 +432,7 @@ export class FrameHashSampler {
     if (this.workerStartedAt > 0 && performance.now() - this.workerStartedAt >= WORKER_STABILITY_MS) {
       this.restartCount = 0
     }
+    this.workerStartedAt = 0
     if (this.restartCount >= MAX_WORKER_RESTARTS) {
       this.fatalError = '画面匹配失败，请重新载入后重试'
       this.options.onStatus(this.fatalError)
@@ -416,12 +463,39 @@ export class FrameHashSampler {
     }
   }
 
+  get hasFatalError(): boolean {
+    return this.fatalError.length > 0
+  }
+
+  /** Explicitly recover a fatally crashed worker on user-initiated alignment without reloading streams. */
+  recoverWorker(): boolean {
+    if (this.disposed) return false
+    if (!this.fatalError && this.worker) return true
+    this.fatalError = ''
+    this.softError = ''
+    this.softErrorUntil = -Infinity
+    this.restartCount = 0
+    this.workerStartedAt = 0
+    for (const role of SOURCE_ROLES) {
+      this.consecutiveGrabFailures[role] = 0
+      this.syncFallbackUntil[role] = -Infinity
+    }
+    this.spawnWorker()
+    if (this.worker) {
+      this.options.onStatus('正在重新寻找共同画面')
+      return true
+    }
+    return false
+  }
+
   resetRole(role: SourceRole): void {
     delete this.observations[role]
     delete this.anchors[role]
     this.pendingExternalJump[role] = null
     this.recentContinuityChange[role] = null
     this.lastCapture[role] = -Infinity
+    this.consecutiveGrabFailures[role] = 0
+    this.syncFallbackUntil[role] = -Infinity
     ++this.frameSeq[role]
     this.inFlight[role] = null
     this.lastAckedFrame[role] = null
@@ -450,13 +524,14 @@ export class FrameHashSampler {
     const {
       sourceGeneration,
       attachmentGeneration = 0,
+      mediaResetRevision = 0,
       observationRevision,
       continuity,
       seekRevision,
       nativeSeekRevision = 0,
       readinessDropRevision = 0,
     } = this.options.revision(role)
-    const historyEpoch = `${sourceGeneration}:${attachmentGeneration}:${video.videoWidth}x${video.videoHeight}`
+    const historyEpoch = `${sourceGeneration}:${attachmentGeneration}:${mediaResetRevision}:${video.videoWidth}x${video.videoHeight}`
     return {
       historyEpoch,
       shortEpoch: `${historyEpoch}:${observationRevision}:${continuity}:${nativeSeekRevision}`,
@@ -945,7 +1020,7 @@ export class FrameHashSampler {
         Object.assign(samples, response.counts)
         const match = response.match
         if (match.status !== 'ok' || match.offset === undefined || (match.pairs?.length ?? 0) < 20
-          || (match.span ?? 0) < 1.25 || (match.residual ?? Infinity) > (response.coarse ? 0.1 : 0.025)) {
+          || (match.span ?? 0) < 1.25 || (match.residual ?? Infinity) > (response.coarse ? COARSE_MAX_RESIDUAL_SECONDS : FINE_MAX_RESIDUAL_SECONDS)) {
           failureReason = match.reason === 'ambiguous-sequence' || match.reason === 'static-sequence'
             || match.reason === 'inconsistent-motion' ? match.reason : 'no-match'
           message = describeRejection(match.reason, response.historySpan ?? { official: 0, commentary: 0 })

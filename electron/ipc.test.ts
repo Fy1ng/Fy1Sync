@@ -1184,7 +1184,6 @@ describe('Huya dynamic Player IPC authorization and H2 navigation lock', () => {
       relay.closeAll()
     }
   })
-
   it('batches ordinary relay danmaku on a 16ms / 64-item bound, flushes before control events, and discards on unsubscribe or revoked grant', async () => {
     vi.useFakeTimers()
     try {
@@ -1253,6 +1252,133 @@ describe('Huya dynamic Player IPC authorization and H2 navigation lock', () => {
       f.installed.dispose()
     } finally {
       vi.useRealTimers()
+    }
+  })
+
+  it('enforces strict Player-only, subscribed/connected room guards, and color forwarding for danmaku color IPC methods', async () => {
+    const playerWin = windowFixture(1)
+    const startWin = windowFixture(11)
+    const pipWin = windowFixture(12)
+    const sendBili = vi.fn(async () => ({ status: 'accepted' as const, message: '', nextAllowedAt: null }))
+    const setBiliColor = vi.fn(async () => ({ status: 'succeeded' as const, color: 65532, message: '已切换' }))
+    const getBiliColors = vi.fn(async (_room: string, _signal?: AbortSignal) => ({
+      platform: 'bilibili' as const, room: 'bilibili:600001', verified: true, defaultColor: 16777215, options: [], checkedAt: 1,
+    }))
+    const sendHuya = vi.fn(async () => ({ status: 'accepted' as const, message: '', nextAllowedAt: null, accountEpoch: 1 }))
+    const getHuyaColors = vi.fn(async () => ({
+      platform: 'huya' as const, room: 'huya:660000', verified: true, defaultColor: -1, options: [], checkedAt: 1,
+    }))
+
+    const { resolveConfig } = await import('../server/config')
+    let relayState: 'connecting' | 'connected' = 'connected'
+    const relay = {
+      roomCount: 0,
+      subscribe: vi.fn(() => () => {}),
+      closeIdleRoom: vi.fn(),
+      reconnectRoom: vi.fn(() => true),
+      stateOf: vi.fn(() => relayState),
+      closeAll: vi.fn(),
+    }
+    const desktop = createDesktopService({
+      dataDir: 'unused',
+      proxy: resolveConfig({}).proxy,
+      relay: relay as unknown as import('../server/danmaku/relay').DanmakuRelay,
+      registerMedia: url => url,
+      resolveHuyaRoom: async () => ({ room: '660000', presenterUid: 1n, topSid: 2n, subSid: 3n }),
+      bilibiliMessages: {
+        state: vi.fn(async () => ({ platform: 'bilibili' as const, loggedIn: true, canSend: true, message: '' })),
+        send: sendBili,
+        getDanmakuColors: getBiliColors,
+        setDanmakuColor: setBiliColor,
+      },
+      huyaMessages: {
+        state: vi.fn(async () => ({ loggedIn: true, canSend: true, accountEpoch: 1, nextAllowedAt: null, message: '' })),
+        send: sendHuya,
+        getDanmakuColors: getHuyaColors,
+      },
+    })
+    const handlers = new Map<string, (...args: any[]) => any>()
+    const ipc = { handle: (name: string, fn: (...args: any[]) => any) => handlers.set(name, fn), removeHandler: (name: string) => handlers.delete(name) } as unknown as IpcMain
+    const installed = installIpcHandlers(ipc, playerWin, desktop, {
+      resolveBilibiliRoom: async room => room,
+      allowMethod: () => true,
+      allowRoom: () => true,
+    })
+    installed.registerWindow(startWin, { role: 'start' })
+    installed.registerWindow(pipWin, { role: 'restricted' })
+    const callFrom = (window: WebContents, channel: string, ...args: unknown[]) =>
+      handlers.get('stream-syncer:' + channel)!(eventFor(window), ...args)
+    try {
+      // Start and restricted/PiP windows are strictly forbidden from all 4 danmaku color methods.
+      for (const win of [startWin, pipWin]) {
+        expect(await callFrom(win, 'invoke', 'getDouyuDanmakuColors', { accountId: 'a', room: '100' })).toMatchObject({ ok: false, code: 'forbidden' })
+        expect(await callFrom(win, 'invoke', 'getHuyaDanmakuColors', { room: 'huya:660000' })).toMatchObject({ ok: false, code: 'forbidden' })
+        expect(await callFrom(win, 'invoke', 'getBilibiliDanmakuColors', { room: 'bilibili:600001' })).toMatchObject({ ok: false, code: 'forbidden' })
+        expect(await callFrom(win, 'invoke', 'setBilibiliDanmakuColor', { room: 'bilibili:600001', expectedUid: '42001', color: 65532 })).toMatchObject({ ok: false, code: 'forbidden' })
+      }
+
+      // Unsubscribed Player calls fail closed.
+      expect(await callFrom(playerWin, 'invoke', 'getBilibiliDanmakuColors', { room: 'bilibili:600001' })).toMatchObject({ ok: false, code: 'room-not-subscribed' })
+      expect(await callFrom(playerWin, 'invoke', 'setBilibiliDanmakuColor', { room: 'bilibili:600001', expectedUid: '42001', color: 65532 })).toMatchObject({ ok: false, code: 'room-not-subscribed' })
+
+      // Subscribed & connected Bilibili room succeeds and forwards color cleanly.
+      expect(await callFrom(playerWin, 'subscribe', 'bilibili:600001', '1')).toMatchObject({ ok: true })
+      expect(await callFrom(playerWin, 'invoke', 'getBilibiliDanmakuColors', { room: 'bilibili:600001' })).toMatchObject({ ok: true })
+      expect(await callFrom(playerWin, 'invoke', 'setBilibiliDanmakuColor', { room: 'bilibili:600001', expectedUid: '42001', color: 65532 })).toMatchObject({ ok: true })
+      expect(setBiliColor).toHaveBeenCalledWith(
+        { room: 'bilibili:600001', expectedUid: '42001', color: 65532 },
+        expect.any(AbortSignal),
+        expect.any(Function),
+      )
+      expect(await callFrom(playerWin, 'invoke', 'sendPlatformMessage', { room: 'bilibili:600001', expectedUid: '42001', text: '彩色', color: 65532 })).toMatchObject({ ok: true })
+      expect(sendBili).toHaveBeenCalledWith(
+        { room: 'bilibili:600001', expectedUid: '42001', text: '彩色', color: 65532 },
+        expect.any(AbortSignal),
+        expect.any(Function),
+      )
+
+      // Disconnected room blocks setBilibiliDanmakuColor while allowing subscribed read.
+      relayState = 'connecting'
+      expect(await callFrom(playerWin, 'invoke', 'setBilibiliDanmakuColor', { room: 'bilibili:600001', expectedUid: '42001', color: 16777215 })).toMatchObject({ ok: false, code: 'room-not-subscribed' })
+      expect(await callFrom(playerWin, 'invoke', 'getBilibiliDanmakuColors', { room: 'bilibili:600001' })).toMatchObject({ ok: true })
+
+      // Subscribed & connected Huya room forwards color including -1 and 0, rejects invalid color.
+      relayState = 'connected'
+      expect(await callFrom(playerWin, 'subscribe', 'huya:660000', '2')).toMatchObject({ ok: true })
+      expect(await callFrom(playerWin, 'invoke', 'getHuyaDanmakuColors', { room: 'huya:660000' })).toMatchObject({ ok: true })
+      expect(await callFrom(playerWin, 'invoke', 'sendHuyaMessage', { room: 'huya:660000', expectedUid: '54321', expectedEpoch: 1, text: '虎牙彩色', color: 0x66ff99 })).toMatchObject({ ok: true })
+      expect(await callFrom(playerWin, 'invoke', 'sendHuyaMessage', { room: 'huya:660000', expectedUid: '54321', expectedEpoch: 1, text: '默认白', color: -1 })).toMatchObject({ ok: true })
+      expect(await callFrom(playerWin, 'invoke', 'sendHuyaMessage', { room: 'huya:660000', expectedUid: '54321', expectedEpoch: 1, text: '非法', color: -2 })).toMatchObject({ ok: false, code: 'invalid-arguments' })
+      expect(sendHuya).toHaveBeenNthCalledWith(
+        1,
+        { room: 'huya:660000', expectedUid: '54321', expectedEpoch: 1, text: '虎牙彩色', color: 0x66ff99 },
+        expect.any(AbortSignal),
+        expect.any(Function),
+      )
+      expect(sendHuya).toHaveBeenNthCalledWith(
+        2,
+        { room: 'huya:660000', expectedUid: '54321', expectedEpoch: 1, text: '默认白', color: -1 },
+        expect.any(AbortSignal),
+        expect.any(Function),
+      )
+
+      // Unsubscribing aborts an in-flight room color read and rejects its late result.
+      let capturedSignal: AbortSignal | undefined
+      let resolveSlowColors!: (value: unknown) => void
+      getBiliColors.mockImplementationOnce((_room: string, signal?: AbortSignal) => {
+        capturedSignal = signal
+        return new Promise(resolve => { resolveSlowColors = resolve }) as never
+      })
+      const inFlightRead = callFrom(playerWin, 'invoke', 'getBilibiliDanmakuColors', { room: 'bilibili:600001' })
+      await vi.waitFor(() => expect(capturedSignal).toBeDefined())
+      expect(capturedSignal!.aborted).toBe(false)
+      expect(await callFrom(playerWin, 'unsubscribe', '1')).toMatchObject({ ok: true })
+      expect(capturedSignal!.aborted).toBe(true)
+      resolveSlowColors({ platform: 'bilibili', room: 'bilibili:600001', verified: true, defaultColor: 16777215, options: [], checkedAt: 1 })
+      expect(await inFlightRead).toMatchObject({ ok: false, code: 'subscription-cancelled' })
+    } finally {
+      installed.dispose()
+      desktop.dispose()
     }
   })
 })

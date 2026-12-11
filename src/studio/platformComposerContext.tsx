@@ -3,6 +3,7 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useRef, use
 import { apiClient } from '../app/apiClient'
 import { useSession, useSessionSnapshot } from '../app/SessionContext'
 import {
+  BILIBILI_DEFAULT_COLOR,
   BILIBILI_MESSAGE_DEFAULT_LIMIT,
   bilibiliEmoteUnique,
   bilibiliMessageCodePointLength,
@@ -11,6 +12,14 @@ import {
   type PlatformMessageOutcome,
   type PlatformSendState,
 } from '../core/bilibiliMessage'
+import {
+  clearRememberedDanmakuColorsForAccount,
+  danmakuColorHex,
+  isValidPlatformDanmakuColor,
+  loadRememberedDanmakuColor,
+  saveRememberedDanmakuColor,
+  type DanmakuColorPalette,
+} from '../core/danmakuColor'
 import type { BilibiliEmote } from '../core/bilibiliMetadata'
 import { displayError, type ErrorDetails } from '../core/errorDetails'
 import { subscribeLoginStateChanged } from '../core/loginEvents'
@@ -48,6 +57,14 @@ export interface PlatformComposerState {
   canSendDraft: boolean
   canSendText: (text: string) => boolean
   repeatProblem: (text: string) => string | null
+  selectedColor: number
+  selectedColorHex: string
+  colorPalette: DanmakuColorPalette | null
+  colorLoading: boolean
+  colorSaving: boolean
+  colorError: string | null
+  loadColorPalette: (refresh?: boolean) => Promise<void>
+  selectColor: (color: number) => Promise<boolean>
   refresh: (force?: boolean) => Promise<void>
   sendDraft: (options?: PlatformSendOptions) => Promise<boolean>
   repeat: (text: string) => Promise<boolean>
@@ -71,6 +88,11 @@ export function PlatformComposerProvider({ children }: { children: React.ReactNo
   const [accountFailure, setAccountFailure] = useState<unknown>(null)
   const [draft, setDraftState] = useState('')
   const [replyTarget, setReplyTarget] = useState<BilibiliReplyTarget | null>(null)
+  const [selectedColor, setSelectedColorState] = useState<number>(BILIBILI_DEFAULT_COLOR)
+  const [colorPalette, setColorPalette] = useState<DanmakuColorPalette | null>(null)
+  const [colorLoading, setColorLoading] = useState(false)
+  const [colorSaving, setColorSaving] = useState(false)
+  const [colorError, setColorError] = useState<string | null>(null)
   const [pending, setPending] = useState(() => session.isPlatformSendPending('bilibili'))
   const [cooldownUntil, setCooldownUntil] = useState(() => session.bilibiliNextAllowedAt ?? 0)
   const [remaining, setRemaining] = useState(() => {
@@ -84,6 +106,12 @@ export function PlatformComposerProvider({ children }: { children: React.ReactNo
   const context = useRef(0)
   const version = useRef(0)
   const replyVersion = useRef(0)
+  const selectedColorRef = useRef<number>(BILIBILI_DEFAULT_COLOR)
+  const colorPaletteRef = useRef<DanmakuColorPalette | null>(null)
+  const colorRequestSeq = useRef(0)
+  const colorSaveSeq = useRef(0)
+  const colorSyncedKey = useRef<string | null>(null)
+  const hasExplicitColorChoice = useRef(false)
   const deadline = useRef(session.bilibiliNextAllowedAt ?? 0)
   const refreshing = useRef(false)
   const lastAutomaticRead = useRef<number | null>(null)
@@ -167,20 +195,146 @@ export function PlatformComposerProvider({ children }: { children: React.ReactNo
     const uid = next.loggedIn ? next.uid ?? null : null
     const signedOut = next.loginState === 'signed-out' || (!next.loginState && !next.loggedIn)
     if (identity.current !== null && ((uid !== null && identity.current !== uid) || signedOut)) {
+      if (signedOut) clearRememberedDanmakuColorsForAccount('bilibili', identity.current)
       context.current++
       version.current++
       replyVersion.current++
+      colorRequestSeq.current++
+      colorSaveSeq.current++
+      colorSyncedKey.current = null
+      hasExplicitColorChoice.current = false
+      selectedColorRef.current = BILIBILI_DEFAULT_COLOR
+      colorPaletteRef.current = null
       latest.current.draft = ''
       latest.current.replyTarget = null
       setDraftState('')
       setReplyTarget(null)
+      setSelectedColorState(BILIBILI_DEFAULT_COLOR)
+      setColorPalette(null)
+      setColorLoading(false)
+      setColorSaving(false)
+      setColorError(null)
       session.invalidateBilibiliAccountSession()
       launch?.clearContext('bilibili')
     }
     if (uid !== null || signedOut) identity.current = uid
+    if (next.canSend && uid) {
+      const syncKey = `${uid}:${activeRoom}`
+      if (colorSyncedKey.current !== syncKey) {
+        colorSyncedKey.current = syncKey
+        const remembered = loadRememberedDanmakuColor('bilibili', uid, activeRoom)
+        hasExplicitColorChoice.current = remembered !== null
+        const initialColor = remembered !== null ? remembered : BILIBILI_DEFAULT_COLOR
+        selectedColorRef.current = initialColor
+        setSelectedColorState(initialColor)
+      }
+    }
     setAccount(next)
     setAccountFailure(result.ok ? next.detail ?? null : result)
   }, [launch, session])
+
+  const loadColorPalette = useCallback(async (refresh = false): Promise<void> => {
+    const current = latest.current
+    const targetRoom = current.room
+    const targetUid = current.account?.loggedIn ? current.account.uid ?? null : null
+    if (!mounted.current || !targetRoom || !targetUid) return
+    const opContext = context.current
+    const seq = ++colorRequestSeq.current
+    setColorLoading(true)
+    setColorError(null)
+    try {
+      const result = await apiClient.getBilibiliDanmakuColors(targetRoom, refresh)
+      if (!mounted.current || seq !== colorRequestSeq.current || opContext !== context.current
+        || latest.current.room !== targetRoom || latest.current.account?.uid !== targetUid) return
+      if (!result.ok) {
+        setColorError(result.message)
+        return
+      }
+      colorPaletteRef.current = result.value
+      setColorPalette(result.value)
+      setColorError(null)
+      if (result.value.verified) {
+        const currentSelected = selectedColorRef.current
+        const currentUnlocked = result.value.options.some(option => option.value === currentSelected && option.unlocked)
+        if (!currentUnlocked) {
+          const fallback = result.value.activeColor !== undefined
+            && result.value.options.some(option => option.value === result.value.activeColor && option.unlocked)
+            ? result.value.activeColor
+            : BILIBILI_DEFAULT_COLOR
+          selectedColorRef.current = fallback
+          setSelectedColorState(fallback)
+          saveRememberedDanmakuColor('bilibili', targetUid, targetRoom, fallback)
+        } else if (
+          !hasExplicitColorChoice.current
+          && result.value.activeColor !== undefined
+          && result.value.activeColor !== currentSelected
+          && result.value.options.some(option => option.value === result.value.activeColor && option.unlocked)
+        ) {
+          selectedColorRef.current = result.value.activeColor
+          setSelectedColorState(result.value.activeColor)
+        }
+      }
+    } catch {
+      if (mounted.current && seq === colorRequestSeq.current && opContext === context.current) {
+        setColorError('无法读取哔哩哔哩弹幕颜色，请点击刷新重试')
+      }
+    } finally {
+      if (mounted.current && seq === colorRequestSeq.current) setColorLoading(false)
+    }
+  }, [])
+
+  const selectColor = useCallback(async (nextColor: number): Promise<boolean> => {
+    const current = latest.current
+    const targetRoom = current.room
+    const targetUid = current.account?.canSend ? current.account.uid ?? null : null
+    if (!mounted.current || !targetRoom || !current.connected || !targetUid || !isValidPlatformDanmakuColor('bilibili', nextColor)) {
+      return false
+    }
+    const palette = colorPaletteRef.current
+    if (palette?.verified && palette.room === targetRoom) {
+      if (!palette.options.some(option => option.value === nextColor && option.unlocked)) return false
+    }
+    const opContext = context.current
+    const seq = ++colorSaveSeq.current
+    setColorSaving(true)
+    setColorError(null)
+    try {
+      const result = await apiClient.setBilibiliDanmakuColor({
+        room: targetRoom,
+        expectedUid: targetUid,
+        color: nextColor,
+      })
+      if (!mounted.current || seq !== colorSaveSeq.current || opContext !== context.current
+        || latest.current.room !== targetRoom || latest.current.account?.uid !== targetUid) return false
+      if (!result.ok) {
+        setColorError(result.message)
+        return false
+      }
+      if (result.value.status !== 'succeeded') {
+        setColorError(result.value.message)
+        return false
+      }
+      const committedColor = result.value.color ?? nextColor
+      hasExplicitColorChoice.current = true
+      selectedColorRef.current = committedColor
+      setSelectedColorState(committedColor)
+      setColorError(null)
+      saveRememberedDanmakuColor('bilibili', targetUid, targetRoom, committedColor)
+      if (colorPaletteRef.current && colorPaletteRef.current.room === targetRoom) {
+        const updatedPalette = { ...colorPaletteRef.current, activeColor: committedColor }
+        colorPaletteRef.current = updatedPalette
+        setColorPalette(updatedPalette)
+      }
+      return true
+    } catch {
+      if (mounted.current && seq === colorSaveSeq.current && opContext === context.current) {
+        setColorError('切换哔哩哔哩弹幕颜色失败，请重试')
+      }
+      return false
+    } finally {
+      if (mounted.current && seq === colorSaveSeq.current) setColorSaving(false)
+    }
+  }, [])
 
   useEffect(() => {
     mounted.current = true
@@ -203,6 +357,8 @@ export function PlatformComposerProvider({ children }: { children: React.ReactNo
       mounted.current = false
       reading.current++
       context.current++
+      colorRequestSeq.current++
+      colorSaveSeq.current++
       releasePending()
       releaseCooldown()
     }
@@ -222,8 +378,19 @@ export function PlatformComposerProvider({ children }: { children: React.ReactNo
     context.current++
     version.current++
     replyVersion.current++
+    colorRequestSeq.current++
+    colorSaveSeq.current++
+    colorSyncedKey.current = null
+    hasExplicitColorChoice.current = false
+    selectedColorRef.current = BILIBILI_DEFAULT_COLOR
+    colorPaletteRef.current = null
     latest.current.replyTarget = null
     setReplyTarget(null)
+    setSelectedColorState(BILIBILI_DEFAULT_COLOR)
+    setColorPalette(null)
+    setColorLoading(false)
+    setColorSaving(false)
+    setColorError(null)
     mergeCooldown(session.bilibiliNextAllowedAt)
     if (!room) {
       reading.current++
@@ -235,9 +402,21 @@ export function PlatformComposerProvider({ children }: { children: React.ReactNo
     }
     void refresh(true)
     const onFocus = () => { void refresh() }
-    const releaseLogin = subscribeLoginStateChanged(({ platforms }) => {
+    const releaseLogin = subscribeLoginStateChanged(({ platforms, action }) => {
       if (!platforms || platforms.includes('bilibili')) {
+        if (action === 'logout' && identity.current) {
+          clearRememberedDanmakuColorsForAccount('bilibili', identity.current)
+        }
         context.current++
+        colorRequestSeq.current++
+        colorSaveSeq.current++
+        colorSyncedKey.current = null
+        hasExplicitColorChoice.current = false
+        colorPaletteRef.current = null
+        setColorPalette(null)
+        setColorLoading(false)
+        setColorSaving(false)
+        setColorError(null)
         void refresh(true)
       }
     })
@@ -329,6 +508,10 @@ export function PlatformComposerProvider({ children }: { children: React.ReactNo
     const displayText = isEmote ? (options.emote?.text ?? text) : text
     const activeRoom = current.room
     const nickname = current.account.nickname || '当前哔哩哔哩账号'
+    const capturedColor = isEmote
+      ? undefined
+      : (isValidPlatformDanmakuColor('bilibili', selectedColorRef.current) ? selectedColorRef.current : BILIBILI_DEFAULT_COLOR)
+    const capturedColorHex = capturedColor !== undefined ? danmakuColorHex('bilibili', capturedColor) : undefined
     let launchId: string | null = null
 
     return session.submitBilibiliSend({
@@ -337,6 +520,7 @@ export function PlatformComposerProvider({ children }: { children: React.ReactNo
       nickname: current.account.nickname,
       text,
       displayText,
+      ...(capturedColor !== undefined ? { color: capturedColor } : {}),
       ...(isEmote ? { dmType: 1 as const, emote: options.emote } : {}),
       ...(reply ? { reply } : {}),
       onOptimisticCreated: options.launchAnimation && launch
@@ -347,6 +531,7 @@ export function PlatformComposerProvider({ children }: { children: React.ReactNo
               text: displayText,
               restoreText: isEmote ? null : textInput,
               user: nickname,
+              ...(capturedColorHex ? { color: capturedColorHex } : {}),
               originRect: options.originRect ?? null,
               boundMessageId: localId,
               ...(isEmote && options.emote ? { emotes: [options.emote], emoteKind: 'image' as const } : {}),
@@ -470,6 +655,14 @@ export function PlatformComposerProvider({ children }: { children: React.ReactNo
     canSendDraft,
     canSendText,
     repeatProblem,
+    selectedColor,
+    selectedColorHex: danmakuColorHex('bilibili', selectedColor),
+    colorPalette,
+    colorLoading,
+    colorSaving,
+    colorError,
+    loadColorPalette,
+    selectColor,
     refresh,
     sendDraft,
     repeat,
@@ -477,7 +670,8 @@ export function PlatformComposerProvider({ children }: { children: React.ReactNo
   }), [
     room, connected, account, accountFailure, draft, setDraft, restoreDraftIfEmpty, replyTarget, startReply, clearReply,
     pending, remaining, focusRequest, requestFocus, canEdit, maxLength, draftLength, draftProblem, canSendDraft,
-    canSendText, repeatProblem, refresh, sendDraft, repeat, sendEmote,
+    canSendText, repeatProblem, selectedColor, colorPalette, colorLoading, colorSaving, colorError, loadColorPalette,
+    selectColor, refresh, sendDraft, repeat, sendEmote,
   ])
 
   return <PlatformComposerContext.Provider value={value}>{children}</PlatformComposerContext.Provider>

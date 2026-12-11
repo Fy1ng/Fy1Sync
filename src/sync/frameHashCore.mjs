@@ -116,20 +116,26 @@ export function matchFrames(a, b, options = {}) {
   if (a.length < 8 || b.length < 8) return { status: 'rejected', reason: 'short-window' }
   const minSpan = options.minSpan ?? 0.8
   const stepTolerance = options.stepTolerance ?? 0.065
+  const maxCoarse = options.maxCoarse ?? 0.28
+  const maxDetail = options.maxDetail ?? 0.055
+  const maxGap = options.maxGap ?? 0.5
+  const maxCost = maxDetail + maxCoarse * 0.03
+  // Scale cost scoring with relaxed coarse thresholds so valid candidates stay strictly positive.
+  const costScale = maxDetail === 0.055 && maxCoarse === 0.28 ? 0.065 : Math.max(0.065, maxCost + 0.005)
   const candidates = []
   const buckets = new Map()
   let refined = 0
   // Offset hypotheses make the subsequent monotone alignment a narrow search.
   for (let i = 0; i < a.length; i++) for (let j = 0; j < b.length; j++) {
     const coarse = coarseDistance(a[i].fp, b[j].fp)
-    if (coarse > (options.maxCoarse ?? 0.28)) continue
+    if (coarse > maxCoarse) continue
     refined++
     const detail = detailDistance(a[i].fp, b[j].fp)
-    if (detail > (options.maxDetail ?? 0.055)) continue
+    if (detail > maxDetail) continue
     const candidate = { i, j, offset: a[i].pts - b[j].pts, cost: detail + coarse * 0.03 }
     candidates.push(candidate)
     const bucket = Math.round(candidate.offset / stepTolerance)
-    buckets.set(bucket, (buckets.get(bucket) ?? 0) + Math.max(0, 1 - candidate.cost / 0.065))
+    buckets.set(bucket, (buckets.get(bucket) ?? 0) + Math.max(0, 1 - candidate.cost / costScale))
   }
   if (!candidates.length) return { status: 'rejected', reason: 'no-candidates', refined }
   const hypotheses = [...buckets].sort((x, y) => y[1] - x[1]).slice(0, 12)
@@ -142,14 +148,15 @@ export function matchFrames(a, b, options = {}) {
     // Bounded local dynamic programming. Skips allow unequal FPS and lost frames.
     for (let k = 0; k < local.length; k++) {
       const current = local[k]
-      current.score = 1 - current.cost / 0.065
+      current.score = 1 - current.cost / costScale
       current.previous = null
       for (let p = k - 1; p >= 0; p--) {
         const previous = local[p]
-        if (a[current.i].pts - a[previous.i].pts > 0.5) break
+        // `maxGap` bounds reference stream `a` directly; stream `b` is bounded within `maxGap + stepTolerance`.
+        if (a[current.i].pts - a[previous.i].pts > maxGap) break
         if (previous.i >= current.i || previous.j >= current.j) continue
         if (Math.abs(current.offset - previous.offset) > stepTolerance) continue
-        const score = previous.score + 1 - current.cost / 0.065
+        const score = previous.score + 1 - current.cost / costScale
         if (score > current.score) { current.score = score; current.previous = previous }
       }
       if (!best || current.score > best.score) best = current

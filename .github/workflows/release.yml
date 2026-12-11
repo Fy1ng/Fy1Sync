@@ -178,6 +178,7 @@ jobs:
           name: packages-${{ matrix.target }}
           path: |
             .release/Fy1Sync-*.exe
+            .release/Fy1Sync-*.bin
             .release/Fy1Sync-*.zip
             .release/Fy1Sync-*.dmg
             .release/Fy1Sync-*.deb
@@ -279,14 +280,16 @@ jobs:
           branch_dir="$(mktemp -d)"
           gh_askpass="$(mktemp)"
           gc_askpass="$(mktemp)"
-          key_file="$(mktemp)"
+          key_dir="$(mktemp -d)"
+          key_file="$key_dir/private-key.pem"
           cleanup_update_publish() {
             shred -u "$key_file" 2>/dev/null || rm -f "$key_file"
-            rm -rf "$branch_dir" "$gh_askpass" "$gc_askpass"
+            rm -rf "$key_dir" "$branch_dir" "$gh_askpass" "$gc_askpass"
           }
           trap cleanup_update_publish EXIT
+          chmod 700 "$key_dir" "$gh_askpass" "$gc_askpass"
+          touch "$key_file"
           chmod 600 "$key_file"
-          chmod 700 "$gh_askpass" "$gc_askpass"
           printf '%s\n' "$ONLINE_UPDATE_PRIVATE_KEY" > "$key_file"
           unset ONLINE_UPDATE_PRIVATE_KEY
           cat <<'EOF' > "$gh_askpass"
@@ -328,12 +331,14 @@ jobs:
           node scripts/publish-app-update.mjs \
             --branch-dir "$branch_dir" \
             --installer ".release-final/Fy1Sync-${version}-win-x64-nsis.exe" \
+            --core ".release-final/Fy1Sync-${version}-win-x64-core.bin" \
+            --portable ".release-final/Fy1Sync-${version}-win-x64-portable.zip" \
             --version "$version" \
             --notes-file "packaging/releases/${version}.md" \
             --source "packaging/online-update-source.json" \
             --key "$key_file" \
             "${extra_flags[@]}"
-          git -C "$branch_dir" add manifest.json manifest.txt history README.md
+          git -C "$branch_dir" add manifest.json manifest.txt manifest-v2.txt history history-v2 README.md
           if ! git -C "$branch_dir" diff --cached --quiet; then
             git -C "$branch_dir" commit -m "release: publish signed app update manifest for v${version}"
           fi

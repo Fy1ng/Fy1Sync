@@ -38,9 +38,21 @@ export interface BufferStreamMetadata {
   /** True when this stream is served via experimental sub-second CMAF / LL-HLS local DVR. */
   lowLatency?: boolean
 }
+export interface BufferLastRunInfo {
+  published: boolean
+  stable: boolean
+  publishedDurationMs: number
+  observedMedia: boolean
+  reason: string
+  failure?: StreamFailure
+}
 export interface BufferResolveOptions {
   excludeFailed?: boolean
   resetFailures?: boolean
+  /** Factual outcome summary of the previous run that triggered this reconnect. */
+  lastRun?: BufferLastRunInfo
+  /** True when the session reached its normal retry limit and granted one final quality-fallback reconnect pass. */
+  forceQualityFallback?: boolean
 }
 export interface BufferInput {
   url: string
@@ -76,6 +88,8 @@ export interface BufferInput {
   inputContainer?: 'fmp4' | 'ts' | 'flv'
   /** Max consecutive pre-first-segment media 401/403 failures before failing fast (1 = immediate, >1 = rotate CDNs first). */
   preSegmentAuthLimit?: number
+  /** True when an unstable post-publish 401/403 or server-EOF failure may run one bounded quality-fallback pass even at the normal retry limit. */
+  allowPostPublishQualityFallback?: boolean
   /** Invoked when a reconnect changes output container and rotates the buffer playlist URL. */
   onUrlRotated?: (url: string, generation: string) => void
   /** Optional synchronous pre-publish gate; returning false prevents publishing segments, playlist, route, or notice. */
@@ -227,7 +241,7 @@ interface Run {
   isRtmp: boolean; expectVideo: boolean; rtmpMediaHintRelaunch: boolean; rtmpMissingVideo: boolean
   poll?: unknown; watcher?: FSWatcher; watchDebounce?: ReturnType<typeof setTimeout>; refresh?: Promise<void>; finishTask?: Promise<void>; lastProgress: number; firstProgress?: number
   abort?: AbortController; transport?: AdaptiveTransport; pulling?: Promise<void>
-  videoCodec?: BufferInput['videoCodec']; preSegmentAuthLimit?: number; outputContainer?: 'fmp4' | 'ts'; pendingNotice?: BufferNotice
+  videoCodec?: BufferInput['videoCodec']; preSegmentAuthLimit?: number; allowPostPublishQualityFallback?: boolean; outputContainer?: 'fmp4' | 'ts'; pendingNotice?: BufferNotice
   startedAt: number; lastBytesProgress?: number; lastPipeWriteProgress?: number; lastPacketProgress: number; packetProgressed: boolean; packetProgressCount: number; lastObservedBytes: number; lastTotalSize: number
   frame: number; outputTime: number; hasVideo: boolean; seenFrameMetric: boolean; audioOnly: boolean; aacBsfIncompatible: boolean; failure?: StreamFailure; stderrFailure?: StreamFailure; stderrFailureBaselineSeq?: number; stderrFailureVersion: number; stderrFailureSealedCount: number; proxy: boolean
   manifest?: ManifestCursor
@@ -247,9 +261,10 @@ interface RoleSession {
   run?: Run; nextRun: number; nextSequence: number; removedDiscontinuities: number; segments: Segment[]
   discarded: { uri: string; deleteAfter: number; retries?: number }[]; attempts: number; retry?: unknown
   fallbackHeight?: number; adaptiveAttempts: number; youtubeCodecFallback: boolean; youtubeCodecFallbackSteps: number; hlsCandidateAttempts: number
-  preSegmentAuthFailures: number; lastPreSegmentAuthFailure?: StreamFailure; hlsOnly: boolean; disableAacBsf: boolean; notice?: BufferNotice
+  preSegmentAuthFailures: number; lastPreSegmentAuthFailure?: StreamFailure; usedPostPublishFallbackPass: boolean; postPublishFallbackRetriesRemaining: number; hlsOnly: boolean; disableAacBsf: boolean; notice?: BufferNotice
   rtmpExpectVideo: boolean; rtmpExpectAudio: boolean; rtmpVideoCodecHint?: 'hevc'; rtmpHintRelaunches: number
   outputContainer?: 'fmp4' | 'ts'
+  publishedVideoCodec?: VideoCodec | 'avc'
   lowLatency?: boolean
   lowLatencyStatus?: BufferLowLatencyStatus
   disableLowLatency: boolean
@@ -351,7 +366,7 @@ export class BufferManager {
       : this.retention
     const session: RoleSession = {
       role, sessionToken: generation, generation, directory: path.join(this.sessionRoot, role, generation), retention, resolve, cancelled: false, staged: false,
-      nextRun: 0, nextSequence: 0, removedDiscontinuities: 0, segments: [], discarded: [], attempts: 0, adaptiveAttempts: 0, youtubeCodecFallback: false, youtubeCodecFallbackSteps: 0, hlsCandidateAttempts: 0, preSegmentAuthFailures: 0, hlsOnly: false, disableAacBsf: false,
+      nextRun: 0, nextSequence: 0, removedDiscontinuities: 0, segments: [], discarded: [], attempts: 0, adaptiveAttempts: 0, youtubeCodecFallback: false, youtubeCodecFallbackSteps: 0, hlsCandidateAttempts: 0, preSegmentAuthFailures: 0, usedPostPublishFallbackPass: false, postPublishFallbackRetriesRemaining: 0, hlsOnly: false, disableAacBsf: false,
       rtmpExpectVideo: false, rtmpExpectAudio: false, rtmpHintRelaunches: 0,
       disableLowLatency: false, openSequence: 1, openParts: [], openPartBlobs: new Map(), initBlobs: new Map(), retiredParts: [],
     }
@@ -399,7 +414,7 @@ export class BufferManager {
       : this.retention
     const session: RoleSession = {
       role, sessionToken: generation, generation, directory: path.join(this.sessionRoot, role, generation), retention, resolve, cancelled: false, staged: true, onState,
-      nextRun: 0, nextSequence: 0, removedDiscontinuities: 0, segments: [], discarded: [], attempts: 0, adaptiveAttempts: 0, youtubeCodecFallback: false, youtubeCodecFallbackSteps: 0, hlsCandidateAttempts: 0, preSegmentAuthFailures: 0, hlsOnly: false, disableAacBsf: false,
+      nextRun: 0, nextSequence: 0, removedDiscontinuities: 0, segments: [], discarded: [], attempts: 0, adaptiveAttempts: 0, youtubeCodecFallback: false, youtubeCodecFallbackSteps: 0, hlsCandidateAttempts: 0, preSegmentAuthFailures: 0, usedPostPublishFallbackPass: false, postPublishFallbackRetriesRemaining: 0, hlsOnly: false, disableAacBsf: false,
       rtmpExpectVideo: false, rtmpExpectAudio: false, rtmpHintRelaunches: 0,
       disableLowLatency: false, openSequence: 1, openParts: [], openPartBlobs: new Map(), initBlobs: new Map(), retiredParts: [],
     }
@@ -960,12 +975,14 @@ export class BufferManager {
       const nextContainer: 'fmp4' | 'ts' = useFmp4 ? 'fmp4' : 'ts'
       run.lowLatency = useLowLatency
       run.lowLatencyStatus = llDecision.status
+      const nextVideoCodec = normalizedVideoCodec(input.videoCodec)
       if (
         (session.outputContainer !== undefined && session.outputContainer !== nextContainer)
         || (session.lowLatency !== undefined && session.lowLatency !== useLowLatency)
+        || (useLowLatency && session.lowLatency === true && session.publishedVideoCodec !== undefined && session.publishedVideoCodec !== nextVideoCodec)
       ) {
-        // Isolate cross-container or LL-HLS/legacy mode switches in their own generation directory
-        // so the active old URL keeps serving untouched until atomic route rotation.
+        // Isolate cross-container, LL-HLS/legacy mode, or LL-HLS video-codec switches in their own
+        // generation directory so the active old URL keeps serving untouched until atomic route rotation.
         const nextGeneration = randomUUID()
         const nextDirectory = path.join(this.sessionRoot, session.role, nextGeneration)
         await this.makeDirectoryTracked(nextDirectory)
@@ -988,6 +1005,7 @@ export class BufferManager {
       run.proxy = Boolean(input.proxyUrl)
       run.videoCodec = input.videoCodec
       run.preSegmentAuthLimit = input.preSegmentAuthLimit
+      run.allowPostPublishQualityFallback = input.allowPostPublishQualityFallback
       run.outputContainer = nextContainer
       run.readFailure = input.readFailure
       run.readBytes = input.readBytes
@@ -1046,8 +1064,10 @@ export class BufferManager {
           const spawnLowLatency = spawnLl.active
           run.lowLatency = spawnLowLatency
           run.lowLatencyStatus = spawnLl.status
+          const nextVideoCodec = normalizedVideoCodec(resolvedVideoCodec)
           const needsIsolation = (session.outputContainer !== undefined && session.outputContainer !== 'fmp4')
             || (session.lowLatency !== undefined && session.lowLatency !== spawnLowLatency)
+            || (spawnLowLatency && session.lowLatency === true && session.publishedVideoCodec !== undefined && session.publishedVideoCodec !== nextVideoCodec)
           if (needsIsolation && run.directory === session.directory) {
             const nextGeneration = randomUUID()
             const nextDirectory = path.join(this.sessionRoot, session.role, nextGeneration)
@@ -1356,6 +1376,7 @@ export class BufferManager {
 
     const commitAcceptedProgress = () => {
       session.lastPreSegmentAuthFailure = undefined
+      session.publishedVideoCodec = normalizedVideoCodec(run.videoCodec)
       const now = this.clock.now()
       run.lastProgress = now
       run.lastPartProgress = now
@@ -1365,6 +1386,8 @@ export class BufferManager {
         session.attempts = 0
         session.adaptiveAttempts = 0
         session.rtmpHintRelaunches = 0
+        session.usedPostPublishFallbackPass = false
+        session.postPublishFallbackRetriesRemaining = 0
       }
       session.youtubeCodecFallbackSteps = 0
       session.hlsCandidateAttempts = 0
@@ -1443,13 +1466,15 @@ export class BufferManager {
         this.route.setPlaylist(session.role, session.generation, liveRotatedContent, buildLlhlsRouteState(session))
       }
       run.pendingParts.clear()
+      // Retire previousDirectory synchronously once directory ownership and active route have moved
+      // to run.directory, so a stop/error during the async disk playlist commit can never leak it.
+      this.retireDirectoryInBackground(previousDirectory)
       await this.commitStagedPlaylistFile(session, session.directory, stagedDisk.temporary, rotatedContent, true, run)
       if (!this.current(session, run)) return
       if (!session.staged) {
         this.notifySnapshot(session.role, this.snapshot(session.role))
         try { run.onUrlRotated?.(session.url!, session.generation) } catch { /* Isolate observers. */ }
       }
-      this.retireDirectoryInBackground(previousDirectory)
     } else {
       const trimNow = this.clock.now()
       const pendingSegments = [...session.segments, sealedSegment]
@@ -1703,6 +1728,7 @@ export class BufferManager {
       }
       const commitAcceptedProgress = () => {
         session.lastPreSegmentAuthFailure = undefined
+        session.publishedVideoCodec = normalizedVideoCodec(run.videoCodec)
         const now = this.clock.now()
         run.lastProgress = now
         run.firstProgress ??= now
@@ -1713,6 +1739,8 @@ export class BufferManager {
           session.attempts = 0
           session.adaptiveAttempts = 0
           session.rtmpHintRelaunches = 0
+          session.usedPostPublishFallbackPass = false
+          session.postPublishFallbackRetriesRemaining = 0
         }
         session.youtubeCodecFallbackSteps = 0
         session.hlsCandidateAttempts = 0
@@ -2100,6 +2128,25 @@ export class BufferManager {
     const failure = mergedFailure ?? classifyNetworkFailure(undefined,
       effectiveReason === 'source-resolve-failed' ? 'resolve' : effectiveReason === 'upstream-stalled' ? 'stall'
         : !(run.hasVideo || (run.audioOnly && !run.expectVideo)) || run.lastSequence < 0 ? 'playback-not-ready' : 'connect')
+    if (run.readBytes) {
+      try {
+        const finalBytes = run.readBytes()
+        if (Number.isFinite(finalBytes) && finalBytes > run.lastObservedBytes) {
+          run.lastObservedBytes = finalBytes
+        }
+      } catch { /* Metrics cannot interrupt failure handling. */ }
+    }
+    const observedMedia = run.published || run.packetProgressed || run.lastObservedBytes > 0
+    const lastRun: BufferLastRunInfo = {
+      published: run.published,
+      stable: Boolean(run.stable),
+      publishedDurationMs: run.published && run.firstProgress !== undefined
+        ? Math.max(0, this.clock.now() - run.firstProgress)
+        : 0,
+      observedMedia,
+      reason: effectiveReason,
+      failure,
+    }
     // Deterministic platform/account/room refusals and unsupported proxy configurations
     // require user action; stop reconnecting immediately even after playback has started,
     // before any AAC fallback or unlimited reconnectAttempts=0 retry.
@@ -2190,14 +2237,48 @@ export class BufferManager {
       this.stepOrExhaustYoutubeCodecFallback(session, run, effectiveReason, failure, false)
       return
     }
-    if ((!session.fallbackHeight || session.hlsOnly) && session.attempts >= this.retryLimit(session)) { this.emit(session, 'failed', { reason: effectiveReason, failure, retriesRemaining: 0 }); return }
+    if ((!session.fallbackHeight || session.hlsOnly) && session.attempts >= this.retryLimit(session)) {
+      const eligiblePostPublishFallback = !run.publishRejected
+        && session.segments.length > 0
+        && !run.stable
+        && isPostPublishQualityFallbackFailure(effectiveReason, observedMedia, failure)
+      const canStartPostPublishFallbackPass = eligiblePostPublishFallback
+        && Boolean(run.allowPostPublishQualityFallback)
+        && !session.usedPostPublishFallbackPass
+      const canContinuePostPublishFallbackPass = eligiblePostPublishFallback
+        && session.usedPostPublishFallbackPass
+        && session.postPublishFallbackRetriesRemaining > 0
+      if (!canStartPostPublishFallbackPass && !canContinuePostPublishFallbackPass) {
+        this.emit(session, 'failed', { reason: effectiveReason, failure, retriesRemaining: 0 })
+        return
+      }
+      if (canStartPostPublishFallbackPass) {
+        session.usedPostPublishFallbackPass = true
+        // Strictly bounded fallback budget (at most 3 CDN retries total across the downgraded tier).
+        session.postPublishFallbackRetriesRemaining = Math.min(Math.max(1, run.preSegmentAuthLimit ?? 1), 3)
+      }
+      session.postPublishFallbackRetriesRemaining = Math.max(0, session.postPublishFallbackRetriesRemaining - 1)
+      const fallbackOpts: BufferResolveOptions = {
+        lastRun,
+        ...(canStartPostPublishFallbackPass ? { forceQualityFallback: true } : {}),
+      }
+      this.emit(session, 'reconnecting', { attempt: session.attempts, retryInMs: 0, reason: effectiveReason, failure })
+      session.retry = this.clock.setTimeout(() => { session.retry = undefined; void this.launch(session, fallbackOpts) }, 0)
+      return
+    }
     const delay = this.backoff[Math.min(session.attempts, this.backoff.length - 1)]!
     session.attempts++
     const postStableOpts: BufferResolveOptions | undefined = !run.publishRejected && session.youtubeCodecFallback && session.hlsOnly && run.stable
       ? { resetFailures: true, excludeFailed: false }
       : undefined
+    const nextOpts: BufferResolveOptions | undefined = run.publishRejected
+      ? undefined
+      : {
+          ...(postStableOpts ?? {}),
+          lastRun,
+        }
     this.emit(session, 'reconnecting', { attempt: session.attempts, retryInMs: delay, reason: effectiveReason, failure })
-    session.retry = this.clock.setTimeout(() => { session.retry = undefined; void this.launch(session, postStableOpts) }, delay)
+    session.retry = this.clock.setTimeout(() => { session.retry = undefined; void this.launch(session, nextOpts) }, delay)
   }
   private stepOrExhaustYoutubeCodecFallback(
     session: RoleSession,
@@ -2350,6 +2431,37 @@ export class BufferManager {
     const directories = [...new Set([session.directory, ...(session.run?.directory ? [session.run.directory] : [])])]
     await Promise.all(directories.map(dir => this.removeDirectorySafe(dir, bestEffort)))
   }
+}
+
+function normalizedVideoCodec(codec: VideoCodec | undefined): VideoCodec | 'avc' {
+  return codec ?? 'avc'
+}
+
+const LOCAL_TRANSPORT_FAILURE_CODES = new Set([
+  'dns-failed',
+  'connection-refused',
+  'connection-timeout',
+  'tls-certificate',
+  'tls-failed',
+  'upstream-request-failed',
+  'proxy-resolution-failed',
+  'proxy-unreachable',
+  'proxy-rejected',
+  'proxy-failed',
+])
+
+export function isPostPublishQualityFallbackFailure(
+  reason: string,
+  observedMedia: boolean,
+  failure: StreamFailure | undefined,
+): boolean {
+  if (failure?.stage === 'http' && failure.source !== 'page' && (failure.status === 401 || failure.status === 403)) {
+    return true
+  }
+  if (reason !== 'upstream-ended' || !observedMedia) return false
+  if (failure?.stage === 'proxy') return false
+  if (failure?.code && LOCAL_TRANSPORT_FAILURE_CODES.has(failure.code)) return false
+  return true
 }
 
 function selectRunFailure(

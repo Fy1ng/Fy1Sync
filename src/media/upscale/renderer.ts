@@ -99,9 +99,144 @@ export interface CreateOptions {
   onFailure?: (reason: 'device-lost' | 'render-error') => void
 }
 
-interface Stage { name: string; pipeline: GpuPipeline; target: GpuTexture; size: OutputSize; uniform: GpuBuffer }
+interface Stage { name: string; pipeline: GpuPipeline; target: GpuTexture; size: OutputSize; uniform: GpuBuffer; bindGroups: WeakMap<GpuTexture, object> }
 interface TimerSlot { query: GpuQuerySet; resolve: GpuBuffer; read: GpuBuffer; pending: boolean }
 interface ValidationToken { presentationGen: number; prepareEpoch: number; snapshotEpoch: number }
+
+const DEFAULT_FRAME_INTERVAL_MS = 1000 / 60
+const MIN_NATIVE_INTERVAL_MS = 4
+const MAX_NATIVE_INTERVAL_MS = 100
+const MIN_EFFECTIVE_INTERVAL_MS = 4
+const MAX_EFFECTIVE_INTERVAL_MS = 250
+const INITIAL_CADENCE_FRAMES = 6
+const FAST_CADENCE_FRAMES = 3
+const SLOW_CADENCE_FRAMES = 12
+
+function intervalNear(a: number, b: number, tolerance = 0.15): boolean {
+  return Math.abs(a - b) <= Math.max(a, b) * tolerance
+}
+
+function readDroppedVideoFrames(video: HTMLVideoElement): number | null {
+  if (typeof video.getVideoPlaybackQuality !== 'function') return null
+  const dropped = video.getVideoPlaybackQuality()?.droppedVideoFrames
+  return typeof dropped === 'number' && Number.isFinite(dropped) && dropped >= 0 ? dropped : null
+}
+
+/**
+ * Tracks the video source's true native frame interval (in media time, independent of playbackRate)
+ * without letting GPU-stall drops inflate the budget and blind `DegradeController`.
+ */
+export class FrameIntervalTracker {
+  private current = DEFAULT_FRAME_INTERVAL_MS
+  private isLocked = false
+  private steadyStreak = 0
+  private steadySum = 0
+  private fastStreak = 0
+  private fastSum = 0
+  private slowStreak = 0
+  private slowSum = 0
+
+  get value(): number { return this.current }
+  get locked(): boolean { return this.isLocked }
+
+  resetSource(): void {
+    this.current = DEFAULT_FRAME_INTERVAL_MS
+    this.isLocked = false
+    this.resetContinuity()
+  }
+
+  resetContinuity(): void {
+    this.steadyStreak = 0
+    this.steadySum = 0
+    this.fastStreak = 0
+    this.fastSum = 0
+    this.slowStreak = 0
+    this.slowSum = 0
+  }
+
+  observe(nativeDeltaMs: number, effectivePresentedDelta: number, gpuBusy: boolean): number {
+    if (effectivePresentedDelta !== 1 || !Number.isFinite(nativeDeltaMs) || nativeDeltaMs < MIN_NATIVE_INTERVAL_MS || nativeDeltaMs > MAX_NATIVE_INTERVAL_MS) {
+      this.fastStreak = 0
+      this.fastSum = 0
+      this.slowStreak = 0
+      this.slowSum = 0
+      return this.current
+    }
+
+    if (nativeDeltaMs < this.current * 0.88) {
+      this.slowStreak = 0
+      this.slowSum = 0
+      this.steadyStreak = 0
+      this.steadySum = 0
+      const mean = this.fastStreak > 0 ? this.fastSum / this.fastStreak : nativeDeltaMs
+      if (this.fastStreak > 0 && intervalNear(nativeDeltaMs, mean)) {
+        this.fastStreak++
+        this.fastSum += nativeDeltaMs
+      } else {
+        this.fastStreak = 1
+        this.fastSum = nativeDeltaMs
+      }
+      if (this.fastStreak >= FAST_CADENCE_FRAMES) {
+        this.current = Math.max(MIN_NATIVE_INTERVAL_MS, this.fastSum / this.fastStreak)
+        this.isLocked = true
+        this.fastStreak = 0
+        this.fastSum = 0
+      }
+      return this.current
+    }
+
+    if (nativeDeltaMs <= this.current * 1.15) {
+      this.fastStreak = 0
+      this.fastSum = 0
+      this.slowStreak = 0
+      this.slowSum = 0
+      if (!this.isLocked) {
+        const mean = this.steadyStreak > 0 ? this.steadySum / this.steadyStreak : nativeDeltaMs
+        if (this.steadyStreak > 0 && intervalNear(nativeDeltaMs, mean)) {
+          this.steadyStreak++
+          this.steadySum += nativeDeltaMs
+        } else {
+          this.steadyStreak = 1
+          this.steadySum = nativeDeltaMs
+        }
+        if (this.steadyStreak >= INITIAL_CADENCE_FRAMES) {
+          this.current = Math.min(MAX_NATIVE_INTERVAL_MS, Math.max(MIN_NATIVE_INTERVAL_MS, this.steadySum / this.steadyStreak))
+          this.isLocked = true
+          this.steadyStreak = 0
+          this.steadySum = 0
+        }
+      }
+      return this.current
+    }
+
+    // Slower cadence: never allow GPU backpressure drops to inflate the frame budget.
+    this.fastStreak = 0
+    this.fastSum = 0
+    this.steadyStreak = 0
+    this.steadySum = 0
+    if (gpuBusy) {
+      this.slowStreak = 0
+      this.slowSum = 0
+      return this.current
+    }
+    const mean = this.slowStreak > 0 ? this.slowSum / this.slowStreak : nativeDeltaMs
+    if (this.slowStreak > 0 && intervalNear(nativeDeltaMs, mean)) {
+      this.slowStreak++
+      this.slowSum += nativeDeltaMs
+    } else {
+      this.slowStreak = 1
+      this.slowSum = nativeDeltaMs
+    }
+    const required = this.isLocked ? SLOW_CADENCE_FRAMES : INITIAL_CADENCE_FRAMES
+    if (this.slowStreak >= required) {
+      this.current = Math.min(MAX_NATIVE_INTERVAL_MS, Math.max(MIN_NATIVE_INTERVAL_MS, this.slowSum / this.slowStreak))
+      this.isLocked = true
+      this.slowStreak = 0
+      this.slowSum = 0
+    }
+    return this.current
+  }
+}
 
 export interface UpscaleResourcePlan {
   scale: number
@@ -409,6 +544,10 @@ export class CameraUpscaler {
   private configuredContext = false
   private pendingCallbackFrame: { now: number; mediaTime: number; droppedFrame: boolean } | null = null
   private compareOriginal = false
+  private originalValid = false
+  private interacting = false
+  private bypassedSpanDuringInteraction = false
+  private readonly textureViews = new WeakMap<GpuTexture, object>()
   private callback = 0
   private usesVideoCallback = false
   private frames = 0
@@ -416,9 +555,12 @@ export class CameraUpscaler {
   private hasOutput = false
   private nextInference = -Infinity
   private lastProcessedTime: number | null = null
-  private frameInterval = 1000 / 60
+  private readonly cadence = new FrameIntervalTracker()
+  private sourceEpoch = 0
+  private lastMeasuredGpuMs: number | null = null
   private previousMediaTime: number | null = null
   private previousPresented = 0
+  private previousDroppedQualityFrames: number | null = null
   private previousCallbackNow: number | null = null
   private inFlightQueueSubmissions = 0
   private readbackInFlight = false
@@ -438,18 +580,41 @@ export class CameraUpscaler {
   private readonly invalidate = (): void => {
     this.temporal?.invalidate()
     this.hasOutput = false
+    this.originalValid = false
+    this.bypassedSpanDuringInteraction = false
     this.snapshotEpoch++
     this.lastProcessedTime = null
     this.previousCallbackNow = null
     this.nextInference = -Infinity
   }
-  private readonly metadataChanged = (): void => {
+  private readonly onSeeking = (): void => {
     this.invalidate()
+    this.previousMediaTime = null
+    this.previousDroppedQualityFrames = null
+    this.cadence.resetContinuity()
+  }
+  private readonly onSourceReset = (): void => {
+    this.invalidate()
+    this.sourceEpoch++
+    this.previousMediaTime = null
+    this.previousPresented = 0
+    this.previousDroppedQualityFrames = null
+    this.lastMeasuredGpuMs = null
+    this.cadence.resetSource()
+    this.controller.resetWindow()
+  }
+  private readonly metadataChanged = (): void => {
+    this.onSourceReset()
     this.dirty = true
     this.dirtyVersion++
   }
   private readonly pausedFrame = (): void => {
     if (this.config.video.paused && !this.config.video.seeking) {
+      this.frame(performance.now(), this.config.video.currentTime)
+    }
+  }
+  private readonly onVideoPause = (): void => {
+    if (this.bypassedSpanDuringInteraction && !this.interacting && !this.config.video.seeking) {
       this.frame(performance.now(), this.config.video.currentTime)
     }
   }
@@ -505,10 +670,12 @@ export class CameraUpscaler {
       .then(({ reason }) => { if (!this.disposed && reason !== 'destroyed') this.fail('device-lost') })
       .catch(() => { if (!this.disposed) this.fail('device-lost') })
     this.device.addEventListener('uncapturederror', this.onUncapturedError)
-    for (const event of ['seeking', 'emptied', 'loadstart']) this.config.video.addEventListener(event, this.invalidate)
+    this.config.video.addEventListener('seeking', this.onSeeking)
+    for (const event of ['emptied', 'loadstart']) this.config.video.addEventListener(event, this.onSourceReset)
     this.config.video.addEventListener('loadedmetadata', this.metadataChanged)
     this.config.video.addEventListener('seeked', this.pausedFrame)
     this.config.video.addEventListener('loadeddata', this.pausedFrame)
+    this.config.video.addEventListener('pause', this.onVideoPause)
     this.listenersAttached = true
   }
 
@@ -678,6 +845,7 @@ export class CameraUpscaler {
     const previous = this.options
     if (options.tier !== previous.tier) {
       this.controller = new DegradeController(options.tier)
+      this.lastMeasuredGpuMs = null
       this.spanUnavailable = false
       this.spanSoftBudgetBytes = Number.POSITIVE_INFINITY
       this.temporalSoftBudgetBytes = Number.POSITIVE_INFINITY
@@ -714,6 +882,8 @@ export class CameraUpscaler {
     this.stageBuffers = []
     this.stageTextures = []
     this.hasOutput = false
+    this.originalValid = false
+    this.bypassedSpanDuringInteraction = false
   }
 
   private releaseGpuWorkingSets(): void {
@@ -973,7 +1143,7 @@ export class CameraUpscaler {
         this.stageBuffers.push(uniform)
         const pipeline = this.pipelines.get(pipelineName)
         if (!pipeline) throw new Error(`Missing camera pipeline: ${pipelineName}`)
-        this.stages.push({ name, pipeline, target, size, uniform })
+        this.stages.push({ name, pipeline, target, size, uniform, bindGroups: new WeakMap() })
         this.device.queue.writeBuffer(uniform, 0, new Float32Array([
           options.crop.width, options.crop.height, size.width, size.height, inputSize.width, inputSize.height,
           options.crop.x, options.crop.y, this.config.video.videoWidth, this.config.video.videoHeight,
@@ -1069,6 +1239,36 @@ export class CameraUpscaler {
     })
   }
 
+  private playbackRate(): number {
+    const rate = this.config.video.playbackRate
+    return Number.isFinite(rate) && rate > 0 ? rate : 1
+  }
+
+  private effectiveFrameInterval(nativeIntervalMs = this.cadence.value): number {
+    return Math.min(MAX_EFFECTIVE_INTERVAL_MS, Math.max(MIN_EFFECTIVE_INTERVAL_MS, nativeIntervalMs / this.playbackRate()))
+  }
+
+  private isGpuBusyForCadence(candidateNativeMs: number, verifiedZeroDrops: boolean): boolean {
+    const gpuMs = this.lastMeasuredGpuMs
+    const currentEffective = this.effectiveFrameInterval()
+    const candidateEffective = this.effectiveFrameInterval(candidateNativeMs)
+    if (this.timing === 'queue-latency') {
+      if (this.inFlightQueueSubmissions >= 2) return true
+      if (gpuMs === null) return false
+      if (!this.cadence.locked && verifiedZeroDrops && candidateNativeMs <= 42) {
+        return gpuMs >= Math.max(candidateEffective * 1.1, currentEffective * 1.5)
+      }
+      return gpuMs >= Math.max(currentEffective * 1.5, currentEffective + 8)
+    }
+    if (gpuMs === null) return false
+    // Only trust a candidate slower cadence above the current budget during initial calibration when
+    // playback quality telemetry explicitly confirms zero dropped video frames.
+    if (!this.cadence.locked && verifiedZeroDrops && candidateNativeMs <= 42) {
+      return gpuMs >= candidateEffective * 0.9
+    }
+    return gpuMs >= currentEffective * 0.75
+  }
+
   private schedule(): void {
     if (!this.canOperate() || this.controller.tier === 'off') return
     const video = this.config.video
@@ -1076,38 +1276,83 @@ export class CameraUpscaler {
     if (this.usesVideoCallback) this.callback = video.requestVideoFrameCallback((now, metadata) => {
       this.callback = 0
       let droppedFrame = false
+      const droppedTotal = readDroppedVideoFrames(video)
+      const hasQualityMetrics = droppedTotal !== null && this.previousDroppedQualityFrames !== null
+      const droppedQualityDelta = hasQualityMetrics && droppedTotal >= this.previousDroppedQualityFrames!
+        ? droppedTotal - this.previousDroppedQualityFrames!
+        : 0
       if (this.previousMediaTime !== null) {
         const presentedDelta = metadata.presentedFrames - this.previousPresented
-        const interval = (metadata.mediaTime - this.previousMediaTime) * 1000 / Math.max(1, presentedDelta)
-        if (interval > 4 && interval < 250) this.frameInterval = interval
-        if (presentedDelta > 1 || (this.previousCallbackNow !== null && now - this.previousCallbackNow > this.frameInterval * 1.5)) {
+        const nativeDeltaMs = (metadata.mediaTime - this.previousMediaTime) * 1000
+        const currentNative = this.cadence.value
+        const currentEffective = this.effectiveFrameInterval(currentNative)
+        if (
+          presentedDelta > 1
+          || droppedQualityDelta > 0
+          || (this.previousCallbackNow !== null && now - this.previousCallbackNow > currentEffective * 1.5)
+          || (this.cadence.locked && nativeDeltaMs > currentNative * 1.5)
+        ) {
           droppedFrame = true
         }
+        const effectivePresentedDelta = presentedDelta + droppedQualityDelta
+        const verifiedZeroDrops = hasQualityMetrics && droppedQualityDelta === 0
+        this.cadence.observe(nativeDeltaMs, effectivePresentedDelta, this.isGpuBusyForCadence(nativeDeltaMs, verifiedZeroDrops))
       }
       this.previousMediaTime = metadata.mediaTime
       this.previousPresented = metadata.presentedFrames
+      this.previousDroppedQualityFrames = droppedTotal
       this.previousCallbackNow = now
       this.frame(now, metadata.mediaTime, droppedFrame)
       this.schedule()
     })
     else this.callback = requestAnimationFrame(now => {
       this.callback = 0
-      const droppedFrame = this.previousCallbackNow !== null && now - this.previousCallbackNow > this.frameInterval * 1.5
+      const droppedFrame = this.previousCallbackNow !== null && now - this.previousCallbackNow > this.effectiveFrameInterval() * 1.5
       this.previousCallbackNow = now
       this.frame(now, video.currentTime, droppedFrame)
       this.schedule()
     })
   }
 
+  private viewOf(texture: GpuTexture): object {
+    let view = this.textureViews.get(texture)
+    if (!view) {
+      view = texture.createView()
+      this.textureViews.set(texture, view)
+    }
+    return view
+  }
+
   private draw(encoder: GpuEncoder, stage: Stage, source: GpuTexture | null, timestampWrites?: Descriptor): void {
-    const entries: Descriptor[] = [{ binding: 0, resource: { buffer: stage.uniform } }]
-    if (source) entries.push({ binding: 1, resource: source.createView() })
-    else entries.push({ binding: 1, resource: this.device.importExternalTexture({ source: this.config.video }) }, { binding: 2, resource: this.sampler! })
-    const pass = encoder.beginRenderPass({ colorAttachments: [{ view: stage.target.createView(), loadOp: 'clear', storeOp: 'store', clearValue: [0, 0, 0, 1] }],
+    let bindGroup: object
+    if (source) {
+      let cached = stage.bindGroups.get(source)
+      if (!cached) {
+        cached = this.device.createBindGroup({
+          layout: stage.pipeline.getBindGroupLayout(0),
+          entries: [
+            { binding: 0, resource: { buffer: stage.uniform } },
+            { binding: 1, resource: this.viewOf(source) },
+          ],
+        })
+        stage.bindGroups.set(source, cached)
+      }
+      bindGroup = cached
+    } else {
+      bindGroup = this.device.createBindGroup({
+        layout: stage.pipeline.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: stage.uniform } },
+          { binding: 1, resource: this.device.importExternalTexture({ source: this.config.video }) },
+          { binding: 2, resource: this.sampler! },
+        ],
+      })
+    }
+    const pass = encoder.beginRenderPass({ colorAttachments: [{ view: this.viewOf(stage.target), loadOp: 'clear', storeOp: 'store', clearValue: [0, 0, 0, 1] }],
       ...(timestampWrites ? { timestampWrites } : {}),
     })
     pass.setPipeline(stage.pipeline)
-    pass.setBindGroup(0, this.device.createBindGroup({ layout: stage.pipeline.getBindGroupLayout(0), entries }))
+    pass.setBindGroup(0, bindGroup)
     pass.draw(3)
     pass.end()
   }
@@ -1151,6 +1396,24 @@ export class CameraUpscaler {
         this.device.pushErrorScope!('validation')
       }
 
+      const bypassSpan = this.interacting && this.presented && !this.compareOriginal
+        && Boolean(this.spanOutput) && this.stages.length >= 2
+      if (bypassSpan) {
+        const encoder = this.device.createCommandEncoder()
+        const crop = this.stages[0]!
+        const direct = this.stages[1]!
+        this.draw(encoder, crop, null)
+        this.draw(encoder, direct, crop.target)
+        encoder.copyTextureToTexture({ texture: direct.target }, { texture: this.context.getCurrentTexture() }, { ...direct.size })
+        this.device.queue.submit([encoder.finish()])
+        this.bypassedSpanDuringInteraction = true
+        this.originalValid = true
+        this.hasOutput = true
+        this.frames++
+        this.lastProcessedTime = mediaTime
+        return
+      }
+
       const infer = Boolean(this.spanOutput) && (!this.hasOutput || now >= this.nextInference - 0.5)
       const refresh = !this.spanOutput || infer
       let validationPromise: Promise<{ message: string } | null> | null = null
@@ -1171,8 +1434,14 @@ export class CameraUpscaler {
           this.inferenceFrames++
         }
         if (refresh) {
-          // Raw and enhanced use the same imported crop, transfer function and final format.
-          this.draw(encoder, this.stages[1]!, crop.target)
+          // Keep the matched raw pair on SPAN inference frames (subsequent non-infer frames overwrite
+          // `crop.target` for temporal cleaning); non-SPAN tiers rasterize `original` lazily on demand.
+          if (this.compareOriginal || infer) {
+            this.draw(encoder, this.stages[1]!, crop.target)
+            this.originalValid = true
+          } else {
+            this.originalValid = false
+          }
           for (let i = 2; i < this.stages.length; i++) {
             const stage = this.stages[i]!
             this.draw(encoder, stage, source, timer && i === this.stages.length - 1 ? { querySet: timer.query, endOfPassWriteIndex: 1 } : undefined)
@@ -1201,7 +1470,10 @@ export class CameraUpscaler {
       }
 
       if (!submitted) return
-      if (refresh) this.hasOutput = true
+      if (refresh) {
+        this.hasOutput = true
+        this.bypassedSpanDuringInteraction = false
+      }
       this.frames++
       this.lastProcessedTime = mediaTime
 
@@ -1248,19 +1520,24 @@ export class CameraUpscaler {
         this.presented = true
       }
 
-      if (timer) void timer.read.mapAsync(1).then(() => {
-        const times = new BigUint64Array(timer.read.getMappedRange())
-        const duration = Number(times[1]! - times[0]!) / 1e6
-        timer.read.unmap()
-        timer.pending = false
-        this.record(duration)
-      }).catch(() => { timer.pending = false })
+      const sampleSourceEpoch = this.sourceEpoch
+      if (timer) {
+        const timerDropped = droppedFrame
+        void timer.read.mapAsync(1).then(() => {
+          const times = new BigUint64Array(timer.read.getMappedRange())
+          const duration = Number(times[1]! - times[0]!) / 1e6
+          timer.read.unmap()
+          timer.pending = false
+          this.record(duration, { droppedFrame: timerDropped, sourceEpoch: sampleSourceEpoch })
+        }).catch(() => { timer.pending = false })
+      }
       else if (refresh && this.timing === 'queue-latency') {
         const queueDepth = ++this.inFlightQueueSubmissions
-        const budgetInterval = infer ? Math.max(this.frameInterval, 1000 / 30) : this.frameInterval
+        const effectiveInterval = this.effectiveFrameInterval()
+        const budgetInterval = infer ? Math.max(effectiveInterval, 1000 / 30) : effectiveInterval
         void this.device.queue.onSubmittedWorkDone().then(() => {
           this.inFlightQueueSubmissions = Math.max(0, this.inFlightQueueSubmissions - 1)
-          this.record(performance.now() - started, { budgetInterval, droppedFrame, queueDepth })
+          this.record(performance.now() - started, { budgetInterval, droppedFrame, queueDepth, sourceEpoch: sampleSourceEpoch })
         }).catch(() => {
           this.inFlightQueueSubmissions = Math.max(0, this.inFlightQueueSubmissions - 1)
         })
@@ -1270,6 +1547,21 @@ export class CameraUpscaler {
         this.config.onState?.(this.diagnostics())
       }
     } catch { this.fail('render-error') }
+  }
+
+  setInteracting(active: boolean): void {
+    if (!this.canOperate() || this.interacting === active) return
+    this.interacting = active
+    if (!active && this.bypassedSpanDuringInteraction) {
+      this.temporal?.invalidate()
+      this.nextInference = -Infinity
+      this.lastProcessedTime = null
+      this.previousCallbackNow = null
+      if (this.initialized && this.prepareState === 'ready' && !this.dirty
+        && !this.config.video.seeking && this.config.video.readyState >= 2 && this.config.video.videoWidth > 0) {
+        this.frame(performance.now(), this.config.video.currentTime)
+      }
+    }
   }
 
   setCompareOriginal(active: boolean): void {
@@ -1283,6 +1575,10 @@ export class CameraUpscaler {
         try {
           const stage = active ? this.stages[1]! : this.stages.at(-1)!
           const encoder = this.device.createCommandEncoder()
+          if (active && !this.originalValid && this.stages[0] && this.stages[1]) {
+            this.draw(encoder, this.stages[1]!, this.stages[0]!.target)
+            this.originalValid = true
+          }
           encoder.copyTextureToTexture({ texture: stage.target }, { texture: this.context.getCurrentTexture() }, { ...stage.size })
           this.device.queue.submit([encoder.finish()])
         } catch { this.fail('render-error'); return }
@@ -1294,22 +1590,29 @@ export class CameraUpscaler {
     if (this.canOperate()) this.config.onState?.(this.diagnostics())
   }
 
-  private record(milliseconds: number, queueContext?: { budgetInterval: number; droppedFrame: boolean; queueDepth: number }): void {
+  private record(milliseconds: number, context?: { budgetInterval?: number; droppedFrame: boolean; queueDepth?: number; sourceEpoch?: number }): void {
     if (!this.canOperate() || !Number.isFinite(milliseconds) || milliseconds < 0) return
+    if (context?.sourceEpoch !== undefined && context.sourceEpoch !== this.sourceEpoch) return
+    this.lastMeasuredGpuMs = milliseconds
     this.samples.push(milliseconds)
     if (this.samples.length > 600) this.samples.shift()
     this.measured++
     this.maximum = Math.max(this.maximum, milliseconds)
     const bucket = Math.min(10000, Math.floor(milliseconds * 10))
     this.histogram[bucket] = (this.histogram[bucket] ?? 0) + 1
+    const frameInterval = this.effectiveFrameInterval()
     const downgrade = this.timing === 'queue-latency'
-      ? this.controller.observe(milliseconds, queueContext?.budgetInterval ?? this.frameInterval, {
+      ? this.controller.observe(milliseconds, context?.budgetInterval ?? frameInterval, {
           timing: 'queue-latency',
-          droppedFrame: queueContext?.droppedFrame ?? false,
-          queueDepth: queueContext?.queueDepth ?? 1,
+          droppedFrame: context?.droppedFrame ?? false,
+          queueDepth: context?.queueDepth ?? 1,
         })
-      : this.controller.observe(milliseconds, this.frameInterval)
+      : this.controller.observe(milliseconds, frameInterval, {
+          timing: 'timestamp-query',
+          droppedFrame: context?.droppedFrame ?? false,
+        })
     if (downgrade === 'performance' || downgrade === 'off') {
+      this.lastMeasuredGpuMs = null
       this.dirty = true
       this.dirtyVersion++
       this.config.onState?.(this.diagnostics())
@@ -1347,13 +1650,13 @@ export class CameraUpscaler {
       samples: [...this.samples],
       lifetime: { count: this.measured, p50: this.measured ? percentile(0.5) : 0, p95: this.measured ? percentile(0.95) : 0, max: this.maximum },
       histogram: [...this.histogram],
-      frameInterval: this.frameInterval,
+      frameInterval: this.effectiveFrameInterval(),
       adapter: this.adapter ? { ...this.adapter } : null,
     }
   }
 
   async readback(original = this.compareOriginal): Promise<{ width: number; height: number; pixels: number[] }> {
-    const stage = original ? this.stages[1] : this.stages.at(-1)
+    const stage = original || this.bypassedSpanDuringInteraction ? this.stages[1] : this.stages.at(-1)
     if (!this.canOperate() || !this.hasOutput || !stage) throw new Error('Camera output unavailable')
     if (this.readbackInFlight) throw new Error('Camera readback already in progress')
     const { width, height } = stage.size
@@ -1377,6 +1680,10 @@ export class CameraUpscaler {
         buffer = this.device.createBuffer({ size: readbackBytes, usage: bufferUsage.COPY_DST | bufferUsage.MAP_READ })
         this.activeReadbackBuffer = buffer
         const encoder = this.device.createCommandEncoder()
+        if (original && !this.originalValid && this.stages[0] && this.stages[1]) {
+          this.draw(encoder, this.stages[1]!, this.stages[0]!.target)
+          this.originalValid = true
+        }
         encoder.copyTextureToBuffer({ texture: stage.target }, { buffer, bytesPerRow, rowsPerImage: height }, { width, height })
         this.device.queue.submit([encoder.finish()])
       } finally {
@@ -1429,10 +1736,12 @@ export class CameraUpscaler {
       } catch { /* ignore detached video */ }
     }
     if (this.listenersAttached) {
-      for (const event of ['seeking', 'emptied', 'loadstart']) this.config.video.removeEventListener(event, this.invalidate)
+      this.config.video.removeEventListener('seeking', this.onSeeking)
+      for (const event of ['emptied', 'loadstart']) this.config.video.removeEventListener(event, this.onSourceReset)
       this.config.video.removeEventListener('loadedmetadata', this.metadataChanged)
       this.config.video.removeEventListener('seeked', this.pausedFrame)
       this.config.video.removeEventListener('loadeddata', this.pausedFrame)
+      this.config.video.removeEventListener('pause', this.onVideoPause)
     }
   }
 

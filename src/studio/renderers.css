@@ -37,6 +37,9 @@
   box-shadow: 0 6px 22px rgb(0 0 0 / 55%);
   cursor: grab;
   touch-action: none;
+  contain: layout style;
+  will-change: transform;
+  backface-visibility: hidden;
   transition: box-shadow 180ms ease;
 }
 
@@ -140,6 +143,15 @@
   inset: 0;
   z-index: 8;
   pointer-events: none;
+  contain: layout style;
+}
+
+.camera-handles {
+  backface-visibility: hidden;
+}
+
+.camera-overlay:is(:hover, [data-pointer-inside='true'], :focus-visible, [data-dragging='true']) .camera-handles {
+  will-change: transform;
 }
 
 .camera-handle,

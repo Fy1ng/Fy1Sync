@@ -87,8 +87,14 @@ export class ApplicationLifecycle {
 }
 
 export type ProcessExitIntent =
-  | { kind: 'relaunch'; reason: 'hardware-acceleration-recovery' }
-  | { kind: 'installer'; userDataDir: string; file: string }
+  | { kind: 'relaunch'; reason: 'hardware-acceleration-recovery' | 'core-update' }
+  | {
+    kind: 'installer'
+    userDataDir: string
+    file: string
+    verifyBeforeLaunch?: () => boolean
+    runWithInstallLock?: <T>(fn: () => T) => T
+  }
 
 /**
  * Process-level arbiter ensuring update installs and hardware acceleration
@@ -183,6 +189,8 @@ export interface StartupFailureReporterOptions {
   e2e?: boolean
   logFilePath?: string
   sandboxCrashDetected?: () => boolean
+  /** Optional pre-dialog hook (e.g. automatic A/B core rollback); return `true` if handled and process should exit(0). */
+  onBeforeReport?: (error: unknown) => boolean
   log?: (message: string) => void
   logError?: (error: unknown) => void
   showErrorBox?: (title: string, content: string) => void
@@ -198,6 +206,14 @@ export function createStartupFailureReporter(options: StartupFailureReporterOpti
     if (reported) return
     reported = true
     try { options.logError?.(error) } catch { /* Logger must never throw. */ }
+    if (options.onBeforeReport) {
+      try {
+        if (options.onBeforeReport(error)) {
+          options.exit(0)
+          return
+        }
+      } catch { /* Fall through to standard startup failure dialog if rollback hook fails. */ }
+    }
     const log = options.log ?? console.error
     try { log('应用启动失败, 请检查构建产物和数据目录') } catch { /* Detached GUI stderr may reject writes. */ }
     if (!options.e2e) {

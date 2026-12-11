@@ -104,6 +104,12 @@ export function spanMemoryBudget(width: number, height: number, precision: SpanP
   const outputHeight = safeH * manifest.scale
   const outputTextureBytes = outputWidth * outputHeight * 8
   const workingSetBytes = featureBufferBytes + outputTextureBytes + uniformBytes
+  // 3x3 conv layers dispatch 8x8 2D tiles; 1x1 concat dispatches 64-pixel 1D tiles; shuffle dispatches 8x8 on 2x output.
+  const workgroupsX = Math.max(
+    Math.ceil(pixels / 64),
+    Math.ceil(outputWidth / 8),
+    Math.ceil(outputHeight / 8),
+  )
   return {
     pixels,
     scalarBytes,
@@ -116,7 +122,7 @@ export function spanMemoryBudget(width: number, height: number, precision: SpanP
     outputTextureBytes,
     workingSetBytes,
     totalBytes: workingSetBytes + weightsBytes,
-    workgroupsX: Math.ceil(pixels / 32),
+    workgroupsX,
     outputWidth,
     outputHeight,
   }
@@ -178,75 +184,295 @@ function prelude(precision: SpanPrecision): string {
   return `${precision === 'f16' ? 'enable f16;\n' : ''}alias Scalar = ${precision};\nalias Quad = vec4<Scalar>;\n`
 }
 
-/** Implicit GEMM: 32 pixels x all output channels. Float32 accumulation bounds half-path drift. */
+function activationFnWgsl(layer: Layer, groups: number): string {
+  if (layer.activation === 'attention') {
+    return `fn activate(value: vec4f, pixel: u32, group: u32) -> Quad {
+  return Quad((value + vec4f(residual[pixel * ${groups}u + group])) * (vec4f(1) / (vec4f(1) + exp(-value)) - vec4f(0.5)));
+}`
+  }
+  if (layer.activation === 'silu') {
+    return `fn activate(value: vec4f, _pixel: u32, _group: u32) -> Quad {
+  return Quad(value / (vec4f(1) + exp(-value)));
+}`
+  }
+  return `fn activate(value: vec4f, _pixel: u32, _group: u32) -> Quad {
+  return Quad(value);
+}`
+}
+
+/**
+ * 2D halo-tiled (3x3) and vectorized Quad (1x1 concat) SPAN convolution kernels.
+ * Keeps workgroup storage <= 7.2 KiB in both f16 and f32 (well under WebGPU's 16 KiB minimum limit)
+ * while accumulating packed vec4<f16> taps into vec4f outer accumulators to bound half-path drift.
+ */
 export function spanConvWgsl(layer: Layer, precision: SpanPrecision): string {
   const groups = layer.outputChannels / 4
-  const concat = layer.inputChannels === 192
   const attention = layer.activation === 'attention'
-  return prelude(precision) + /* wgsl */ `
+  const useF16Tap = precision === 'f16'
+  const activateFn = activationFnWgsl(layer, groups)
+
+  if (layer.inputChannels === 3 && layer.kernel === 3 && layer.outputChannels % 12 === 0) {
+    const wgY = groups / 3
+    const threads = 16 * wgY
+    const weightQuads = 27 * groups
+    return prelude(precision) + /* wgsl */ `
 struct Params { width: u32, height: u32, weightOffset: u32, biasOffset: u32 }
 @group(0) @binding(0) var<uniform> params: Params;
 @group(0) @binding(1) var<storage, read> source: array<Scalar>;
 @group(0) @binding(2) var<storage, read> weights: array<Quad>;
 @group(0) @binding(3) var<storage, read_write> destination: array<Quad>;
 ${attention ? '@group(0) @binding(4) var<storage, read> residual: array<Quad>;' : ''}
-${concat ? `@group(0) @binding(4) var<storage, read> concat1: array<Scalar>;
-@group(0) @binding(5) var<storage, read> concat2: array<Scalar>;
-@group(0) @binding(6) var<storage, read> concat3: array<Scalar>;` : ''}
-var<workgroup> tileSource: array<Quad, 384>;
-var<workgroup> tileWeights: array<Quad, ${48 * groups}>;
-fn sourceValue(pixel: u32, channel: u32) -> Scalar {
-  ${concat ? `let offset = pixel * 48u + channel % 48u;
-  if (channel < 48u) { return source[offset]; }
-  if (channel < 96u) { return concat1[offset]; }
-  if (channel < 144u) { return concat2[offset]; }
-  return concat3[offset];` : `return source[pixel * ${layer.inputChannels}u + channel];`}
-}
-fn loadInput(pixel: u32, k: u32) -> Scalar {
-  if (pixel >= params.width * params.height || k >= ${layer.inputChannels * layer.kernel ** 2}u) { return Scalar(0); }
-  let kernelPixel = k / ${layer.inputChannels}u;
-  let x = i32(pixel % params.width) + i32(kernelPixel % ${layer.kernel}u) - ${Math.floor(layer.kernel / 2)};
-  let y = i32(pixel / params.width) + i32(kernelPixel / ${layer.kernel}u) - ${Math.floor(layer.kernel / 2)};
-  if (x < 0 || y < 0 || x >= i32(params.width) || y >= i32(params.height)) { return Scalar(0); }
-  return sourceValue(u32(y) * params.width + u32(x), k % ${layer.inputChannels}u);
-}
-fn activate(value: vec4f, pixel: u32, group: u32) -> Quad {
-  ${attention ? `return Quad((value + vec4f(residual[pixel * ${groups}u + group])) * (vec4f(1) / (vec4f(1) + exp(-value)) - vec4f(0.5)));`
-    : layer.activation === 'silu' ? 'return Quad(value / (vec4f(1) + exp(-value)));' : 'return Quad(value);'}
-}
-@compute @workgroup_size(8, ${groups}, 1)
-fn main(@builtin(workgroup_id) workgroup: vec3u, @builtin(local_invocation_id) local: vec3u, @builtin(local_invocation_index) lane: u32) {
-  var sum0 = vec4f(0); var sum1 = vec4f(0);
-  var sum2 = vec4f(0); var sum3 = vec4f(0);
-  for (var start = 0u; start < ${layer.inputChannels * layer.kernel ** 2}u; start += 48u) {
-    for (var entry = lane; entry < 384u; entry += ${8 * groups}u) {
-      let k = start + entry / 8u;
-      let pixel = workgroup.x * 32u + (entry % 8u) * 4u;
-      tileSource[entry] = Quad(loadInput(pixel, k), loadInput(pixel + 1u, k), loadInput(pixel + 2u, k), loadInput(pixel + 3u, k));
+var<workgroup> halo: array<Scalar, 300>;
+var<workgroup> tileW: array<Quad, ${weightQuads}>;
+${activateFn}
+@compute @workgroup_size(16, ${wgY}, 1)
+fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_id) local: vec3u, @builtin(local_invocation_index) lane: u32) {
+  let w = params.width; let h = params.height;
+  let wi = i32(w); let hi = i32(h);
+  let ox0 = i32(wg.x * 8u) - 1; let oy0 = i32(wg.y * 8u) - 1;
+  for (var e = lane; e < 100u; e += ${threads}u) {
+    let hy = e / 10u; let hx = e - hy * 10u;
+    let sx = ox0 + i32(hx); let sy = oy0 + i32(hy);
+    let dst = e * 3u;
+    if (sx >= 0 && sy >= 0 && sx < wi && sy < hi) {
+      let off = (u32(sy) * w + u32(sx)) * 3u;
+      halo[dst] = source[off]; halo[dst + 1u] = source[off + 1u]; halo[dst + 2u] = source[off + 2u];
+    } else {
+      halo[dst] = Scalar(0); halo[dst + 1u] = Scalar(0); halo[dst + 2u] = Scalar(0);
     }
-    for (var entry = lane; entry < ${48 * groups}u; entry += ${8 * groups}u) {
-      let k = start + entry / ${groups}u;
-      var value = Quad(Scalar(0));
-      if (k < ${layer.inputChannels * layer.kernel ** 2}u) { value = weights[params.weightOffset / 4u + k * ${groups}u + entry % ${groups}u]; }
-      tileWeights[entry] = value;
+  }
+  let wb0 = params.weightOffset / 4u;
+  for (var e = lane; e < ${weightQuads}u; e += ${threads}u) { tileW[e] = weights[wb0 + e]; }
+  workgroupBarrier();
+  let row = local.x / 2u; let colBase = (local.x & 1u) * 4u; let g0 = local.y * 3u;
+  var c0_0 = vec4f(0); var c0_1 = vec4f(0); var c0_2 = vec4f(0);
+  var c1_0 = vec4f(0); var c1_1 = vec4f(0); var c1_2 = vec4f(0);
+  var c2_0 = vec4f(0); var c2_1 = vec4f(0); var c2_2 = vec4f(0);
+  var c3_0 = vec4f(0); var c3_1 = vec4f(0); var c3_2 = vec4f(0);
+  for (var dy = 0u; dy < 3u; dy++) {
+    let hRow = (row + dy) * 10u + colBase;
+    for (var dx = 0u; dx < 3u; dx++) {
+      let tap = dy * 3u + dx;
+      for (var ch = 0u; ch < 3u; ch++) {
+        let a0 = vec4f(f32(halo[(hRow + dx) * 3u + ch]));
+        let a1 = vec4f(f32(halo[(hRow + dx + 1u) * 3u + ch]));
+        let a2 = vec4f(f32(halo[(hRow + dx + 2u) * 3u + ch]));
+        let a3 = vec4f(f32(halo[(hRow + dx + 3u) * 3u + ch]));
+        let wb = (tap * 3u + ch) * ${groups}u + g0;
+        let b0 = vec4f(tileW[wb]); let b1 = vec4f(tileW[wb + 1u]); let b2 = vec4f(tileW[wb + 2u]);
+        c0_0 = fma(a0, b0, c0_0); c0_1 = fma(a0, b1, c0_1); c0_2 = fma(a0, b2, c0_2);
+        c1_0 = fma(a1, b0, c1_0); c1_1 = fma(a1, b1, c1_1); c1_2 = fma(a1, b2, c1_2);
+        c2_0 = fma(a2, b0, c2_0); c2_1 = fma(a2, b1, c2_1); c2_2 = fma(a2, b2, c2_2);
+        c3_0 = fma(a3, b0, c3_0); c3_1 = fma(a3, b1, c3_1); c3_2 = fma(a3, b2, c3_2);
+      }
+    }
+  }
+  let gy = wg.y * 8u + row;
+  if (gy >= h) { return; }
+  let gx0 = wg.x * 8u + colBase;
+  let bb = params.biasOffset / 4u + g0;
+  let bias0 = vec4f(weights[bb]); let bias1 = vec4f(weights[bb + 1u]); let bias2 = vec4f(weights[bb + 2u]);
+  ${[0, 1, 2, 3].map(p => `if (gx0 + ${p}u < w) {
+    let px = gy * w + gx0 + ${p}u; let d = px * ${groups}u + g0;
+    destination[d] = activate(c${p}_0 + bias0, px, g0);
+    destination[d + 1u] = activate(c${p}_1 + bias1, px, g0 + 1u);
+    destination[d + 2u] = activate(c${p}_2 + bias2, px, g0 + 2u);
+  }`).join('\n  ')}
+}
+`
+  }
+
+  if (layer.inputChannels === 192 && layer.kernel === 1 && layer.outputChannels % 12 === 0) {
+    const wgY = groups / 3
+    const threads = 16 * wgY
+    const wStepQuads = 16 * groups
+    const innerStep = useF16Tap
+      ? `var t0_0 = Quad(Scalar(0)); var t0_1 = Quad(Scalar(0)); var t0_2 = Quad(Scalar(0));
+    var t1_0 = Quad(Scalar(0)); var t1_1 = Quad(Scalar(0)); var t1_2 = Quad(Scalar(0));
+    var t2_0 = Quad(Scalar(0)); var t2_1 = Quad(Scalar(0)); var t2_2 = Quad(Scalar(0));
+    var t3_0 = Quad(Scalar(0)); var t3_1 = Quad(Scalar(0)); var t3_2 = Quad(Scalar(0));
+    for (var q = 0u; q < 4u; q++) {
+      let a0 = tileSrc[p0 * 4u + q]; let a1 = tileSrc[(p0 + 1u) * 4u + q];
+      let a2 = tileSrc[(p0 + 2u) * 4u + q]; let a3 = tileSrc[(p0 + 3u) * 4u + q];
+      ${(['x', 'y', 'z', 'w'] as const).map((ch, s) => `{
+        let wb = (q * 4u + ${s}u) * ${groups}u + g0;
+        let b0 = tileW[wb]; let b1 = tileW[wb + 1u]; let b2 = tileW[wb + 2u];
+        let s0 = Quad(a0.${ch}); let s1 = Quad(a1.${ch}); let s2 = Quad(a2.${ch}); let s3 = Quad(a3.${ch});
+        t0_0 = fma(s0, b0, t0_0); t0_1 = fma(s0, b1, t0_1); t0_2 = fma(s0, b2, t0_2);
+        t1_0 = fma(s1, b0, t1_0); t1_1 = fma(s1, b1, t1_1); t1_2 = fma(s1, b2, t1_2);
+        t2_0 = fma(s2, b0, t2_0); t2_1 = fma(s2, b1, t2_1); t2_2 = fma(s2, b2, t2_2);
+        t3_0 = fma(s3, b0, t3_0); t3_1 = fma(s3, b1, t3_1); t3_2 = fma(s3, b2, t3_2);
+      }`).join('\n      ')}
+    }
+    c0_0 += vec4f(t0_0); c0_1 += vec4f(t0_1); c0_2 += vec4f(t0_2);
+    c1_0 += vec4f(t1_0); c1_1 += vec4f(t1_1); c1_2 += vec4f(t1_2);
+    c2_0 += vec4f(t2_0); c2_1 += vec4f(t2_1); c2_2 += vec4f(t2_2);
+    c3_0 += vec4f(t3_0); c3_1 += vec4f(t3_1); c3_2 += vec4f(t3_2);`
+      : `for (var q = 0u; q < 4u; q++) {
+      let a0 = tileSrc[p0 * 4u + q]; let a1 = tileSrc[(p0 + 1u) * 4u + q];
+      let a2 = tileSrc[(p0 + 2u) * 4u + q]; let a3 = tileSrc[(p0 + 3u) * 4u + q];
+      ${(['x', 'y', 'z', 'w'] as const).map((ch, s) => `{
+        let wb = (q * 4u + ${s}u) * ${groups}u + g0;
+        let b0 = tileW[wb]; let b1 = tileW[wb + 1u]; let b2 = tileW[wb + 2u];
+        let s0 = vec4f(a0.${ch}); let s1 = vec4f(a1.${ch}); let s2 = vec4f(a2.${ch}); let s3 = vec4f(a3.${ch});
+        c0_0 = fma(s0, b0, c0_0); c0_1 = fma(s0, b1, c0_1); c0_2 = fma(s0, b2, c0_2);
+        c1_0 = fma(s1, b0, c1_0); c1_1 = fma(s1, b1, c1_1); c1_2 = fma(s1, b2, c1_2);
+        c2_0 = fma(s2, b0, c2_0); c2_1 = fma(s2, b1, c2_1); c2_2 = fma(s2, b2, c2_2);
+        c3_0 = fma(s3, b0, c3_0); c3_1 = fma(s3, b1, c3_1); c3_2 = fma(s3, b2, c3_2);
+      }`).join('\n      ')}
+    }`
+    return prelude(precision) + /* wgsl */ `
+struct Params { width: u32, height: u32, weightOffset: u32, biasOffset: u32 }
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read> source: array<Quad>;
+@group(0) @binding(2) var<storage, read> weights: array<Quad>;
+@group(0) @binding(3) var<storage, read_write> destination: array<Quad>;
+@group(0) @binding(4) var<storage, read> concat1: array<Quad>;
+@group(0) @binding(5) var<storage, read> concat2: array<Quad>;
+@group(0) @binding(6) var<storage, read> concat3: array<Quad>;
+var<workgroup> tileSrc: array<Quad, 256>;
+var<workgroup> tileW: array<Quad, ${wStepQuads}>;
+${activateFn}
+@compute @workgroup_size(16, ${wgY}, 1)
+fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_id) local: vec3u, @builtin(local_invocation_index) lane: u32) {
+  let total = params.width * params.height;
+  let basePixel = wg.x * 64u;
+  let p0 = local.x * 4u; let g0 = local.y * 3u;
+  let wBase = params.weightOffset / 4u;
+  var c0_0 = vec4f(0); var c0_1 = vec4f(0); var c0_2 = vec4f(0);
+  var c1_0 = vec4f(0); var c1_1 = vec4f(0); var c1_2 = vec4f(0);
+  var c2_0 = vec4f(0); var c2_1 = vec4f(0); var c2_2 = vec4f(0);
+  var c3_0 = vec4f(0); var c3_1 = vec4f(0); var c3_2 = vec4f(0);
+  for (var step = 0u; step < 12u; step++) {
+    let part = step / 3u;
+    let qStart = (step - part * 3u) * 4u;
+    for (var e = lane; e < 256u; e += ${threads}u) {
+      let p = e / 4u; let q = e - p * 4u;
+      let gp = basePixel + p;
+      var v = Quad(Scalar(0));
+      if (gp < total) {
+        let off = gp * 12u + qStart + q;
+        if (part == 0u) { v = source[off]; }
+        else if (part == 1u) { v = concat1[off]; }
+        else if (part == 2u) { v = concat2[off]; }
+        else { v = concat3[off]; }
+      }
+      tileSrc[e] = v;
+    }
+    let wOff = wBase + step * ${wStepQuads}u;
+    for (var e = lane; e < ${wStepQuads}u; e += ${threads}u) { tileW[e] = weights[wOff + e]; }
+    workgroupBarrier();
+    ${innerStep}
+    workgroupBarrier();
+  }
+  let bb = params.biasOffset / 4u + g0;
+  let bias0 = vec4f(weights[bb]); let bias1 = vec4f(weights[bb + 1u]); let bias2 = vec4f(weights[bb + 2u]);
+  let gp0 = basePixel + p0;
+  ${[0, 1, 2, 3].map(p => `if (gp0 + ${p}u < total) {
+    let px = gp0 + ${p}u; let d = px * ${groups}u + g0;
+    destination[d] = activate(c${p}_0 + bias0, px, g0);
+    destination[d + 1u] = activate(c${p}_1 + bias1, px, g0 + 1u);
+    destination[d + 2u] = activate(c${p}_2 + bias2, px, g0 + 2u);
+  }`).join('\n  ')}
+}
+`
+  }
+
+  if (layer.inputChannels === 48 && layer.kernel === 3 && layer.outputChannels % 12 === 0) {
+    const wgY = groups / 3
+    const threads = 16 * wgY
+    const innerTap = useF16Tap
+      ? `var t0_0 = Quad(Scalar(0)); var t0_1 = Quad(Scalar(0)); var t0_2 = Quad(Scalar(0));
+      var t1_0 = Quad(Scalar(0)); var t1_1 = Quad(Scalar(0)); var t1_2 = Quad(Scalar(0));
+      var t2_0 = Quad(Scalar(0)); var t2_1 = Quad(Scalar(0)); var t2_2 = Quad(Scalar(0));
+      var t3_0 = Quad(Scalar(0)); var t3_1 = Quad(Scalar(0)); var t3_2 = Quad(Scalar(0));
+      for (var q = 0u; q < 4u; q++) {
+        let a0 = halo[hBase + q]; let a1 = halo[hBase + 4u + q];
+        let a2 = halo[hBase + 8u + q]; let a3 = halo[hBase + 12u + q];
+        ${(['x', 'y', 'z', 'w'] as const).map((ch, s) => `{
+          let wb = wOff + (q * 4u + ${s}u) * ${groups}u + g0;
+          let b0 = weights[wb]; let b1 = weights[wb + 1u]; let b2 = weights[wb + 2u];
+          let s0 = Quad(a0.${ch}); let s1 = Quad(a1.${ch}); let s2 = Quad(a2.${ch}); let s3 = Quad(a3.${ch});
+          t0_0 = fma(s0, b0, t0_0); t0_1 = fma(s0, b1, t0_1); t0_2 = fma(s0, b2, t0_2);
+          t1_0 = fma(s1, b0, t1_0); t1_1 = fma(s1, b1, t1_1); t1_2 = fma(s1, b2, t1_2);
+          t2_0 = fma(s2, b0, t2_0); t2_1 = fma(s2, b1, t2_1); t2_2 = fma(s2, b2, t2_2);
+          t3_0 = fma(s3, b0, t3_0); t3_1 = fma(s3, b1, t3_1); t3_2 = fma(s3, b2, t3_2);
+        }`).join('\n        ')}
+      }
+      c0_0 += vec4f(t0_0); c0_1 += vec4f(t0_1); c0_2 += vec4f(t0_2);
+      c1_0 += vec4f(t1_0); c1_1 += vec4f(t1_1); c1_2 += vec4f(t1_2);
+      c2_0 += vec4f(t2_0); c2_1 += vec4f(t2_1); c2_2 += vec4f(t2_2);
+      c3_0 += vec4f(t3_0); c3_1 += vec4f(t3_1); c3_2 += vec4f(t3_2);`
+      : `for (var q = 0u; q < 4u; q++) {
+        let a0 = halo[hBase + q]; let a1 = halo[hBase + 4u + q];
+        let a2 = halo[hBase + 8u + q]; let a3 = halo[hBase + 12u + q];
+        ${(['x', 'y', 'z', 'w'] as const).map((ch, s) => `{
+          let wb = wOff + (q * 4u + ${s}u) * ${groups}u + g0;
+          let b0 = weights[wb]; let b1 = weights[wb + 1u]; let b2 = weights[wb + 2u];
+          let s0 = vec4f(a0.${ch}); let s1 = vec4f(a1.${ch}); let s2 = vec4f(a2.${ch}); let s3 = vec4f(a3.${ch});
+          c0_0 = fma(s0, b0, c0_0); c0_1 = fma(s0, b1, c0_1); c0_2 = fma(s0, b2, c0_2);
+          c1_0 = fma(s1, b0, c1_0); c1_1 = fma(s1, b1, c1_1); c1_2 = fma(s1, b2, c1_2);
+          c2_0 = fma(s2, b0, c2_0); c2_1 = fma(s2, b1, c2_1); c2_2 = fma(s2, b2, c2_2);
+          c3_0 = fma(s3, b0, c3_0); c3_1 = fma(s3, b1, c3_1); c3_2 = fma(s3, b2, c3_2);
+        }`).join('\n        ')}
+      }`
+    return prelude(precision) + /* wgsl */ `
+struct Params { width: u32, height: u32, weightOffset: u32, biasOffset: u32 }
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read> source: array<Quad>;
+@group(0) @binding(2) var<storage, read> weights: array<Quad>;
+@group(0) @binding(3) var<storage, read_write> destination: array<Quad>;
+${attention ? '@group(0) @binding(4) var<storage, read> residual: array<Quad>;' : ''}
+var<workgroup> halo: array<Quad, 400>;
+${activateFn}
+@compute @workgroup_size(16, ${wgY}, 1)
+fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_id) local: vec3u, @builtin(local_invocation_index) lane: u32) {
+  let w = params.width; let h = params.height;
+  let wi = i32(w); let hi = i32(h);
+  let ox0 = i32(wg.x * 8u) - 1; let oy0 = i32(wg.y * 8u) - 1;
+  let row = local.x / 2u; let colBase = (local.x & 1u) * 4u; let g0 = local.y * 3u;
+  let wBase = params.weightOffset / 4u;
+  var c0_0 = vec4f(0); var c0_1 = vec4f(0); var c0_2 = vec4f(0);
+  var c1_0 = vec4f(0); var c1_1 = vec4f(0); var c1_2 = vec4f(0);
+  var c2_0 = vec4f(0); var c2_1 = vec4f(0); var c2_2 = vec4f(0);
+  var c3_0 = vec4f(0); var c3_1 = vec4f(0); var c3_2 = vec4f(0);
+  for (var chunk = 0u; chunk < 3u; chunk++) {
+    let qStart = chunk * 4u;
+    for (var e = lane; e < 400u; e += ${threads}u) {
+      let hp = e / 4u; let q = e - hp * 4u;
+      let hy = hp / 10u; let hx = hp - hy * 10u;
+      let sx = ox0 + i32(hx); let sy = oy0 + i32(hy);
+      var v = Quad(Scalar(0));
+      if (sx >= 0 && sy >= 0 && sx < wi && sy < hi) {
+        v = source[(u32(sy) * w + u32(sx)) * 12u + qStart + q];
+      }
+      halo[e] = v;
     }
     workgroupBarrier();
-    for (var k = 0u; k < 48u; k++) {
-      let a = vec4f(tileSource[k * 8u + local.x]);
-      let b = vec4f(tileWeights[k * ${groups}u + local.y]);
-      sum0 = fma(vec4f(a.x), b, sum0); sum1 = fma(vec4f(a.y), b, sum1);
-      sum2 = fma(vec4f(a.z), b, sum2); sum3 = fma(vec4f(a.w), b, sum3);
+    for (var tap = 0u; tap < 9u; tap++) {
+      let dy = tap / 3u; let dx = tap - dy * 3u;
+      let hBase = ((row + dy) * 10u + colBase + dx) * 4u;
+      let wOff = wBase + (tap * 48u + chunk * 16u) * ${groups}u;
+      ${innerTap}
     }
     workgroupBarrier();
   }
-  let bias = vec4f(weights[params.biasOffset / 4u + local.y]);
-  let pixel = workgroup.x * 32u + local.x * 4u;
-  if (pixel < params.width * params.height) { destination[pixel * ${groups}u + local.y] = activate(sum0 + bias, pixel, local.y); }
-  if (pixel + 1u < params.width * params.height) { destination[(pixel + 1u) * ${groups}u + local.y] = activate(sum1 + bias, pixel + 1u, local.y); }
-  if (pixel + 2u < params.width * params.height) { destination[(pixel + 2u) * ${groups}u + local.y] = activate(sum2 + bias, pixel + 2u, local.y); }
-  if (pixel + 3u < params.width * params.height) { destination[(pixel + 3u) * ${groups}u + local.y] = activate(sum3 + bias, pixel + 3u, local.y); }
+  let gy = wg.y * 8u + row;
+  if (gy >= h) { return; }
+  let gx0 = wg.x * 8u + colBase;
+  let bb = params.biasOffset / 4u + g0;
+  let bias0 = vec4f(weights[bb]); let bias1 = vec4f(weights[bb + 1u]); let bias2 = vec4f(weights[bb + 2u]);
+  ${[0, 1, 2, 3].map(p => `if (gx0 + ${p}u < w) {
+    let px = gy * w + gx0 + ${p}u; let d = px * ${groups}u + g0;
+    destination[d] = activate(c${p}_0 + bias0, px, g0);
+    destination[d + 1u] = activate(c${p}_1 + bias1, px, g0 + 1u);
+    destination[d + 2u] = activate(c${p}_2 + bias2, px, g0 + 2u);
+  }`).join('\n  ')}
 }
 `
+  }
+
+  throw new Error(`Unsupported SPAN layer geometry: ${layer.inputChannels}->${layer.outputChannels} k=${layer.kernel}`)
 }
 
 function inputWgsl(precision: SpanPrecision): string {
@@ -280,7 +506,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
 `
 }
 
-interface Dispatch { pipeline: GpuPipeline; bindGroup: object }
+interface Dispatch { pipeline: GpuPipeline; bindGroup: object; workgroupsX: number; workgroupsY?: number }
 
 export interface SpanCreateOptions {
   signal?: AbortSignal
@@ -296,8 +522,9 @@ export class SpanModel {
   private uniforms: GpuBuffer[] = []
   private dispatches: Dispatch[] = []
   private input: GpuBuffer | null = null
+  private inputBindGroups = new WeakMap<GpuTexture, object>()
   private output: GpuTexture | null = null
-  private shuffle: Dispatch | null = null
+  private shuffle: { pipeline: GpuPipeline; bindGroup: object } | null = null
   private width = 0
   private height = 0
   private outputFormat: SpanOutputFormat = 'rgba16float'
@@ -422,7 +649,11 @@ export class SpanModel {
         ]
         if (layer.residual >= 0) entries.push({ binding: 4, resource: { buffer: outputs[layer.residual]! } })
         if (sources.length > 1) for (let i = 1; i < sources.length; i++) entries.push({ binding: i + 3, resource: { buffer: sources[i]! } })
-        this.dispatches.push({ pipeline, bindGroup: this.device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries }) })
+        if (layer.inputChannels === 192) {
+          this.dispatches.push({ pipeline, bindGroup: this.device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries }), workgroupsX: Math.ceil((width * height) / 64) })
+        } else {
+          this.dispatches.push({ pipeline, bindGroup: this.device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries }), workgroupsX: Math.ceil(width / 8), workgroupsY: Math.ceil(height / 8) })
+        }
       }
       this.output = this.device.createTexture({ label: 'span-pixel-shuffle', size: { width: width * 2, height: height * 2 }, format,
         usage: textureUsage.STORAGE_BINDING | textureUsage.TEXTURE_BINDING | textureUsage.COPY_SRC })
@@ -440,16 +671,26 @@ export class SpanModel {
   encode(encoder: GpuEncoder, source: GpuTexture, timestampWrites?: Descriptor): void {
     if (this.disposed || !this.input || !this.shuffle) throw new Error('SPAN not prepared')
     const inputPipeline = this.pipelines.get('input')!
+    let inputBindGroup = this.inputBindGroups.get(source)
+    if (!inputBindGroup) {
+      inputBindGroup = this.device.createBindGroup({
+        layout: inputPipeline.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: source.createView() },
+          { binding: 1, resource: { buffer: this.input } },
+        ],
+      })
+      this.inputBindGroups.set(source, inputBindGroup)
+    }
     const pass = encoder.beginComputePass({ label: `span-${this.precision}`, ...(timestampWrites ? { timestampWrites } : {}) })
     pass.setPipeline(inputPipeline)
-    pass.setBindGroup(0, this.device.createBindGroup({ layout: inputPipeline.getBindGroupLayout(0), entries: [
-      { binding: 0, resource: source.createView() }, { binding: 1, resource: { buffer: this.input } },
-    ] }))
+    pass.setBindGroup(0, inputBindGroup)
     pass.dispatchWorkgroups(Math.ceil(this.width / 8), Math.ceil(this.height / 8))
     for (const dispatch of this.dispatches) {
       pass.setPipeline(dispatch.pipeline)
       pass.setBindGroup(0, dispatch.bindGroup)
-      pass.dispatchWorkgroups(Math.ceil(this.width * this.height / 32))
+      if (dispatch.workgroupsY !== undefined) pass.dispatchWorkgroups(dispatch.workgroupsX, dispatch.workgroupsY)
+      else pass.dispatchWorkgroups(dispatch.workgroupsX)
     }
     pass.setPipeline(this.shuffle.pipeline)
     pass.setBindGroup(0, this.shuffle.bindGroup)
@@ -468,7 +709,7 @@ export class SpanModel {
     for (const uniform of this.uniforms) safeDestroy(uniform)
     safeDestroy(this.output)
     this.buffers = []; this.uniforms = []; this.dispatches = []
-    this.input = null; this.output = null; this.shuffle = null
+    this.input = null; this.inputBindGroups = new WeakMap(); this.output = null; this.shuffle = null
   }
 
   dispose(): void {

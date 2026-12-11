@@ -1,5 +1,6 @@
 import { useEffect, useRef } from 'react'
 import { ErrorText } from '../ui/ErrorDetails'
+import { DanmakuColorPicker, danmakuInputTextStyle, type ColorPopoverControl } from './DanmakuColorPicker'
 import { BrowserImportButton } from './login/BrowserLoginImport'
 import {
   HUYA_MESSAGE_LIMIT,
@@ -25,9 +26,11 @@ function StandaloneHuyaComposer({ room, connected, onLogin }: { room: string; co
 function HuyaComposerView({ composer, onLogin }: { composer: HuyaComposerState; onLogin: () => void }): React.ReactNode {
   const box = useRef<HTMLTextAreaElement | null>(null)
   const composing = useRef(false)
+  const colorControl = useRef<ColorPopoverControl | null>(null)
   const {
-    account, accountFailure, connected, draft, setDraft, remaining,
+    room, account, accountFailure, connected, draft, setDraft, remaining,
     editable, normalizedLength, invalid, blocked, needsReloginCookie, refresh, sendDraft, focusRequest,
+    selectedColor, selectedColorHex, colorPalette, colorLoading, colorSaving, colorError, loadColorPalette, selectColor,
   } = composer
 
   useEffect(() => {
@@ -40,7 +43,7 @@ function HuyaComposerView({ composer, onLogin }: { composer: HuyaComposerState; 
 
   return (
     <form
-      className="say"
+      className="say has-color"
       aria-label="虎牙弹幕发送"
       onKeyDown={event => {
         // Never allow a held Enter/Space key repeat to re-submit a restored draft after failure.
@@ -57,12 +60,19 @@ function HuyaComposerView({ composer, onLogin }: { composer: HuyaComposerState; 
         value={draft}
         disabled={!editable}
         spellCheck={false}
+        style={danmakuInputTextStyle('huya', selectedColor, selectedColorHex)}
         placeholder="弹幕内容"
         onFocus={() => { void refresh(false) }}
         onChange={event => { setDraft(event.target.value) }}
         onCompositionStart={() => { composing.current = true }}
         onCompositionEnd={() => { composing.current = false }}
         onKeyDown={event => {
+          if (event.key === 'Escape' && colorControl.current?.isOpen()) {
+            event.preventDefault()
+            event.stopPropagation()
+            colorControl.current.close()
+            return
+          }
           if (event.key !== 'Enter') return
           if (event.repeat) { event.preventDefault(); return }
           if (event.shiftKey || composing.current || event.nativeEvent.isComposing || event.keyCode === 229) return
@@ -70,6 +80,23 @@ function HuyaComposerView({ composer, onLogin }: { composer: HuyaComposerState; 
           void sendDraft()
         }}
       />
+      {room && (
+        <DanmakuColorPicker
+          platform="huya"
+          room={room}
+          canLoad={connected && account?.loggedIn === true}
+          canSelect={editable}
+          selectedColor={selectedColor}
+          selectedColorHex={selectedColorHex}
+          palette={colorPalette}
+          loading={colorLoading}
+          saving={colorSaving}
+          error={colorError}
+          controlRef={colorControl}
+          onLoadPalette={loadColorPalette}
+          onSelectColor={selectColor}
+        />
+      )}
       <button
         type="submit"
         className="say-send"

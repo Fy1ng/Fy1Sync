@@ -323,6 +323,13 @@ export function ManualCookieImportDialog({ request, onImported, onClose }: {
       {platform === 'douyin' && phase !== 'result' && (
         <p className="note-warn" role="note">仅导入 Cookie 无法补全弹幕发送所需的设备签名授权，需通过应用内登录补全</p>
       )}
+      {platform === 'youtube' && phase !== 'result' && (
+        <p className="note-warn" role="note">
+          {youtubeOfficialLogin
+            ? '检测到已有 YouTube 独立窗口登录态，不建议使用手动导入 Cookie 覆盖。手动导出的 Cookie 不会自动续期，且易受原浏览器后台轮换影响而失效。'
+            : '直接从日常浏览器导出的 YouTube Cookie 会因后台轮换凭据而快速失效，且不会自动续期。建议优先在账号设置中点击 YouTube「登录」使用独立窗口登录；若需手动导入，请在无痕/隐私窗口登录 YouTube 后访问 https://www.youtube.com/robots.txt 导出 Cookie 并立即关闭无痕窗口，且保持与取流相同的代理出口。'}
+        </p>
+      )}
       {showInputArea && <>
         <label className="field-stack manual-cookie-field">
           <span>Cookie 内容</span>

@@ -8,7 +8,7 @@ import { MediaGateway } from './mediaGateway'
 import './networkRuntime'
 import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, nativeTheme, Notification, powerMonitor, protocol, screen, session, shell, safeStorage, type WebContents } from 'electron'
 import { AsyncLocalStorage } from 'node:async_hooks'
-import { join, resolve } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { tmpdir } from 'node:os'
 import { existsSync, mkdirSync, mkdtempSync, rmSync, watchFile, unwatchFile } from 'node:fs'
 import { readFile } from 'node:fs/promises'
@@ -32,7 +32,8 @@ import { ApplicationLifecycle, ProcessExitCoordinator, createStartupFailureRepor
 import { createWorkspaceHandlers, stopPlayerConnections, WindowWorkspace, type ManagedWindowPort } from './windowWorkspace'
 import { BufferManager } from './bufferManager'
 import { pullAdaptive, AdaptivePullError } from './adaptivePuller'
-import { ChromeLoginDriver, LoginManager, type LoginPlatform } from './login'
+import { ChromeLoginDriver, LoginManager, resolveLoginBrowserProxy, type LoginPlatform } from './login'
+import { YouTubeCookieRotator } from './youtubeCookieRotator'
 import { DouyinEmbeddedLoginFixtures } from './douyinEmbeddedLoginFixtures'
 import { CookieStore } from './cookies'
 import { EmbeddedLoginController } from './embeddedLogin'
@@ -99,9 +100,19 @@ import { parseAppUpdateSource, type AppUpdateSource } from './appUpdateService'
 import { FeatureApi, FeatureApiError } from '../server/featureApi'
 import { parseOnlineUpdateSource } from './onlineUpdateManifest'
 import { cleanupLegacyFrontendUpdates, OnlineUpdateService } from './onlineUpdateService'
+import { OnlineUpdateScheduler, PERIODIC_UPDATE_CHECK_INTERVAL_MS } from './onlineUpdateScheduler'
 import { createOnlineUpdateHandlers } from './onlineUpdateHandlers'
+import {
+  canPerformCoreSlotUpdateSync,
+  readCoreSlotStateSync,
+  readInstalledRuntimeFingerprintSync,
+  reconcileNsisUninstallRegistrySync,
+  withInstallMutex,
+  type CoreSlotId,
+} from './coreSlots'
+import type { CoreBootRuntimeBridge } from './coreBootstrap'
 import { PeerSyncService } from './peerSyncService'
-import { launchApplicationInstaller, supportsApplicationInstall } from './applicationInstaller'
+import { InstallerAuthorizationRevokedError, launchApplicationInstaller, supportsApplicationInstall } from './applicationInstaller'
 import { createCrashLogger, type CrashLogger } from './crashLogger'
 import {
   HardwareAccelerationError,
@@ -115,13 +126,24 @@ import {
 import onlineUpdateSource from '../packaging/online-update-source.json'
 import appPackage from '../package.json'
 
-const networkRuntimePath = app.isPackaged
-  ? join(process.resourcesPath, 'app.asar.unpacked', 'electron', 'network-runtime.cjs')
-  : join(__dirname, 'network-runtime.cjs')
+const bootstrapGlobals = globalThis as typeof globalThis & {
+  __FY1SYNC_SCHEMES_REGISTERED__?: boolean
+  __FY1SYNC_SINGLE_INSTANCE_LOCKED__?: boolean
+  __FY1SYNC_DISPOSABLE_USER_DATA__?: string | null
+  __FY1SYNC_CORE_BOOT__?: CoreBootRuntimeBridge
+}
+const coreBoot = bootstrapGlobals.__FY1SYNC_CORE_BOOT__
 
-protocol.registerSchemesAsPrivileged([{ scheme: 'app', privileges: {
-  standard: true, secure: true, supportFetchAPI: true, stream: true, corsEnabled: true,
-} }])
+const networkRuntimePath = coreBoot?.networkRuntimePath
+  ?? (app.isPackaged
+    ? join(process.resourcesPath, 'app.asar.unpacked', 'electron', 'network-runtime.cjs')
+    : join(__dirname, 'network-runtime.cjs'))
+
+if (!bootstrapGlobals.__FY1SYNC_SCHEMES_REGISTERED__) {
+  protocol.registerSchemesAsPrivileged([{ scheme: 'app', privileges: {
+    standard: true, secure: true, supportFetchAPI: true, stream: true, corsEnabled: true,
+  } }])
+}
 for (const stream of [process.stdout, process.stderr]) {
   stream?.on?.('error', (error: NodeJS.ErrnoException) => {
     if (error?.code === 'EPIPE' || error?.code === 'ERR_STREAM_DESTROYED' || error?.code === 'EOF') return
@@ -135,30 +157,32 @@ const hiddenTestWindows = process.env.STREAM_SYNC_E2E === '1' && process.env.STR
 if (hiddenTestWindows) {
   for (const name of ['disable-background-timer-throttling', 'disable-renderer-backgrounding', 'disable-backgrounding-occluded-windows']) app.commandLine.appendSwitch(name)
 }
-let disposableOfflineUserDataDir: string | null = null
-try {
-  const isolated = resolveIsolatedUserDataDir(
-    process.env,
-    app.getPath('userData'),
-    {
-      disposableRoot: tmpdir(),
-      createDisposableDir: root => mkdtempSync(join(root, 'fy1sync-offline-')),
-    },
-  )
-  if (isolated.path) {
-    mkdirSync(isolated.path, { recursive: true })
-    app.setPath('userData', isolated.path)
-    app.setPath('sessionData', isolated.path)
-    if (isolated.disposable) disposableOfflineUserDataDir = isolated.path
+let disposableOfflineUserDataDir: string | null = bootstrapGlobals.__FY1SYNC_DISPOSABLE_USER_DATA__ ?? null
+if (bootstrapGlobals.__FY1SYNC_SINGLE_INSTANCE_LOCKED__ === undefined) {
+  try {
+    const isolated = resolveIsolatedUserDataDir(
+      process.env,
+      app.getPath('userData'),
+      {
+        disposableRoot: tmpdir(),
+        createDisposableDir: root => mkdtempSync(join(root, 'fy1sync-offline-')),
+      },
+    )
+    if (isolated.path) {
+      mkdirSync(isolated.path, { recursive: true })
+      app.setPath('userData', isolated.path)
+      app.setPath('sessionData', isolated.path)
+      if (isolated.disposable) disposableOfflineUserDataDir = isolated.path
+    }
+  } catch {
+    app.exit(1)
+    process.exit(1)
   }
-} catch {
-  app.exit(1)
-  process.exit(1)
 }
 // One app per data directory: two would write the same cookie, account and buffer files with
 // nothing to order the writes. Electron keys the lock to userData, so a separate test profile
 // still runs alongside the installed app. A second launch brings the first window forward.
-const primaryInstance = app.requestSingleInstanceLock()
+const primaryInstance = bootstrapGlobals.__FY1SYNC_SINGLE_INSTANCE_LOCKED__ ?? app.requestSingleInstanceLock()
 if (!primaryInstance) app.quit()
 // Probe existing userData before boot creates logs, migrates cookies, or initializes stores.
 const onboardingBootstrap = primaryInstance
@@ -219,6 +243,9 @@ if (startupGuard) {
     uncleanBoots: bootDecision.state.uncleanBoots,
     gpuCrashCount: bootDecision.state.gpuCrashCount,
     rendererCrashCount: bootDecision.state.rendererCrashCount,
+    coreSlot: coreBoot?.activeSlot ?? null,
+    corePhase: coreBoot?.phase ?? null,
+    coreRolledBackOnBoot: coreBoot?.rolledBackOnBoot ?? false,
   })
   if (bootDecision.selfHealed) {
     crashLogger.warn('boot-self-healed', undefined, {
@@ -287,6 +314,12 @@ const reportStartupFailure = createStartupFailureReporter({
     fatalSessionCrash = true
     crashLogger.error('startup-failure', error)
   },
+  onBeforeReport: error => {
+    if (!coreBoot || coreBoot.phase !== 'verifying' || !coreBoot.isVerificationOwner) return false
+    const detail = error instanceof Error ? `startup-failure: ${error.message}` : 'startup-failure'
+    crashLogger.warn('core-update-startup-rollback', error, { txId: coreBoot.txId, activeSlot: coreBoot.activeSlot })
+    return coreBoot.rollbackAndRelaunch(detail.slice(0, 240))
+  },
   showErrorBox: (title, content) => dialog.showErrorBox(title, content),
   showRecoveryDialog: ({ title, content }) => {
     if (!app.isReady()) throw new Error('app-not-ready')
@@ -303,6 +336,7 @@ const reportStartupFailure = createStartupFailureReporter({
     return response === 0 ? 'safe-restart' : response === 1 ? 'open-logs' : 'exit'
   },
   onSafeRestart: () => {
+    coreBoot?.markSafeRestartHandoff(app.getPath('userData'))
     const purged = startupGuard?.prepareSafeRestart() ?? []
     crashLogger.warn('manual-safe-restart', undefined, { cachesPurged: purged })
     // Release the lock before relaunch so the new instance can acquire it on Windows.
@@ -390,6 +424,7 @@ async function start(): Promise<void> {
   let workspace!: WindowWorkspace
   const windowDocumentGenerations = new Map<number, number>()
   const navigatingWindows = new Set<number>()
+  const loadedPrimaryWindows = new Set<number>()
   const bumpWindowGeneration = (id: number) => {
     windowDocumentGenerations.set(id, (windowDocumentGenerations.get(id) ?? 0) + 1)
   }
@@ -505,7 +540,14 @@ async function start(): Promise<void> {
   const officialRoomFixture: string[] = []
   let renewalFixture: { stock: number; outcome: 'receipt-received' | 'unknown' } | null = null
   const renewalDonationsFixture: Array<Omit<DouyuBackpackDonation, 'expectedUid'>> = []
-  const browserLogin = new ChromeLoginDriver()
+  const browserLogin = new ChromeLoginDriver({
+    resolveProxy: platform => platform === 'youtube' ? resolveLoginBrowserProxy(preferences.mediaOptions(), platform) : undefined,
+  })
+  const youtubeRotator = new YouTubeCookieRotator({
+    enabled: !offlineE2e,
+    proxy,
+    network: () => network.mediaContext('youtube'),
+  })
   mkdirSync(userDataDir,{recursive:true})
   let douyinSigning: DouyinSigningStore | undefined
   try { douyinSigning = new DouyinSigningStore(userDataDir, { protection: safeStorage }) }
@@ -557,6 +599,7 @@ async function start(): Promise<void> {
     // The offline suite has no platform to ask.
     ...(offlineE2e ? {} : { identify: identityVerifier }),
     ...(douyinSigning && resolve(directory)===resolve(userDataDir) ? {douyinSigning} : {}),
+    ...(resolve(directory) === resolve(userDataDir) ? { youtubeRotator } : {}),
     embeddedDriver: { async login(request) {
       const { platform, signal, destination } = request
       if (!app.isPackaged && offlineE2e && douyuToolsFixture && platform === 'douyu') {
@@ -574,6 +617,9 @@ async function start(): Promise<void> {
     } },
   })
   const logins = createLogin(userDataDir)
+  if (!offlineE2e) {
+    youtubeRotator.startBackground(rotate => logins.rotateYoutubeCookiesInBackground(rotate))
+  }
   let publishHuyaAccount: ((event: { accountEpoch: number }) => void) | undefined
   const browserImportFixtures = !app.isPackaged && offlineE2e ? new BrowserImportFixtures() : null
   const douyinSendFixture = !app.isPackaged && offlineE2e ? new DouyinMessageFixtures() : null
@@ -712,6 +758,7 @@ async function start(): Promise<void> {
         if (event.type === 'invalidated' || event.type === 'removed') {
           douyuTasks!.pauseAccount(event.accountId, '账号登录状态已变化，请重新启动任务')
           douyuRenewal?.invalidate(event.accountId)
+          douyuMessageSender?.invalidateAccount(event.accountId)
         }
         douyuTasks!.setActiveAccount(douyuAccounts!.activeAccountId)
       })
@@ -772,6 +819,7 @@ async function start(): Promise<void> {
       ? douyuAccounts ? douyuAccounts.activeCookieHeader(url) : Promise.resolve('')
       : logins.cookieHeader(platform, url),
     twitchAuthorization: (url?: string) => logins.twitchAuthorization(url),
+    youtubeAuthRevision: () => logins.credentialRevision('youtube'),
   }
   const browserImports = new BrowserLoginImport({
     supported: process.platform === 'win32' || !!browserImportFixtures,
@@ -828,7 +876,7 @@ async function start(): Promise<void> {
   }
   const tools = new DesktopTools(toolSettings, toolContext, managedYtdlp, process.env, !app.isPackaged)
   const diagnostics = new AcquisitionDiagnostics({
-    app: { version: app.getVersion(), electron: process.versions.electron, node: process.versions.node,
+    app: { version: appPackage.version, electron: process.versions.electron, node: process.versions.node,
       platform: process.platform === 'win32' || process.platform === 'darwin' || process.platform === 'linux' ? process.platform : 'unknown',
       arch: ['x64', 'arm64', 'ia32', 'arm'].includes(process.arch) ? process.arch as 'x64' | 'arm64' | 'ia32' | 'arm' : 'unknown', packaged: app.isPackaged },
     tools, loginStatus: () => playbackLogins.loginStatus(),
@@ -1088,6 +1136,15 @@ async function start(): Promise<void> {
   let trustedOnlineUpdateSource: ReturnType<typeof parseOnlineUpdateSource> = null
   let onlineUpdateFixture: string | undefined
   let onlineUpdateAutoCheck = false
+  let onlineUpdateCheckIntervalMs: number | undefined
+  let onlineUpdateFixtureOverrides: {
+    installSupported?: boolean
+    coreSupported?: boolean
+    installDir?: string
+    currentRuntimeFingerprint?: string | null
+    activeCoreSlot?: CoreSlotId | null
+    requireNsisRegistry?: boolean
+  } | undefined
   try {
     trustedOnlineUpdateSource = parseOnlineUpdateSource(e2e ? null : onlineUpdateSource)
     if (!app.isPackaged && offlineE2e) {
@@ -1098,22 +1155,71 @@ async function start(): Promise<void> {
       })
       if (text) {
         if (text.length > 96 * 1_048_576) throw new Error('Large online update fixture')
-        const parsed = JSON.parse(text) as { source?: unknown; autoCheck?: unknown }
+        const parsed = JSON.parse(text) as {
+          source?: unknown
+          autoCheck?: unknown
+          checkIntervalMs?: unknown
+          installSupported?: unknown
+          coreSupported?: unknown
+          installDir?: unknown
+          currentRuntimeFingerprint?: unknown
+          activeCoreSlot?: unknown
+          requireNsisRegistry?: unknown
+        }
         trustedOnlineUpdateSource = parseOnlineUpdateSource(parsed.source)
         onlineUpdateFixture = fixture
         onlineUpdateAutoCheck = parsed.autoCheck === true
+        if (typeof parsed.checkIntervalMs === 'number' && Number.isSafeInteger(parsed.checkIntervalMs)
+          && parsed.checkIntervalMs >= 50 && parsed.checkIntervalMs <= PERIODIC_UPDATE_CHECK_INTERVAL_MS) {
+          onlineUpdateCheckIntervalMs = parsed.checkIntervalMs
+        }
+        onlineUpdateFixtureOverrides = {
+          ...(typeof parsed.installSupported === 'boolean' ? { installSupported: parsed.installSupported } : {}),
+          ...(typeof parsed.coreSupported === 'boolean' ? { coreSupported: parsed.coreSupported } : {}),
+          ...(typeof parsed.installDir === 'string' && parsed.installDir.trim() ? { installDir: parsed.installDir } : {}),
+          ...(typeof parsed.currentRuntimeFingerprint === 'string' || parsed.currentRuntimeFingerprint === null
+            ? { currentRuntimeFingerprint: parsed.currentRuntimeFingerprint } : {}),
+          ...(parsed.activeCoreSlot === 'a' || parsed.activeCoreSlot === 'b' ? { activeCoreSlot: parsed.activeCoreSlot } : {}),
+          ...(typeof parsed.requireNsisRegistry === 'boolean' ? { requireNsisRegistry: parsed.requireNsisRegistry } : {}),
+        }
       }
     }
   } catch { console.error('签名在线更新来源无效, 将停用在线更新.'); trustedOnlineUpdateSource = null }
+  const nativeInstallSupported = supportsApplicationInstall({ packaged: app.isPackaged, platform: process.platform, arch: process.arch, executable: process.execPath })
+  const coreInstallDir = onlineUpdateFixtureOverrides?.installDir
+    ?? coreBoot?.installDir
+    ?? (nativeInstallSupported ? dirname(process.execPath) : undefined)
+  const currentRuntimeFingerprint = onlineUpdateFixtureOverrides?.currentRuntimeFingerprint !== undefined
+    ? onlineUpdateFixtureOverrides.currentRuntimeFingerprint
+    : (coreInstallDir ? readInstalledRuntimeFingerprintSync(coreInstallDir, process.versions.electron) : null)
+  const nativeCoreSupported = Boolean(
+    nativeInstallSupported
+    && coreBoot
+    && coreInstallDir
+    && currentRuntimeFingerprint
+    && canPerformCoreSlotUpdateSync(coreInstallDir),
+  )
   const onlineUpdates = new OnlineUpdateService({ userDataDir, source: trustedOnlineUpdateSource,
     currentAppVersion: appPackage.version,
-    installSupported: supportsApplicationInstall({ packaged: app.isPackaged, platform: process.platform, arch: process.arch, executable: process.execPath }),
+    installSupported: onlineUpdateFixtureOverrides?.installSupported ?? nativeInstallSupported,
+    installDir: coreInstallDir,
+    coreSupported: onlineUpdateFixtureOverrides?.coreSupported ?? nativeCoreSupported,
+    currentRuntimeFingerprint,
+    activeCoreSlot: onlineUpdateFixtureOverrides?.activeCoreSlot ?? coreBoot?.activeSlot ?? null,
+    ...(onlineUpdateFixtureOverrides?.requireNsisRegistry !== undefined ? { requireNsisRegistry: onlineUpdateFixtureOverrides.requireNsisRegistry } : {}),
     ...(onlineUpdateFixture ? { resolve: async () => ['93.184.216.34'], request: (async input => {
       const text = await readFile(onlineUpdateFixture!, 'utf8')
       if (text.length > 96 * 1_048_576) throw new Error('Large online update fixture')
-      const fixture = JSON.parse(text) as { responses: Record<string, string>; fail?: boolean }
+      const fixture = JSON.parse(text) as { responses: Record<string, string>; statuses?: Record<string, number>; fail?: boolean }
       const url = input instanceof Request ? input.url : String(input)
-      if (fixture.fail || typeof fixture.responses?.[url] !== 'string') throw new Error('Offline online update fixture unavailable')
+      if (fixture.fail) throw new Error('Offline online update fixture unavailable')
+      if (typeof fixture.statuses?.[url] === 'number') {
+        return new Response(null, { status: fixture.statuses[url] })
+      }
+      if (typeof fixture.responses?.[url] !== 'string') {
+        if (url.endsWith('/manifest-v2.txt')) return new Response(null, { status: 404 })
+        throw new Error('Offline online update fixture unavailable')
+      }
       return new Response(Buffer.from(fixture.responses[url], 'base64'), { headers: { 'content-type': 'application/octet-stream' } })
     }) as typeof fetch } : {}),
   })
@@ -1133,14 +1239,39 @@ async function start(): Promise<void> {
   })
   const publishOnlineUpdate = () => features.publish({ topic: 'online-update', data: onlineUpdates.state() })
   const releaseOnlineUpdate = onlineUpdates.subscribe(publishOnlineUpdate)
-  const checkStartupUpdate = async () => {
-    const state = await onlineUpdates.check()
-    const update = state.application
-    if (state.phase !== 'idle' || !update.version || !['available', 'incompatible', 'ready'].includes(update.phase)) return
-    const owner = activePrimaryWindow()
-    if (!isValidAppWindow(owner)) return
-    owner.webContents.send('stream-syncer:features', { topic: 'startup-update', data: state })
+  const isReadyPromptWindow = (candidate: BrowserWindow | null): candidate is BrowserWindow =>
+    isValidAppWindow(candidate)
+    && !navigatingWindows.has(candidate.webContents.id)
+    && loadedPrimaryWindows.has(candidate.webContents.id)
+    && !candidate.webContents.isLoadingMainFrame()
+    && (candidate !== playerWindow || windowMode === 'single' || workspace.isPlayerPresented())
+  const isCoreVerificationPending = (): boolean => {
+    if (!coreBoot || coreBoot.phase !== 'verifying') return false
+    if (coreBoot.isVerificationOwner) return true
+    const live = readCoreSlotStateSync(coreBoot.installDir)
+    if (live?.phase === 'committed') {
+      coreBoot.phase = 'committed'
+      return false
+    }
+    return true
   }
+  const onlineUpdateScheduler = new OnlineUpdateScheduler({
+    getState: () => onlineUpdates.state(),
+    check: () => onlineUpdates.check(),
+    canCheck: () => !quitting && exitCoordinator.canBegin() && !isCoreVerificationPending(),
+    notify: state => {
+      const preferred = activePrimaryWindow()
+      const candidates = preferred ? [preferred, ...primaryWindows().filter(win => win !== preferred)] : primaryWindows()
+      const ready = candidates.filter(isReadyPromptWindow)
+      const owner = ready.find(win => !win.isMinimized() && win.isVisible()) ?? ready[0] ?? null
+      if (!owner) return false
+      owner.webContents.send('stream-syncer:features', { topic: 'startup-update', data: state })
+      return true
+    },
+    onError: error => crashLogger.warn('startup-update-prompt-failed', error),
+    intervalMs: onlineUpdateCheckIntervalMs ?? PERIODIC_UPDATE_CHECK_INTERVAL_MS,
+  })
+  const checkStartupUpdate = () => onlineUpdateScheduler.checkNow({ forcePrompt: true })
   const confirmUpdate = async (title: string, detail: string) => {
     const owner = resolveOwnerWindow(senderContext.getStore())
     if (!owner || owner.isDestroyed()) return false
@@ -1154,9 +1285,34 @@ async function start(): Promise<void> {
       if (!exitCoordinator.reserve()) return false
       let committed = false
       try {
+        const mode = onlineUpdates.applyMode()
+        if (mode === 'core') {
+          const outcome = await onlineUpdates.prepareAndSwitchCoreSlot()
+          if (!outcome.ok) {
+            crashLogger.warn('core-update-switch-rejected', undefined, {
+              busy: outcome.busy ?? false,
+              fallbackToFull: outcome.fallbackToFull,
+              message: outcome.message,
+            })
+            return false
+          }
+          crashLogger.info('core-update-switched', {
+            txId: outcome.txId,
+            targetSlot: outcome.targetSlot,
+            version: outcome.version,
+          })
+          committed = exitCoordinator.commit({ kind: 'relaunch', reason: 'core-update' }, () => app.quit())
+          return committed
+        }
         if (!await confirmUpdate('安装完整应用更新', '将结束播放、退出应用并打开安装向导。是否继续？')) return false
         const file = await onlineUpdates.installerPath()
-        committed = exitCoordinator.commit({ kind: 'installer', userDataDir, file }, () => app.quit())
+        committed = exitCoordinator.commit({
+          kind: 'installer',
+          userDataDir,
+          file,
+          verifyBeforeLaunch: () => onlineUpdates.verifyInstallerStillAuthorizedSync(file),
+          ...(coreInstallDir ? { runWithInstallLock: <T>(fn: () => T) => withInstallMutex(coreInstallDir, fn) } : {}),
+        }, () => app.quit())
         return committed
       } finally {
         if (!committed) exitCoordinator.release()
@@ -1252,6 +1408,7 @@ async function start(): Promise<void> {
   })
   let bootCompleted = false
   let healthyBootTimer: ReturnType<typeof setTimeout> | undefined
+  let onlineUpdateBootTimer: ReturnType<typeof setTimeout> | undefined
   const windowRecoveries = new Map<number, Promise<void>>()
   const retriedBundledWindows = new Set<number>()
   let sharedRecoveryPrep: Promise<void> | null = null
@@ -1313,7 +1470,13 @@ async function start(): Promise<void> {
   const lock = () => { runtime.locked = true; refreshRuntime() }
   const unlock = () => { runtime.locked = false; refreshRuntime() }
   const suspend = () => { runtime.suspended = true; backend?.pip.suspend(); refreshRuntime() }
-  const resume = () => { runtime.suspended = false; runtime.locked = isLocked(); backend?.pip.resume(); refreshRuntime() }
+  const resume = () => {
+    runtime.suspended = false
+    runtime.locked = isLocked()
+    backend?.pip.resume()
+    refreshRuntime()
+    onlineUpdateScheduler.onResume()
+  }
   powerMonitor.on('lock-screen', lock)
   powerMonitor.on('unlock-screen', unlock)
   powerMonitor.on('suspend', suspend)
@@ -1392,6 +1555,7 @@ async function start(): Promise<void> {
     winContents.on('did-start-navigation', (_event, _url, inPlace, mainFrame) => {
       if (mainFrame && !inPlace) {
         navigatingWindows.add(winContents.id)
+        loadedPrimaryWindows.delete(winContents.id)
         bumpWindowGeneration(winContents.id)
       }
     })
@@ -1400,8 +1564,14 @@ async function start(): Promise<void> {
         navigatingWindows.delete(winContents.id)
       } else {
         navigatingWindows.add(winContents.id)
+        loadedPrimaryWindows.delete(winContents.id)
       }
       bumpWindowGeneration(winContents.id)
+    })
+    winContents.on('did-finish-load', () => {
+      if (!winContents.isDestroyed() && isAppDocument(winContents.mainFrame.url) && !navigatingWindows.has(winContents.id)) {
+        loadedPrimaryWindows.add(winContents.id)
+      }
     })
     if (hiddenTestWindows) { winContents.setFrameRate(60); winContents.startPainting() }
     const releaseState = subscribeWindowState(created)
@@ -1493,6 +1663,7 @@ async function start(): Promise<void> {
       popout?.close(true)
       chatPopout?.close(true)
       navigatingWindows.add(winContents.id)
+      loadedPrimaryWindows.delete(winContents.id)
       bumpWindowGeneration(winContents.id)
       console.error(`Renderer exited (${role}): ${details.reason}, exitCode ${details.exitCode}`)
       const sandboxCrash = isWindowsSandboxInitCrash({ platform: process.platform, reason: details.reason, exitCode: details.exitCode })
@@ -1559,6 +1730,7 @@ async function start(): Promise<void> {
         if (activeChatPopout === chatPopout) activeChatPopout = null
       }
       navigatingWindows.delete(winContents.id)
+      loadedPrimaryWindows.delete(winContents.id)
       windowDocumentGenerations.delete(winContents.id)
       retriedBundledWindows.delete(winContents.id)
       windowRecoveries.delete(winContents.id)
@@ -1874,7 +2046,9 @@ async function start(): Promise<void> {
   let cleanup: Promise<void> | undefined
   dispose = () => cleanup ??= (async () => {
     if (healthyBootTimer) { clearTimeout(healthyBootTimer); healthyBootTimer = undefined }
+    if (onlineUpdateBootTimer) { clearTimeout(onlineUpdateBootTimer); onlineUpdateBootTimer = undefined }
     cancelHealthyBootTimer = undefined
+    onlineUpdateScheduler.dispose()
     activePrimaryWindow = () => null
     openMenuWindow = undefined
     beginWorkspaceQuit = undefined
@@ -1943,12 +2117,41 @@ async function start(): Promise<void> {
       cancelHealthyBootTimer = undefined
       if (bootCrashObserved) return
       startupGuard?.markHealthy()
-      crashLogger.info('boot-healthy')
-      if (trustedOnlineUpdateSource && ((!e2e && !offlineE2e) || onlineUpdateAutoCheck)) {
-        void checkStartupUpdate().catch(error => crashLogger.warn('startup-update-prompt-failed', error))
+      if (coreBoot?.phase === 'verifying') {
+        const commitResult = coreBoot.commitHealthy()
+        if (commitResult.committed) {
+          crashLogger.info('core-update-committed', {
+            version: coreBoot.version,
+            activeSlot: coreBoot.activeSlot,
+            registrySynced: commitResult.registrySynced,
+            ...(commitResult.registryError ? { registryError: commitResult.registryError } : {}),
+          })
+          onlineUpdates.pruneStagedCoreCache()
+          if (trustedOnlineUpdateSource && ((!e2e && !offlineE2e) || onlineUpdateAutoCheck) && !quitting && !fatalSessionCrash) {
+            onlineUpdateScheduler.start()
+          }
+        }
+      } else if (coreBoot?.phase === 'committed') {
+        const reconciled = reconcileNsisUninstallRegistrySync(coreBoot.installDir)
+        if (reconciled.synced) {
+          crashLogger.info('core-update-registry-reconciled', { version: reconciled.version ?? coreBoot.version })
+        } else if (reconciled.error) {
+          crashLogger.warn('core-update-registry-reconcile-failed', undefined, { version: reconciled.version ?? coreBoot.version, error: reconciled.error })
+        }
       }
+      crashLogger.info('boot-healthy')
     }, 3_000)
     healthyBootTimer.unref?.()
+  }
+  if (trustedOnlineUpdateSource && ((!e2e && !offlineE2e) || onlineUpdateAutoCheck)
+    && !(coreBoot?.phase === 'verifying' && coreBoot.isVerificationOwner)) {
+    onlineUpdateBootTimer = setTimeout(() => {
+      onlineUpdateBootTimer = undefined
+      if (quitting || fatalSessionCrash) return
+      if (coreBoot?.phase === 'verifying' && coreBoot.isVerificationOwner) return
+      onlineUpdateScheduler.start()
+    }, 3_000)
+    onlineUpdateBootTimer.unref?.()
   }
 }
 if (shouldBoot) {
@@ -1967,6 +2170,7 @@ if (shouldBoot) {
     }
     if (!pendingWillQuitRelaunch) return
     pendingWillQuitRelaunch = false
+    app.releaseSingleInstanceLock()
     app.relaunch()
   })
   app.on('before-quit', (event) => {
@@ -1982,8 +2186,34 @@ if (shouldBoot) {
     void (async () => {
       await lifecycle.quit()
       if (!fatalSessionCrash) startupGuard?.markCleanExit()
-      if (intent?.kind === 'installer') await launchApplicationInstaller(intent.userDataDir, intent.file)
-      else if (intent?.kind === 'relaunch' || relaunchAfterQuit) pendingWillQuitRelaunch = true
+      if (!fatalSessionCrash && !bootCrashObserved && coreBoot?.phase === 'verifying') {
+        if (intent?.kind === 'relaunch' && intent.reason === 'hardware-acceleration-recovery') {
+          coreBoot.markSafeRestartHandoff(app.getPath('userData'))
+        } else if (intent?.kind !== 'relaunch') {
+          coreBoot.markCleanClose()
+        }
+      }
+      if (intent?.kind === 'installer') {
+        try {
+          await launchApplicationInstaller(intent.userDataDir, intent.file, undefined, {
+            verifyBeforeSpawn: intent.verifyBeforeLaunch,
+            runWithInstallLock: intent.runWithInstallLock,
+          })
+        } catch (error) {
+          if (error instanceof InstallerAuthorizationRevokedError) {
+            crashLogger.warn('installer-launch-aborted-authorization-revoked', undefined, { file: intent.file })
+            if (process.env.STREAM_SYNC_E2E !== '1') {
+              dialog.showErrorBox('完整应用更新已取消', '检测到更新状态已变更或撤回，已取消启动安装向导。应用将重新启动。')
+            }
+            pendingWillQuitRelaunch = true
+          } else {
+            throw error
+          }
+        }
+      } else if (intent?.kind === 'relaunch' || relaunchAfterQuit) {
+        relaunchAfterQuit = false
+        pendingWillQuitRelaunch = true
+      }
     })().catch((error) => {
       crashLogger.error('before-quit-error', error)
       if (intent?.kind === 'installer') {

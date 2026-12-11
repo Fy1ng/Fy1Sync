@@ -7,6 +7,8 @@ import { CameraOverlay } from './CameraOverlay'
 const context = vi.hoisted(() => ({
   video: null as unknown as HTMLVideoElement,
   compare: vi.fn(),
+  setInteraction: vi.fn(),
+  lastUpscaleArgs: null as null | { cssWidth: number; cssHeight: number; deferResize?: boolean },
   notifyFallbackPainted: vi.fn(),
   rafCallback: null as null | (() => void),
   rafActive: false,
@@ -42,16 +44,20 @@ vi.mock('../app/hooks', () => ({
   },
 }))
 vi.mock('./useCameraUpscale', () => ({
-  useCameraUpscale: () => ({
-    canvas: context.canvas,
-    displayCanvas: context.displayCanvas,
-    canvasKey: '0:quality:g:1',
-    active: true,
-    needsFallbackPaint: context.needsFallbackPaint,
-    notifyFallbackPainted: context.notifyFallbackPainted,
-    state: context.state,
-    setCompareOriginal: context.compare,
-  }),
+  useCameraUpscale: (_config: CameraConfig, cssWidth: number, cssHeight: number, deferResize?: boolean) => {
+    context.lastUpscaleArgs = { cssWidth, cssHeight, deferResize }
+    return {
+      canvas: context.canvas,
+      displayCanvas: context.displayCanvas,
+      canvasKey: '0:quality:g:1',
+      active: true,
+      needsFallbackPaint: context.needsFallbackPaint,
+      notifyFallbackPainted: context.notifyFallbackPainted,
+      state: context.state,
+      setCompareOriginal: context.compare,
+      setInteraction: context.setInteraction,
+    }
+  },
 }))
 
 const config: CameraConfig = {
@@ -115,6 +121,8 @@ beforeEach(() => {
   context.rafCallback = null
   context.rafActive = false
   context.compare.mockReset()
+  context.setInteraction.mockReset()
+  context.lastUpscaleArgs = null
   context.notifyFallbackPainted.mockReset()
 })
 afterEach(() => { cleanup(); vi.useRealTimers(); vi.unstubAllGlobals(); vi.restoreAllMocks() })
@@ -272,7 +280,6 @@ describe('camera overlay square corners, drag, and S5 quick-switch without origi
     const fourByThreeHeight = widthPx / ((config.crop.w / config.crop.h) * (1280 / 960))
     expect(Number.parseFloat(overlay.style.height)).toBeCloseTo(fourByThreeHeight, 2)
   })
-
   it('gates steady-state 2D fallback draws to new decoded video frames instead of redrawing on every display tick', () => {
     context.state = { ...context.state, mode: '2d', tier: 'off', effectiveTier: 'off' }
     const drawImage = vi.fn()
@@ -298,5 +305,83 @@ describe('camera overlay square corners, drag, and S5 quick-switch without origi
     // Only a fresh rVFC frame triggers a new draw.
     act(() => { rvfcCb?.(100, { mediaTime: 1, presentedFrames: 2 } as VideoFrameCallbackMetadata) })
     expect(drawImage).toHaveBeenCalledTimes(2)
+  })
+
+  it('coalesces move-drag translate3d to animation frames, skips layout reads while dragging, and defers upscale resize until handle release', () => {
+    const rafQueue: FrameRequestCallback[] = []
+    vi.spyOn(window, 'requestAnimationFrame').mockImplementation((cb: FrameRequestCallback) => {
+      rafQueue.push(cb)
+      return rafQueue.length
+    })
+    vi.spyOn(window, 'cancelAnimationFrame').mockImplementation(() => {})
+
+    const { overlay, body, onWindow } = mount()
+    const handles = overlay.querySelector<HTMLElement>('.camera-handles')!
+    const gbcrSpy = vi.spyOn(overlay, 'getBoundingClientRect').mockReturnValue({
+      left: 28, top: 600, right: 344, bottom: 718, width: 316, height: 118, x: 28, y: 600, toJSON: () => ({}),
+    } as DOMRect)
+
+    // Move drag: multiple pointermove bursts before rAF produce a single translate3d write and zero layout reads.
+    fireEvent.pointerDown(body, { button: 0, pointerId: 1, clientX: 100, clientY: 650 })
+    gbcrSpy.mockClear()
+    fireEvent.pointerMove(window, { pointerId: 1, clientX: 120, clientY: 640 })
+    fireEvent.pointerMove(window, { pointerId: 1, clientX: 145, clientY: 625 })
+    fireEvent.pointerMove(window, { pointerId: 1, clientX: 172, clientY: 610 })
+    expect(context.setInteraction).toHaveBeenCalledWith({ dragging: true, resizing: false })
+    expect(gbcrSpy).not.toHaveBeenCalled()
+    expect(body.style.transform).toBe('')
+    expect(rafQueue).toHaveLength(1)
+
+    act(() => { rafQueue.shift()!(16) })
+    expect(body.style.transform).toMatch(/^translate3d\(72px, -40px, 0\)$/)
+    expect(handles.style.transform).toBe(body.style.transform)
+
+    fireEvent.pointerUp(window, { pointerId: 1, clientX: 172, clientY: 610 })
+    expect(body.style.transform).toBe('')
+    expect(handles.style.transform).toBe('')
+    expect(context.setInteraction).toHaveBeenLastCalledWith({ dragging: false, resizing: false })
+    expect(onWindow).toHaveBeenCalledTimes(1)
+
+    // Resize drag: sets deferResize=true & keeps settled dimensions stable for useCameraUpscale until pointerup.
+    // Default camera starts at the bottom-left corner, so drag the top-right (ne) handle outward.
+    const initialCssWidth = context.lastUpscaleArgs!.cssWidth
+    const ne = overlay.querySelector<HTMLElement>('.camera-handle-ne')!
+    fireEvent.pointerDown(ne, { button: 0, pointerId: 2, clientX: 344, clientY: 600 })
+    expect(context.setInteraction).toHaveBeenLastCalledWith({ dragging: true, resizing: true })
+    expect(context.lastUpscaleArgs?.deferResize).toBe(true)
+    fireEvent.pointerMove(window, { pointerId: 2, clientX: 544, clientY: 500 })
+    act(() => { while (rafQueue.length) rafQueue.shift()!(32) })
+    expect(Number.parseFloat(overlay.style.width)).toBeGreaterThan(initialCssWidth + 100)
+    expect(context.lastUpscaleArgs?.cssWidth).toBe(initialCssWidth)
+    expect(context.lastUpscaleArgs?.deferResize).toBe(true)
+
+    fireEvent.pointerUp(window, { pointerId: 2, clientX: 544, clientY: 500 })
+    expect(context.setInteraction).toHaveBeenLastCalledWith({ dragging: false, resizing: false })
+    expect(context.lastUpscaleArgs?.deferResize).toBe(false)
+  })
+
+  it('drives steady-state 2D fallback via requestVideoFrameCallback instead of spinning requestAnimationFrame', () => {
+    context.state = { ...context.state, mode: '2d', tier: 'off', reason: 'off', effectiveTier: 'off' }
+    let vfcCb: VideoFrameRequestCallback | null = null
+    const requestVfc = vi.fn((cb: VideoFrameRequestCallback) => { vfcCb = cb; return 1 })
+    const cancelVfc = vi.fn()
+    Object.defineProperties(context.video, {
+      requestVideoFrameCallback: { configurable: true, value: requestVfc },
+      cancelVideoFrameCallback: { configurable: true, value: cancelVfc },
+    })
+    const drawImage = vi.fn()
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({ drawImage } as unknown as RenderingContext)
+
+    const view = mount()
+    expect(context.rafActive).toBe(false)
+    expect(requestVfc).toHaveBeenCalledTimes(1)
+    const initialDraws = drawImage.mock.calls.length
+
+    act(() => { vfcCb?.(16, { mediaTime: 1, presentedFrames: 1 } as VideoFrameCallbackMetadata) })
+    expect(drawImage).toHaveBeenCalledTimes(initialDraws + 1)
+    expect(requestVfc).toHaveBeenCalledTimes(2)
+
+    view.unmount()
+    expect(cancelVfc).toHaveBeenCalledWith(1)
   })
 })

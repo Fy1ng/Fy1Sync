@@ -22,10 +22,6 @@ type Work<Value> = () => Promise<ApiResult<Value>>
 type Report = (lane: Lane, rowId?: string) => void
 type Removal<Row> = { task: Row; beforeId?: string }
 
-export function withTaskWrites<Value>(enabled: () => boolean, start: Work<Value>): Promise<ApiResult<Value>> {
-  return enabled() ? start() : Promise.resolve({ ok: false, code: 'douyu-writes-disabled', message: '请先开启斗鱼写操作' })
-}
-
 export function useTaskActions<Snapshot extends TaskSnapshot>({ snapshot, valid, apply, revision, mounted, invalidMessage }: {
   snapshot: Snapshot | null
   valid: (value: unknown) => value is Snapshot

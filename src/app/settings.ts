@@ -87,11 +87,6 @@ export interface AppSettings {
   /** Legacy synchronized YouTube preference retained for serialized settings compatibility. */
   youtubeDefaultQuality: YouTubeDefaultQuality
   cameraUpscale: CameraUpscaleTier
-  /**
-   * Experimental: anything that writes to Douyu as the viewer (sending, +1, mute, gifts, room
-   * and batch tasks, badge renewal). Off by default; read-only Douyu features never depend on it.
-   */
-  douyuWrites: boolean
 }
 
 export const DEFAULT_SETTINGS: AppSettings = {
@@ -135,8 +130,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   performanceMode: false,
   preferAdaptive: true,
   youtubeDefaultQuality: 'highest',
-  cameraUpscale: 'performance',
-  douyuWrites: false,
+  cameraUpscale: 'off',
 }
 
 function clamp(value: unknown, min: number, max: number, fallback: number): number {
@@ -263,7 +257,6 @@ export function mergeSettings(raw: unknown): AppSettings {
     youtubeDefaultQuality,
     cameraUpscale: stored.cameraUpscale === 'off' || stored.cameraUpscale === 'performance' || stored.cameraUpscale === 'quality'
       ? stored.cameraUpscale : defaults.cameraUpscale,
-    douyuWrites: boolean(stored.douyuWrites, defaults.douyuWrites),
   }
 }
 
