@@ -7,12 +7,14 @@ import type { AsyncGrabResult } from '../recognition/frameGrabber'
 let frameCallbackOfficial: ((media: number) => void) | null = null
 let frameCallbackCommentary: ((media: number) => void) | null = null
 const grabScaledAsync = vi.hoisted(() => vi.fn<(video?: HTMLVideoElement) => Promise<AsyncGrabResult>>())
+const grabScaled = vi.hoisted(() => vi.fn<(video?: HTMLVideoElement) => AsyncGrabResult>())
 
 vi.mock('../recognition/frameGrabber', () => ({
   FULL_FRAME_ROI: { x: 0, y: 0, w: 1, h: 1 },
   FrameGrabber: class {
     busy = false
     grabScaledAsync = grabScaledAsync
+    grabScaled = grabScaled
     cancel = vi.fn()
     dispose = vi.fn()
   },
@@ -82,6 +84,7 @@ describe('FrameHashSampler guidance messages', () => {
     frameCallbackOfficial = null
     frameCallbackCommentary = null
     grabScaledAsync.mockReset().mockResolvedValue({ ok: false, reason: 'no-video-frame' })
+    grabScaled.mockReset().mockReturnValue({ ok: false, reason: 'no-video-frame' })
     workerInstances = []
     vi.stubGlobal('Worker', class {
       constructor() {
@@ -398,9 +401,122 @@ describe('FrameHashSampler guidance messages', () => {
     }
     // Initial worker + 5 bounded restarts = 6 total workers, then permanently gives up.
     expect(workerInstances).toHaveLength(6)
+    expect(sampler.hasFatalError).toBe(true)
     const result = await sampler.measure({ windowMs: 1000, appliedOffsetSeconds: 0, fresh: false, signal: { aborted: false } })
     expect(result.message).toBe('画面匹配失败，请重新载入后重试')
+
+    // Explicit manual recovery revives a fresh worker without requiring a stream reload.
+    expect(sampler.recoverWorker()).toBe(true)
+    expect(sampler.hasFatalError).toBe(false)
+    expect(workerInstances).toHaveLength(7)
+    const pairs = Array.from({ length: 24 }, (_, i) => ({ a: 100 + i * 0.2, b: 100 + i * 0.2, cost: 0.01 }))
+    workerInstance!.nextResponse = {
+      match: { status: 'ok', offset: 0, residual: 0.01, span: 4.6, pairs, confidence: 0.96 },
+      counts: { official: 60, commentary: 60 },
+      historySpan: { official: 12, commentary: 12 },
+      coarse: false,
+    }
+    const recoveredPending = sampler.measure({ windowMs: 2000, appliedOffsetSeconds: 0, fresh: false, signal: { aborted: false } })
+    await vi.advanceTimersByTimeAsync(450)
+    frameCallbackOfficial?.(120)
+    frameCallbackCommentary?.(120)
+    await vi.advanceTimersByTimeAsync(100)
+    expect((await recoveredPending).estimate?.status).toBe('ok')
     sampler.dispose()
+  })
+
+  it('caps constructor failures after recoverWorker even when the previous worker ran >30s ago', async () => {
+    let throwOnConstruct = false
+    vi.stubGlobal('Worker', class {
+      constructor() {
+        if (throwOnConstruct) throw new Error('worker spawn failed')
+        workerInstance = new FakeWorker()
+        workerInstances.push(workerInstance)
+        return workerInstance
+      }
+    })
+    const { sampler } = mount()
+    // Let the initial worker stay alive past WORKER_STABILITY_MS (30 s), then crash to fatalError.
+    await vi.advanceTimersByTimeAsync(35_000)
+    throwOnConstruct = true
+    workerInstance!.onerror?.()
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(sampler.hasFatalError).toBe(true)
+
+    // Manual recoverWorker() while constructor keeps throwing MUST still cap at MAX_WORKER_RESTARTS
+    // rather than resetting restartCount on stale workerStartedAt and looping forever at 250 ms.
+    await vi.advanceTimersByTimeAsync(35_000)
+    expect(sampler.recoverWorker()).toBe(false)
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(sampler.hasFatalError).toBe(true)
+    sampler.dispose()
+  })
+
+  it('falls back to bounded synchronous grabScaled after sustained async backpressure and clears history on mediaResetRevision', async () => {
+    const videos = { official: makeVideo('official', 100), commentary: makeVideo('commentary', 40) }
+    const rev = {
+      sourceGeneration: 1,
+      attachmentGeneration: 1,
+      mediaResetRevision: 0,
+      observationRevision: 0,
+      continuity: '1:0:0',
+      seekRevision: 0,
+      nativeSeekRevision: 0,
+    }
+    const sampler = new FrameHashSampler({
+      video: role => videos[role],
+      revision: () => rev,
+      activeRoles: () => ['official'],
+      config: () => ({ regions: { official: { x: 0, y: 0, w: 1, h: 1 }, commentary: { x: 0, y: 0, w: 1, h: 1 } }, masks: [] }),
+      onStatus: () => {},
+    })
+    try {
+      const worker = workerInstance!
+      grabScaledAsync.mockResolvedValue({ ok: false, skipped: true, reason: 'backpressure' })
+      grabScaled.mockImplementation(() => ({
+        ok: true,
+        frame: { width: 2, height: 2, pixels: new Uint8ClampedArray(16), mediaTime: videos.official.currentTime, wallTime: performance.now() },
+      }))
+
+      // 3 consecutive async backpressure failures arm the bounded synchronous fallback.
+      for (let i = 0; i < 3; i += 1) {
+        await vi.advanceTimersByTimeAsync(200)
+        Object.defineProperty(videos.official, 'currentTime', { configurable: true, value: 100 + i * 0.2 })
+        frameCallbackOfficial!(100 + i * 0.2)
+        await vi.advanceTimersByTimeAsync(0)
+      }
+      expect(worker.posted.filter(m => m.type === 'frame')).toHaveLength(0)
+
+      // 4th frame uses sync grabScaled and posts to worker cleanly.
+      await vi.advanceTimersByTimeAsync(200)
+      Object.defineProperty(videos.official, 'currentTime', { configurable: true, value: 100.8 })
+      frameCallbackOfficial!(100.8)
+      await vi.advanceTimersByTimeAsync(0)
+      expect(grabScaled).toHaveBeenCalledTimes(1)
+      expect(worker.posted.filter(m => m.type === 'frame')).toHaveLength(1)
+
+      // After cooldown expires and async recovers, async capture resumes without calling grabScaled again.
+      grabScaledAsync.mockResolvedValue({
+        ok: true,
+        frame: { width: 2, height: 2, pixels: new Uint8ClampedArray(16), mediaTime: 111.0, wallTime: performance.now() },
+      })
+      await vi.advanceTimersByTimeAsync(10_200)
+      Object.defineProperty(videos.official, 'currentTime', { configurable: true, value: 111.0 })
+      frameCallbackOfficial!(111.0)
+      await vi.advanceTimersByTimeAsync(0)
+      expect(grabScaled).toHaveBeenCalledTimes(1)
+      expect(worker.posted.filter(m => m.type === 'frame')).toHaveLength(2)
+
+      // mediaResetRevision bump (from hls.recoverMediaError) resets full role history immediately.
+      rev.mediaResetRevision += 1
+      await vi.advanceTimersByTimeAsync(200)
+      Object.defineProperty(videos.official, 'currentTime', { configurable: true, value: 111.2 })
+      frameCallbackOfficial!(111.2)
+      await vi.advanceTimersByTimeAsync(0)
+      expect(worker.posted).toContainEqual({ type: 'reset', role: 'official' })
+    } finally {
+      sampler.dispose()
+    }
   })
 
   it('recovers cleanly when postMessage throws and ignores stale acks from older epochs', async () => {
@@ -471,6 +587,7 @@ describe('FrameHashSampler split seekRevision/nativeSeekRevision and boundary co
     frameCallbackOfficial = null
     frameCallbackCommentary = null
     grabScaledAsync.mockReset().mockResolvedValue({ ok: false, reason: 'no-video-frame' })
+    grabScaled.mockReset().mockReturnValue({ ok: false, reason: 'no-video-frame' })
     workerInstances = []
     vi.stubGlobal('Worker', class {
       constructor() {
@@ -706,6 +823,7 @@ describe('FrameHashSampler scene checks & real-worker invariants', () => {
     frameCallbackOfficial = null
     frameCallbackCommentary = null
     grabScaledAsync.mockReset().mockResolvedValue({ ok: false, reason: 'no-video-frame' })
+    grabScaled.mockReset().mockReturnValue({ ok: false, reason: 'no-video-frame' })
     workerInstances = []
     vi.stubGlobal('Worker', class {
       constructor() {

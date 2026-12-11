@@ -1650,7 +1650,15 @@ function StudioView({ settingsAt, setSettingsAt, giftOpen, setGiftOpen, giftBusy
                 )}
                 {/* Always-connected parking container so toggling PreviewPip, popping out, or swapping roles never detaches a `<video>`. */}
                 <span
-                  className={secondaryPopout.open || (!showPreview && !secondaryInSplit && otherRole === 'commentary' && (framing || (showCameraOverlay && Boolean(camera.config?.enabled)))) ? 'pip-parked is-live' : 'pip-parked'}
+                  className={
+                    secondaryPopout.open
+                    || (!showPreview && !secondaryInSplit && otherMedia.status !== 'empty' && (
+                      (!snapshot.pipPresentationReduced && mainMedia.status !== 'empty')
+                      || (otherRole === 'commentary' && (framing || (showCameraOverlay && Boolean(camera.config?.enabled))))
+                    ))
+                      ? 'pip-parked is-live'
+                      : 'pip-parked'
+                  }
                   ref={parkedHostRef}
                   aria-hidden="true"
                 />

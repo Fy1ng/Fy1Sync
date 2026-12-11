@@ -1348,4 +1348,78 @@ describe('unplanned live-lag absorption in AutoSyncController', () => {
     expect(floored.seeks.every(s => s.role === 'official')).toBe(true)
     expect(flooredRes.appliedRewind?.official).toBeCloseTo(10, 1)
   })
+
+  it('converges via rate nudge after a live seek settles with clean:false (e.g. HLS bufferSeekOverHole) instead of looping on coarse seeks', async () => {
+    const positions = { official: 196, commentary: 160 }
+    const rates = { official: 1, commentary: 1 }
+    let now = 10_000
+    const rateLog: Array<{ role: SourceRole; rate: number }> = []
+    let seekCalls = 0
+    const advance = async (ms: number) => {
+      positions.official += (ms / 1000) * rates.official
+      positions.commentary += (ms / 1000) * rates.commentary
+      now += ms
+    }
+    // Official starts 4.6 s ahead of commentary; Stage A seeks official back to 191.4,
+    // snaps to keyframe 192.0 (+0.6 s residual) with clean:false (simulated HLS hole-skip).
+    const officialZeroAt = 196
+    const commentaryZeroAt = 160 + 4.6
+    const currentResidual = () => (positions.official - officialZeroAt) - (positions.commentary - commentaryZeroAt)
+
+    const deps: AutoSyncDeps = {
+      now: () => now,
+      monotonicNow: () => now,
+      readingClock: () => now,
+      sleep: advance,
+      snapshot: role => ({
+        role,
+        currentTime: positions[role],
+        ready: true,
+        timebase: { kind: 'live', seekableStart: 100, seekableEnd: positions[role] + 4 },
+      }),
+      playbackState: () => ({
+        paused: false, seeking: false, ended: false, readyState: 4, busy: false,
+        observationRevision: 0, discontinuities: 0, playbackRate: 1,
+      }),
+      setPlaybackRate: (role, rate) => {
+        rates[role] = rate
+        rateLog.push({ role, rate })
+      },
+      seek: async () => false,
+      seekManualDetailed: async (role, target) => {
+        seekCalls += 1
+        // Keyframe snap 0.6 s late + HLS hole-skip marks outcome clean:false while settled:true.
+        positions[role] = target + 0.6
+        return { ok: false, dispatched: true, settled: true, clean: false, generation: 1, reason: 'ambiguous' }
+      },
+      sample: async () => {},
+      measureFrames: async req => {
+        await advance(400)
+        const residual = currentResidual()
+        const total = Math.round((req.appliedOffsetSeconds + residual) * 1000) / 1000
+        return {
+          samples: { official: 30, commentary: 30 },
+          estimate: {
+            status: 'ok',
+            residualSeconds: Math.round(residual * 1000) / 1000,
+            totalOffsetSeconds: total,
+            direction: Math.abs(total) <= 0.1 ? 'none' : total > 0 ? 'official' : 'commentary',
+            rewindSeconds: Math.abs(total),
+            confidence: 0.95,
+            officialAnchorSpread: 0.01,
+            commentaryAnchorSpread: 0.01,
+            officialEvents: 30,
+            commentaryEvents: 30,
+          },
+        }
+      },
+    }
+
+    const result = await new AutoSyncController(deps).run({ official: 0, commentary: 0 }, 'manual')
+    expect(result.phase, JSON.stringify(result)).toBe('done')
+    // Only the initial Stage A coarse seek ran; verification pass converged the 0.6 s residual smoothly by rate!
+    expect(seekCalls).toBe(1)
+    expect(rateLog.some(entry => entry.role === 'official' && entry.rate < 1)).toBe(true)
+    expect(Math.abs(currentResidual())).toBeLessThanOrEqual(0.15)
+  })
 })

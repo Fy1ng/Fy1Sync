@@ -803,8 +803,8 @@ describe('MediaEngine seek revision split, bidirectional CC, and seekDetailed cl
       ok: true, dispatched: true, settled: true, clean: false, reason: 'ambiguous',
     })
 
-    // 5. Seek A times out -> latches `hadUnsettledSeek`, so subsequent seek B (and even a no-op) report `clean: false`
-    // until source reload clears the latch.
+    // 5. Seek A times out -> latches unsettled seek state, so subsequent seek B (and an immediate no-op)
+    // report `clean: false` until recovery or source reload clears the latch.
     const timedOut = await engine.seekDetailed('official', 170)
     expect(timedOut).toMatchObject({ ok: false, dispatched: true, settled: false, clean: false, reason: 'timeout' })
 
@@ -828,5 +828,90 @@ describe('MediaEngine seek revision split, bidirectional CC, and seekDetailed cl
     await expect(afterReload).resolves.toMatchObject({
       ok: true, dispatched: true, settled: true, clean: true, reason: 'landed',
     })
+  })
+
+  it('self-heals hadUnsettledSeek on idle seeked and sustained clean playback progress without stream reload, and tracks mediaResetRevision', async () => {
+    const fake = makeFakeHlsModule()
+    hlsLoader.load = async () => fake.module
+    const engine = makeEngine({ seekTimeoutMs: 15 })
+    await engine.load('official', descriptor({ kind: 'hls', url: 'https://example.test/live.m3u8' }))
+    const element = engine.element('official')
+    primeMediaElement(element, { duration: Infinity, seekableStart: 0, seekableEnd: 200, currentTime: 196 })
+    await element.play()
+    let time = 196
+    let seeking = false
+    Object.defineProperty(element, 'currentTime', {
+      configurable: true,
+      get: () => time,
+      set: (next: number) => {
+        time = next
+        seeking = true
+        element.dispatchEvent(new Event('seeking'))
+      },
+    })
+    Object.defineProperty(element, 'seeking', { configurable: true, get: () => seeking })
+    const land = (at: number) => {
+      time = at
+      seeking = false
+      element.dispatchEvent(new Event('seeked'))
+    }
+
+    // 1. Seek A times out -> idle `seeked` later arrives when no seek is pending -> clears hadUnsettledSeek!
+    const timedOut1 = await engine.seekDetailed('official', 180)
+    expect(timedOut1).toMatchObject({ settled: false, clean: false, reason: 'timeout' })
+    land(180)
+    const afterIdleSeeked = engine.seekDetailed('official', 175)
+    land(175)
+    await expect(afterIdleSeeked).resolves.toMatchObject({ ok: true, settled: true, clean: true, reason: 'landed' })
+
+    // 2. Seek B times out -> Seek C overlaps (clean: false) -> sudden +10s jump must NOT clear latch ->
+    // smooth >= 0.15s forward playback DOES clear latch without reloading the stream!
+    const timedOut2 = await engine.seekDetailed('official', 170)
+    expect(timedOut2).toMatchObject({ settled: false, clean: false, reason: 'timeout' })
+    seeking = false
+    const overlapping = engine.seekDetailed('official', 165)
+    land(165)
+    await expect(overlapping).resolves.toMatchObject({ ok: true, settled: true, clean: false, reason: 'ambiguous' })
+
+    // Large discontinuous jump (+10 s) must NOT clear hadUnsettledSeek.
+    engine.playbackSample('official')
+    time = 175
+    engine.playbackSample('official')
+    await expect(engine.seekDetailed('official', 175)).resolves.toMatchObject({ clean: false, reason: 'ambiguous' })
+
+    // Smooth playback progression (+0.2 s) clears hadUnsettledSeek cleanly.
+    time = 175.2
+    element.dispatchEvent(new Event('timeupdate'))
+    const recovered = engine.seekDetailed('official', 170)
+    land(170)
+    await expect(recovered).resolves.toMatchObject({ ok: true, settled: true, clean: true, reason: 'landed' })
+
+    // 2b. While PAUSED: Seek A times out -> Seek B settles (clean:false, stage 2->1) ->
+    // immediate no-op stays clean:false -> next clean dispatched Seek C restores stage 0 (clean:true)!
+    element.pause()
+    const pausedTimeout = await engine.seekDetailed('official', 160)
+    expect(pausedTimeout).toMatchObject({ settled: false, clean: false, reason: 'timeout' })
+    const pausedSeekB = engine.seekDetailed('official', 155)
+    land(155)
+    await expect(pausedSeekB).resolves.toMatchObject({ ok: true, settled: true, clean: false, reason: 'ambiguous' })
+    await expect(engine.seekDetailed('official', 155)).resolves.toMatchObject({
+      ok: true, dispatched: false, settled: true, clean: false, reason: 'ambiguous',
+    })
+    const pausedSeekC = engine.seekDetailed('official', 150)
+    land(150)
+    await expect(pausedSeekC).resolves.toMatchObject({ ok: true, settled: true, clean: true, reason: 'landed' })
+    await expect(engine.seekDetailed('official', 150)).resolves.toMatchObject({
+      ok: true, dispatched: false, settled: true, clean: true, reason: 'noop',
+    })
+
+    // 3. Fatal MEDIA_ERROR triggers onMediaReset -> bumps mediaResetRevision and notifies subscribers.
+    const resets: string[] = []
+    const offReset = engine.onMediaReset(role => resets.push(role))
+    expect(engine.playbackRevisions('official').mediaResetRevision).toBe(0)
+    ;(fake.instances[0] as unknown as { recoverMediaError?: () => void }).recoverMediaError = vi.fn()
+    fake.instances[0]!.handlers.get('error')?.('error', { type: 'mediaError', fatal: true, details: 'fragParsingError' })
+    expect(engine.playbackRevisions('official').mediaResetRevision).toBe(1)
+    expect(resets).toEqual(['official'])
+    offReset()
   })
 })

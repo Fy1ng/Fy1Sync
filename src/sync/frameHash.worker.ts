@@ -48,6 +48,22 @@ function spanOf(frames: readonly HashFrame[]): number {
 const DETAIL_LENGTH = (WIDTH * HEIGHT) / 4
 const HASH_COUNT = 12
 const MAX_REMOTE_PEER_FRAMES = 400
+const MIN_ACCEPTED_PAIRS = 20
+const MIN_ACCEPTED_SPAN = 1.25
+const FINE_MAX_RESIDUAL = 0.045
+const COARSE_MAX_RESIDUAL = 0.1
+
+function isAcceptedMatch(match: ReturnType<typeof matchFrames>, coarse: boolean): boolean {
+  return match.status === 'ok'
+    && match.offset !== undefined
+    && (match.pairs?.length ?? 0) >= MIN_ACCEPTED_PAIRS
+    && (match.span ?? 0) >= MIN_ACCEPTED_SPAN
+    && (match.residual ?? Infinity) <= (coarse ? COARSE_MAX_RESIDUAL : FINE_MAX_RESIDUAL)
+}
+
+function isDiagnosticRejection(reason: string | undefined): boolean {
+  return reason === 'ambiguous-sequence' || reason === 'static-sequence' || reason === 'inconsistent-motion'
+}
 
 function isValidRemoteFrames(frames: unknown): frames is HashFrame[] {
   if (!Array.isArray(frames) || frames.length > MAX_REMOTE_PEER_FRAMES) return false
@@ -154,7 +170,7 @@ self.onmessage = (event: MessageEvent<HashRequest>) => {
           return
         }
         const result = local.length >= 8 && remote.length >= 8
-          ? matchFrames(local, remote, { stepTolerance: 0.25, maxDetail: 0.075, minSpan: 1.5, temporalStep: 3 })
+          ? matchFrames(local, remote, { stepTolerance: 0.25, maxDetail: 0.075, minSpan: 1.5, temporalStep: 3, maxGap: 0.9 })
           : { status: 'rejected' as const, reason: 'short-window' }
         send({ type: 'peer-match', id: request.id, match: result, localSpan: spanOf(local) })
       } catch {
@@ -168,10 +184,18 @@ self.onmessage = (event: MessageEvent<HashRequest>) => {
       // compares sustained motion without requiring identical adjacent gaps.
       let result = matchFrames(a, b, { temporalStep: 3 })
       let coarse = false
-      if (result.status !== 'ok' && !request.fresh) {
+      // Fall back to the 75 s coarse history whenever the 12 s fine buffer does not meet
+      // the full acceptance gate (e.g. ~11 s live offset edge overlap or 25/30 fps jitter).
+      if (!request.fresh && !isAcceptedMatch(result, false)) {
         const found = matchFrames(history.official, history.commentary,
-          { stepTolerance: 0.25, maxDetail: 0.075, minSpan: 1.5, temporalStep: 3 })
-        if (found.status === 'ok') { result = found; coarse = true }
+          { stepTolerance: 0.25, maxDetail: 0.075, minSpan: 1.5, temporalStep: 3, maxGap: 0.9 })
+        if (isAcceptedMatch(found, true)) {
+          result = found
+          coarse = true
+        } else if (found.status === 'rejected' && isDiagnosticRejection(found.reason) && !isDiagnosticRejection(result.reason)) {
+          result = found
+          coarse = true
+        }
       }
       send({ type: 'result', id: request.id, match: result,
         counts: { official: a.length, commentary: b.length },

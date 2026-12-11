@@ -770,6 +770,8 @@ export class Session {
   private releaseStorageSync: (() => void) | undefined
   private releaseLiveSeal: (() => void) | undefined
   private releaseRecovered: (() => void) | undefined
+  private releaseMediaReset: (() => void) | undefined
+  private readonly pendingMediaResetReconcile = new Map<SourceRole, 'awaiting-recovery' | 'awaiting-settle'>()
   private releaseReadinessDrop: (() => void) | undefined
   private releasePresentable: (() => void) | undefined
   private releaseCameraCropChanges: (() => void) | undefined
@@ -994,6 +996,14 @@ export class Session {
         void this.maybeCatchupArmedReconnectRole(role)
       }
     })
+    this.releaseMediaReset = this.engine.onMediaReset(role => {
+      if (this.disposed) return
+      this.pendingMediaResetReconcile.set(role, 'awaiting-recovery')
+      // A MediaSource detach/reattach invalidates any in-flight auto-sync run so it can never
+      // write pre-reset `appliedRewind` back over the reconciled post-recovery position.
+      ++this.autoRequestRevision
+      this.autoSync.cancel(false)
+    })
     this.releaseRecovered = this.engine.onRecovered(role => {
       if (this.disposed) return
       const video = this.engine.element(role)
@@ -1001,6 +1011,12 @@ export class Session {
         void video.play().catch(() => {})
       } else if (!this.playingValue && this.playbackIntentRevision > 0 && !video.paused) {
         try { video.pause() } catch { /* ignore */ }
+      }
+      if (this.pendingMediaResetReconcile.has(role)) {
+        this.pendingMediaResetReconcile.set(role, 'awaiting-settle')
+        if (this.tryReconcileMediaReset(role)) {
+          this.notify()
+        }
       }
     })
     this.releaseReadinessDrop = this.engine.onReadinessDrop(role => {
@@ -1029,7 +1045,12 @@ export class Session {
       } else {
         this.clearRoleErrorRecovery('commentary')
       }
-      for (const role of SOURCE_ROLES) this.maybeReviveLocalBuffer(role)
+      for (const role of SOURCE_ROLES) {
+        if (this.pendingMediaResetReconcile.get(role) === 'awaiting-settle') {
+          this.tryReconcileMediaReset(role)
+        }
+        this.maybeReviveLocalBuffer(role)
+      }
       this.reconcileEmptySlotMainRole()
       this.reconcileAutoSwitchMute()
       this.syncRateArbiterLocalNudgeBounds()
@@ -1535,6 +1556,7 @@ export class Session {
         const {
           observationRevision,
           generation,
+          mediaResetRevision,
           discontinuities,
           continuityRevision,
           seekRevision,
@@ -1544,6 +1566,7 @@ export class Session {
         return {
           sourceGeneration: this.sourceGeneration[role],
           attachmentGeneration: generation,
+          mediaResetRevision,
           observationRevision,
           continuity: `${generation}:${discontinuities}:${continuityRevision}`,
           seekRevision,
@@ -1712,6 +1735,7 @@ export class Session {
     if (this.reconcileAutoSwitchMute()) this.notify()
     this.bufferReloadRequired.delete(role)
     this.bufferReconnectPending.delete(role)
+    this.pendingMediaResetReconcile.delete(role)
     this.clearReconnectCatchup(role)
     this.abortReconnectCatchupWait()
     this.pauseLagBaseline[role] = null
@@ -2890,6 +2914,7 @@ export class Session {
     this.liveSealAt[role] = null
     this.bufferReloadRequired.delete(role)
     this.bufferReconnectPending.delete(role)
+    this.pendingMediaResetReconcile.delete(role)
     this.clearReconnectCatchup(role)
     this.intentionalExtraLag[role] = 0
     this.pauseLagBaseline[role] = null
@@ -3941,6 +3966,8 @@ export class Session {
               }
             }
             this.requestedOffset = offsetFromRewind(this.applied)
+          } else {
+            this.reconcileImpossibleLiveRewind(candidateRoles, 2)
           }
           this.notify()
           return { synced: false, unclean: false }
@@ -4029,8 +4056,11 @@ export class Session {
         }
         this.requestedOffset = offsetFromRewind(this.applied)
         this.notify()
-      } else if (hadLiveDrift || hadManualNudge) {
-        this.notify()
+      } else {
+        const reconciled = this.reconcileImpossibleLiveRewind(candidateRoles, 2)
+        if (reconciled || hadLiveDrift || hadManualNudge) {
+          this.notify()
+        }
       }
       return Promise.resolve({ synced: false, unclean: false })
     }
@@ -4809,6 +4839,10 @@ export class Session {
         }
         if (changed || this.requestedOffset !== offsetFromRewind(this.applied)) {
           this.requestedOffset = offsetFromRewind(this.applied)
+          this.notify()
+        }
+      } else if (unmoved.length > 0 && !stale()) {
+        if (this.reconcileImpossibleLiveRewind(unmoved, 2)) {
           this.notify()
         }
       }
@@ -6618,6 +6652,9 @@ export class Session {
         if (item.status === 'fulfilled' && item.value.moved) movedRoles.push(item.value.role)
       }
       if (!this.disposed && movedRoles.length > 0) {
+        for (const role of movedRoles) {
+          this.frameSampler?.resetRole(role)
+        }
         if (movedRoles.includes('commentary')) {
           const commentary = this.engine.snapshot('commentary')
           if (commentary) this.timeline.handleSeek(commentary.currentTime)
@@ -7363,7 +7400,16 @@ export class Session {
     }
     // Re-cancel any residual nudge or post-seek settle watch started while awaiting offsetDrain.
     this.cancelManualNudge(false)
-    if (authorize) this.autoSync.authorize()
+    if (authorize) {
+      this.refreshFrameCapture()
+      if (this.frameSampler?.hasFatalError) {
+        this.frameSampler.recoverWorker()
+      }
+      if (this.reconcileImpossibleLiveRewind(SOURCE_ROLES, 5)) {
+        this.notify()
+      }
+      this.autoSync.authorize()
+    }
     const result = runOptions
       ? await this.autoSync.run(this.applied, authorize ? 'manual' : 'silent', runOptions)
       : await this.autoSync.run(this.applied, authorize ? 'manual' : 'silent')
@@ -7429,6 +7475,48 @@ export class Session {
     this.autoSync.configure({ seekThresholdSeconds: threshold })
   }
 
+  private tryReconcileMediaReset(role: SourceRole): boolean {
+    if (this.pendingMediaResetReconcile.get(role) !== 'awaiting-settle') return false
+    const snap = this.engine.snapshot(role)
+    const video = this.engine.element(role)
+    if (!snap?.ready || video.seeking || !Number.isFinite(snap.currentTime)) return false
+    this.pendingMediaResetReconcile.delete(role)
+    const reconciled = snap.timebase.kind === 'live'
+      ? this.reconcileImpossibleLiveRewind([role], 0.5)
+      : false
+    this.clampIntentionalExtraLag(role)
+    if (reconciled) {
+      ++this.autoRequestRevision
+      this.autoSync.cancel(false)
+    }
+    return reconciled
+  }
+
+  private reconcileImpossibleLiveRewind(
+    roles: readonly SourceRole[] = SOURCE_ROLES,
+    toleranceSeconds = 5,
+  ): boolean {
+    let changed = false
+    const nextApplied: AppliedRewind = { ...this.applied }
+    for (const role of roles) {
+      if (nextApplied[role] <= 0) continue
+      const snap = this.engine.snapshot(role)
+      const video = this.engine.element(role)
+      if (!snap?.ready || snap.timebase.kind !== 'live' || video.seeking || !Number.isFinite(snap.currentTime)) continue
+      const maxPossible = Math.max(0, snap.timebase.seekableEnd - snap.currentTime)
+      if (nextApplied[role] > maxPossible + toleranceSeconds) {
+        const clamped = Math.round(maxPossible * 1000) / 1000
+        nextApplied[role] = clamped < 0.05 ? 0 : clamped
+        changed = true
+      }
+    }
+    if (changed) {
+      this.applied = nextApplied
+      this.requestedOffset = offsetFromRewind(this.applied)
+    }
+    return changed
+  }
+
   private invalidateAutomaticWork(
     role: SourceRole,
     options?: { preserveAutoSwitchOwnership?: boolean; preserveNewerThanGen?: number },
@@ -7456,6 +7544,7 @@ export class Session {
     this.continuity[role] = 0
     this.lastObservedDiscontinuities[role] = 0
     this.bufferReconnectPending.delete(role)
+    this.pendingMediaResetReconcile.delete(role)
     this.clearReconnectCatchup(role)
     this.abortReconnectCatchupWait()
     this.intentionalExtraLag[role] = 0
@@ -11219,6 +11308,7 @@ export class Session {
     this.releaseLoginEvents?.()
     this.releaseDouyinLoginEvent?.()
     this.releaseLiveSeal?.()
+    this.releaseMediaReset?.()
     this.releaseRecovered?.()
     this.releaseReadinessDrop?.()
     this.releasePresentable?.()
