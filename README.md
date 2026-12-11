@@ -282,7 +282,7 @@ Fy1Sync 把这两路直播放进同一个播放器:
 
 应用启动后会自动检查新版本并提示, 也可打开 **设置 → 通用 → 关于 → 检查更新** 手动检查. 由你决定是否下载和安装. Windows 安装版可以在应用里升级, 其他情况请到发布页下载新版本.
 
-**通过 HTTPS 解密网关观看 YouTube**：将自己信任的网关 CA 公共证书（单张 PEM 或 DER 格式）复制到 Fy1Sync 用户数据目录，命名为 `youtube-ca.crt`，然后完全退出并重新打开 Fy1Sync。macOS 目录为 `~/Library/Application Support/Fy1Sync/`，Windows 为 `%APPDATA%\Fy1Sync`，Linux 默认为 `~/.config/Fy1Sync/`。YouTube 取流工具和视频 CDN 的 HTTPS 请求会同时校验证书和主机名，并继续信任公共根证书。删除该文件并重启即可恢复默认设置。
+**YouTube HTTPS 解密证书**：在 **设置 → 通用 → 网络 → YouTube CA 证书** 选择解密工具的 CA 公共证书（单张 PEM 或 DER），然后完全退出并重新打开 Fy1Sync。取流和播放分片都会校验证书和主机名。可以在同一位置更换或移除证书；此前手动放置的 `youtube-ca.crt` 也会显示在这里。
 
 另外, **设置 → 通用 → 取流工具** 里可以单独更新 yt-dlp. YouTube 突然打不开时可以先试这个.
 

@@ -215,6 +215,7 @@ export class ApiClient {
   subscribeDouyuAccounts(listener: (state: DouyuAccountsSnapshot) => void): () => void {
     try { return this.bridge().subscribeDouyuAccounts?.(listener) ?? (() => {}) } catch { return () => {} }
   }
+  youtubeCertificate(action: DesktopMethods['youtubeCertificate']['args']) { return this.request('youtubeCertificate', action) }
   getNetworkPreferences() { return this.request('getNetworkPreferences', undefined) }
   setNetworkPreferences(input: DesktopMethods['setNetworkPreferences']['args']) {
     return this.request('setNetworkPreferences', input)

@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { getCACertificates } from 'node:tls'
 import { afterEach, beforeEach, expect, it } from 'vitest'
 import { TEST_TLS_CERT, TEST_TLS_KEY } from '../server/networkTls.testFixture'
-import { youtubePlaybackTrust } from './youtubePlaybackTrust'
+import { configuredYouTubeCertificate, importYouTubeCertificate, removeYouTubeCertificate, youtubePlaybackTrust } from './youtubePlaybackTrust'
 
 let dir: string
 let config: string
@@ -34,4 +34,26 @@ it.each([['PEM', TEST_TLS_CERT], ['DER', new X509Certificate(TEST_TLS_CERT).raw]
 it.each(['invalid', TEST_TLS_CERT + '\n' + TEST_TLS_KEY])('rejects invalid trust material', async input => {
   await writeFile(join(dir, 'youtube-ca.crt'), input, { mode: 0o600 })
   await expect(youtubePlaybackTrust(dir, config)()).rejects.toMatchObject({ failure: { code: 'tls-certificate' } })
+})
+
+it('imports a DER CA, keeps it after an invalid replacement, and removes it for the next run', async () => {
+  const external = join(config, 'exported.cer')
+  const cert = new X509Certificate(TEST_TLS_CERT)
+  await writeFile(external, cert.raw)
+  await importYouTubeCertificate(dir, external)
+  expect((await configuredYouTubeCertificate(dir))?.fingerprint256).toBe(cert.fingerprint256)
+  const currentRun = youtubePlaybackTrust(dir, config)
+  expect((await currentRun())?.ca).toContain(TEST_TLS_CERT.trim())
+
+  for (const invalid of [TEST_TLS_KEY, TEST_TLS_CERT + TEST_TLS_CERT, Buffer.alloc(65537)]) {
+    await writeFile(external, invalid)
+    await expect(importYouTubeCertificate(dir, external)).rejects.toThrow()
+    expect((await configuredYouTubeCertificate(dir))?.fingerprint256).toBe(cert.fingerprint256)
+  }
+
+  await removeYouTubeCertificate(dir)
+  expect(await configuredYouTubeCertificate(dir)).toBeUndefined()
+  expect(await youtubePlaybackTrust(dir, config)()).toBeUndefined()
+  expect((await currentRun())?.ca).toContain(TEST_TLS_CERT.trim())
+  expect(await readFile(external)).toHaveLength(65537)
 })

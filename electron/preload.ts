@@ -19,7 +19,7 @@ const methods = new Set<DesktopMethod>([
   'getDouyuRenewalTargets', 'previewDouyuRenewal', 'executeDouyuRenewal', 'cancelDouyuRenewal',
   'getDouyuTasks', 'createDouyuTask', 'setDouyuTaskPolicy', 'startDouyuTask', 'pauseDouyuTask', 'removeDouyuTask', 'retainDouyuTaskRoom', 'closeDouyuTaskRoom',
   'resolveDouyuRoom', 'health', 'resolve', 'switchQuality', 'stopBuffer', 'reconnectDanmaku', 'login', 'loginStatus', 'logout',
-  'getNetworkPreferences', 'setNetworkPreferences',
+  'getNetworkPreferences', 'setNetworkPreferences', 'youtubeCertificate',
   'getDecoderPreferences', 'setDecoderPreferences',
   'getHardwareAccelerationState', 'recoverHardwareAcceleration',
   'getToolsStatus', 'getAcquisitionDiagnostics', 'updateYtdlp', 'cancelYtdlpUpdate', 'restoreYtdlp',
