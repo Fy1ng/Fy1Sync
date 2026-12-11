@@ -14,7 +14,7 @@ export interface WebSocketLimits {
 
 export interface ProxyDispatcherOptions {
   connections?: number
-  tls?: { verifyTls?: boolean; verifyProxyTls?: boolean }
+  tls?: { verifyTls?: boolean; verifyProxyTls?: boolean; ca?: string }
   maxHeaderSize?: number
   keepAliveTimeout?: number
   allowH2?: boolean
@@ -406,7 +406,7 @@ export function createProxyDispatcher(
   const literalIp = isIP(proxy.hostname.replace(/^\[|\]$/g, '')) !== 0
   const connect = buildConnector({
     timeout: connectTimeoutMs,
-    rejectUnauthorized: tls.verifyProxyTls !== false,
+    ca: tls.ca, rejectUnauthorized: tls.verifyProxyTls !== false,
     autoSelectFamily: !literalIp,
     ...(literalIp ? {} : { autoSelectFamilyAttemptTimeout: Math.max(10, Math.min(connectTimeoutMs, AUTO_SELECT_FAMILY_ATTEMPT_TIMEOUT_MS)) }),
   })
@@ -446,7 +446,7 @@ export function createProxyDispatcher(
   let inner: Dispatcher
   if (route.kind === 'socks5') {
     const endpointConnect = buildConnector({
-      rejectUnauthorized: tls.verifyTls !== false,
+      ca: tls.ca, rejectUnauthorized: tls.verifyTls !== false,
       timeout: connectTimeoutMs,
       ...(allowH2 ? { allowH2: true } : {}),
     })
@@ -495,11 +495,11 @@ export function createProxyDispatcher(
       uri: proxy.href,
       ...(token ? { token } : {}),
       requestTls: {
-        rejectUnauthorized: tls.verifyTls !== false,
+        ca: tls.ca, rejectUnauthorized: tls.verifyTls !== false,
         timeout: connectTimeoutMs,
         ...(allowH2 ? { allowH2: true } : {}),
       },
-      proxyTls: { rejectUnauthorized: tls.verifyProxyTls !== false, timeout: connectTimeoutMs },
+      proxyTls: { ca: tls.ca, rejectUnauthorized: tls.verifyProxyTls !== false, timeout: connectTimeoutMs },
       // Use Pool so concurrent CONNECT tunnel setups do not serialize behind a single Client.
       // Keep the proxy hop on HTTP/1.1 since local proxy servers negotiate CONNECT over HTTP/1.1.
       clientFactory: (origin, options) => new Pool(origin, {

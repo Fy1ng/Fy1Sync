@@ -10,7 +10,7 @@
 import { lookup } from 'node:dns/promises'
 import { isIP, type LookupFunction } from 'node:net'
 import { Agent, buildConnector, type Dispatcher } from 'undici'
-import { networkContext, routeCandidates, routeUsesRemoteDns, type NetworkContext, type NetworkRoute } from './networkPolicy'
+import { networkContext, routeCandidates, routeUsesRemoteDns, type NetworkContext, type NetworkRoute, type YouTubePlaybackTrust } from './networkPolicy'
 import { AUTO_SELECT_FAMILY_ATTEMPT_TIMEOUT_MS, DEFAULT_CONNECT_TIMEOUT_MS, DEFAULT_PROXY_KEEP_ALIVE_TIMEOUT_MS, createProxyDispatcher, isProxyConnectFailure, normalizeWebSocketLimits, type WebSocketLimits } from './proxyDispatcher'
 import { StreamFailureError, classifyNetworkFailure } from './networkFailure'
 import { hostAllowed, type RequestPolicy } from './config'
@@ -208,6 +208,7 @@ export interface PinnedDispatcherOptions {
   keepAliveTimeout?: number
   connections?: number
   verifyTls?: boolean
+  ca?: string
   maxHeaderSize?: number
   allowH2?: boolean
   webSocket?: WebSocketLimits
@@ -240,7 +241,7 @@ export function createPinnedDispatcher(hostname: string, addresses: readonly str
   const connectTimeoutMs = timeoutMs > 0 ? timeoutMs : DEFAULT_CONNECT_TIMEOUT_MS
   const connect = buildConnector({ lookup, timeout: connectTimeoutMs, autoSelectFamily: multiAddress,
     ...(multiAddress ? { autoSelectFamilyAttemptTimeout: Math.max(10, Math.min(connectTimeoutMs, AUTO_SELECT_FAMILY_ATTEMPT_TIMEOUT_MS)) } : {}),
-    ...(allowH2 ? { allowH2: true } : {}), rejectUnauthorized: verifyTls })
+    ...(allowH2 ? { allowH2: true } : {}), ca: options.ca, rejectUnauthorized: verifyTls })
   return new Agent({
     connections, maxOrigins: 1, headersTimeout: timeoutMs, bodyTimeout: 0,
     ...(allowH2 ? { allowH2: true } : {}),
@@ -269,9 +270,9 @@ export class PinnedDispatcherPool {
   private closed = false
   constructor(private readonly options: { maxEntries?: number; connections?: number; allowH2?: boolean } = {}) {}
   get(url: URL, addresses: string[], timeoutMs: number, route?: NetworkRoute, scope = '',
-    tls: { verifyTls: boolean; verifyProxyTls: boolean } = { verifyTls: true, verifyProxyTls: true }, maxHeaderSize?: number): Dispatcher {
+    tls: { verifyTls: boolean; verifyProxyTls: boolean; trust?: YouTubePlaybackTrust } = { verifyTls: true, verifyProxyTls: true }, maxHeaderSize?: number): Dispatcher {
     if (this.closed) throw new Error('Network service closed')
-    const key = JSON.stringify([url.origin, [...addresses].sort(), timeoutMs, route?.kind ?? 'direct', route?.proxyUrl ?? '', scope, tls, maxHeaderSize])
+    const key = JSON.stringify([url.origin, [...addresses].sort(), timeoutMs, route?.kind ?? 'direct', route?.proxyUrl ?? '', scope, tls.verifyTls, tls.verifyProxyTls, tls.trust?.id, maxHeaderSize])
     let agent = this.agents.get(key)
     if (!agent) {
       if (this.agents.size >= (this.options.maxEntries ?? 8)) {
@@ -285,7 +286,7 @@ export class PinnedDispatcherPool {
       agent = route && route.kind !== 'direct'
         ? createProxyDispatcher(route, timeoutMs, {
           connections: this.options.connections ?? 1,
-          tls,
+          tls: { ...tls, ca: tls.trust?.ca },
           maxHeaderSize,
           keepAliveTimeout: DEFAULT_PROXY_KEEP_ALIVE_TIMEOUT_MS,
           allowH2,
@@ -295,6 +296,7 @@ export class PinnedDispatcherPool {
           keepAliveTimeout: DEFAULT_PROXY_KEEP_ALIVE_TIMEOUT_MS,
           connections: this.options.connections ?? 1,
           verifyTls: tls.verifyTls,
+          ca: tls.trust?.ca,
           maxHeaderSize,
           allowH2,
         })
@@ -614,11 +616,15 @@ export async function safeFetch(
       }
       signal.throwIfAborted()
       const pooled = options.dispatcherPool !== undefined
-      const dispatcher = options.dispatcherPool?.get(check.url, check.addresses, attemptTimeoutMs, route, options.connectionScope, routeTls, options.maxHeaderSize)
+      // Trust is scoped to the YouTube acquisition context and checked again after redirects.
+      const trust = check.url.protocol === 'https:' && check.url.hostname.endsWith('.googlevideo.com')
+        ? await network.youtubeTrust?.() : undefined
+      const endpointTls = trust ? { verifyTls: true, verifyProxyTls: true, trust } : routeTls
+      const dispatcher = options.dispatcherPool?.get(check.url, check.addresses, attemptTimeoutMs, route, options.connectionScope, endpointTls, options.maxHeaderSize)
         ?? (route.kind !== 'direct'
-          ? createProxyDispatcher(route, attemptTimeoutMs, { connections: 1, tls: routeTls, maxHeaderSize: options.maxHeaderSize, keepAliveTimeout: 4_000 })
+          ? createProxyDispatcher(route, attemptTimeoutMs, { connections: 1, tls: { ...endpointTls, ca: trust?.ca }, maxHeaderSize: options.maxHeaderSize, keepAliveTimeout: 4_000 })
           : createPinnedDispatcher(check.url.hostname, check.addresses, {
-            timeoutMs: attemptTimeoutMs, keepAliveTimeout: 4_000, connections: 1, verifyTls: routeTls.verifyTls, maxHeaderSize: options.maxHeaderSize,
+            timeoutMs: attemptTimeoutMs, keepAliveTimeout: 4_000, connections: 1, ca: trust?.ca, verifyTls: endpointTls.verifyTls, maxHeaderSize: options.maxHeaderSize,
           }))
       const abort = () => { void dispatcher.destroy().catch(() => {}) }
       if (!pooled) signal.addEventListener('abort', abort, { once: true })

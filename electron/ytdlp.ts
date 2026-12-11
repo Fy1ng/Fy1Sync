@@ -124,6 +124,7 @@ export interface YtDlpDiagnostic extends Omit<DiagnosticEvent, 'at'> {}
 type DiagnosticContext = {
   emit: (event: Omit<YtDlpDiagnostic, 'extractionId'>) => void
   media?: Readonly<MediaNetworkOptions>
+  youtubeTrust?: NetworkContext['youtubeTrust']
   credentialed?: boolean
   onCookiesInvalidated?: (failed: boolean) => void
   cookiesInvalidated?: () => boolean
@@ -321,7 +322,7 @@ export class YtDlpRunner {
     const observers = new Set([this.options.diagnostic, diagnostic])
     const target = classifyYtDlpTarget(url)
     const resolvedNetwork = network ?? (target ? networkContext(target) : undefined)
-    const context: DiagnosticContext = { media: resolvedNetwork?.media, signal: resolvedNetwork?.signal, sourceUrl: url, emit: event => {
+    const context: DiagnosticContext = { youtubeTrust: target === 'youtube' ? resolvedNetwork?.youtubeTrust : undefined, media: resolvedNetwork?.media, signal: resolvedNetwork?.signal, sourceUrl: url, emit: event => {
       // Observers are isolated from both the acquisition and each other's mutable copies.
       for (const observer of observers) {
         try { observer?.(structuredClone({ ...event, extractionId })) } catch { /* Diagnostics must not affect extraction. */ }
@@ -599,6 +600,8 @@ export class YtDlpRunner {
   }
 
   private async runChild(executable: string, args: string[], stage: ChildStage, proxyUrl: string, context: DiagnosticContext): Promise<unknown> {
+    const trust = await context.youtubeTrust?.()
+    if (trust) args = ['--compat-options', 'no-certifi', ...args]
     if (context.media) {
       const media = context.media
       const tls = mediaTlsPolicy(media, context.sourceUrl ?? '', Boolean(context.credentialed))
@@ -611,7 +614,7 @@ export class YtDlpRunner {
       const socketTimeoutSeconds = media.requestTimeoutMs > 0 ? media.requestTimeoutMs / 1000 : 20
       const stepRetries = media.reconnectAttempts > 0 ? String(Math.min(media.reconnectAttempts, 5)) : '2'
       args = [
-        ...(!tls.verifyTls && !tls.verifyProxyTls ? ['--no-check-certificates'] : []),
+        ...(!trust && !tls.verifyTls && !tls.verifyProxyTls ? ['--no-check-certificates'] : []),
         '--socket-timeout', String(socketTimeoutSeconds),
         '--retries', stepRetries,
         '--extractor-retries', stepRetries, ...filtered,
@@ -628,6 +631,12 @@ export class YtDlpRunner {
     // Only this child (and its JS runtime) inherits Electron's Node mode.
     const env: NodeJS.ProcessEnv = { ...cleanProxyEnvironment(this.options.env ?? process.env), ELECTRON_RUN_AS_NODE: '1', PYTHONIOENCODING: 'utf-8',
       ...(this.options.toolContext?.providerCacheHome ? { XDG_CACHE_HOME: this.options.toolContext.providerCacheHome } : {}) }
+    if (trust) {
+      env.SSL_CERT_FILE = trust.file
+      env.REQUESTS_CA_BUNDLE = trust.file
+      env.CURL_CA_BUNDLE = trust.file
+      env.NODE_EXTRA_CA_CERTS = trust.file
+    }
     // EJS rejects any runtime stderr, including Node's FORCE_COLOR/NO_COLOR conflict warning.
     delete env.FORCE_COLOR
     // The script provider forwards yt-dlp's proxy; its empty-proxy environment fallback is also cleared.

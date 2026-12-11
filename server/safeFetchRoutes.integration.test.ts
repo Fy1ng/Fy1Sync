@@ -6,7 +6,7 @@ import { fetch as undiciFetch } from 'undici'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { mediaRequestPolicy, type ProxyConfig } from './config'
 import { NetworkPolicy } from './networkPolicy'
-import { safeFetch } from './safeFetch'
+import { PinnedDispatcherPool, safeFetch } from './safeFetch'
 import { TEST_TLS_CERT, TEST_TLS_KEY } from './networkTls.testFixture'
 
 const releases: Array<() => Promise<void>> = []
@@ -145,6 +145,27 @@ describe('safeFetch with ordered system proxy candidates', () => {
     expect(second.requests).toHaveLength(0)
     expect(resolve).not.toHaveBeenCalled()
     expect(received).not.toHaveBeenCalled()
+  })
+
+  it.each(['direct', 'http', 'socks5'] as const)('checks the hostname with a custom CA over %s', async kind => {
+    const target = await listen(createHttpsServer({ key: TEST_TLS_KEY, cert: TEST_TLS_CERT }, (_req, res) => res.end('verified')))
+    const proxyPort = kind === 'http' ? (await httpProxy(target.port)).port
+      : kind === 'socks5' ? (await socksProxy(target.port)).port : undefined
+    const route = { kind, proxyUrl: proxyPort ? `${kind}://127.0.0.1:${proxyPort}` : undefined }
+    const pool = new PinnedDispatcherPool()
+    const strict = { verifyTls: true, verifyProxyTls: true }
+    const trusted = { ...strict, trust: { ca: TEST_TLS_CERT, id: 'fixture', file: 'unused' } }
+    const request = async (host: string, tls: typeof strict) => {
+      const url = new URL(`https://${host}:${target.port}/`)
+      const dispatcher = pool.get(url, ['127.0.0.1'], 3000, route, 'adaptive', tls)
+      const response = await undiciFetch(url, { dispatcher })
+      return response.text()
+    }
+    try {
+      await expect(request('fixture.invalid', trusted)).resolves.toBe('verified')
+      await expect(request('fixture.invalid', strict)).rejects.toThrow()
+      await expect(request('wrong.invalid', trusted)).rejects.toThrow()
+    } finally { await pool.dispose() }
   })
 
   it('does not switch routes after a source TLS certificate failure behind SOCKS5', async () => {

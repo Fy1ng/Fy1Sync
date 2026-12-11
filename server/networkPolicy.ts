@@ -15,7 +15,13 @@ export interface NetworkRoute {
   readonly connectTimeoutMs?: number
   readonly onFallback?: () => void
 }
-export interface NetworkContext { route(url: string, options?: { resourceKind?: HlsResourceKind }): Promise<NetworkRoute>; media?: Readonly<MediaNetworkOptions>; signal?: AbortSignal }
+export interface YouTubePlaybackTrust { readonly ca: string; readonly id: string; readonly file: string }
+export interface NetworkContext {
+  route(url: string, options?: { resourceKind?: HlsResourceKind }): Promise<NetworkRoute>
+  media?: Readonly<MediaNetworkOptions>
+  signal?: AbortSignal
+  youtubeTrust?: () => Promise<YouTubePlaybackTrust | undefined>
+}
 export interface ProxySummary { type: 'direct' | 'HTTP' | 'SOCKS' | 'PAC'; fallbackReason?: string }
 export const directNetwork: NetworkContext = { route: async () => ({ kind: 'direct' }) }
 const STRICT_FAIL_CLOSED_MEDIA: Readonly<MediaNetworkOptions> = Object.freeze({
