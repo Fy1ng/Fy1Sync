@@ -6,6 +6,8 @@ import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { resolveConfig } from '../server/config'
+import { TEST_TLS_CERT } from '../server/networkTls.testFixture'
+import { PinnedDispatcherPool } from '../server/safeFetch'
 import type { NetworkContext } from '../server/networkPolicy'
 import { BufferManager, buildFfmpegArgs, parseHlsSegments } from './bufferManager'
 import { MediaGateway } from './mediaGateway'
@@ -92,6 +94,29 @@ describe('FFmpeg controlled media gateway', () => {
     expect((await local(segment)).body).toBe('nested video')
     expect(fetchImpl).toHaveBeenCalledTimes(2)
   })
+  it('forwards the YouTube CA to the HLS fallback playlist and its segment', async () => {
+    const manifest = 'https://manifest.googlevideo.com/live/index.m3u8'
+    const segment = 'https://cdn.googlevideo.com/segment.ts'
+    const trust = { ca: TEST_TLS_CERT, id: 'fixture', file: 'unused' }
+    const network = { ...context(), media: DEFAULT_MEDIA_NETWORK, youtubeTrust: async () => trust }
+    const media = gateway(async input => String(input) === manifest
+      ? new Response(`#EXTM3U\n#EXTINF:4,\n${segment}\n#EXT-X-ENDLIST\n`)
+      : new Response('video'))
+    const dispatch = vi.spyOn(PinnedDispatcherPool.prototype, 'get')
+    try {
+      const input = await media.register(manifest, undefined, network)
+      const playlist = await local(input.url)
+      expect(playlist.status).toBe(200)
+      const segmentUrl = playlist.body.split('\n').find(line => line.startsWith('http://127.0.0.1:'))
+      expect(segmentUrl).toBeDefined()
+      expect((await local(segmentUrl!)).body).toBe('video')
+      const verified = { verifyTls: true, verifyProxyTls: true, trust }
+      expect(dispatch.mock.calls.map(([url, , , , , tls]) => [url.href, tls])).toEqual([
+        [manifest, verified], [segment, verified],
+      ])
+    } finally { dispatch.mockRestore() }
+  })
+
   it('counts actual media bytes per input, includes child segments and excludes rewritten playlists', async () => {
     const upstream = vi.fn(async (input: Parameters<typeof fetch>[0]) => String(input).endsWith('segment.ts')
       ? new Response('0123456789', { headers: { 'content-type': 'video/mp2t' } })
