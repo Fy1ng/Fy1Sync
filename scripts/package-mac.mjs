@@ -25,7 +25,7 @@ function run(file, args = []) {
 }
 await run(path.join(root, 'scripts', 'prepare-tools.mjs'))
 await run(path.join(root, 'scripts', 'prepare-team-logos.mjs'))
-await run(npmCliPath(), ['run', 'build'])
+await run(npmCliPath(), ['run', process.env.STREAM_SYNC_SKIP_TYPECHECK === '1' ? 'build:artifacts' : 'build'])
 await run(path.join(root, 'scripts', 'prepare-package.mjs'))
 // The Windows NSIS adaptation is intentionally not loaded for macOS.
 await run(path.join(root, 'node_modules', 'electron-builder', 'cli.js'), ['--config', 'electron-builder.config.cjs', '--mac', '--' + target.arch, '--publish', 'never'])

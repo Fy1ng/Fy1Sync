@@ -127,8 +127,13 @@ for (const [description, readRemoteSums, missingAllHashes] of [
       const expectedUploads = [...(missingAllHashes ? packages : [changedPkg]), 'SHA256SUMS.txt']
       assert.deepEqual(outcome.reused, missingAllHashes ? [] : packages.slice(1))
       assert.deepEqual(outcome.uploaded, expectedUploads)
-      assert.deepEqual(uploadedFiles, expectedUploads)
-      assert.deepEqual(deletedIds, existing.filter(asset => expectedUploads.includes(asset.name)).map(asset => asset.id))
+      assert.equal(uploadedFiles.at(-1), 'SHA256SUMS.txt')
+      assert.deepEqual([...uploadedFiles].sort(), [...expectedUploads].sort())
+      assert.equal(deletedIds[0], 13)
+      assert.deepEqual(
+        [...deletedIds].sort((a, b) => a - b),
+        existing.filter(asset => expectedUploads.includes(asset.name)).map(asset => asset.id).sort((a, b) => a - b),
+      )
     } finally {
       await rm(dir, { recursive: true, force: true })
     }
@@ -195,7 +200,8 @@ test('syncGitcodeRelease re-uploads same-size rebuilt package and SHA256SUMS.txt
 
     assert.equal(outcome.reused.length, 12)
     assert.deepEqual(outcome.uploaded, [changedPkg, 'SHA256SUMS.txt'])
-    assert.deepEqual(deletedIds, [100, 200])
+    // Stale remote SHA256SUMS.txt (id 200) is invalidated before mutating binary asset (id 100).
+    assert.deepEqual(deletedIds, [200, 100])
 
     // When remote SHA256SUMS.txt matches local byte-for-byte and all 13 hashes/sizes match, reuse all 14.
     const currentLocalSums = await readFile(path.join(dir, 'SHA256SUMS.txt'), 'utf8')
@@ -252,4 +258,128 @@ test('syncGitcodeRelease rejects insecure upload URLs and incomplete directories
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
+})
+
+test('syncGitcodeRelease uploads binary packages with bounded concurrency out of order and uploads SHA256SUMS.txt strictly last', async () => {
+  const { dir, packages } = await createArtifactDirectory('0.5.1', true)
+  try {
+    let inFlight = 0
+    let maxInFlight = 0
+    let completedPackages = 0
+    let checksumTicketRequested = false
+    const putFinishedOrder = []
+
+    const outcome = await syncGitcodeRelease({
+      version: '0.5.1',
+      directory: dir,
+      notes: '# Concurrent upload',
+      token: 'test-token',
+      uploadConcurrency: 3,
+      fetchImpl: async (url, init = {}) => {
+        if (url.endsWith('/releases/tags/v0.5.1')) return new Response('Not found', { status: 404 })
+        if (url.endsWith('/releases') && init.method === 'POST') return Response.json({ id: 77, tag_name: 'v0.5.1', assets: [] })
+        if (url.includes('/upload_url?file_name=')) {
+          const file = new URL(url).searchParams.get('file_name')
+          if (file === 'SHA256SUMS.txt') {
+            checksumTicketRequested = true
+            assert.equal(completedPackages, packages.length, 'SHA256SUMS.txt must not start until all packages complete')
+          }
+          return Response.json({ url: `https://obs.gitcode.example.com/put/${encodeURIComponent(file)}`, headers: {} })
+        }
+        if (url.startsWith('https://obs.gitcode.example.com/put/') && init.method === 'PUT') {
+          const file = decodeURIComponent(url.split('/').pop())
+          if (file !== 'SHA256SUMS.txt') {
+            inFlight += 1
+            maxInFlight = Math.max(maxInFlight, inFlight)
+            const idx = packages.indexOf(file)
+            // Force out-of-order completion while overlapping 3 workers.
+            await new Promise(resolve => setTimeout(resolve, (3 - (idx % 3)) * 12))
+            inFlight -= 1
+            completedPackages += 1
+          }
+          putFinishedOrder.push(file)
+          return new Response('', { status: 200 })
+        }
+        throw new Error(`Unexpected request: ${init.method ?? 'GET'} ${url}`)
+      },
+    })
+
+    assert.equal(checksumTicketRequested, true)
+    assert.ok(maxInFlight >= 2 && maxInFlight <= 3, `expected concurrency in [2, 3], got ${maxInFlight}`)
+    assert.equal(putFinishedOrder.at(-1), 'SHA256SUMS.txt')
+    assert.deepEqual(outcome.uploaded, [...packages, 'SHA256SUMS.txt'])
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('syncGitcodeRelease invalidates stale SHA256SUMS.txt before partial failure, stops dispatching remaining files, and skips uploading new checksums', async () => {
+  const { dir, packages, sumsText } = await createArtifactDirectory('0.5.1', true)
+  try {
+    const existing = [
+      ...packages.map((name, idx) => ({ id: 100 + idx, name, size: 999999 })),
+      {
+        id: 999,
+        name: 'SHA256SUMS.txt',
+        size: Buffer.byteLength(sumsText),
+        browser_download_url: 'https://gitcode.example.com/download/SHA256SUMS.txt',
+      },
+    ]
+    const events = []
+    let startedPackages = 0
+    await assert.rejects(
+      () => syncGitcodeRelease({
+        version: '0.5.1',
+        directory: dir,
+        notes: '# Partial fail',
+        token: 'test-token',
+        uploadConcurrency: 2,
+        fetchImpl: async (url, init = {}) => {
+          if (url.endsWith('/releases/tags/v0.5.1') || (url.endsWith('/releases/42') && init.method === 'PATCH')) {
+            return Response.json({ id: 42, tag_name: 'v0.5.1', assets: existing })
+          }
+          if (url === 'https://gitcode.example.com/download/SHA256SUMS.txt') {
+            return new Response(sumsText, { status: 200 })
+          }
+          if (url.includes('/attach_files/') && init.method === 'DELETE') {
+            events.push(`delete:${url.split('/').pop()}`)
+            return new Response(null, { status: 204 })
+          }
+          if (url.includes('/upload_url?file_name=')) {
+            const file = new URL(url).searchParams.get('file_name')
+            events.push(`ticket:${file}`)
+            if (file !== 'SHA256SUMS.txt') startedPackages += 1
+            return Response.json({ url: `https://obs.gitcode.example.com/put/${encodeURIComponent(file)}`, headers: {} })
+          }
+          if (url.startsWith('https://obs.gitcode.example.com/put/') && init.method === 'PUT') {
+            const file = decodeURIComponent(url.split('/').pop())
+            await new Promise(resolve => setTimeout(resolve, 10))
+            if (file === packages[0]) {
+              return new Response('storage error', { status: 500 })
+            }
+            return new Response('', { status: 200 })
+          }
+          throw new Error(`Unexpected request: ${init.method ?? 'GET'} ${url}`)
+        },
+      }),
+      /HTTP 500/,
+    )
+
+    assert.equal(events[0], 'delete:999', 'stale SHA256SUMS.txt must be deleted before mutating packages')
+    assert.ok(!events.includes('ticket:SHA256SUMS.txt'), 'must not upload SHA256SUMS.txt after package failure')
+    assert.ok(startedPackages <= 3, `workers must stop dispatching after failure; started ${startedPackages}/${packages.length}`)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('syncGitcodeRelease validates uploadConcurrency bounds', async () => {
+  await assert.rejects(
+    () => syncGitcodeRelease({ version: '0.5.1', directory: os.tmpdir(), notes: '# x', token: 't', uploadConcurrency: 0 }),
+    /upload concurrency/,
+  )
+  await assert.rejects(
+    () => syncGitcodeRelease({ version: '0.5.1', directory: os.tmpdir(), notes: '# x', token: 't', uploadConcurrency: 7 }),
+    /upload concurrency/,
+  )
 })
