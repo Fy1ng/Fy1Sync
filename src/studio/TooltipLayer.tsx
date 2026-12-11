@@ -444,8 +444,14 @@ export function TooltipLayer({ targetWindow }: { targetWindow?: Window }): React
       return findTooltipHost(start, suppressed)
     }
 
+    const resolveTargetHost = (event: PointerEvent | MouseEvent): { host: Element; text: string } | null => {
+      const start = closestElement(event.target)
+      if (!start || start === tip || tip.contains(start)) return null
+      return findTooltipHost(start, suppressed)
+    }
+
     const suppressPointerOnly = (event: PointerEvent | MouseEvent): void => {
-      const found = resolvePointerHost(event)
+      const found = resolveTargetHost(event)
       syncSuppressed(found?.host ?? null, { keepHovered: false })
     }
 
@@ -460,9 +466,12 @@ export function TooltipLayer({ targetWindow }: { targetWindow?: Window }): React
           activeSource = null
           hide(true)
         }
-        // Keep the control under the pressed pointer suppressed so click-wiggle / drag release
-        // never restores native `title` under a stationary cursor.
-        suppressPointerOnly(event)
+        // Avoid synchronous `elementFromPoint` hit-testing on every pointermove while dragging or holding
+        // a button; keep already-suppressed hosts intact until release so native `title` never flashes.
+        if (suppressed.size === 0) {
+          const found = resolveTargetHost(event)
+          if (found) syncSuppressed(found.host, { keepHovered: false })
+        }
         return
       }
       const found = resolvePointerHost(event)
@@ -502,9 +511,19 @@ export function TooltipLayer({ targetWindow }: { targetWindow?: Window }): React
       }
     }
 
-    const onPointerDown = (): void => {
+    const onPointerDown = (event: PointerEvent): void => {
       clearShowTimer()
       if (visibleHost !== null) hide(true)
+      if (event.pointerType !== 'touch') {
+        const found = resolveTargetHost(event)
+        if (found) syncSuppressed(found.host, { keepHovered: false })
+      }
+    }
+
+    const onPointerUp = (event: PointerEvent): void => {
+      if (event.pointerType === 'touch' || event.buttons !== 0 || suppressed.size === 0) return
+      const found = resolvePointerHost(event)
+      syncSuppressed(found?.host ?? null, { keepHovered: true })
     }
 
     const onFocusIn = (event: FocusEvent): void => {
@@ -596,6 +615,8 @@ export function TooltipLayer({ targetWindow }: { targetWindow?: Window }): React
     doc.addEventListener('mouseover', onMouseOver, true)
     doc.addEventListener('pointermove', onPointerMove, true)
     doc.addEventListener('pointerdown', onPointerDown, true)
+    doc.addEventListener('pointerup', onPointerUp, true)
+    doc.addEventListener('pointercancel', onPointerUp, true)
     doc.addEventListener('focusin', onFocusIn, true)
     doc.addEventListener('focusout', onFocusOut, true)
     doc.addEventListener('keydown', onKeyDown, true)
@@ -613,6 +634,8 @@ export function TooltipLayer({ targetWindow }: { targetWindow?: Window }): React
       doc.removeEventListener('mouseover', onMouseOver, true)
       doc.removeEventListener('pointermove', onPointerMove, true)
       doc.removeEventListener('pointerdown', onPointerDown, true)
+      doc.removeEventListener('pointerup', onPointerUp, true)
+      doc.removeEventListener('pointercancel', onPointerUp, true)
       doc.removeEventListener('focusin', onFocusIn, true)
       doc.removeEventListener('focusout', onFocusOut, true)
       doc.removeEventListener('keydown', onKeyDown, true)
