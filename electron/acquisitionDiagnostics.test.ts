@@ -37,9 +37,19 @@ describe('bounded ordinary acquisition diagnostics', () => {
     expect(report.attempts[0]?.events[0]?.route).toBe(route)
     expect(JSON.stringify(report)).not.toMatch(/PRIVATE|signed\.invalid|proxyUrl|socks5:\/\//)
   })
-  it.each(['upstream-request-failed', 'media-format-invalid', 'media-codec-unsupported', 'credentials-cross-origin'] as const)('retains the fixed failure code %s without admitting source text', code => {
+  it.each(['upstream-request-failed', 'media-format-invalid', 'media-codec-unsupported', 'credentials-cross-origin', 'network-storage-untrusted', 'proxy-type-unsupported'] as const)('retains the fixed failure code %s without admitting source text', code => {
     expect(diagnosticCode(code)).toBe(code)
     expect(diagnosticCode(code + ' Cookie=PRIVATE https://signed.invalid/?token=PRIVATE')).toBe('unknown')
+  })
+  it('retains network-storage-untrusted through the export boundary instead of degrading it to unknown', () => {
+    const report = sanitizeDiagnosticReport({ attempts: [{ id: 1, events: [
+      { stage: 'route', status: 'failed', route: 'unknown', routeReason: 'proxy-resolution-failed', code: 'network-storage-untrusted' },
+      { stage: 'resolve', status: 'failed', code: 'network-storage-untrusted' },
+    ] }] })
+    expect(report.attempts[0]?.events).toMatchObject([
+      { stage: 'route', status: 'failed', code: 'network-storage-untrusted' },
+      { stage: 'resolve', status: 'failed', code: 'network-storage-untrusted' },
+    ])
   })
   it('retains only whitelisted fields at collection and returns independent snapshots', async () => {
     const { diagnostics } = fixture()

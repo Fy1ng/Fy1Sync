@@ -224,12 +224,14 @@ export class NetworkPreferences implements NetworkPreferencesService {
 
   get storageError(): StreamFailureError | undefined { return this.untrustedError }
 
-  private markUntrusted(): void {
-    this.untrustedError = new StreamFailureError({
+  private markUntrusted(cause?: unknown): void {
+    const error = new StreamFailureError({
       stage: 'proxy',
-      code: 'proxy-type-unsupported',
+      code: 'network-storage-untrusted',
       message: '网络配置文件权限或所有者校验失败，已阻止使用不安全配置',
     })
+    if (cause !== undefined) error.cause = cause
+    this.untrustedError = error
     this.mode = 'direct'
     this.media = structuredClone(STRICT_UNTRUSTED_MEDIA)
   }
@@ -239,8 +241,8 @@ export class NetworkPreferences implements NetworkPreferencesService {
     let exists: boolean
     try {
       exists = this.storageGuard.verifyExistingSync(file)
-    } catch {
-      this.markUntrusted()
+    } catch (error) {
+      this.markUntrusted(error)
       return
     }
     if (!exists) return
@@ -252,8 +254,8 @@ export class NetworkPreferences implements NetworkPreferencesService {
     let exists: boolean
     try {
       exists = await this.storageGuard.verifyExisting(file)
-    } catch {
-      this.markUntrusted()
+    } catch (error) {
+      this.markUntrusted(error)
       return
     }
     if (!exists) return

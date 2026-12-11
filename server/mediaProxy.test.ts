@@ -389,6 +389,20 @@ describe('media fetch and HLS', () => {
     expect(tlsCount).toBe(1)
     await tlsFail.registry.dispose()
 
+    let storageCalls = 0
+    const storageFail = fixture(PLAYLIST, {
+      fetchImpl: (async () => {
+        storageCalls++
+        throw new StreamFailureError({
+          stage: 'proxy', code: 'network-storage-untrusted',
+          message: '网络配置文件权限或所有者校验失败，已阻止使用不安全配置',
+        })
+      }) as typeof fetch,
+    })
+    expect((await storageFail.registry.handle(request(storageFail.url))).status).toBe(502)
+    expect(storageCalls).toBe(1)
+    await storageFail.registry.dispose()
+
     let abortCalls = 0
     const controller = new AbortController()
     const aborting = fixture(PLAYLIST, {
@@ -402,6 +416,24 @@ describe('media fetch and HLS', () => {
     expect(abortedResponse.status).toBe(504)
     expect(abortCalls).toBe(1)
     await aborting.registry.dispose()
+  })
+
+  it.each([
+    { name: 'cause', cause: new StreamFailureError({ stage: 'proxy', code: 'network-storage-untrusted', message: 'Storage refused' }) },
+    { name: 'AggregateError.errors', cause: new AggregateError([{ code: 'network-storage-untrusted' }]) },
+    { name: 'failure.code', cause: { failure: { code: 'network-storage-untrusted' } } },
+    { name: 'failure.detail', cause: { failure: { detail: { cause: { code: 'network-storage-untrusted' } } } } },
+  ])('does not retry an ECONNRESET wrapper with a storage refusal in $name', async ({ cause }) => {
+    const fetchImpl = vi.fn(async () => {
+      throw Object.assign(new Error('upstream failed'), { code: 'ECONNRESET', cause })
+    })
+    const f = fixture(PLAYLIST, { fetchImpl })
+    try {
+      expect((await f.registry.handle(request(f.url))).status).toBe(502)
+      expect(fetchImpl).toHaveBeenCalledTimes(1)
+    } finally {
+      await f.registry.dispose()
+    }
   })
 
   it('preserves data: and skd: key URIs in MediaRegistry without failing with 502', async () => {

@@ -3,7 +3,7 @@ const REQUEST_STAGES = ['bootstrap', 'token', 'qr', 'poll', 'sms-send', 'sms-log
 export type DouyinHttpRequestStage = typeof REQUEST_STAGES[number]
 const NETWORK_CODES = ['dns-failed', 'connection-refused', 'connection-timeout', 'connection-failed', 'tls-certificate', 'tls-failed',
   'proxy-resolution-failed', 'proxy-unreachable', 'proxy-rejected', 'proxy-failed', 'socks4-unsupported', 'proxy-type-unsupported',
-  'upstream-request-failed', 'policy-rejected', 'host-not-allowed'] as const
+  'network-storage-untrusted', 'upstream-request-failed', 'policy-rejected', 'host-not-allowed'] as const
 export type DouyinHttpNetworkCode = typeof NETWORK_CODES[number]
 const FAILURE_CODES = new Set(['douyin-http-login-failed', 'douyin-http-login-cancelled', 'douyin-http-login-timeout',
   'douyin-http-login-network-unavailable', 'douyin-http-login-token-unavailable', 'douyin-http-login-identity-unavailable',
@@ -52,6 +52,7 @@ const NETWORK_MESSAGES: Record<DouyinHttpNetworkCode, string> = {
   'proxy-failed': '代理连接失败，请检查代理后重试',
   'socks4-unsupported': '当前代理使用 SOCKS4，请改用 SOCKS5 或 HTTP 后重试',
   'proxy-type-unsupported': '系统代理类型不受支持，请检查代理设置后重试',
+  'network-storage-untrusted': '网络配置文件权限或所有者校验失败，已阻止使用不安全配置，请检查网络设置后重试',
   'upstream-request-failed': '网络请求未完成，请检查网络后手动重试',
   'policy-rejected': '请求地址未通过应用校验，请反馈此错误',
   'host-not-allowed': '请求域名未通过应用校验，请反馈此错误',

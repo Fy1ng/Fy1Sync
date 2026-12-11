@@ -1,4 +1,5 @@
 import fs from 'node:fs'
+import { execFileSync } from 'node:child_process'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -14,6 +15,7 @@ import {
   validateWindowsAncestorReport,
   validateWindowsExistingUnmodifiedTarget,
   validateWindowsPrivateReport,
+  isVerifiedWindowsVolumeRoot,
   verifyAndHardenExistingPrivateFile,
   verifyAndHardenExistingPrivateFileSync,
   verifyPrivateFilePermissions,
@@ -444,6 +446,33 @@ describe('private ACL parsing and kernel-atomic storage verification', () => {
     expect(() => validateWindowsAncestorReport({ ...volumeRoot, isRoot: false }, 'operationDir', userSid, userSid)).toThrow('私有存储权限校验失败')
     expect(() => validateWindowsAncestorReport({ ...volumeRoot, isRoot: false }, 'ancestor', userSid, userSid)).toThrow('私有存储权限校验失败')
 
+    const modifyRoot: WindowsAclReport = {
+      ...volumeRoot,
+      rules: [
+        ...volumeRoot.rules.slice(0, 2),
+        { sid: 'S-1-5-11', type: 'Allow', rights: 0x1301bf, inheritance: 0, propagation: 0, inherited: false },
+      ],
+      sddl: `O:${WINDOWS_TRUSTED_INSTALLER_SID}D:(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1301bf;;;AU)`,
+    }
+    expect(() => validateWindowsAncestorReport(modifyRoot, 'root', userSid, userSid)).not.toThrow()
+    expect(() => validateWindowsAncestorReport({ ...modifyRoot, isRoot: false }, 'ancestor', userSid, userSid)).toThrow('私有存储权限校验失败')
+    expect(() => validateWindowsAncestorReport({ ...modifyRoot, isRoot: false }, 'operationDir', userSid, userSid)).toThrow('私有存储权限校验失败')
+    for (const [rights, sddlRights] of [[0x40, 'DT'], [0x40000, 'WD'], [0x80000, 'WO'], [0x10000000, 'GA'], [0x40000000, 'GW']] as const) {
+      expect(() => validateWindowsAncestorReport({
+        ...volumeRoot,
+        rules: [
+          ...volumeRoot.rules.slice(0, 2),
+          { sid: 'S-1-5-11', type: 'Allow', rights, inheritance: 0, propagation: 0, inherited: false },
+        ],
+        sddl: `O:${WINDOWS_TRUSTED_INSTALLER_SID}D:(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;${sddlRights};;;AU)`,
+      }, 'root', userSid, userSid)).toThrow('私有存储权限校验失败')
+    }
+    expect(isVerifiedWindowsVolumeRoot({ ...modifyRoot, path: undefined })).toBe(false)
+    expect(isVerifiedWindowsVolumeRoot({ ...modifyRoot, path: '\\\\server\\share\\' })).toBe(false)
+    expect(isVerifiedWindowsVolumeRoot({ ...modifyRoot, path: 'C:\\Users' })).toBe(false)
+    expect(isVerifiedWindowsVolumeRoot({ ...modifyRoot, isRoot: false, path: 'C:\\' })).toBe(false)
+    expect(isVerifiedWindowsVolumeRoot({ ...modifyRoot, path: path.parse(process.env.SystemDrive ? `${process.env.SystemDrive}\\` : process.cwd()).root })).toBe(process.platform === 'win32')
+
     // Read-only peer accounts on parent/profile directories (RX / LO) are permitted.
     const userTempParent: WindowsAclReport = {
       reparse: false,
@@ -577,5 +606,21 @@ describe('private ACL parsing and kernel-atomic storage verification', () => {
     const missingUnderLink = path.join(linkDir, 'network-preferences.json')
     await expect(verifyAndHardenExistingPrivateFile(missingUnderLink)).rejects.toThrow('私有存储权限校验失败')
     expect(() => verifyAndHardenExistingPrivateFileSync(missingUnderLink)).toThrow('私有存储权限校验失败')
+  }, 20_000)
+
+  it.runIf(process.platform === 'win32')('rejects a SUBST directory alias as a volume root in sync and async probes', async () => {
+    const drive = 'ZYXWVUTSRQPON'.split('').map(letter => `${letter}:`).find(candidate => !fs.existsSync(`${candidate}\\`))
+    if (!drive) throw new Error('No unused drive letter for isolated SUBST test')
+    const subst = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'subst.exe')
+    execFileSync(subst, [drive, root], { windowsHide: true, timeout: 5_000 })
+    try {
+      expect(isVerifiedWindowsVolumeRoot({ ...report({}), path: `${drive}\\`, isRoot: true })).toBe(false)
+      const missing = `${drive}\\network-preferences.json`
+      expect(() => verifyAndHardenExistingPrivateFileSync(missing)).toThrow('私有存储权限校验失败')
+      await expect(verifyAndHardenExistingPrivateFile(missing)).rejects.toThrow('私有存储权限校验失败')
+      expect(fs.existsSync(path.join(root, 'network-preferences.json'))).toBe(false)
+    } finally {
+      execFileSync(subst, [drive, '/D'], { windowsHide: true, timeout: 5_000 })
+    }
   }, 20_000)
 })

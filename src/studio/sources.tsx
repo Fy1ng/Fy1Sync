@@ -106,7 +106,7 @@ const SIGN_IN_REFUSALS = new Set(['cookies-invalidated', 'bot-check', 'sign-in',
 
 const NETWORK_SETTING_CODES = new Set([
   'bot-check', 'geo-restricted', 'socks4-unsupported', 'proxy-type-unsupported',
-  'media-network-boundary', 'proxy-resolution-failed', 'proxy-unreachable', 'proxy-rejected',
+  'network-storage-untrusted', 'media-network-boundary', 'proxy-resolution-failed', 'proxy-unreachable', 'proxy-rejected',
   'proxy-failed', 'dns-failed', 'connection-refused', 'connection-timeout', 'connection-failed',
   'tls-certificate', 'tls-failed', 'rtmp-handshake-failed', 'rtmp-protocol-error',
 ])
@@ -114,7 +114,7 @@ const NETWORK_SETTING_CODES = new Set([
 const DECODE_SETTING_CODES = new Set(['media-codec-unsupported', 'media-format-invalid'])
 
 const NON_RETRYABLE_UPSTREAM_REASONS = new Set([
-  'socks4-unsupported', 'proxy-type-unsupported', 'media-network-boundary',
+  'socks4-unsupported', 'proxy-type-unsupported', 'network-storage-untrusted', 'media-network-boundary',
   'policy-rejected', 'invalid-url', 'bad-scheme', 'bad-port', 'host-not-allowed',
   'credentials-cross-origin', 'rtmp-encrypted-unsupported',
 ])

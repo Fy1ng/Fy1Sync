@@ -2,6 +2,7 @@ import { EventEmitter } from 'node:events'
 import type { ChildProcess, spawn } from 'node:child_process'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { YtDlpRunner, type YtDlpDiagnostic } from './ytdlp'
+import { StreamFailureError } from '../server/networkFailure'
 import { locateTool, locateYouTubePotProvider } from './toolLocator'
 import { prepareScriptOnlyPotPlugin } from './potPlugin'
 import fixture from '../server/platforms/fixtures/youtube-adaptive-live.json'
@@ -125,6 +126,17 @@ describe('ordinary yt-dlp diagnostics', () => {
     expect(h.launches).toHaveLength(0)
     expect(events).toContainEqual(expect.objectContaining({ stage: 'route', status: 'failed', route: 'unknown', code: 'proxy-unreachable' }))
     expect(JSON.stringify(events)).not.toMatch(/PRIVATE|SECRET|localhost/)
+  })
+
+  it('keeps network-storage-untrusted distinct from proxy-failed when routing fails closed', async () => {
+    const events: YtDlpDiagnostic[] = []
+    const h = harness()
+    const refusal = new StreamFailureError({ stage: 'proxy', code: 'network-storage-untrusted', message: '网络配置文件权限或所有者校验失败，已阻止使用不安全配置' })
+    await expect(h.runner.resolve(url, true, { route: async () => { throw refusal } }, event => events.push(event))).rejects.toBe(refusal)
+    expect(h.launches).toHaveLength(0)
+    expect(events).toContainEqual(expect.objectContaining({ stage: 'route', status: 'failed', route: 'unknown', code: 'network-storage-untrusted' }))
+    expect(events).toContainEqual(expect.objectContaining({ stage: 'resolve', status: 'failed', code: 'network-storage-untrusted' }))
+    expect(events.some(event => event.code === 'proxy-failed' || event.code === 'unknown')).toBe(false)
   })
 
   it.each(['invalid-runtime', 'synchronous-spawn', 'native-spawn'])('classifies a launch failure without raw details: %s', async mode => {

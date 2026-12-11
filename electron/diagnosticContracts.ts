@@ -10,7 +10,7 @@ export const DIAGNOSTIC_CODES = [
   'tool-missing', 'tool-invalid-path', 'tool-not-executable', 'provider-prepare-failed',
   'extractor-failed', 'invalid-metadata', 'spawn-failed', 'runtime-unavailable', 'timeout', 'output-limit',
   'proxy-resolution-failed', 'proxy-unreachable', 'proxy-rejected', 'proxy-failed',
-  'proxy-type-unsupported', 'socks4-unsupported',
+  'proxy-type-unsupported', 'socks4-unsupported', 'network-storage-untrusted',
   'dns-failed', 'connection-refused', 'connection-timeout', 'connection-failed', 'tls-certificate', 'tls-failed',
   'source-resolve-failed', 'first-video-timeout', 'playback-not-ready', 'buffer-failed', 'upstream-stalled', 'policy-rejected',
   'upstream-request-failed', 'media-format-invalid', 'media-codec-unsupported', 'credentials-cross-origin', 'media-network-boundary',

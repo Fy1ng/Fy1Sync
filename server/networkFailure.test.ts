@@ -78,6 +78,46 @@ describe('sanitized stream failures', () => {
     expect(streamFailureForCode('PRIVATE https://signed.invalid')).toBeUndefined()
   })
 
+  it('reconstructs network-storage-untrusted as a fixed proxy-stage failure distinct from proxy-type-unsupported', () => {
+    const storage = streamFailureForCode('network-storage-untrusted')
+    expect(storage).toEqual({ code: 'network-storage-untrusted', stage: 'proxy', message: '网络配置文件权限或所有者校验失败，已阻止使用不安全配置' })
+    expect(streamFailureHint('network-storage-untrusted')).toContain('代理')
+    expect(isNonRetryableStreamFailure(storage)).toBe(true)
+    const unsupported = streamFailureForCode('proxy-type-unsupported')
+    expect(unsupported).toMatchObject({ stage: 'proxy', code: 'proxy-type-unsupported' })
+    expect(unsupported?.message).not.toBe(storage?.message)
+    expect(isNonRetryableStreamFailure(unsupported)).toBe(true)
+  })
+
+  it('classifies storage failures as network-storage-untrusted and redacts raw diagnostics', () => {
+    const wrapped = classifyNetworkFailure(new StreamFailureError({
+      stage: 'proxy',
+      code: 'network-storage-untrusted',
+      message: 'untrusted https://private.invalid/?token=PRIVATE Cookie=PRIVATE',
+      detail: { raw: 'Cookie=PRIVATE' },
+    }), 'proxy')
+    expect(wrapped).toMatchObject({ stage: 'proxy', code: 'network-storage-untrusted', nonRetryable: true })
+    expect(isNonRetryableStreamFailure(wrapped)).toBe(true)
+    expect(JSON.stringify(wrapped)).not.toMatch(/PRIVATE|private\.invalid|Cookie|raw/)
+    expect(classifyNetworkFailure(new StreamFailureError(wrapped), 'connect')).toMatchObject({
+      stage: 'proxy', code: 'network-storage-untrusted', nonRetryable: true,
+    })
+  })
+
+  it('recovers nested storage failures through generic wrappers without relabeling them as proxy type errors', () => {
+    const plain = classifyNetworkFailure({ code: 'network-storage-untrusted', message: 'Cookie=PRIVATE https://private.invalid' }, 'proxy')
+    expect(plain).toMatchObject({ stage: 'proxy', code: 'network-storage-untrusted', nonRetryable: true })
+    expect(JSON.stringify(plain)).not.toMatch(/PRIVATE|private\.invalid|Cookie/)
+
+    const nested = classifyNetworkFailure({
+      code: 'upstream-failed',
+      cause: { code: 'network-storage-untrusted', stderr: 'https://private.invalid/sig/SECRET_PATH_TOKEN' },
+    }, 'connect')
+    expect(nested).toMatchObject({ stage: 'proxy', code: 'network-storage-untrusted', nonRetryable: true })
+    expect(isNonRetryableStreamFailure(nested)).toBe(true)
+    expect(JSON.stringify(nested)).not.toMatch(/SECRET_PATH_TOKEN|stderr/)
+  })
+
   it.each([
     ['restricted', 'cookies-invalidated', 'YouTube 登录状态已失效'],
     ['restricted', 'bot-check', '机器人'],
