@@ -1,4 +1,4 @@
-import { spawn, spawnSync } from 'node:child_process'
+import { spawn, spawnSync, execFileSync } from 'node:child_process'
 import fs from 'node:fs'
 import fsp from 'node:fs/promises'
 import path from 'node:path'
@@ -470,8 +470,7 @@ const WIN_ANCESTOR_FORBIDDEN =
   WIN_FILE_WRITE_DATA | WIN_FILE_APPEND_DATA | WIN_FILE_DELETE_CHILD
   | WIN_DELETE | WIN_WRITE_DAC | WIN_WRITE_OWNER | WIN_GENERIC_WRITE | WIN_GENERIC_ALL
 const WIN_ROOT_FORBIDDEN =
-  WIN_FILE_WRITE_DATA | WIN_FILE_DELETE_CHILD
-  | WIN_DELETE | WIN_WRITE_DAC | WIN_WRITE_OWNER | WIN_GENERIC_WRITE | WIN_GENERIC_ALL
+  WIN_FILE_DELETE_CHILD | WIN_WRITE_DAC | WIN_WRITE_OWNER | WIN_GENERIC_WRITE | WIN_GENERIC_ALL
 
 export interface ParsedSddlAce {
   type: 'A' | 'D'
@@ -813,6 +812,11 @@ function Collect-Ancestors([string]$opDir) {
   $full = [System.IO.Path]::GetFullPath($opDir)
   $root = [System.IO.Path]::GetPathRoot($full)
   if (-not $root) { throw 'Invalid root' }
+  if ($root -notmatch '^[A-Za-z]:\\$') { throw 'Unsupported root path' }
+  $volumeName = (& "$env:SystemRoot\System32\mountvol.exe" $root /L | Out-String).Trim()
+  if ($LASTEXITCODE -ne 0 -or $volumeName -notmatch '^\\\\\?\\Volume\{[0-9a-fA-F-]+\}\\$') {
+    throw 'Cannot verify volume root'
+  }
   $list = @()
   $cursor = $full
   while ($true) {
@@ -830,7 +834,7 @@ function Collect-Ancestors([string]$opDir) {
 function Assert-AncestorsSafe($ancestors) {
   $opForbidden = [int64](0x00000002 -bor 0x00000004 -bor 0x00000010 -bor 0x00000040 -bor 0x00000100 -bor 0x00010000 -bor 0x00040000 -bor 0x00080000 -bor 0x40000000 -bor 0x10000000)
   $ancForbidden = [int64](0x00000002 -bor 0x00000004 -bor 0x00000040 -bor 0x00010000 -bor 0x00040000 -bor 0x00080000 -bor 0x40000000 -bor 0x10000000)
-  $rootForbidden = [int64](0x00000002 -bor 0x00000040 -bor 0x00010000 -bor 0x00040000 -bor 0x00080000 -bor 0x40000000 -bor 0x10000000)
+  $rootForbidden = [int64](0x00000040 -bor 0x00040000 -bor 0x00080000 -bor 0x40000000 -bor 0x10000000)
   for ($i = 0; $i -lt $ancestors.Count; $i++) {
     $entry = $ancestors[$i]
     if ($entry.reparse) { throw 'Ancestor is reparse point' }
@@ -1045,6 +1049,21 @@ const WINDOWS_PRIVATE_STORAGE_ENCODED = Buffer.from(WINDOWS_PRIVATE_STORAGE_COMP
 const WINDOWS_POWERSHELL_TIMEOUT_MS = 15_000
 const WINDOWS_POWERSHELL_MAX_STDOUT = 256 * 1024
 
+export function isVerifiedWindowsVolumeRoot(report: WindowsAclReport): boolean {
+  if (process.platform !== 'win32' || report.isRoot !== true || typeof report.path !== 'string'
+    || !/^[A-Za-z]:\\$/.test(report.path)
+    || path.resolve(report.path).toLowerCase() !== path.parse(process.env.SystemDrive ? `${process.env.SystemDrive}\\` : process.cwd()).root.toLowerCase()) return false
+  try {
+    const volume = execFileSync(path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'mountvol.exe'), [report.path, '/L'], {
+      encoding: 'utf8', windowsHide: true, timeout: 5_000, maxBuffer: 4_096,
+      env: { SystemRoot: process.env.SystemRoot || 'C:\\Windows', PATH: path.join(process.env.SystemRoot || 'C:\\Windows', 'System32') },
+    }).trim()
+    return /^\\\\\?\\Volume\{[0-9a-fA-F-]+\}\\$/.test(volume)
+  } catch {
+    return false
+  }
+}
+
 function windowsPowerShellPath(): string {
   const systemRoot = process.env.SystemRoot || 'C:\\Windows'
   return path.join(systemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
@@ -1064,7 +1083,7 @@ function parseEnvelope(raw: string): WindowsSecurityEnvelope {
 function validateEnvelopeAncestors(envelope: WindowsSecurityEnvelope): void {
   for (let index = 0; index < envelope.ancestors.length; index += 1) {
     const entry = envelope.ancestors[index]!
-    const role = index === 0 ? 'operationDir' : entry.isRoot ? 'root' : 'ancestor'
+    const role = index === 0 ? 'operationDir' : isVerifiedWindowsVolumeRoot(entry) ? 'root' : 'ancestor'
     validateWindowsAncestorReport(entry, role, envelope.userSid, envelope.tokenOwnerSid, envelope.sddlAliases)
   }
 }
