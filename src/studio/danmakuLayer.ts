@@ -291,7 +291,8 @@ export class ScrollingLayer<T> {
           : width
         const arcStartX = launch ? Math.max(12, Math.min(Math.max(12, width - 48), launch.originX)) : width
         const idealMidX = Math.max(12, Math.min(arcStartX, idealLandX) - 18)
-        const midAtSec = now + launchSec * 0.56
+        // LAUNCH_ARC_EASE reaches arc midpoint (s ≈ 0.5) around t = 0.35 of LAUNCH_ARC_MS.
+        const midAtSec = now + launchSec * 0.35
         const landAtSec = now + launchSec
         const arcingLanes = new Set<number>()
         for (const existing of this.items) {
