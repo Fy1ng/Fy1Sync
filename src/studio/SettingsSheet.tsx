@@ -527,6 +527,12 @@ function QualityPrefs(): React.ReactNode {
         checked={settings.autoHighestQuality}
         onChange={(autoHighestQuality) => session.updateSettings({ autoHighestQuality })}
       />
+      <Switch
+        label="极端流畅模式（低配 / 多路分屏）"
+        detail="新增多路分屏时优先选用轻量画质与常规切片缓冲（不影响主画面与手动选档），并简化弹幕阴影、限制极高密度同屏弹幕与关闭界面背景模糊"
+        checked={settings.performanceMode}
+        onChange={(performanceMode) => session.updateSettings({ performanceMode })}
+      />
     </Group>
   )
 }

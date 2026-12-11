@@ -16,7 +16,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react
 import { ErrorDetailsButton, ErrorText } from '../ui/ErrorDetails'
 import type { DisplayError } from '../core/errorDetails'
 import { useAnimationFrame } from '../app/hooks'
-import { useSession, useSessionSnapshot } from '../app/SessionContext'
+import { useSession, useSessionSelector } from '../app/SessionContext'
 import { AREA_FRACTION } from '../core/danmakuLanes'
 import { danmakuLaneHeight } from '../core/danmakuProcessing'
 import type { DanmakuMessage } from '../core/danmakuTimeline'
@@ -65,6 +65,8 @@ const MENU_MARGIN = 8
 const OFF_MODE_POP_FADE_MS = 580
 const BOOMERANG_FLIGHT_MS = 420
 const LAUNCH_RECORD_TTL_MS = 25_000
+/** Soft cap on concurrent scrolling DOM bullets in extreme performance mode (self-sent launches bypass). */
+export const PERF_MODE_MAX_ACTIVE_DANMAKU = 48
 
 interface ActiveQuickLaunch {
   launchId: string
@@ -94,16 +96,27 @@ function countLabel(message: DanmakuMessage): string {
 
 export function DanmakuStage({ onReply }: { onReply: () => void }): React.ReactNode {
   const session = useSession()
-  const snapshot = useSessionSnapshot()
-  const { danmaku } = snapshot.settings
+  const { danmaku, verticalGapPx, danmakuRoom, performanceMode } = useSessionSelector(
+    (snapshot) => ({
+      danmaku: snapshot.settings.danmaku,
+      verticalGapPx: snapshot.danmakuPreferences.verticalGapPx,
+      danmakuRoom: snapshot.danmaku.room,
+      performanceMode: snapshot.settings.performanceMode,
+    }),
+    (a, b) =>
+      a.danmaku === b.danmaku
+      && a.verticalGapPx === b.verticalGapPx
+      && a.danmakuRoom === b.danmakuRoom
+      && a.performanceMode === b.performanceMode,
+  )
   const composer = useComposer()
   const platformComposer = usePlatformComposer()
   const actions = useDanmakuActions()
   const launch = useDanmakuLaunch()
   const [note, setNote] = useState<string | DisplayError | null>(null)
   const noteRevision = useRef(0)
-  const gapRef = useRef(snapshot.danmakuPreferences.verticalGapPx)
-  gapRef.current = snapshot.danmakuPreferences.verticalGapPx
+  const gapRef = useRef(verticalGapPx)
+  gapRef.current = verticalGapPx
 
   const hostRef = useRef<HTMLDivElement | null>(null)
   const launchHostRef = useRef<HTMLDivElement | null>(null)
@@ -114,6 +127,9 @@ export function DanmakuStage({ onReply }: { onReply: () => void }): React.ReactN
   const needsMeasureRef = useRef(false)
   const settingsRef = useRef(danmaku)
   settingsRef.current = danmaku
+  const perfModeRef = useRef(performanceMode)
+  perfModeRef.current = performanceMode
+  const documentHiddenRef = useRef(typeof document !== 'undefined' && document.hidden)
   const [menu, setMenu] = useState<Menu | null>(null)
   const menuRef = useRef<Menu | null>(null)
   menuRef.current = menu
@@ -141,6 +157,7 @@ export function DanmakuStage({ onReply }: { onReply: () => void }): React.ReactN
       laneHeight,
       areaHeight,
       ...(customLines ? { maxLanes: settings.maxLines } : {}),
+      ...(perfModeRef.current ? { maxActiveItems: PERF_MODE_MAX_ACTIVE_DANMAKU } : {}),
       width,
       speed: settings.speed,
     }
@@ -297,19 +314,48 @@ export function DanmakuStage({ onReply }: { onReply: () => void }): React.ReactN
   }, [layoutFor, syncHostSize])
 
   useEffect(() => { layerRef.current?.setLayout(layoutFor(), performance.now()) },
-    [danmaku.fontSize, danmaku.area, danmaku.maxLines, danmaku.speed, snapshot.danmakuPreferences.verticalGapPx, layoutFor])
+    [danmaku.fontSize, danmaku.area, danmaku.maxLines, danmaku.speed, verticalGapPx, performanceMode, layoutFor])
+
+  useEffect(() => {
+    if (typeof document === 'undefined') return
+    const syncVisibility = (): void => {
+      const hidden = document.hidden
+      const wasHidden = documentHiddenRef.current
+      documentHiddenRef.current = hidden
+      if (wasHidden && !hidden) {
+        // Flush any timeline backlog accumulated while Chromium suspended RAF in the background
+        // so chat history stays current without bursting stale bullets onto the restored screen.
+        const backlog = session.drainDanmaku()
+        if (launch && backlog.length > 0) {
+          for (const message of backlog) {
+            if (message.system || message.gift || message.huyaGift || message.bilibiliGift || message.douyin?.gift) continue
+            const pendingLaunch = launch.consumePendingLaunchForMessage(message.id)
+            if (!pendingLaunch) launch.matchAndConsumeEchoDedup(message)
+          }
+        }
+        layerRef.current?.sweep(performance.now())
+      }
+    }
+    syncVisibility()
+    document.addEventListener('visibilitychange', syncVisibility)
+    return () => document.removeEventListener('visibilitychange', syncVisibility)
+  }, [launch, session])
 
   // "合并计数" raises the count of a message already on screen; follow it there, and upgrade optimistic Bilibili echoes.
   useEffect(() => session.subscribeChat(() => {
+    const layer = layerRef.current
+    if (!layer || layer.items.length === 0) return
     const onScreen = new Map<string, ActiveItem>()
     const onScreenBilibili = new Map<string, ActiveItem>()
-    for (const item of layerRef.current?.items ?? []) {
+    for (const item of layer.items) {
       if (item.data.duplicateGroupId) onScreen.set(item.data.duplicateGroupId, item)
       if (item.data.platform === 'bilibili' && item.data.bilibiliDmid) onScreenBilibili.set(item.data.bilibiliDmid, item)
     }
     if (onScreen.size === 0 && onScreenBilibili.size === 0) return
     const history = session.chatHistory()
+    const toRefit = new Set<ActiveItem>()
     for (let i = history.length - 1, seen = 0; i >= 0 && seen < 300; i--, seen++) {
+      if (onScreen.size === 0 && onScreenBilibili.size === 0) break
       const latest = history[i]!
       const biliItem = latest.bilibiliDmid ? onScreenBilibili.get(latest.bilibiliDmid) : undefined
       if (biliItem && biliItem.data !== latest) {
@@ -330,7 +376,7 @@ export function DanmakuStage({ onReply }: { onReply: () => void }): React.ReactN
           biliItem.node.classList.toggle('is-self', nextSelf)
           needsRefit = true
         }
-        if (needsRefit) layerRef.current?.refit(biliItem)
+        if (needsRefit) toRefit.add(biliItem)
         onScreenBilibili.delete(latest.bilibiliDmid!)
       }
       const item = latest.duplicateGroupId ? onScreen.get(latest.duplicateGroupId) : undefined
@@ -338,9 +384,10 @@ export function DanmakuStage({ onReply }: { onReply: () => void }): React.ReactN
       item.data = latest
       const badge = item.node.querySelector('.danmaku-count')
       if (badge) badge.textContent = countLabel(latest)
-      layerRef.current?.refit(item)
+      toRefit.add(item)
       onScreen.delete(latest.duplicateGroupId!)
     }
+    if (toRefit.size > 0) layer.refitBatch([...toRefit])
   }), [session])
   const buildBulletNode = useCallback((message: DanmakuMessage): HTMLElement => {
     const settings = settingsRef.current
@@ -516,13 +563,19 @@ export function DanmakuStage({ onReply }: { onReply: () => void }): React.ReactN
   const handleBeginLaunch = useCallback((request: QuickLaunchRequest): void => {
     const queued = request.boundMessageId ? session.consumeImmediateOverlay(request.boundMessageId) : null
     const message = queued ?? syntheticMessageForLaunch(request)
+    if (documentHiddenRef.current) {
+      // No optimistic bullet was mounted on screen while hidden; release echo dedup so a real
+      // server echo arriving after returning visible is never swallowed.
+      launch?.markLaunchReconciled(request.launchId)
+      return
+    }
     if (settingsRef.current.enabled) {
       const ok = launchIntoScrollingLayer(request, message, performance.now())
       if (!ok) playOffModeLaunchFade(request, message)
     } else {
       playOffModeLaunchFade(request, message)
     }
-  }, [launchIntoScrollingLayer, playOffModeLaunchFade, session, syntheticMessageForLaunch])
+  }, [launch, launchIntoScrollingLayer, playOffModeLaunchFade, session, syntheticMessageForLaunch])
 
   const handleFailLaunch = useCallback((failure: LaunchFailureNotice, onLanded: () => void): void => {
     const record = activeLaunchesRef.current.get(failure.launchId)
@@ -714,7 +767,7 @@ export function DanmakuStage({ onReply }: { onReply: () => void }): React.ReactN
   }), [session, release, launch, clearFadeGhost, upgradeItemInPlace])
   useEffect(() => { if (!danmaku.enabled) flush() }, [danmaku.enabled, flush])
   useEffect(() => { if (!danmaku.hoverPause) release() }, [danmaku.hoverPause, release])
-  useEffect(() => { flush(); clearAllLaunchGhosts() }, [snapshot.danmaku.room, flush, clearAllLaunchGhosts])
+  useEffect(() => { flush(); clearAllLaunchGhosts() }, [danmakuRoom, flush, clearAllLaunchGhosts])
   useEffect(() => () => { flush(); clearAllLaunchGhosts() }, [flush, clearAllLaunchGhosts])
   useEffect(() => {
     window.addEventListener(RELEASE_DANMAKU_HOVER_EVENT, release)
@@ -740,6 +793,18 @@ export function DanmakuStage({ onReply }: { onReply: () => void }): React.ReactN
     }
 
     if (!layer) return
+    // While the window is minimized or hidden, keep draining the session queue so chat history
+    // stays current and never piles up, but skip DOM bullet creation & layout measurement.
+    if (documentHiddenRef.current) {
+      if (launch && scrolling.length > 0) {
+        for (const message of scrolling) {
+          const pendingLaunch = launch.consumePendingLaunchForMessage(message.id)
+          if (!pendingLaunch) launch.matchAndConsumeEchoDedup(message)
+        }
+      }
+      layer.sweep(nowMs)
+      return
+    }
     if (needsMeasureRef.current || (scrolling.length > 0 && (sizeRef.current.width <= 0 || sizeRef.current.height <= 0))) {
       needsMeasureRef.current = false
       syncHostSize(nowMs)
@@ -762,7 +827,7 @@ export function DanmakuStage({ onReply }: { onReply: () => void }): React.ReactN
             continue
           }
         }
-        toSpawn.push(entryFor(message))
+        toSpawn.push(entryFor(message, message.selfSent ? { forceLane: true } : undefined))
       }
       if (toSpawn.length > 0) {
         const spawned = layer.spawn(toSpawn, nowMs)
@@ -771,7 +836,7 @@ export function DanmakuStage({ onReply }: { onReply: () => void }): React.ReactN
         }
       }
     }
-    layer.sweep()
+    layer.sweep(nowMs)
   })
 
   const itemAt = (target: EventTarget | null): ActiveItem | undefined => {
@@ -930,17 +995,18 @@ export function DanmakuStage({ onReply }: { onReply: () => void }): React.ReactN
   }
 
   const message = menu?.item.data
-  const readOnly = isReadOnlyDanmakuPlatform(message?.platform) || isReadOnlyDanmakuRoom(snapshot.danmaku.room)
+  const readOnly = isReadOnlyDanmakuPlatform(message?.platform) || isReadOnlyDanmakuRoom(danmakuRoom)
   const repeatProblem = message ? composer.repeatProblem(message.text) : null
-  const canBilibiliRepeat = Boolean(platformComposer && canRepeatBilibiliMessage(snapshot.danmaku.room, message))
+  const canBilibiliRepeat = Boolean(platformComposer && canRepeatBilibiliMessage(danmakuRoom, message))
   const bilibiliRepeatProblem = canBilibiliRepeat && message && platformComposer ? platformComposer.repeatProblem(message.text) : null
-  const bilibiliReply = platformComposer ? bilibiliReplyTargetFor(snapshot.danmaku.room, message) : null
+  const bilibiliReply = platformComposer ? bilibiliReplyTargetFor(danmakuRoom, message) : null
   const uid = message?.sender?.uid
 
   return (
     <>
       <div className="danmaku-layer danmaku-stage" ref={hostRef} aria-hidden="true"
         data-hover-pause={danmaku.hoverPause ? 'on' : 'off'}
+        data-perf-mode={performanceMode ? 'on' : undefined}
         onPointerOver={danmaku.hoverPause ? onPointerOver : undefined}
         onPointerMove={danmaku.hoverPause ? onPointerMove : undefined}
         onPointerOut={danmaku.hoverPause ? onPointerOut : undefined} />

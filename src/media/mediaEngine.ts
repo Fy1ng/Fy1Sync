@@ -780,7 +780,7 @@ export class MediaEngine {
           // streamer's restream is what a slow connection should give up first.
           const top = options[1]
           // A single rendition is already fixed; selecting it again restarts playlist loading.
-          if (top && options.length > 2 && (descriptor.platform === 'youtube' || descriptor.platform === 'twitch')) {
+          if (role === 'official' && top && options.length > 2 && (descriptor.platform === 'youtube' || descriptor.platform === 'twitch')) {
             queueMicrotask(() => { if (current()) this.setLevel(role, top.level) })
           }
           this.notify()

@@ -18,7 +18,7 @@ import type { FeatureEvent } from '../../electron/featureContracts'
 import type { WindowMode } from '../../electron/workspaceContracts'
 import { primeMediaElement } from '../test/setup'
 import { loadPreviewWindow, PREVIEW_WINDOW_STORAGE_KEY, savePreviewWindow } from './PreviewPip'
-import { SECONDARY_POPOUT_FRAME, SECONDARY_POPOUT_PATH, SECONDARY_POPOUT_READY_EVENT, SECONDARY_POPOUT_ROOT_ID, useSecondaryPopout } from './SecondaryPopout'
+import { computePopoutCanvasSize, SECONDARY_POPOUT_FRAME, SECONDARY_POPOUT_PATH, SECONDARY_POPOUT_READY_EVENT, SECONDARY_POPOUT_ROOT_ID, useSecondaryPopout } from './SecondaryPopout'
 import { Studio } from './Studio'
 
 const sessions: Session[] = []
@@ -1431,5 +1431,50 @@ describe('secondary preview popout window', () => {
     } finally {
       vi.useRealTimers()
     }
+  })
+
+  it('caps mirror canvas backing store to display size x DPR and redraws on resize while paused', async () => {
+    expect(computePopoutCanvasSize(3840, 2160, 480, 270, 1)).toEqual({ width: 480, height: 270 })
+    expect(computePopoutCanvasSize(3840, 2160, 480, 270, 2)).toEqual({ width: 960, height: 540 })
+    expect(computePopoutCanvasSize(1280, 720, 1920, 1080, 2)).toEqual({ width: 1280, height: 720 })
+    expect(computePopoutCanvasSize(1920, 1080, 0, 0, 1)).toEqual({ width: 1920, height: 1080 })
+
+    const fakePopout = createFakePopoutWindow()
+    Object.defineProperty(fakePopout.window, 'devicePixelRatio', { configurable: true, value: 1.5 })
+    vi.spyOn(window, 'open').mockReturnValue(fakePopout.window)
+
+    const { session, unmount } = await mountDualSources()
+    const commentaryVideo = session.engine.element('commentary')
+    Object.defineProperty(commentaryVideo, 'videoWidth', { configurable: true, value: 3840 })
+    Object.defineProperty(commentaryVideo, 'videoHeight', { configurable: true, value: 2160 })
+    Object.defineProperty(commentaryVideo, 'paused', { configurable: true, value: true })
+    await act(async () => { await new Promise((r) => setTimeout(r, 0)) })
+
+    fireEvent.click(screen.getByRole('button', { name: '弹出到独立窗口' }))
+    const canvas = fakePopout.document.querySelector<HTMLCanvasElement>('.popout-canvas')!
+    let clientW = 480
+    let clientH = 270
+    Object.defineProperties(canvas, {
+      clientWidth: { configurable: true, get: () => clientW },
+      clientHeight: { configurable: true, get: () => clientH },
+    })
+
+    // Trigger resize while paused -> backing store updates to 480*1.5 = 720x405 and redraws immediately.
+    fakePopout.drawImageSpy.mockClear()
+    act(() => { fakePopout.window.dispatchEvent(new Event('resize')) })
+    expect(canvas.width).toBe(720)
+    expect(canvas.height).toBe(405)
+    expect(fakePopout.drawImageSpy).toHaveBeenCalledWith(commentaryVideo, 0, 0, 720, 405)
+
+    // Resizing larger updates the backing store proportionally even while paused.
+    clientW = 800
+    clientH = 450
+    fakePopout.drawImageSpy.mockClear()
+    act(() => { fakePopout.window.dispatchEvent(new Event('resize')) })
+    expect(canvas.width).toBe(1200)
+    expect(canvas.height).toBe(675)
+    expect(fakePopout.drawImageSpy).toHaveBeenCalledWith(commentaryVideo, 0, 0, 1200, 675)
+
+    unmount()
   })
 })

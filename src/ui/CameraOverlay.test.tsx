@@ -280,6 +280,32 @@ describe('camera overlay square corners, drag, and S5 quick-switch without origi
     const fourByThreeHeight = widthPx / ((config.crop.w / config.crop.h) * (1280 / 960))
     expect(Number.parseFloat(overlay.style.height)).toBeCloseTo(fourByThreeHeight, 2)
   })
+  it('gates steady-state 2D fallback draws to new decoded video frames instead of redrawing on every display tick', () => {
+    context.state = { ...context.state, mode: '2d', tier: 'off', effectiveTier: 'off' }
+    const drawImage = vi.fn()
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({ drawImage } as unknown as RenderingContext)
+    let rvfcCb: ((now: number, meta: VideoFrameCallbackMetadata) => void) | null = null
+    Object.defineProperty(context.video, 'requestVideoFrameCallback', {
+      configurable: true,
+      value: vi.fn((cb: (now: number, meta: VideoFrameCallbackMetadata) => void) => {
+        rvfcCb = cb
+        return 1
+      }),
+    })
+    Object.defineProperty(context.video, 'cancelVideoFrameCallback', {
+      configurable: true,
+      value: vi.fn(),
+    })
+
+    mount()
+    // Initial layout paint draws once; rAF loop stays inactive because rVFC drives 2D frames.
+    expect(drawImage).toHaveBeenCalledTimes(1)
+    expect(context.rafActive).toBe(false)
+
+    // Only a fresh rVFC frame triggers a new draw.
+    act(() => { rvfcCb?.(100, { mediaTime: 1, presentedFrames: 2 } as VideoFrameCallbackMetadata) })
+    expect(drawImage).toHaveBeenCalledTimes(2)
+  })
 
   it('coalesces move-drag translate3d to animation frames, skips layout reads while dragging, and defers upscale resize until handle release', () => {
     const rafQueue: FrameRequestCallback[] = []

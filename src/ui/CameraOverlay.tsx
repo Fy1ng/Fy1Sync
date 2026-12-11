@@ -92,16 +92,17 @@ export function CameraOverlay({
   const last2dFrameRef = useRef<{
     target: HTMLCanvasElement
     video: HTMLVideoElement
-    currentTime: number
     videoWidth: number
     videoHeight: number
-    cropX: number
-    cropY: number
-    cropW: number
-    cropH: number
     width: number
     height: number
+    cropKey: string
+    mediaTime: number
+    frameCount: number
+    frameCountAtMs: number
+    drawWallMs: number
   } | null>(null)
+  const lastRvfc2dMsRef = useRef(0)
   const [stage, setStage] = useState({ width: 0, height: 0 })
   const [draft, setDraft] = useState<CameraWindow | null>(null)
   const box = useRef<HTMLDivElement | null>(null)
@@ -304,7 +305,20 @@ export function CameraOverlay({
     onUpscaleState?.(upscale.state)
   }, [onUpscaleState, upscale.state])
 
-  const draw2dFallback = useCallback((force = false): boolean => {
+  const readVideoFrameCount = (el: HTMLVideoElement): number => {
+    if (typeof el.getVideoPlaybackQuality === 'function') {
+      try {
+        const quality = el.getVideoPlaybackQuality()
+        if (quality && typeof quality.totalVideoFrames === 'number' && Number.isFinite(quality.totalVideoFrames)) {
+          return quality.totalVideoFrames
+        }
+      } catch { /* Ignore unsupported playback quality queries. */ }
+    }
+    const webkitDecoded = (el as HTMLVideoElement & { webkitDecodedFrameCount?: unknown }).webkitDecodedFrameCount
+    return typeof webkitDecoded === 'number' && Number.isFinite(webkitDecoded) ? webkitDecoded : -1
+  }
+
+  const draw2dFallback = useCallback((force = false, explicitFrameCount?: number): boolean => {
     const target = canvas.current
     const currentVideo = session.engine.element('commentary')
     if (!target || !currentVideo || currentVideo.readyState < 2 || !currentVideo.videoWidth) return false
@@ -316,26 +330,36 @@ export function CameraOverlay({
     // Preserve the legacy backing store and cap whenever GPU presentation is inactive.
     const width = Math.round(Math.min(sw, 960))
     const height = Math.round(width * (sh / sw))
+    const cropKey = `${crop.x},${crop.y},${crop.w},${crop.h}`
+    const mediaTime = currentVideo.currentTime
+    const frameCount = explicitFrameCount ?? readVideoFrameCount(currentVideo)
+    const now = performance.now()
     const prev = last2dFrameRef.current
+
     if (
       !force
-      && currentVideo.currentTime > 0
       && prev
       && prev.target === target
       && prev.video === currentVideo
-      && prev.currentTime === currentVideo.currentTime
       && prev.videoWidth === currentVideo.videoWidth
       && prev.videoHeight === currentVideo.videoHeight
-      && prev.cropX === crop.x
-      && prev.cropY === crop.y
-      && prev.cropW === crop.w
-      && prev.cropH === crop.h
       && prev.width === width
       && prev.height === height
       && target.width === width
       && target.height === height
+      && prev.cropKey === cropKey
     ) {
-      return true
+      const frameCountChanged = frameCount >= 0 && frameCount !== prev.frameCount
+      const mediaTimeChanged = mediaTime !== prev.mediaTime
+      if (!frameCountChanged && !mediaTimeChanged) return false
+      // On 120Hz/240Hz monitors, `currentTime` interpolates via the audio clock between decoded
+      // video frames. Skip intermediate display ticks while `totalVideoFrames` is actively advancing.
+      if (!frameCountChanged && frameCount > 0 && prev.frameCountAtMs > 0 && now - prev.frameCountAtMs < 200) {
+        return false
+      }
+      if (!frameCountChanged && prev.drawWallMs > 0 && now - prev.drawWallMs < 15) {
+        return false
+      }
     }
     if (target.width !== width || target.height !== height) {
       target.width = width
@@ -348,18 +372,19 @@ export function CameraOverlay({
       canvas2dCtxRef.current = { canvas: target, ctx }
     }
     ctx.drawImage(currentVideo, sx, sy, sw, sh, 0, 0, width, height)
+    const frameCountAdvanced = frameCount > 0 && (!prev || prev.video !== currentVideo || frameCount !== prev.frameCount)
     last2dFrameRef.current = {
       target,
       video: currentVideo,
-      currentTime: currentVideo.currentTime,
       videoWidth: currentVideo.videoWidth,
       videoHeight: currentVideo.videoHeight,
-      cropX: crop.x,
-      cropY: crop.y,
-      cropW: crop.w,
-      cropH: crop.h,
       width,
       height,
+      cropKey,
+      mediaTime,
+      frameCount,
+      frameCountAtMs: frameCountAdvanced ? now : (prev?.video === currentVideo ? prev.frameCountAtMs : 0),
+      drawWallMs: now,
     }
     return true
   }, [config, session])
@@ -370,40 +395,76 @@ export function CameraOverlay({
     if (draw2dFallback(true) && needsFallbackPaint) notifyFallbackPainted?.()
   }, [config.enabled, stage.width, mode, needsFallbackPaint, draw2dFallback, notifyFallbackPainted])
 
-  const supportsVideoFrameCallback = Boolean(video && typeof video.requestVideoFrameCallback === 'function')
-  const use2dVideoCallback = config.enabled && stage.width > 0 && mode !== 'webgpu' && !needsFallbackPaint && supportsVideoFrameCallback
-  const use2dRafFallback = config.enabled && (Boolean(needsFallbackPaint) || (mode !== 'webgpu' && !supportsVideoFrameCallback))
+  const steady2dActive = config.enabled && stage.width > 0 && mode !== 'webgpu' && !needsFallbackPaint
+  const hasRvfc2d = Boolean(video && typeof video.requestVideoFrameCallback === 'function')
 
-  // In steady-state 2D mode, redraw only when a new decoded video frame arrives instead of spinning at 120–240Hz.
+  // In steady-state 2D mode, drive canvas blits from decoded video frames via rVFC (plus media
+  // lifecycle events and a lightweight stale-rVFC watchdog) instead of redrawing on every 144Hz/240Hz rAF.
   useEffect(() => {
-    if (!use2dVideoCallback || !video) return
-    let active = true
-    let handle = 0
-    const onVideoFrame: VideoFrameRequestCallback = () => {
-      handle = 0
-      if (!active) return
-      draw2dFallback(true)
-      handle = video.requestVideoFrameCallback(onVideoFrame)
-    }
-    const onPausedFrame = (): void => {
-      if (active && video.paused && !video.seeking) draw2dFallback(true)
-    }
-    handle = video.requestVideoFrameCallback(onVideoFrame)
-    video.addEventListener('seeked', onPausedFrame)
-    video.addEventListener('loadeddata', onPausedFrame)
-    return () => {
-      active = false
-      if (handle) {
-        try { video.cancelVideoFrameCallback?.(handle) } catch { /* Ignore detached video. */ }
-      }
-      video.removeEventListener('seeked', onPausedFrame)
-      video.removeEventListener('loadeddata', onPausedFrame)
-    }
-  }, [use2dVideoCallback, video, draw2dFallback])
+    if (!steady2dActive || !video) return
+    let cancelled = false
+    let rvfcId: number | null = null
+    let watchdog: ReturnType<typeof setInterval> | null = null
 
+    const scheduleFrame = (): void => {
+      if (cancelled || rvfcId !== null || typeof video.requestVideoFrameCallback !== 'function') return
+      try {
+        rvfcId = video.requestVideoFrameCallback((_now, metadata) => {
+          rvfcId = null
+          if (cancelled) return
+          lastRvfc2dMsRef.current = performance.now()
+          const presented = typeof metadata?.presentedFrames === 'number' ? metadata.presentedFrames : undefined
+          draw2dFallback(true, presented)
+          scheduleFrame()
+        })
+      } catch {
+        rvfcId = null
+      }
+    }
+
+    const onVideoEvent = (event: Event): void => {
+      if ((event.type === 'loadeddata' || event.type === 'canplay' || event.type === 'playing') && rvfcId === null) {
+        scheduleFrame()
+      }
+      draw2dFallback(true)
+    }
+    const events = ['loadedmetadata', 'loadeddata', 'canplay', 'resize', 'seeked', 'playing'] as const
+    for (const name of events) video.addEventListener(name, onVideoEvent)
+
+    scheduleFrame()
+    if (hasRvfc2d) {
+      watchdog = setInterval(() => {
+        if (cancelled) return
+        if (performance.now() - lastRvfc2dMsRef.current >= 250) {
+          if (rvfcId !== null && !video.paused && typeof video.cancelVideoFrameCallback === 'function') {
+            try { video.cancelVideoFrameCallback(rvfcId) } catch { /* Ignore detached video. */ }
+            rvfcId = null
+          }
+          if (rvfcId === null) scheduleFrame()
+          draw2dFallback(false)
+        }
+      }, 250)
+    }
+
+    return () => {
+      cancelled = true
+      for (const name of events) video.removeEventListener(name, onVideoEvent)
+      if (watchdog !== null) clearInterval(watchdog)
+      if (rvfcId !== null && typeof video.cancelVideoFrameCallback === 'function') {
+        try { video.cancelVideoFrameCallback(rvfcId) } catch { /* Ignore detached video. */ }
+      }
+    }
+  }, [steady2dActive, video, hasRvfc2d, draw2dFallback, commentaryDescriptor])
+
+  // Keep rAF retries active during `needsFallbackPaint` WebGPU handoff (where readyState may settle
+  // without a fresh rVFC) and as a frame-gated fallback when rVFC is unavailable.
   useAnimationFrame(() => {
-    if (draw2dFallback(Boolean(needsFallbackPaint)) && needsFallbackPaint) notifyFallbackPainted?.()
-  }, use2dRafFallback)
+    if (needsFallbackPaint) {
+      if (draw2dFallback(true)) notifyFallbackPainted?.()
+      return
+    }
+    draw2dFallback(false)
+  }, config.enabled && (Boolean(needsFallbackPaint) || (mode !== 'webgpu' && !hasRvfc2d)))
 
   const applyTranslate = (tx: number, ty: number): void => {
     const value = tx === 0 && ty === 0 ? '' : `translate3d(${tx}px, ${ty}px, 0)`

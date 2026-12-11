@@ -133,7 +133,13 @@ export function Following({ data, onWatch }: {
     const mine = generation.current
     setOpening((items) => [...items, room.room])
     setNotes(({ [room.room]: _, ...rest }) => rest)
-    void apiClient.feature('openStreamSession', { input: room.room, platform: 'douyu', preferHighestQuality: loadSettings().autoHighestQuality }).then((result) => {
+    const settings = loadSettings()
+    void apiClient.feature('openStreamSession', {
+      input: room.room,
+      platform: 'douyu',
+      preferHighestQuality: settings.performanceMode ? false : settings.autoHighestQuality,
+      ...(settings.performanceMode ? { compactStream: true } : {}),
+    }).then((result) => {
       if (!mounted.current || mine !== generation.current) return
       setOpening((items) => items.filter((item) => item !== room.room))
       const note: RowNote = !result.ok ? { text: result.message, error: true, detail: result }

@@ -64,6 +64,17 @@ export interface MediaAttachment {
   livePosition(): number | null
   /** Resume HLS loading if it was paused by a rewind-window-expiry guard. */
   resumeLoad?(startPosition?: number): void
+  /**
+   * Pause HLS segment loading specifically because a split-screen tile is hidden behind
+   * focus mode. Isolated from `rewindWindowExpired` so neither pause reason can clobber
+   * the other. Returns true only when this call transitioned from active to hidden-paused.
+   */
+  pauseForHidden?(): boolean
+  /**
+   * Resume HLS segment loading at the live edge if (and only if) this attachment was
+   * previously paused by `pauseForHidden`.
+   */
+  resumeFromHidden?(): boolean
   destroy(): void
 }
 
@@ -78,6 +89,10 @@ const LOCAL_BACK_BUFFER_BYTES = 60 * 1024 * 1024
 const REMOTE_BACK_BUFFER_BYTES = 64 * 1024 * 1024
 const FORWARD_BUFFER_BYTES = 48 * 1024 * 1024
 const HLS_MAX_BUFFER_SIZE_BYTES = 48 * 1000 * 1000
+/** Tighter per-stream MSE ceilings for multi-stream split-screen tiles. */
+const COMPACT_BACK_BUFFER_BYTES = 16 * 1024 * 1024
+const COMPACT_FORWARD_BUFFER_BYTES = 16 * 1024 * 1024
+const COMPACT_HLS_MAX_BUFFER_SIZE_BYTES = 24 * 1000 * 1000
 
 export interface HlsBufferLimits {
   backBufferLength: number
@@ -103,30 +118,35 @@ function estimateBandwidthBps(height: number, fps: number, localBuffer: boolean)
  */
 export function computeHlsBufferLimits(
   localBuffer: boolean,
-  options: { height?: number; fps?: number; bitrateBps?: number } = {},
+  options: { height?: number; fps?: number; bitrateBps?: number; compact?: boolean } = {},
 ): HlsBufferLimits {
   const height = options.height ?? 0
   const fps = options.fps ?? 0
+  const compact = Boolean(options.compact)
   const estimatedBandwidthBps = Math.max(
     estimateBandwidthBps(height, fps, localBuffer),
     options.bitrateBps && Number.isFinite(options.bitrateBps) && options.bitrateBps > 0 ? Math.round(options.bitrateBps) : 0,
   )
   const bytesPerSecond = estimatedBandwidthBps / 8
-  const backBudget = localBuffer ? LOCAL_BACK_BUFFER_BYTES : REMOTE_BACK_BUFFER_BYTES
-  const backMin = localBuffer ? 12 : 20
-  const backMax = localBuffer ? 60 : 90
+  const backBudget = compact
+    ? COMPACT_BACK_BUFFER_BYTES
+    : (localBuffer ? LOCAL_BACK_BUFFER_BYTES : REMOTE_BACK_BUFFER_BYTES)
+  const backMin = compact ? 6 : (localBuffer ? 12 : 20)
+  const backMax = compact ? 18 : (localBuffer ? 60 : 90)
   const backBufferLength = Math.max(backMin, Math.min(backMax, Math.floor(backBudget / bytesPerSecond)))
 
-  const fwdMin = localBuffer ? 12 : 15
-  const fwdMax = localBuffer ? 45 : 30
-  const maxBufferLength = Math.max(fwdMin, Math.min(fwdMax, Math.floor(FORWARD_BUFFER_BYTES / bytesPerSecond)))
-  const maxMaxBufferLength = Math.max(maxBufferLength, Math.min(60, Math.round(maxBufferLength * 1.5)))
-  const frontBufferFlushThreshold = Math.max(maxMaxBufferLength + 6, 24)
+  const fwdBudget = compact ? COMPACT_FORWARD_BUFFER_BYTES : FORWARD_BUFFER_BYTES
+  const fwdMin = compact ? 8 : (localBuffer ? 12 : 15)
+  const fwdMax = compact ? 16 : (localBuffer ? 45 : 30)
+  const maxBufferLength = Math.max(fwdMin, Math.min(fwdMax, Math.floor(fwdBudget / bytesPerSecond)))
+  const maxMaxCap = compact ? 24 : 60
+  const maxMaxBufferLength = Math.max(maxBufferLength, Math.min(maxMaxCap, Math.round(maxBufferLength * 1.5)))
+  const frontBufferFlushThreshold = Math.max(maxMaxBufferLength + 6, compact ? 16 : 24)
   return {
     backBufferLength,
     maxBufferLength,
     maxMaxBufferLength,
-    maxBufferSize: HLS_MAX_BUFFER_SIZE_BYTES,
+    maxBufferSize: compact ? COMPACT_HLS_MAX_BUFFER_SIZE_BYTES : HLS_MAX_BUFFER_SIZE_BYTES,
     frontBufferFlushThreshold,
     estimatedBandwidthBps,
   }
@@ -212,6 +232,7 @@ export async function attachMedia(
   descriptor: MediaDescriptor,
   handlers: AttachHandlers = {},
   signal?: AbortSignal,
+  options: { compactBuffer?: boolean } = {},
 ): Promise<MediaAttachment> {
   const owner = ownMedia(video, signal)
   if (!owner.current()) return emptyAttachment()
@@ -274,7 +295,8 @@ export async function attachMedia(
   let observedHeight = selectedQuality?.height ?? 0
   const initialFps = selectedQuality?.fps ?? 0
   let observedBitrateBps = 0
-  const initialLimits = computeHlsBufferLimits(localBuffer, { height: observedHeight, fps: initialFps })
+  const compactBuffer = Boolean(options.compactBuffer)
+  const initialLimits = computeHlsBufferLimits(localBuffer, { height: observedHeight, fps: initialFps, compact: compactBuffer })
   const localPlaylistLoader = localBuffer ? class implements Loader<PlaylistLoaderContext> {
     private readonly inner: Loader<PlaylistLoaderContext>
     constructor(config: HlsConfig) {
@@ -363,7 +385,7 @@ export async function attachMedia(
   const tightenBufferLimits = (height: number, bitrateBps: number): void => {
     const config = hls.config
     if (!config) return
-    const target = computeHlsBufferLimits(localBuffer, { height, fps: initialFps, bitrateBps })
+    const target = computeHlsBufferLimits(localBuffer, { height, fps: initialFps, bitrateBps, compact: compactBuffer })
     if (target.backBufferLength < config.backBufferLength) config.backBufferLength = target.backBufferLength
     if (target.maxBufferLength < config.maxBufferLength) config.maxBufferLength = target.maxBufferLength
     if (target.maxMaxBufferLength < config.maxMaxBufferLength) config.maxMaxBufferLength = target.maxMaxBufferLength
@@ -636,6 +658,8 @@ export async function attachMedia(
   }
   let currentPlayingFragment: PlayingFragment | null = null
   let rewindWindowExpired = false
+  let hiddenPaused = false
+  let resumingFromHidden = false
   let enteredLiveWindow = false
   let rewindExpiredWindowStart: number | null = null
   let lastKnownWindowStart: number | null = null
@@ -684,6 +708,23 @@ export async function attachMedia(
       && video.currentTime <= computedEnd + 1
     ) {
       enteredLiveWindow = true
+    }
+    if (
+      resumingFromHidden
+      && details.live
+      && windowStart !== undefined
+      && computedEnd !== null
+      && Number.isFinite(video.currentTime)
+      && video.currentTime >= windowStart
+      && video.currentTime <= computedEnd + 1
+    ) {
+      resumingFromHidden = false
+    }
+    // While resuming from an automatic focus-hidden pause, the playhead may temporarily
+    // sit at the pre-hide timestamp until hls.js / returnToLive snaps it into the new live
+    // window. Never misclassify that stale pre-hide playhead as a user rewind expiry.
+    if (resumingFromHidden) {
+      return false
     }
     // Guard deliberately rewound or paused playback BEFORE hls.js StreamController.synchronizeToLiveEdge()
     // can overwrite video.currentTime to liveSyncPosition when the playhead slides past the DVR window start.
@@ -944,6 +985,23 @@ export async function attachMedia(
     },
     resumeLoad(startPosition?: number) {
       resumeExpiredLoad(startPosition)
+    },
+    pauseForHidden(): boolean {
+      if (!owner.current() || rewindWindowExpired || hiddenPaused) return false
+      hiddenPaused = true
+      resumingFromHidden = false
+      try { hls.stopLoad() } catch { /* Ignore detached loader. */ }
+      return true
+    },
+    resumeFromHidden(): boolean {
+      if (!owner.current() || !hiddenPaused) return false
+      hiddenPaused = false
+      if (!rewindWindowExpired) {
+        resumingFromHidden = true
+        enteredLiveWindow = false
+        try { hls.startLoad(-1) } catch { /* Ignore detached loader. */ }
+      }
+      return true
     },
     destroy: owner.destroy,
   }

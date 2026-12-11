@@ -107,7 +107,7 @@ export async function resolveBilibili(
   }
 
   const explicitQuality = deps.quality && /^[1-9]\d{0,5}$/.test(deps.quality) ? deps.quality : undefined
-  const initialQn = explicitQuality ?? '10000'
+  const initialQn = explicitQuality ?? (deps.compactStream ? '150' : '10000')
   const fetchPlayInfo = async (qn: string): Promise<{ ok: true; payload: PlayInfoResponse; cookie: string | undefined } | { ok: false; result: ResolveResult }> => {
     const params = new URLSearchParams({
       room_id: room,
@@ -179,6 +179,19 @@ export async function resolveBilibili(
   let allRenditions = selectRenditions(payload, requested, lineAttempt, deps.disableDolby)
   let renditions = filterExcluded(allRenditions)
   let selected = renditions[0]
+  // Bounded fallback when a live room does not serve compact qn=150: retry default qn=10000
+  // without ever swallowing login (-101) or not-live failures.
+  if (!selected && explicitQuality === undefined && deps.compactStream && initialQn !== '10000') {
+    const fallbackFetch = await fetchPlayInfo('10000')
+    if (fallbackFetch.ok && (fallbackFetch.payload.code ?? -1) === 0 && fallbackFetch.payload.data?.live_status === 1) {
+      payload = fallbackFetch.payload
+      cookie = fallbackFetch.cookie
+      requested = 10000
+      allRenditions = selectRenditions(payload, requested, lineAttempt, deps.disableDolby)
+      renditions = filterExcluded(allRenditions)
+      selected = renditions[0]
+    }
+  }
   if (!selected) {
     return failure(
       'needs-manual-url',
@@ -190,7 +203,7 @@ export async function resolveBilibili(
   // Opportunistic upgrade on auto-load when global highest quality is enabled and the room
   // advertises a playable tier strictly above default 原画 (10000), e.g. 2K (15000), 4K (20000), 原画真彩 (25000).
   const initialAuthenticated = hasBilibiliAuthCookie(cookie)
-  if (explicitQuality === undefined && deps.preferHighestQuality === true) {
+  if (explicitQuality === undefined && deps.preferHighestQuality === true && !deps.compactStream) {
     const initialCurrent = validQn(selected.codec.current_qn) ? selected.codec.current_qn : undefined
     const initialDelivered = renditions.flatMap(({ codec }) => validQn(codec.current_qn) ? [codec.current_qn] : [])
     const initialMaxDelivered = initialDelivered.length ? Math.max(...initialDelivered) : initialCurrent

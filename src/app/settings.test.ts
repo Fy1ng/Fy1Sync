@@ -455,3 +455,15 @@ describe('youtubeResolveQuality', () => {
     })
   })
 })
+
+describe('performanceMode setting', () => {
+  it('defaults to false, persists cleanly, and falls back to false on invalid stored values', () => {
+    const storage = fakeStorage()
+    expect(loadSettings(storage).performanceMode).toBe(false)
+    saveSettings({ ...DEFAULT_SETTINGS, performanceMode: true }, storage)
+    expect(loadSettings(storage).performanceMode).toBe(true)
+    for (const invalid of [null, 'true', 1, {}, []]) {
+      expect(mergeSettings({ performanceMode: invalid }).performanceMode).toBe(false)
+    }
+  })
+})

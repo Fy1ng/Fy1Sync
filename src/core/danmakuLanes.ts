@@ -25,6 +25,8 @@ export interface LaneLayout {
   areaHeight: number
   /** Optional explicit cap on visible lanes; <= 0 or omitted follows `areaHeight`. */
   maxLanes?: number
+  /** Optional soft cap on concurrent active scrolling items (bypassed by `forceLane` self-sent bullets). */
+  maxActiveItems?: number
   /** Container width in px. */
   width: number
   /** Scroll speed in px/s. */
@@ -77,7 +79,7 @@ export class DanmakuLaneAllocator {
   allocateScroll(
     now: number,
     messageWidth: number,
-    options?: { force?: boolean; reserveSeconds?: number },
+    options?: { force?: boolean; reserveSeconds?: number; skipLanes?: ReadonlySet<number> },
   ): LaneAssignment | null {
     const { width, speed, laneHeight } = this.layout
     if (this.freeAt.length === 0 || speed <= 0) return null
@@ -86,12 +88,20 @@ export class DanmakuLaneAllocator {
     const durationSeconds = travel / speed
     // The tail clears the right edge once the message has moved its own width.
     const clearTime = now + (options?.reserveSeconds ?? messageWidth / speed)
+    const skip = options?.skipLanes
 
     let chosen = -1
-    let earliestLane = 0
+    let earliestLane = -1
     let earliest = Number.POSITIVE_INFINITY
+    let fallbackLane = 0
+    let fallbackEarliest = Number.POSITIVE_INFINITY
     for (let lane = 0; lane < this.freeAt.length; lane += 1) {
       const free = this.freeAt[lane] ?? 0
+      if (free < fallbackEarliest) {
+        fallbackEarliest = free
+        fallbackLane = lane
+      }
+      if (skip?.has(lane)) continue
       if (free <= now) {
         chosen = lane
         break
@@ -103,7 +113,7 @@ export class DanmakuLaneAllocator {
     }
     if (chosen < 0) {
       if (!options?.force) return null
-      chosen = earliestLane
+      chosen = earliestLane >= 0 ? earliestLane : fallbackLane
     }
 
     this.freeAt[chosen] = Math.max(this.freeAt[chosen] ?? 0, clearTime)
@@ -111,10 +121,29 @@ export class DanmakuLaneAllocator {
   }
 
   /** Lanes a message could take right now. */
-  freeLanes(now: number): number {
+  freeLanes(now: number, skipLanes?: ReadonlySet<number>): number {
     let free = 0
-    for (const at of this.freeAt) if (at <= now) free += 1
+    for (let lane = 0; lane < this.freeAt.length; lane += 1) {
+      if (skipLanes?.has(lane)) continue
+      if ((this.freeAt[lane] ?? 0) <= now) free += 1
+    }
     return free
+  }
+
+  /** Wall-clock seconds when `lane`'s previous bullet clears the right edge (0 if unused). */
+  laneFreeAt(lane: number): number {
+    return this.freeAt[lane] ?? 0
+  }
+
+  /** Top offset in px for `lane`. */
+  laneTop(lane: number): number {
+    return lane * this.layout.laneHeight
+  }
+
+  /** Directly reserve `lane` until `untilSeconds` (used by geometry-aware launch placement). */
+  reserveLane(lane: number, untilSeconds: number): void {
+    if (lane < 0 || lane >= this.freeAt.length || !Number.isFinite(untilSeconds)) return
+    this.freeAt[lane] = Math.max(this.freeAt[lane] ?? 0, untilSeconds)
   }
 
   /**

@@ -227,6 +227,105 @@ describe('ScrollingLayer resilience across fullscreen and layout transitions', (
     expect(host.querySelectorAll('.danmaku-item')).toHaveLength(1)
     host.remove()
   })
+
+  it('prevents quick-launched self danmaku from overlapping bullets in the landing zone, saturated rooms, or hover-paused lanes', () => {
+    const host = document.createElement('div')
+    document.body.appendChild(host)
+    const entry = (text: string, extra?: { launch?: { launchId: string; originX: number; originY: number }; forceLane?: boolean }) => ({
+      data: text,
+      text,
+      fontSize: 24,
+      build: () => {
+        const node = document.createElement('span')
+        node.className = 'danmaku-item'
+        node.textContent = text
+        return node
+      },
+      ...extra,
+    })
+
+    // 1. Two-lane stage: bullet A enters lane 0 at t=10s (width=1280, speed=200px/s, itemWidth~100px -> clears right edge at t=10.5s).
+    // At t=10.6s, lane 0's allocator freeAt <= now (looks "free" at right edge), yet A's tail at landing (t=10.94s) is at ~1192px,
+    // which overlaps idealLandX (~1112px). Quick-launched self bullet MUST skip lane 0 and take clear lane 1!
+    const twoLane = new ScrollingLayer<string>(host, {
+      laneHeight: 34,
+      areaHeight: 68,
+      width: 1280,
+      speed: 200,
+    })
+    twoLane.spawn([entry('已有弹幕A')], 10_000)
+    expect(twoLane.items[0]?.lane).toBe(0)
+    const selfTwo = twoLane.spawn([
+      entry('我发的弹幕', { launch: { launchId: 'ql-1', originX: 1180, originY: 180 }, forceLane: true }),
+    ], 10_600)
+    expect(selfTwo).toHaveLength(1)
+    expect(selfTwo[0]?.lane).toBe(1)
+
+    // 2. Single-lane saturated stage: every lane is occupied inside the arc / landing zone.
+    // Self bullet MUST skip the mid-screen arc and scroll cleanly behind the existing bullet's tail (>= 24px gap).
+    const oneLane = new ScrollingLayer<string>(host, {
+      laneHeight: 34,
+      areaHeight: 34,
+      width: 1280,
+      speed: 200,
+    })
+    const existing = oneLane.spawn([entry('占满轨道弹幕')], 10_000)[0]!
+    const selfOne = oneLane.spawn([
+      entry('饱和房间自发弹幕', { launch: { launchId: 'ql-2', originX: 1180, originY: 180 }, forceLane: true }),
+    ], 10_200)[0]!
+    const existingTailAtNow = existing.from - 0.2 * 200 + existing.width
+    expect(selfOne.launchAnim).toBeNull()
+    expect(selfOne.from).toBeGreaterThanOrEqual(Math.max(1280, Math.ceil(existingTailAtNow + 24)))
+
+    // 2b. Mid-arc crossing prevention & back-to-back launches on a single lane:
+    // Second rapid launch while the first is still arcing MUST fall back to right-edge scroll-in behind the first.
+    const rapidLayer = new ScrollingLayer<string>(host, {
+      laneHeight: 34,
+      areaHeight: 34,
+      width: 1280,
+      speed: 200,
+    })
+    const firstArc = rapidLayer.spawn([
+      entry('连续发射一', { launch: { launchId: 'ql-r1', originX: 1180, originY: 180 }, forceLane: true }),
+    ], 10_000)[0]!
+    expect(firstArc.launchAnim).not.toBeNull()
+    const secondRapid = rapidLayer.spawn([
+      entry('连续发射二', { launch: { launchId: 'ql-r2', originX: 1180, originY: 180 }, forceLane: true }),
+    ], 10_050)[0]!
+    expect(secondRapid.launchAnim).toBeNull()
+    expect(secondRapid.from).toBeGreaterThanOrEqual(1280)
+
+    // 3. Hover-paused bullet in lane 0: quick-launch skips the held lane even after wall time passes.
+    const hoverLayer = new ScrollingLayer<string>(host, {
+      laneHeight: 34,
+      areaHeight: 68,
+      width: 1280,
+      speed: 200,
+    })
+    const hovered = hoverLayer.spawn([entry('悬停住的弹幕')], 10_000)[0]!
+    hoverLayer.hold(hovered)
+    const selfAfterHold = hoverLayer.spawn([
+      entry('避开悬停轨道', { launch: { launchId: 'ql-3', originX: 1180, originY: 180 }, forceLane: true }),
+    ], 20_000)[0]!
+    expect(selfAfterHold.lane).toBe(1)
+
+    // 4. Soft concurrency cap (`maxActiveItems`) bounds regular bullets while still admitting forceLane self bullets.
+    const cappedLayer = new ScrollingLayer<string>(host, {
+      laneHeight: 34,
+      areaHeight: 340,
+      maxActiveItems: 2,
+      width: 1280,
+      speed: 200,
+    })
+    const batch = cappedLayer.spawn([
+      entry('普通1'),
+      entry('普通2'),
+      entry('普通3'),
+      entry('我的自发', { forceLane: true }),
+    ], 1_000)
+    expect(batch.map(i => i.data)).toEqual(['普通1', '普通2', '我的自发'])
+    host.remove()
+  })
 })
 
 describe('DanmakuStage fullscreen measurement recovery', () => {
@@ -270,6 +369,61 @@ describe('DanmakuStage fullscreen measurement recovery', () => {
     expect(screen.getByText('全屏恢复弹幕')).toBeInTheDocument()
     expect(animations).toHaveLength(1)
     expect(animations[0]?.keyframes[0]).toEqual({ transform: 'translate3d(1920px, 0px, 0)' })
+  })
+
+  it('skips DOM bullet mounting while document.hidden is true while keeping chat history drained, then resumes on visibility restore', async () => {
+    vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(1280)
+    vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(720)
+    let hidden = true
+    const hiddenSpy = vi.spyOn(document, 'hidden', 'get').mockImplementation(() => hidden)
+
+    const session = new Session({
+      createSampler: () => null,
+      storage: { getItem: () => null, setItem() {} },
+    })
+    sessions.push(session)
+    session.connectDanmaku('huya:660000')
+    session.flush()
+
+    render(
+      <SessionProvider session={session}>
+        <SourceLoaderProvider>
+          <ComposerProvider>
+            <DanmakuActionsProvider onOpenRecords={() => {}}>
+              <DanmakuStage onReply={() => {}} />
+            </DanmakuActionsProvider>
+          </ComposerProvider>
+        </SourceLoaderProvider>
+      </SessionProvider>,
+    )
+    await act(async () => { await Promise.resolve() })
+
+    act(() => {
+      session.pushDanmaku({ text: '后台时收到的弹幕', user: '观众A', color: '#fff', platform: 'huya' })
+      nextFrame?.(2_000)
+      // Also push a second message while hidden WITHOUT any background RAF tick (simulating Chromium suspended RAF).
+      session.pushDanmaku({ text: '后台停帧积压弹幕', user: '观众A2', color: '#fff', platform: 'huya' })
+      session.flush()
+    })
+    expect(screen.queryByText('后台时收到的弹幕')).toBeNull()
+    expect(session.chatHistory().some(m => m.text === '后台时收到的弹幕')).toBe(true)
+
+    hidden = false
+    act(() => {
+      document.dispatchEvent(new Event('visibilitychange'))
+      // Visibility restore flushes the suspended-RAF backlog into chat history without bursting onto the video stage.
+      session.flush()
+    })
+    expect(screen.queryByText('后台停帧积压弹幕')).toBeNull()
+    expect(session.chatHistory().some(m => m.text === '后台停帧积压弹幕')).toBe(true)
+
+    act(() => {
+      session.pushDanmaku({ text: '恢复前台后的弹幕', user: '观众B', color: '#fff', platform: 'huya' })
+      nextFrame?.(3_000)
+      session.flush()
+    })
+    expect(screen.getByText('恢复前台后的弹幕')).toBeInTheDocument()
+    hiddenSpy.mockRestore()
   })
 })
 

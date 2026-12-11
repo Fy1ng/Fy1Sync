@@ -9,7 +9,7 @@ import { displayError } from '../../core/errorDetails'
  * it, resizing it, raising it above another — recreates or reloads it.
  */
 
-import { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { memo, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { apiClient } from '../../app/apiClient'
 import { isCommercialBreakActive, TWITCH_COMMERCIAL_BREAK_NOTICE } from '../../core/commercialBreak'
 import type { PlaybackSeekResult } from '../../media/playbackControls'
@@ -42,6 +42,10 @@ import { descriptorFor, type MediaEntry, type MediaRegistry } from './mediaRegis
 
 const SEEK_STEP = 5
 const NOTICE_MS = 1600
+/** Grace delay before auto-pausing a muted split-screen tile covered by focus mode. */
+export const FOCUS_AUTO_PAUSE_DELAY_MS = 4_000
+/** Treat playback rewound more than this far behind the buffered tail as intentional DVR viewing. */
+const FOCUS_PAUSE_MAX_REWIND_SECONDS = 8
 
 export function streamTitle(view: StreamSessionView): { platform: string | null; room: string } {
   const platform = view.stream ? PLATFORM_LABEL[view.stream.platform] : null
@@ -96,7 +100,7 @@ export interface WallSlotPlacement {
   onSplit: (slotId: string, direction: SplitDirectionAction) => void
 }
 
-export function StreamWindow({ view, placement, wallSlot, selected, pip, registry, onSelect, onRect, onView, onClosed, onPip }: {
+export interface StreamWindowProps {
   view: StreamSessionView
   placement: { rect: Rect; bounds: Bounds; insets?: StageInsets; z: number } | null
   wallSlot?: WallSlotPlacement | null
@@ -108,7 +112,62 @@ export function StreamWindow({ view, placement, wallSlot, selected, pip, registr
   onView: (view: StreamSessionView) => void
   onClosed: (id: string) => void
   onPip: (state: PipState) => void
-}): React.ReactNode {
+}
+
+function sameRect(a: Rect | undefined, b: Rect | undefined): boolean {
+  if (a === b) return true
+  if (!a || !b) return false
+  return a.x === b.x && a.y === b.y && a.w === b.w && a.h === b.h
+}
+
+function samePlacement(a: StreamWindowProps['placement'], b: StreamWindowProps['placement']): boolean {
+  if (a === b) return true
+  if (!a || !b) return false
+  return a.z === b.z
+    && sameRect(a.rect, b.rect)
+    && a.bounds.w === b.bounds.w
+    && a.bounds.h === b.bounds.h
+    && a.insets?.top === b.insets?.top
+    && a.insets?.bottom === b.insets?.bottom
+    && a.insets?.left === b.insets?.left
+    && a.insets?.right === b.insets?.right
+}
+
+function sameWallSlot(a: WallSlotPlacement | null | undefined, b: WallSlotPlacement | null | undefined): boolean {
+  if (a === b) return true
+  if (!a || !b) return false
+  return a.slotId === b.slotId
+    && sameRect(a.rect, b.rect)
+    && a.style?.left === b.style?.left
+    && a.style?.top === b.style?.top
+    && a.style?.width === b.style?.width
+    && a.style?.height === b.style?.height
+    && a.style?.zIndex === b.style?.zIndex
+    && a.focused === b.focused
+    && a.hiddenByFocus === b.hiddenByFocus
+    && a.dragSource === b.dragSource
+    && a.dragTarget === b.dragTarget
+    && a.canSplit === b.canSplit
+    && a.onBeginSwapDrag === b.onBeginSwapDrag
+    && a.onToggleFocus === b.onToggleFocus
+    && a.onSplit === b.onSplit
+}
+
+function areStreamWindowPropsEqual(prev: StreamWindowProps, next: StreamWindowProps): boolean {
+  return prev.view === next.view
+    && prev.selected === next.selected
+    && prev.pip === next.pip
+    && prev.registry === next.registry
+    && prev.onSelect === next.onSelect
+    && prev.onRect === next.onRect
+    && prev.onView === next.onView
+    && prev.onClosed === next.onClosed
+    && prev.onPip === next.onPip
+    && samePlacement(prev.placement, next.placement)
+    && sameWallSlot(prev.wallSlot, next.wallSlot)
+}
+
+function StreamWindowInner({ view, placement, wallSlot, selected, pip, registry, onSelect, onRect, onView, onClosed, onPip }: StreamWindowProps): React.ReactNode {
   const { id } = view
   const mount = useRef<HTMLDivElement | null>(null)
   const gesture = useRef<Gesture | null>(null)
@@ -123,6 +182,8 @@ export function StreamWindow({ view, placement, wallSlot, selected, pip, registr
   const manualOpId = useRef(0)
   const autoSwitchingRef = useRef(false)
   const autoRecoveryRunRef = useRef<AbortController | null>(null)
+  const focusAutoPausedKeyRef = useRef<string | null>(null)
+  const focusPauseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const mountedRef = useRef(true)
   const wasExternalSwitching = useRef(false)
   const hevcAbort = useRef<AbortController | null>(null)
@@ -144,10 +205,13 @@ export function StreamWindow({ view, placement, wallSlot, selected, pip, registr
   } | null>(null)
   const [manualSwitching, setManualSwitching] = useState(false)
   const [hevcRecheckNonce, setHevcRecheckNonce] = useState(0)
+  const [loadedKeyState, setLoadedKeyState] = useState<string | null>(null)
+  const [verifyDoneNonce, setVerifyDoneNonce] = useState(0)
   const [draft, setDraft] = useState<Rect | null>(null)
   const [muted, setMuted] = useState(true)
   const [volume, setVolume] = useState(1)
   const [nativePip, setNativePip] = useState(false)
+  const [documentHidden, setDocumentHidden] = useState(() => typeof document !== 'undefined' && document.hidden)
   const [playbackFailed, setPlaybackFailed] = useState(false)
   const [playbackError, setPlaybackError, playbackDetail] = useErrorState()
   // A picture is up: a quality switch or restart keeps showing it rather than a blank panel.
@@ -224,20 +288,31 @@ export function StreamWindow({ view, placement, wallSlot, selected, pip, registr
         ? `gen:${generation}|${source.kind}|${source.url}`
         : `${entry.readyCount}|${source.kind}|${source.url}|${source.quality ?? ''}`
       if (entry.loadedKey === key) {
-        if (live) setAttached(true)
+        if (live) {
+          setAttached(true)
+          setLoadedKeyState((prev) => (prev === key ? prev : key))
+        }
         return
       }
       entry.loadedKey = key
+      focusAutoPausedKeyRef.current = null
+      if (focusPauseTimerRef.current !== null) {
+        clearTimeout(focusPauseTimerRef.current)
+        focusPauseTimerRef.current = null
+      }
       setPlaybackFailed(false)
       setPlaybackError(null)
       try {
         await entry.media.load(descriptorFor(view, source))
       } catch (caught) {
-        if (live && entry.loadedKey === key) { entry.loadedKey = null; setPlaybackFailed(true); setPlaybackError(displayError(caught, '播放来源载入失败')) }
+        if (live && entry.loadedKey === key) { entry.loadedKey = null; setLoadedKeyState(null); setPlaybackFailed(true); setPlaybackError(displayError(caught, '播放来源载入失败')) }
         return
       }
       if (entry.loadedKey !== key) return
-      if (live) setAttached(true)
+      if (live) {
+        setAttached(true)
+        setLoadedKeyState(key)
+      }
       const video = entry.media.video
       void video.play().catch(caught => {
         if (live && entry.loadedKey === key) { setPlaybackFailed(true); setPlaybackError(displayError(caught, '播放失败，请稍后重试')) }
@@ -262,8 +337,88 @@ export function StreamWindow({ view, placement, wallSlot, selected, pip, registr
       ytCodecRunKeyRef.current = null
       ytCodecAbort.current?.abort()
       ytCodecAbort.current = null
+      focusAutoPausedKeyRef.current = null
+      if (focusPauseTimerRef.current !== null) {
+        clearTimeout(focusPauseTimerRef.current)
+        focusPauseTimerRef.current = null
+      }
     }
   }, [id])
+
+  useEffect(() => {
+    if (typeof document === 'undefined') return
+    const syncVisibility = (): void => setDocumentHidden(document.hidden)
+    syncVisibility()
+    document.addEventListener('visibilitychange', syncVisibility)
+    return () => document.removeEventListener('visibilitychange', syncVisibility)
+  }, [])
+
+  // Auto-pause muted split-screen tiles covered by focus mode OR when the app window is minimized/hidden
+  // after a brief grace window to save decoder & CPU/GPU budget. Strictly respects audio ownership, PiP,
+  // active codec verification, manual pause, and intentional DVR rewind, and only resumes the exact paused generation.
+  const enhancedHereForPause = pip !== null && pip.streamId === id && (pip.phase === 'opening' || pip.phase === 'ready')
+  const hiddenByFocus = Boolean(wallSlot?.hiddenByFocus)
+  const hiddenFromView = hiddenByFocus || documentHidden
+  const eligibleForFocusPause = hiddenFromView
+    && muted
+    && !nativePip
+    && !enhancedHereForPause
+    && attached
+    && view.phase === 'ready'
+    && !view.switching
+    && !manualSwitching
+    && !playbackFailed
+
+  useEffect(() => {
+    if (focusPauseTimerRef.current !== null) {
+      clearTimeout(focusPauseTimerRef.current)
+      focusPauseTimerRef.current = null
+    }
+    const entry = registry.peek(id)
+    if (!eligibleForFocusPause) {
+      const pausedKey = focusAutoPausedKeyRef.current
+      focusAutoPausedKeyRef.current = null
+      if (
+        pausedKey !== null
+        && entry
+        && entry.loadedKey === pausedKey
+        && attached
+        && view.phase === 'ready'
+        && !playbackFailed
+      ) {
+        void entry.media.resumeFromHidden?.()
+      }
+      return
+    }
+    focusPauseTimerRef.current = setTimeout(() => {
+      focusPauseTimerRef.current = null
+      if (!mountedRef.current || autoSwitchingRef.current) return
+      if (hevcAbort.current && !hevcAbort.current.signal.aborted) return
+      if (ytCodecAbort.current && !ytCodecAbort.current.signal.aborted) return
+      const currentEntry = registry.peek(id)
+      if (!currentEntry || !currentEntry.loadedKey) return
+      const video = currentEntry.media.video
+      if (!video.muted || video.paused) return
+      // Avoid interrupting a viewer who intentionally rewound this extra stream in DVR (or VOD playback).
+      const timebase = readTimebase(video, currentEntry.media.isLive?.())
+      if (
+        timebase
+        && (timebase.kind === 'vod'
+          || (Number.isFinite(video.currentTime) && timebase.seekableEnd - video.currentTime > FOCUS_PAUSE_MAX_REWIND_SECONDS))
+      ) {
+        return
+      }
+      if (currentEntry.media.pauseForHidden?.()) {
+        focusAutoPausedKeyRef.current = currentEntry.loadedKey
+      }
+    }, FOCUS_AUTO_PAUSE_DELAY_MS)
+    return () => {
+      if (focusPauseTimerRef.current !== null) {
+        clearTimeout(focusPauseTimerRef.current)
+        focusPauseTimerRef.current = null
+      }
+    }
+  }, [attached, eligibleForFocusPause, id, loadedKeyState, playbackFailed, registry, verifyDoneNonce, view.phase])
 
   // External/manual `view.switching` aborts in-flight HEVC picture waits, while `view.switching`
   // caused by our OWN auto HEVC recovery must never abort the ongoing recovery loop.
@@ -317,84 +472,96 @@ export function StreamWindow({ view, placement, wallSlot, selected, pip, registr
     hevcRunKeyRef.current = key
     const stillActive = () => live && mountedRef.current && !controller.signal.aborted && opId === manualOpId.current && entry.loadedKey === key
     const verify = async (): Promise<void> => {
-      const platformLabel = stream.platform === 'huya' ? '虎牙' : '哔哩哔哩'
-      const option = stream.qualities?.find(item => item.id === stream.quality)
-        ?? { id: stream.quality ?? '', label: qualityDisplayLabel(stream.qualities, stream.quality), videoCodec: 'hevc' as const }
-      const recovery = hevcRecovery.current ?? { failedIds: new Set<string>(), attempts: 0 }
-      // Always verify the currently mounted HEVC candidate first, even if switch budget is already 0.
-      const picture = await waitForHevcPicture(entry.media.video, option, controller.signal)
-      if (!stillActive()) return
-      if (picture) {
-        hevcVerifiedKey.current = key
-        const hadRecovery = Boolean(recovery.firstFailedLabel)
-        hevcRecovery.current = null
-        if (!hadRecovery && !latestStreamNote) setProblem(null)
-        return
-      }
-      if (stream.quality) recovery.failedIds.add(stream.quality)
-      recovery.firstFailedLabel ??= option.label
-      let activeQualities = stream.qualities ?? []
-      let switched = false
-      autoSwitchingRef.current = true
-      autoRecoveryRunRef.current = controller
       try {
-        while (recovery.attempts < MAX_HEVC_RECOVERY_ATTEMPTS) {
-          if (!stillActive()) return
-          const preferred = recovery.attempts === 0 ? recovery.previousQuality : undefined
-          const nextTarget = pickHevcFallbackQuality(activeQualities, recovery.failedIds, preferred)
-          if (!nextTarget) break
-          recovery.attempts += 1
-          hevcRecovery.current = recovery
-          const result = await apiClient.feature('switchStreamSessionQuality', { id, quality: nextTarget })
-          if (!stillActive()) return
-          if (!result.ok) {
-            if (result.code === 'stream-not-found') { onClosed(id); return }
-            recovery.failedIds.add(nextTarget)
-            continue
-          }
-          const updated = result.value
-          const nextStream = updated.stream
-          if (nextStream?.qualities?.length) activeQualities = nextStream.qualities
-          if (nextStream && nextStream.quality !== nextTarget) recovery.failedIds.add(nextTarget)
-          const keptFailedStream = Boolean(
-            updated.error
-            || (nextStream && nextStream.quality && recovery.failedIds.has(nextStream.quality) && nextStream.url === stream.url),
-          )
-          if (keptFailedStream) {
-            recovery.failedIds.add(nextTarget)
-            continue
-          }
-          if (updated.phase === 'ready' && nextStream) {
-            hevcVerifiedKey.current = key
-            if (autoRecoveryRunRef.current === controller) {
-              autoSwitchingRef.current = false
-              autoRecoveryRunRef.current = null
+        const platformLabel = stream.platform === 'huya' ? '虎牙' : '哔哩哔哩'
+        const option = stream.qualities?.find(item => item.id === stream.quality)
+          ?? { id: stream.quality ?? '', label: qualityDisplayLabel(stream.qualities, stream.quality), videoCodec: 'hevc' as const }
+        const recovery = hevcRecovery.current ?? { failedIds: new Set<string>(), attempts: 0 }
+        // Always verify the currently mounted HEVC candidate first, even if switch budget is already 0.
+        const picture = await waitForHevcPicture(entry.media.video, option, controller.signal)
+        if (!stillActive()) return
+        if (picture) {
+          hevcVerifiedKey.current = key
+          const hadRecovery = Boolean(recovery.firstFailedLabel)
+          hevcRecovery.current = null
+          if (!hadRecovery && !latestStreamNote) setProblem(null)
+          return
+        }
+        if (stream.quality) recovery.failedIds.add(stream.quality)
+        recovery.firstFailedLabel ??= option.label
+        let activeQualities = stream.qualities ?? []
+        let switched = false
+        autoSwitchingRef.current = true
+        autoRecoveryRunRef.current = controller
+        try {
+          while (recovery.attempts < MAX_HEVC_RECOVERY_ATTEMPTS) {
+            if (!stillActive()) return
+            const preferred = recovery.attempts === 0 ? recovery.previousQuality : undefined
+            const nextTarget = pickHevcFallbackQuality(activeQualities, recovery.failedIds, preferred)
+            if (!nextTarget) break
+            recovery.attempts += 1
+            hevcRecovery.current = recovery
+            const result = await apiClient.feature('switchStreamSessionQuality', { id, quality: nextTarget })
+            if (!stillActive()) return
+            if (!result.ok) {
+              if (result.code === 'stream-not-found') { onClosed(id); return }
+              recovery.failedIds.add(nextTarget)
+              continue
             }
-            onView(updated)
-            const actualLabel = qualityDisplayLabel(nextStream.qualities, nextStream.quality)
-            setProblem(
-              nextStream.quality && nextStream.quality === recovery.previousQuality
-                ? `${platformLabel} ${recovery.firstFailedLabel} 未正常出画，已恢复原清晰度`
-                : `${platformLabel} ${recovery.firstFailedLabel} 未正常出画，已自动切换为 ${actualLabel}`,
+            const updated = result.value
+            const nextStream = updated.stream
+            if (nextStream?.qualities?.length) activeQualities = nextStream.qualities
+            if (nextStream && nextStream.quality !== nextTarget) recovery.failedIds.add(nextTarget)
+            const keptFailedStream = Boolean(
+              updated.error
+              || (nextStream && nextStream.quality && recovery.failedIds.has(nextStream.quality) && nextStream.url === stream.url),
             )
-            switched = true
-            break
+            if (keptFailedStream) {
+              recovery.failedIds.add(nextTarget)
+              continue
+            }
+            if (updated.phase === 'ready' && nextStream) {
+              hevcVerifiedKey.current = key
+              if (autoRecoveryRunRef.current === controller) {
+                autoSwitchingRef.current = false
+                autoRecoveryRunRef.current = null
+              }
+              onView(updated)
+              const actualLabel = qualityDisplayLabel(nextStream.qualities, nextStream.quality)
+              setProblem(
+                nextStream.quality && nextStream.quality === recovery.previousQuality
+                  ? `${platformLabel} ${recovery.firstFailedLabel} 未正常出画，已恢复原清晰度`
+                  : `${platformLabel} ${recovery.firstFailedLabel} 未正常出画，已自动切换为 ${actualLabel}`,
+              )
+              switched = true
+              break
+            }
+            recovery.failedIds.add(nextTarget)
           }
-          recovery.failedIds.add(nextTarget)
+        } finally {
+          // Only clear shared auto-recovery flags if THIS run is still the active owner,
+          // so a late-settling cancelled run cannot clobber a newer recovery loop's state.
+          if (autoRecoveryRunRef.current === controller) {
+            autoSwitchingRef.current = false
+            autoRecoveryRunRef.current = null
+            if (hevcRunKeyRef.current === key) hevcRunKeyRef.current = null
+          }
+        }
+        if (!switched && stillActive()) {
+          hevcVerifiedKey.current = key
+          hevcRecovery.current = null
+          setProblem(`${platformLabel}所选画质未正常出画，请切换清晰度或重试`)
         }
       } finally {
-        // Only clear shared auto-recovery flags if THIS run is still the active owner,
-        // so a late-settling cancelled run cannot clobber a newer recovery loop's state.
         if (autoRecoveryRunRef.current === controller) {
           autoSwitchingRef.current = false
           autoRecoveryRunRef.current = null
-          if (hevcRunKeyRef.current === key) hevcRunKeyRef.current = null
         }
-      }
-      if (!switched && stillActive()) {
-        hevcVerifiedKey.current = key
-        hevcRecovery.current = null
-        setProblem(`${platformLabel}所选画质未正常出画，请切换清晰度或重试`)
+        if (hevcAbort.current === controller) {
+          hevcAbort.current = null
+          hevcRunKeyRef.current = null
+          if (mountedRef.current) setVerifyDoneNonce(n => n + 1)
+        }
       }
     }
     void verify()
@@ -449,73 +616,85 @@ export function StreamWindow({ view, placement, wallSlot, selected, pip, registr
     ytCodecRunKeyRef.current = key
     const stillActive = () => live && mountedRef.current && !controller.signal.aborted && opId === manualOpId.current && entry.loadedKey === key
     const verify = async (): Promise<void> => {
-      const recovery = ytCodecRecovery.current ?? { excluded: new Set<YouTubeLowBitrateCodec>(), attempts: 0 }
-      const picture = playbackFailed
-        ? false
-        : await new Promise<boolean>(resolve => {
-            let settled = false
-            const done = (ok: boolean) => {
-              if (settled) return
-              settled = true
-              offFatal()
-              resolve(ok)
-            }
-            const offFatal = entry.media.subscribeErrors(err => {
-              if (err?.fatal) done(false)
-            })
-            void waitForYoutubeCodecPicture(entry.media.video, controller.signal).then(done)
-          })
-      if (!stillActive()) return
-      if (picture) {
-        ytCodecVerifiedKey.current = key
-        ytCodecRecovery.current = null
-        return
-      }
-      recovery.excluded.add(codec)
-      recovery.firstFailedCodec ??= codec
-      if (recovery.attempts >= MAX_YOUTUBE_CODEC_RECOVERY_ATTEMPTS) {
-        ytCodecVerifiedKey.current = key
-        ytCodecRecovery.current = null
-        setProblem('YouTube 省流编码未正常出画，请尝试关闭省流编码或重试')
-        return
-      }
-      recovery.attempts += 1
-      ytCodecRecovery.current = recovery
-      autoSwitchingRef.current = true
-      autoRecoveryRunRef.current = controller
       try {
-        const excludedList = [...recovery.excluded]
-        const result = await apiClient.feature('restartStreamSession', { id, excludeVideoCodecs: excludedList })
+        const recovery = ytCodecRecovery.current ?? { excluded: new Set<YouTubeLowBitrateCodec>(), attempts: 0 }
+        const picture = playbackFailed
+          ? false
+          : await new Promise<boolean>(resolve => {
+              let settled = false
+              const done = (ok: boolean) => {
+                if (settled) return
+                settled = true
+                offFatal()
+                resolve(ok)
+              }
+              const offFatal = entry.media.subscribeErrors(err => {
+                if (err?.fatal) done(false)
+              })
+              void waitForYoutubeCodecPicture(entry.media.video, controller.signal).then(done)
+            })
         if (!stillActive()) return
-        if (!result.ok) {
+        if (picture) {
           ytCodecVerifiedKey.current = key
-          if (result.code === 'stream-not-found') onClosed(id)
-          else setProblem(displayError(result, 'YouTube 省流编码回退失败，请重试'))
+          ytCodecRecovery.current = null
           return
         }
-        ytCodecVerifiedKey.current = key
-        if (autoRecoveryRunRef.current === controller) {
-          autoSwitchingRef.current = false
-          autoRecoveryRunRef.current = null
-        }
-        onView(result.value)
-        const nextCodec = result.value.stream?.videoCodec
-        const failedName = recovery.firstFailedCodec === 'av1' ? 'AV1' : 'VP9'
-        setProblem(
-          nextCodec === 'vp9'
-            ? `YouTube ${failedName} 解码异常，已自动回退到 VP9`
-            : `YouTube ${failedName} 解码异常，已自动回退到兼容 H.264`,
-        )
-      } catch (caught) {
-        if (stillActive()) {
+        recovery.excluded.add(codec)
+        recovery.firstFailedCodec ??= codec
+        if (recovery.attempts >= MAX_YOUTUBE_CODEC_RECOVERY_ATTEMPTS) {
           ytCodecVerifiedKey.current = key
-          setProblem(displayError(caught, 'YouTube 省流编码回退失败，请重试'))
+          ytCodecRecovery.current = null
+          setProblem('YouTube 省流编码未正常出画，请尝试关闭省流编码或重试')
+          return
+        }
+        recovery.attempts += 1
+        ytCodecRecovery.current = recovery
+        autoSwitchingRef.current = true
+        autoRecoveryRunRef.current = controller
+        try {
+          const excludedList = [...recovery.excluded]
+          const result = await apiClient.feature('restartStreamSession', { id, excludeVideoCodecs: excludedList })
+          if (!stillActive()) return
+          if (!result.ok) {
+            ytCodecVerifiedKey.current = key
+            if (result.code === 'stream-not-found') onClosed(id)
+            else setProblem(displayError(result, 'YouTube 省流编码回退失败，请重试'))
+            return
+          }
+          ytCodecVerifiedKey.current = key
+          if (autoRecoveryRunRef.current === controller) {
+            autoSwitchingRef.current = false
+            autoRecoveryRunRef.current = null
+          }
+          onView(result.value)
+          const nextCodec = result.value.stream?.videoCodec
+          const failedName = recovery.firstFailedCodec === 'av1' ? 'AV1' : 'VP9'
+          setProblem(
+            nextCodec === 'vp9'
+              ? `YouTube ${failedName} 解码异常，已自动回退到 VP9`
+              : `YouTube ${failedName} 解码异常，已自动回退到兼容 H.264`,
+          )
+        } catch (caught) {
+          if (stillActive()) {
+            ytCodecVerifiedKey.current = key
+            setProblem(displayError(caught, 'YouTube 省流编码回退失败，请重试'))
+          }
+        } finally {
+          if (autoRecoveryRunRef.current === controller) {
+            autoSwitchingRef.current = false
+            autoRecoveryRunRef.current = null
+            if (ytCodecRunKeyRef.current === key) ytCodecRunKeyRef.current = null
+          }
         }
       } finally {
         if (autoRecoveryRunRef.current === controller) {
           autoSwitchingRef.current = false
           autoRecoveryRunRef.current = null
-          if (ytCodecRunKeyRef.current === key) ytCodecRunKeyRef.current = null
+        }
+        if (ytCodecAbort.current === controller) {
+          ytCodecAbort.current = null
+          ytCodecRunKeyRef.current = null
+          if (mountedRef.current) setVerifyDoneNonce(n => n + 1)
         }
       }
     }
@@ -986,3 +1165,5 @@ export function StreamWindow({ view, placement, wallSlot, selected, pip, registr
     </section>
   )
 }
+
+export const StreamWindow = memo(StreamWindowInner, areStreamWindowPropsEqual)

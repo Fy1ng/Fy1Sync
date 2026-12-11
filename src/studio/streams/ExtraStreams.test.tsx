@@ -12,7 +12,11 @@ import type { StreamSyncerBridge } from '../../../electron/contracts'
 import type { FeatureEvent } from '../../../electron/featureContracts'
 import type { StreamSessionView, StreamSessionsSnapshot } from '../../../electron/streamSessions'
 import { BrowserLoginImportProvider } from '../login/BrowserLoginImport'
-import { ExtraStreams, openInputFor } from './ExtraStreams'
+import { ExtraStreams, openInputFor, reconcileIncomingSnapshot } from './ExtraStreams'
+import * as loginStatusModule from '../login/status'
+import { MediaRegistry } from './mediaRegistry'
+import { FOCUS_AUTO_PAUSE_DELAY_MS, StreamWindow } from './StreamWindow'
+import { WORKSPACE_STORAGE_KEY } from './workspaceState'
 import { MAX_ENTRIES, arrangeStreams, boundLayout, clampRect, defaultRect, movedRect, pruneLayout, readLayout, readLayoutPreference, resizedRect,
   selectLayoutMode, writeLayout, writeLayoutPreference } from './layout'
 import type { MediaError } from '../../media/hlsController'
@@ -23,6 +27,9 @@ interface FakeMediaShape {
   video: HTMLVideoElement
   disposed: boolean
   load: ReturnType<typeof vi.fn>
+  isLive: ReturnType<typeof vi.fn>
+  pauseForHidden: ReturnType<typeof vi.fn>
+  resumeFromHidden: ReturnType<typeof vi.fn>
   emitError: (error: MediaError | null) => void
   controls: { seekBy: ReturnType<typeof vi.fn>; returnToLive: ReturnType<typeof vi.fn>; toggleNativePip: ReturnType<typeof vi.fn> }
 }
@@ -32,6 +39,17 @@ vi.mock('../../media/independentMedia', () => ({
     readonly video: HTMLVideoElement
     disposed = false
     load = vi.fn(async () => {})
+    isLive = vi.fn(() => true)
+    pauseForHidden = vi.fn(() => {
+      if (this.disposed || this.video.paused) return false
+      this.video.pause()
+      return true
+    })
+    resumeFromHidden = vi.fn(async () => {
+      if (this.disposed) return false
+      await this.video.play()
+      return true
+    })
     private readonly errorListeners = new Set<(error: MediaError | null) => void>()
     subscribeErrors(listener: (error: MediaError | null) => void): () => void { this.errorListeners.add(listener); listener(null); return () => { this.errorListeners.delete(listener) } }
     emitError(error: MediaError | null): void { for (const listener of this.errorListeners) listener(error) }
@@ -1512,6 +1530,545 @@ describe('split layout', () => {
     fireEvent.click(within(dialog2).getByRole('button', { name: '关闭' }))
     // Panel stays open after importing & loading the stream, with input cleared for the next room.
     expect(screen.getByRole('textbox', { name: '直播间房间号或链接' })).toHaveValue('')
+  })
+
+  it('reuses unchanged StreamSessionView references across deep-cloned IPC snapshots so sibling StreamWindow does not re-render', async () => {
+    const snap1: StreamSessionsSnapshot = {
+      maxExtraStreams: 16,
+      sessions: [
+        view(ID, { buffer: { role: ID as StreamSessionView['id'], state: 'ready', seconds: 10 } }),
+        view(ID_2, {
+          stream: {
+            platform: 'bilibili', url: `/media/${ID_2}.m3u8`, kind: 'hls', label: 'B站 222', channel: '222', requiresProxy: false,
+            qualities: [{ id: 'origin', label: '原画' }], quality: 'origin',
+          },
+          buffer: { role: ID_2 as StreamSessionView['id'], state: 'ready', seconds: 20 },
+        }),
+      ],
+    }
+    const incoming2: StreamSessionsSnapshot = structuredClone(snap1)
+    incoming2.sessions[0]!.buffer!.seconds = 14
+    const snap2 = reconcileIncomingSnapshot(snap1, incoming2)
+    expect(snap2.sessions[0]).not.toBe(snap1.sessions[0])
+    expect(snap2.sessions[1]).toBe(snap1.sessions[1])
+
+    const registry = new MediaRegistry()
+    registry.hold()
+    const onSelect = vi.fn()
+    const onRect = vi.fn()
+    const onView = vi.fn()
+    const onClosed = vi.fn()
+    const onPip = vi.fn()
+    const onBeginSwapDrag = vi.fn()
+    const onToggleFocus = vi.fn()
+    const onSplit = vi.fn()
+
+    function Wall({ current }: { current: StreamSessionsSnapshot }) {
+      return (
+        <>
+          <StreamWindow
+            view={current.sessions[0]!}
+            placement={null}
+            wallSlot={{
+              slotId: 'slot-1',
+              rect: { x: 0, y: 0, w: 400, h: 300 },
+              style: { left: 0, top: 0, width: 400, height: 300, zIndex: 2 },
+              focused: false,
+              hiddenByFocus: false,
+              dragSource: false,
+              dragTarget: false,
+              canSplit: true,
+              onBeginSwapDrag,
+              onToggleFocus,
+              onSplit,
+            }}
+            selected={false}
+            pip={null}
+            registry={registry}
+            onSelect={onSelect}
+            onRect={onRect}
+            onView={onView}
+            onClosed={onClosed}
+            onPip={onPip}
+          />
+          <StreamWindow
+            view={current.sessions[1]!}
+            placement={null}
+            wallSlot={{
+              slotId: 'slot-2',
+              rect: { x: 400, y: 0, w: 400, h: 300 },
+              style: { left: 400, top: 0, width: 400, height: 300, zIndex: 2 },
+              focused: false,
+              hiddenByFocus: false,
+              dragSource: false,
+              dragTarget: false,
+              canSplit: true,
+              onBeginSwapDrag,
+              onToggleFocus,
+              onSplit,
+            }}
+            selected={false}
+            pip={null}
+            registry={registry}
+            onSelect={onSelect}
+            onRect={onRect}
+            onView={onView}
+            onClosed={onClosed}
+            onPip={onPip}
+          />
+        </>
+      )
+    }
+
+    const useLoginSpy = vi.spyOn(loginStatusModule, 'useLoginStatus')
+    const { rerender, unmount } = render(<Wall current={snap1} />)
+    await flush()
+    useLoginSpy.mockClear()
+
+    // Stream A changed, Stream B kept identical reference -> StreamWindow renders ONLY once (for A), ZERO renders for B!
+    rerender(<Wall current={snap2} />)
+    await flush()
+    expect(useLoginSpy).toHaveBeenCalledTimes(1)
+    useLoginSpy.mockRestore()
+
+    unmount()
+    registry.release()
+  })
+
+  it('places a newly opened stream into the clicked non-first empty slot even when an early opening push arrives before RPC resolves', async () => {
+    sessions = []
+    window.localStorage.setItem(WORKSPACE_STORAGE_KEY, JSON.stringify({
+      version: 2,
+      viewMode: 'wall',
+      presetId: '2x2',
+      borderless: false,
+      secondaryInSplit: false,
+      autoPromotedFromSingle: false,
+      defaultTwoPanePreset: '1x2',
+      tree: {
+        kind: 'branch',
+        id: 'root',
+        axis: 'vertical',
+        weights: [0.5, 0.5],
+        children: [
+          {
+            kind: 'branch',
+            id: 'top',
+            axis: 'horizontal',
+            weights: [0.5, 0.5],
+            children: [
+              { kind: 'leaf', id: 'slot-0' },
+              { kind: 'leaf', id: 'slot-1' },
+            ],
+          },
+          {
+            kind: 'branch',
+            id: 'bottom',
+            axis: 'horizontal',
+            weights: [0.5, 0.5],
+            children: [
+              { kind: 'leaf', id: 'slot-2' },
+              { kind: 'leaf', id: 'slot-3' },
+            ],
+          },
+        ],
+      },
+      slots: {
+        'slot-0': { kind: 'primary' },
+        'slot-1': { kind: 'empty' },
+        'slot-2': { kind: 'empty' },
+        'slot-3': { kind: 'empty' },
+      },
+    }))
+
+    let resolveOpen!: (value: { ok: true; value: StreamSessionView }) => void
+    const orig = invoke.getMockImplementation() as (method: string, args: unknown) => Promise<unknown>
+    invoke.mockImplementation(async (method: string, args: unknown) => {
+      if (method === 'openStreamSession') {
+        const opening = view(ID_2, { input: '8888', phase: 'opening', stream: null })
+        sessions = [opening]
+        // Simulate main process pushing `opening` BEFORE openStreamSession RPC settles.
+        for (const listener of listeners) listener({ topic: 'streams', data: snapshot() })
+        return new Promise((resolve) => { resolveOpen = resolve })
+      }
+      return orig(method, args)
+    })
+
+    function Host() {
+      const [adding, setAdding] = useState(false)
+      return (
+        <div className="studio">
+          <ExtraStreams adding={adding} onAddingChange={setAdding} />
+        </div>
+      )
+    }
+
+    const { container } = render(<Host />)
+    await flush()
+
+    // Click the 2nd empty slot (slot-2, index 1 among the 3 empty placeholders), NOT the first empty slot (slot-1).
+    const emptySlotButtons = screen.getAllByRole('button', { name: /添加直播间/ })
+    expect(emptySlotButtons.length).toBeGreaterThanOrEqual(2)
+    fireEvent.click(emptySlotButtons[1]!)
+
+    const input = await screen.findByRole('textbox', { name: '直播间房间号或链接' })
+    fireEvent.change(input, { target: { value: '8888' } })
+    fireEvent.submit(input.closest('form')!)
+
+    await waitFor(() => expect(resolveOpen).toBeDefined())
+    const ready = view(ID_2, { input: '8888', phase: 'ready' })
+    sessions = [ready]
+    await act(async () => { resolveOpen({ ok: true, value: ready }) })
+    await flush()
+
+    const placed = container.querySelector<HTMLElement>('[data-slot-id="slot-2"]')
+    expect(placed).not.toBeNull()
+    expect(placed?.textContent).toContain('8888')
+  })
+
+  it('auto-pauses a muted hidden-by-focus tile after 4s and resumes on focus exit or unmute without clobbering unmuted streams', async () => {
+    vi.useFakeTimers()
+    try {
+      const registry = new MediaRegistry()
+      registry.hold()
+      const streamView = view(ID)
+      const noop = vi.fn()
+      const makeSlot = (hiddenByFocus: boolean) => ({
+        slotId: 'slot-1',
+        rect: { x: 0, y: 0, w: 400, h: 300 },
+        style: { left: 0, top: 0, width: 400, height: 300, zIndex: hiddenByFocus ? 0 : 2 },
+        focused: false,
+        hiddenByFocus,
+        dragSource: false,
+        dragTarget: false,
+        canSplit: true,
+        onBeginSwapDrag: noop,
+        onToggleFocus: noop,
+        onSplit: noop,
+      })
+
+      const { rerender, unmount } = render(
+        <StreamWindow
+          view={streamView}
+          placement={null}
+          wallSlot={makeSlot(false)}
+          selected={false}
+          pip={null}
+          registry={registry}
+          onSelect={noop}
+          onRect={noop}
+          onView={noop}
+          onClosed={noop}
+          onPip={noop}
+        />,
+      )
+      await act(async () => { await Promise.resolve(); await Promise.resolve() })
+      const fake = fakes.created[0]!
+      // Simulate actively playing muted MSE live video with finite duration=60 and playhead 1s behind live edge.
+      let paused = false
+      Object.defineProperties(fake.video, {
+        paused: { configurable: true, get: () => paused },
+        duration: { configurable: true, value: 60 },
+        currentTime: { configurable: true, value: 59 },
+        seekable: { configurable: true, value: { length: 1, start: () => 0, end: () => 60 } },
+      })
+      fake.video.pause = vi.fn(() => { paused = true })
+      fake.video.play = vi.fn(async () => { paused = false })
+
+      // Covering the tile via focus mode waits 4s before auto-pausing.
+      rerender(
+        <StreamWindow
+          view={streamView}
+          placement={null}
+          wallSlot={makeSlot(true)}
+          selected={false}
+          pip={null}
+          registry={registry}
+          onSelect={noop}
+          onRect={noop}
+          onView={noop}
+          onClosed={noop}
+          onPip={noop}
+        />,
+      )
+      act(() => { vi.advanceTimersByTime(FOCUS_AUTO_PAUSE_DELAY_MS - 100) })
+      expect(fake.pauseForHidden).not.toHaveBeenCalled()
+      act(() => { vi.advanceTimersByTime(100) })
+      expect(fake.pauseForHidden).toHaveBeenCalledTimes(1)
+      expect(paused).toBe(true)
+
+      // Exiting focus mode resumes immediately.
+      rerender(
+        <StreamWindow
+          view={streamView}
+          placement={null}
+          wallSlot={makeSlot(false)}
+          selected={false}
+          pip={null}
+          registry={registry}
+          onSelect={noop}
+          onRect={noop}
+          onView={noop}
+          onClosed={noop}
+          onPip={noop}
+        />,
+      )
+      await act(async () => { await Promise.resolve() })
+      expect(fake.resumeFromHidden).toHaveBeenCalledTimes(1)
+      expect(paused).toBe(false)
+
+      // Unmuted stream is NEVER auto-paused even when hidden by focus beyond 4s.
+      fake.pauseForHidden.mockClear()
+      fake.video.muted = false
+      act(() => { fake.video.dispatchEvent(new Event('volumechange')) })
+      rerender(
+        <StreamWindow
+          view={streamView}
+          placement={null}
+          wallSlot={makeSlot(true)}
+          selected={false}
+          pip={null}
+          registry={registry}
+          onSelect={noop}
+          onRect={noop}
+          onView={noop}
+          onClosed={noop}
+          onPip={noop}
+        />,
+      )
+      act(() => { vi.advanceTimersByTime(FOCUS_AUTO_PAUSE_DELAY_MS + 2_000) })
+      expect(fake.pauseForHidden).not.toHaveBeenCalled()
+
+      // Rotating to a new bufferGeneration while already hiddenByFocus re-arms the 4s grace timer for the new playing generation.
+      fake.video.muted = true
+      act(() => { fake.video.dispatchEvent(new Event('volumechange')) })
+      fake.pauseForHidden.mockClear()
+      paused = false
+      rerender(
+        <StreamWindow
+          view={view(ID, { bufferGeneration: 2 })}
+          placement={null}
+          wallSlot={makeSlot(true)}
+          selected={false}
+          pip={null}
+          registry={registry}
+          onSelect={noop}
+          onRect={noop}
+          onView={noop}
+          onClosed={noop}
+          onPip={noop}
+        />,
+      )
+      await act(async () => { await Promise.resolve(); await Promise.resolve() })
+      act(() => { vi.advanceTimersByTime(FOCUS_AUTO_PAUSE_DELAY_MS) })
+      expect(fake.pauseForHidden).toHaveBeenCalledTimes(1)
+
+      unmount()
+      registry.release()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('still auto-pauses a muted hidden-by-focus tile after YouTube AV1/VP9 verification exhausts retry budget', async () => {
+    vi.useFakeTimers()
+    try {
+      const registry = new MediaRegistry()
+      registry.hold()
+      const ytUrl = 'app://app/buffer/session/extra/gen1/index.m3u8'
+      const makeYtView = (gen: number, codec: 'av1' | 'vp9') => view(ID, {
+        input: 'https://www.youtube.com/watch?v=abcdefghijk',
+        bufferGeneration: gen,
+        stream: {
+          platform: 'youtube',
+          url: ytUrl,
+          kind: 'hls',
+          label: 'YouTube 直播',
+          channel: 'abcdefghijk',
+          requiresProxy: false,
+          quality: codec === 'av1' ? '399' : '303',
+          videoCodec: codec,
+          bufferGeneration: gen,
+          qualities: [
+            { id: '399', label: '1080p60', height: 1080, fps: 60, adaptive: true, videoCodec: 'av1' },
+            { id: '303', label: '1080p60', height: 1080, fps: 60, adaptive: true, videoCodec: 'vp9' },
+          ],
+        },
+      })
+      const makeSlot = (hiddenByFocus: boolean) => ({
+        slotId: 'slot-1',
+        rect: { x: 0, y: 0, w: 400, h: 300 },
+        style: { left: 0, top: 0, width: 400, height: 300, zIndex: hiddenByFocus ? 0 : 2 },
+        focused: false,
+        hiddenByFocus,
+        dragSource: false,
+        dragTarget: false,
+        canSplit: true,
+        onBeginSwapDrag: vi.fn(),
+        onToggleFocus: vi.fn(),
+        onSplit: vi.fn(),
+      })
+
+      let currentView = makeYtView(1, 'av1')
+      let restartCount = 0
+      invoke.mockImplementation(async (method: string) => {
+        if (method === 'restartStreamSession') {
+          restartCount += 1
+          currentView = makeYtView(restartCount + 1, 'vp9')
+          return { ok: true, value: currentView }
+        }
+        return { ok: false, code: 'unexpected', message: method }
+      })
+
+      let rerenderFn!: (next: StreamSessionView) => void
+      const onView = vi.fn((next: StreamSessionView) => {
+        currentView = next
+        rerenderFn(next)
+      })
+      const renderWindow = (v: StreamSessionView) => (
+        <StreamWindow
+          view={v}
+          placement={null}
+          wallSlot={makeSlot(true)}
+          selected={false}
+          pip={null}
+          registry={registry}
+          onSelect={vi.fn()}
+          onRect={vi.fn()}
+          onView={onView}
+          onClosed={vi.fn()}
+          onPip={vi.fn()}
+        />
+      )
+
+      const { rerender, unmount } = render(renderWindow(currentView))
+      rerenderFn = (next: StreamSessionView) => rerender(renderWindow(next))
+      await act(async () => { await Promise.resolve(); await Promise.resolve() })
+      const fake = fakes.created[0]!
+      let paused = false
+      Object.defineProperties(fake.video, {
+        paused: { configurable: true, get: () => paused },
+        duration: { configurable: true, value: 60 },
+        currentTime: { configurable: true, value: 59 },
+        seekable: { configurable: true, value: { length: 1, start: () => 0, end: () => 60 } },
+      })
+      fake.video.pause = vi.fn(() => { paused = true })
+      fake.video.play = vi.fn(async () => { paused = false })
+
+      const triggerPictureTimeout = async () => {
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(10_000)
+          for (let i = 0; i < 6; i++) await Promise.resolve()
+        })
+      }
+
+      // Attempt 1 (AV1 -> restart to gen2 VP9) and Attempt 2 (VP9 -> restart to gen3 VP9).
+      await triggerPictureTimeout()
+      await triggerPictureTimeout()
+      expect(restartCount).toBe(2)
+
+      // Attempt 3 on gen3 hits retry-budget exhaustion early return -> must still clear ytCodecAbort & bump verifyDoneNonce.
+      fake.pauseForHidden.mockClear()
+      await triggerPictureTimeout()
+      expect(screen.getByText(/YouTube 省流编码未正常出画/)).toBeInTheDocument()
+      expect(fake.pauseForHidden).not.toHaveBeenCalled()
+
+      act(() => { vi.advanceTimersByTime(FOCUS_AUTO_PAUSE_DELAY_MS) })
+      expect(fake.pauseForHidden).toHaveBeenCalledTimes(1)
+
+      unmount()
+      registry.release()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('auto-pauses muted extra streams when the window becomes hidden and resumes on visibility restore while preserving unmuted audio', async () => {
+    vi.useFakeTimers()
+    let hidden = false
+    const hiddenSpy = vi.spyOn(document, 'hidden', 'get').mockImplementation(() => hidden)
+    try {
+      const registry = new MediaRegistry()
+      registry.hold()
+      const streamView = view(ID)
+      const noop = vi.fn()
+      const { unmount } = render(
+        <StreamWindow
+          view={streamView}
+          placement={null}
+          wallSlot={null}
+          selected={false}
+          pip={null}
+          registry={registry}
+          onSelect={noop}
+          onRect={noop}
+          onView={noop}
+          onClosed={noop}
+          onPip={noop}
+        />,
+      )
+      await act(async () => { await Promise.resolve(); await Promise.resolve() })
+      const fake = fakes.created[0]!
+      let paused = false
+      Object.defineProperties(fake.video, {
+        paused: { configurable: true, get: () => paused },
+        duration: { configurable: true, value: 60 },
+        currentTime: { configurable: true, value: 59 },
+        seekable: { configurable: true, value: { length: 1, start: () => 0, end: () => 60 } },
+      })
+      fake.video.pause = vi.fn(() => { paused = true })
+      fake.video.play = vi.fn(async () => { paused = false })
+
+      hidden = true
+      act(() => { document.dispatchEvent(new Event('visibilitychange')) })
+      act(() => { vi.advanceTimersByTime(FOCUS_AUTO_PAUSE_DELAY_MS) })
+      expect(fake.pauseForHidden).toHaveBeenCalledTimes(1)
+      expect(paused).toBe(true)
+
+      hidden = false
+      act(() => { document.dispatchEvent(new Event('visibilitychange')) })
+      await act(async () => { await Promise.resolve() })
+      expect(fake.resumeFromHidden).toHaveBeenCalledTimes(1)
+      expect(paused).toBe(false)
+
+      // Unmuted stream keeps playing audio even when window is minimized/hidden.
+      fake.pauseForHidden.mockClear()
+      fake.video.muted = false
+      act(() => { fake.video.dispatchEvent(new Event('volumechange')) })
+      hidden = true
+      act(() => { document.dispatchEvent(new Event('visibilitychange')) })
+      act(() => { vi.advanceTimersByTime(FOCUS_AUTO_PAUSE_DELAY_MS + 2_000) })
+      expect(fake.pauseForHidden).not.toHaveBeenCalled()
+
+      unmount()
+      registry.release()
+    } finally {
+      hiddenSpy.mockRestore()
+      vi.useRealTimers()
+    }
+  })
+
+  it('passes explicit preferHighestQuality: false and compactStream: true across platforms when performanceMode is enabled', () => {
+    const perfSettings = { autoHighestQuality: true, performanceMode: true, youtubeDefaultQuality: 'highest' as const, preferAdaptive: true }
+    expect(openInputFor('https://www.twitch.tv/eslcs', 'douyu', undefined, perfSettings)).toMatchObject({
+      preferHighestQuality: false,
+      compactStream: true,
+    })
+    expect(openInputFor('https://live.douyin.com/123456', 'douyu', undefined, perfSettings)).toMatchObject({
+      preferHighestQuality: false,
+      compactStream: true,
+    })
+    expect(openInputFor('6979222', 'douyu', undefined, perfSettings)).toMatchObject({
+      preferHighestQuality: false,
+      compactStream: true,
+    })
+    const yt = openInputFor('https://www.youtube.com/watch?v=abcdefghijk', 'douyu', undefined, perfSettings)
+    expect(yt).toMatchObject({
+      quality: '720p',
+      preferHighestQuality: false,
+      compactStream: true,
+    })
+    expect(yt.preferAdaptive).toBeUndefined()
   })
 
   it('clears targetSlotForAdd when adding closes externally (e.g. collapsing the top toolbar)', async () => {

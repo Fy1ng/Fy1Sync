@@ -172,12 +172,20 @@ export async function resolveTwitch(
   const options = rawOptions && selectedMatch?.preserveId
     ? rawOptions.map(option => option === selectedMatch.option ? { ...option, id: selectedMatch.preserveId! } : option)
     : rawOptions
+  const useCompactAuto = Boolean(deps.compactStream && (!deps.quality || deps.quality === 'auto'))
   const autoSelected = options
-    ? (deps.preferHighestQuality === false
-      ? options.find(option => option.height !== undefined && option.height <= 1080)
+    ? (useCompactAuto
+      ? options.find(option => option.height !== undefined && option.height <= 720 && (option.fps === undefined || option.fps <= 30) && option.videoCodec !== 'hevc' && option.videoCodec !== 'av1')
+        ?? options.find(option => option.height !== undefined && option.height <= 720 && option.videoCodec !== 'hevc' && option.videoCodec !== 'av1')
+        ?? options.find(option => option.height !== undefined && option.height <= 720)
+        ?? options.find(option => option.height !== undefined && option.height <= 1080)
         ?? options.find(option => option.height === undefined)
         ?? options[0]
-      : options[0])
+      : deps.preferHighestQuality === false
+        ? options.find(option => option.height !== undefined && option.height <= 1080)
+          ?? options.find(option => option.height === undefined)
+          ?? options[0]
+        : options[0])
     : undefined
   const selected = selectedMatch
     ? (selectedMatch.preserveId ? { ...selectedMatch.option, id: selectedMatch.preserveId } : selectedMatch.option)

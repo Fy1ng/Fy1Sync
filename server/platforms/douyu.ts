@@ -198,7 +198,29 @@ export async function resolveDouyu(input: string, deps: ResolverDeps): Promise<R
 
   // Opportunistic highest-quality upgrade when a Douyu room lists a non-zero tier (e.g. 2K超高清)
   // above default rate=0 (原画1080P60). Failures or downgrades silently keep the working default play.
-  if (isAuto && deps.preferHighestQuality === true) {
+  // In compact multi-stream mode, step down from default rate=0 (原画1080p60) to a standard
+  // lower bitrate tier (超清/高清/蓝光4M) when advertised, preserving hardware decode budget.
+  if (isAuto && deps.compactStream) {
+    const firstQualities = parseDouyuQualities(first.data.multirates)
+    const firstDiamondRates = readDiamondRates(first.data.multirates)
+    const compactCandidate = ['3', '2', '4']
+      .map(rateId => firstQualities.find(option => option.id === rateId))
+      .find(option => option && option.id !== activeReturnedRate && (hasCookie || !firstDiamondRates.has(option.id)))
+    if (compactCandidate) {
+      let compactPlay: PlayAttempt | undefined
+      try {
+        compactPlay = await requestPlay('', compactCandidate.id)
+      } catch (error) {
+        const detail = error instanceof StreamFailureError ? record(error.failure.detail) : undefined
+        if ((error instanceof Error && error.name === 'AbortError') || detail?.name === 'AbortError') throw error
+      }
+      if (compactPlay?.ok) {
+        active = compactPlay
+        effectiveRequestedRate = readReturnedRate(compactPlay.data, compactCandidate.id)
+        activeReturnedRate = effectiveRequestedRate
+      }
+    }
+  } else if (isAuto && deps.preferHighestQuality === true) {
     const firstQualities = parseDouyuQualities(first.data.multirates)
     const firstDiamondRates = readDiamondRates(first.data.multirates)
     const firstAnonCap = firstQualities.findIndex(option => option.id === '4')

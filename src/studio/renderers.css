@@ -227,6 +227,11 @@
   backface-visibility: hidden;
 }
 
+.danmaku-layer[data-perf-mode='on'] .danmaku-item {
+  text-shadow: 0 1px 1px rgb(0 0 0 / 88%);
+  will-change: auto;
+}
+
 .danmaku-item.is-self {
   box-sizing: border-box;
   padding: 0 6px;

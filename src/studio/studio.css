@@ -6787,3 +6787,23 @@ html[data-titlebar='custom']:not(:has(:fullscreen)) .notice-center {
 .studio .tool-update-foot > button {
   flex-shrink: 0;
 }
+
+/* Extreme performance mode: drop real-time backdrop-filter blur passes over multi-stream video
+   and high-FPS danmaku, substituting higher-opacity solid-ish dark chrome for legibility. */
+:root[data-perf-mode='on'] .studio {
+  --smoke: rgb(20 20 24 / 92%);
+  --smoke-deep: rgb(16 16 20 / 96%);
+}
+
+:root[data-perf-mode='on'] *,
+:root[data-perf-mode='on'] *::backdrop {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+:root[data-perf-mode='on'] .studio .stats-hud,
+:root[data-perf-mode='on'] .studio .quick-say-tab,
+:root[data-perf-mode='on'] .studio .quick-say-panel,
+:root[data-perf-mode='on'] .studio .dm-menu {
+  background: rgb(18 18 22 / 94%);
+}

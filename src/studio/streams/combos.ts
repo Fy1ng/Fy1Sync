@@ -267,12 +267,14 @@ export function openInputFromComboSource(
   source: SanitizedComboSource,
   preferHighestQuality?: boolean,
   excludeVideoCodecs?: OpenStreamInput['excludeVideoCodecs'],
+  compactStream?: boolean,
 ): OpenStreamInput {
   return {
     input: source.input,
     ...(source.platform !== 'test' ? { platform: source.platform as OpenStreamInput['platform'] } : {}),
     ...(source.quality ? { quality: source.quality } : {}),
     ...(preferHighestQuality !== undefined ? { preferHighestQuality } : {}),
+    ...(compactStream ? { compactStream: true } : {}),
     ...(source.platform === 'direct' && source.customLabel && source.label
       ? { direct: { label: source.label } }
       : {}),
@@ -723,14 +725,25 @@ export class ComboRestoreCoordinator {
         }
       }
 
-      // 4) Open missing extra streams, checking cancellation before each dispatch.
-      // Any already-dispatched open will finish before `this.tail` settles so a newer restore
-      // sees its session in `fetchLiveExtraSessions()` and either reuses or closes it cleanly.
-      const openPromises: Promise<void>[] = []
-      for (const item of diff.toOpen) {
-        if (seq !== this.latestSeq) break
-        const p = (async () => {
-          const result = await deps.openExtraSession(item.desired.source)
+      // 4) Open missing extra streams with bounded concurrency so large combo restores do not
+      // saturate CPU, network, or local FFmpeg startup all at once. Check cancellation before
+      // each dispatch; any already-dispatched open finishes before `this.tail` settles so a
+      // newer restore sees its session in `fetchLiveExtraSessions()` and reuses or closes it.
+      const MAX_CONCURRENT_COMBO_OPENS = 2
+      let nextOpenIndex = 0
+      const openWorker = async (): Promise<void> => {
+        while (nextOpenIndex < diff.toOpen.length) {
+          if (seq !== this.latestSeq) return
+          const item = diff.toOpen[nextOpenIndex++]!
+          let result: Awaited<ReturnType<ComboRestoreDeps['openExtraSession']>>
+          try {
+            result = await deps.openExtraSession(item.desired.source)
+          } catch (error) {
+            if (seq !== this.latestSeq) return
+            const detail = error instanceof Error && error.message ? error.message : '打开失败'
+            failures.push(`${item.desired.source.label}：${detail}`)
+            continue
+          }
           if (seq !== this.latestSeq) return
           if (result.ok) {
             deps.rememberExtraSourceIntent(result.view.id, item.desired.source)
@@ -739,9 +752,10 @@ export class ComboRestoreCoordinator {
           } else {
             failures.push(`${item.desired.source.label}：${result.message}`)
           }
-        })()
-        openPromises.push(p)
+        }
       }
+      const workerCount = Math.min(MAX_CONCURRENT_COMBO_OPENS, diff.toOpen.length)
+      const openPromises = Array.from({ length: workerCount }, () => openWorker())
 
         await Promise.allSettled([...rolePromises, ...qualityPromises, ...openPromises])
         if (seq !== this.latestSeq) return { status: 'cancelled', failures: [] }

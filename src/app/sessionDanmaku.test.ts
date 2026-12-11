@@ -1195,7 +1195,11 @@ describe('Session danmaku and sync', () => {
         if (method === 'sendComposedDouyuMessage') return new Promise(done => { resolveDouyu1 = done }) as never
         return Promise.resolve({ ok: true, value: null }) as never
       })
-      const send1 = session.submitDouyuSend({ accountId: 'acc-1', room: '6979222', rawText: '先到回声', displayText: '先到回声', user: '浮影Fying', mode: 'message' })
+      const onWsFirstUncertain = vi.fn()
+      const send1 = session.submitDouyuSend({
+        accountId: 'acc-1', room: '6979222', rawText: '先到回声', displayText: '先到回声', user: '浮影Fying', mode: 'message',
+        onUncertain: onWsFirstUncertain,
+      })
       const drained1 = session.drainDanmaku()
       expect(drained1).toHaveLength(1)
       session.markOverlaySpawned(drained1[0]!.id)
@@ -1215,6 +1219,7 @@ describe('Session danmaku and sync', () => {
       expect(session.chatHistory()[0]).toMatchObject({ text: '先到回声', selfSent: true, douyuMessageId: 'dy-cid-1', sender: { uid: '888', level: 12 } })
       expect(session.chatHistory()[0]?.optimistic).toBeUndefined()
       expect(session.chatCount()).toBe(1)
+      expect(onWsFirstUncertain).not.toHaveBeenCalled()
       expect(session.snapshot.notices.filter(n => n.kind === 'warn')).toHaveLength(0)
 
       // 1b) Douyu 30s alignment delay: gateway succeeded -> 15s TTL finalizes -> late echo at 30s upgrades without double-spawning or double-counting!
@@ -1353,7 +1358,11 @@ describe('Session danmaku and sync', () => {
         return Promise.resolve({ ok: true, value: null }) as never
       })
       const onRaceReject = vi.fn()
-      await session.submitDouyuSend({ accountId: 'acc-1', room: '6979222', rawText: '竞态不误撤', displayText: '竞态不误撤', user: '浮影Fying', mode: 'message', onRejected: onRaceReject })
+      const onRaceUncertain = vi.fn()
+      await session.submitDouyuSend({
+        accountId: 'acc-1', room: '6979222', rawText: '竞态不误撤', displayText: '竞态不误撤', user: '浮影Fying', mode: 'message',
+        onUncertain: onRaceUncertain, onRejected: onRaceReject,
+      })
       // Transient uid=null with same accountId MUST NOT invalidate Douyu session or retract awaiting-echo message!
       session.setDouyuSelfAccount('6979222', null, 'acc-1')
       expect(session.chatHistory()).toMatchObject([{ text: '竞态不误撤', optimistic: true }])
@@ -1373,6 +1382,7 @@ describe('Session danmaku and sync', () => {
       clock += 20_000
       vi.advanceTimersByTime(20_000)
       await Promise.resolve()
+      expect(onRaceUncertain).not.toHaveBeenCalled()
       expect(onRaceReject).not.toHaveBeenCalled()
       expect(session.snapshot.notices.filter(n => n.text.includes('发送结果未确认'))).toHaveLength(0)
       expect(session.chatHistory()).toMatchObject([{ text: '竞态不误撤', selfSent: true }])
