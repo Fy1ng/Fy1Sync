@@ -102,6 +102,7 @@ import { parseOnlineUpdateSource } from './onlineUpdateManifest'
 import { cleanupLegacyFrontendUpdates, OnlineUpdateService } from './onlineUpdateService'
 import { OnlineUpdateScheduler, PERIODIC_UPDATE_CHECK_INTERVAL_MS } from './onlineUpdateScheduler'
 import { createOnlineUpdateHandlers } from './onlineUpdateHandlers'
+import { createFeedbackHandlers } from './feedbackHandlers'
 import {
   canPerformCoreSlotUpdateSync,
   readCoreSlotStateSync,
@@ -1361,6 +1362,27 @@ async function start(): Promise<void> {
     set: async (mode: Parameters<DecoderPreferences['set']>[0]) =>
       effectiveDecoderPreferenceState(await decoderPreferences.set(mode), startupHwDisabled),
   }
+  features.register(createFeedbackHandlers({
+    isPrimary: id => workspace.isPrimarySender(id),
+    app: {
+      version: appPackage.version,
+      electron: process.versions.electron,
+      node: process.versions.node,
+      platform: process.platform === 'win32' || process.platform === 'darwin' || process.platform === 'linux' ? process.platform : 'unknown',
+      arch: ['x64', 'arm64', 'ia32', 'arm'].includes(process.arch) ? process.arch as 'x64' | 'arm64' | 'ia32' | 'arm' : 'unknown',
+      packaged: app.isPackaged,
+    },
+    userDataDir,
+    diagnostics,
+    decoderPreferences: () => effectiveDecoderPreferences.get(),
+    hardwareAcceleration: hardwareAcceleration ? () => hardwareAcceleration.get() : undefined,
+    networkPreferences: () => preferences.get(),
+    loginStatus: () => playbackLogins.loginStatus(),
+    openExternal: url => shell.openExternal(url),
+    skipExternal: offlineE2e,
+    showItemInFolder: target => shell.showItemInFolder(target),
+    openPath: target => shell.openPath(target),
+  }))
   const service = createDesktopService({
     dataDir: process.env.STREAM_SYNC_DATA_DIR || userDataDir, proxy, relay, resolveDouyuRoom: roomResolver.resolve, resolveHuyaRoom,
     registerMedia: (url, access, headers) => media.register(url, headers, undefined, access), acquisition, decoderPreferences: effectiveDecoderPreferences, hardwareAcceleration, networkPreferences: preferences, tools, diagnostics, douyuAccounts, douyuTasks, douyuRenewal,

@@ -1,0 +1,69 @@
+name: 问题反馈（Bug Report）
+description: 应用异常、播放卡顿、对齐失败或界面故障
+labels:
+  - bug
+body:
+  - type: markdown
+    attributes:
+      value: |
+        最快捷的反馈方式是在 Fy1Sync 内点击 **设置 → 通用 → 关于 → 反馈问题 → 在 GitHub 上反馈**。
+        应用会自动把脱敏后的版本、系统、关键设置、诊断摘要与最近日志预填到下方表单（登录凭据、代理地址、直播间链接与本机路径均已自动隐藏）。
+
+        **请一个 Issue 只反馈一个问题**，方便独立定位和关闭。
+
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: 发生了什么
+      description: 简述遇到的问题表现（例如黑屏、对齐一直失败、某个按钮无响应、应用闪退等）。
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+      placeholder: |
+        1. 打开画面源（平台 / 类型）与解说源（平台 / 类型）
+        2. 执行的操作（例如点击自动对齐、切换画质、进入全屏等）
+        3. 观察到的异常现象
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: 期望表现
+      description: 你原本期望应用如何工作。
+
+  - type: input
+    id: version
+    attributes:
+      label: Fy1Sync 版本
+      description: 可在「设置 → 通用 → 关于」查看；从应用内点击反馈时会自动填充。
+      placeholder: "0.9.0"
+    validations:
+      required: true
+
+  - type: input
+    id: os
+    attributes:
+      label: 操作系统与架构
+      description: 从应用内点击反馈时会自动填充。
+      placeholder: "Windows 10.0.19045 (x64)"
+    validations:
+      required: true
+
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: 环境、设置与诊断日志
+      description: 从应用内「在 GitHub 上反馈」跳转时会自动预填；若提示链接已截断，请直接粘贴剪贴板中的完整内容（或上传保存的文本文件）。提交前仍建议确认不含你不想公开的敏感信息。
+
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: 提交前确认
+      options:
+        - label: 我已搜索现有 Issue，确认未重复提交相同问题。
+          required: true
+        - label: 我已确认提交内容与截图不包含 Cookie、代理账号密码等个人敏感信息。
+          required: true

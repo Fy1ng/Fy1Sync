@@ -72,7 +72,7 @@ function shortcutRow(action: string): ReturnType<typeof within> {
 }
 
 describe('playback diagnostics settings', () => {
-  it('shows both stall summaries only in general tools without another export button', async () => {
+  it('shows stall summaries in general tools and consolidates feedback export into About', async () => {
     const current = new Session({ createSampler: () => null })
     sessions.push(current)
     const initial = current.snapshot
@@ -80,21 +80,54 @@ describe('playback diagnostics settings', () => {
       official: { durationMs: 2500, category: 'fetch', hint: '播放器未收到新数据', ongoing: false },
       commentary: { durationMs: 4100, category: 'playback', hint: '已收到数据但画面未更新', ongoing: true },
     } })
-    invoke.mockResolvedValueOnce({ ok: true, value: {
-      tools: [], fixturesAvailable: false, provider: { available: true, source: 'bundled' },
-      update: { phase: 'idle', message: '', downloadedBytes: 0, totalBytes: 0 },
-    } })
-    mount(null, current)
-    expect(screen.queryByText(/最近卡顿/)).toBeNull()
-    generalPage('取流工具')
-    const tools = within(screen.getByRole('region', { name: '取流工具' }))
-    await tools.findByText('暂无取流工具')
-    expect(tools.getByText('画面最近卡顿').closest('div')).toHaveTextContent('2.5 秒，播放器未收到新数据')
-    expect(tools.getByText('解说最近卡顿').closest('div')).toHaveTextContent('4.1 秒（尚未恢复），已收到数据但画面未更新')
-    expect(tools.getAllByRole('button', { name: '导出诊断报告' })).toHaveLength(1)
-    expect(tools.queryByRole('button', { name: '导出播放诊断' })).toBeNull()
-    generalPage('对齐')
-    expect(screen.queryByText(/最近卡顿/)).toBeNull()
+    const fallbackInvoke = invoke.getMockImplementation()
+    invoke.mockImplementation(async (method: string) => {
+      if (method === 'getToolsStatus') {
+        return { ok: true, value: {
+          tools: [], fixturesAvailable: false, provider: { available: true, source: 'bundled' },
+          update: { phase: 'idle', message: '', downloadedBytes: 0, totalBytes: 0 },
+        } }
+      }
+      if (method === 'getOnlineUpdateState') {
+        return { ok: true, value: {
+          phase: 'idle', source: 'gitcode', availableSources: ['gitcode', 'github'], currentAppVersion: '0.9.0',
+          checkedAt: null, message: '', application: {
+            phase: 'unavailable', mode: 'full', fallbackReason: null, version: null, notes: null, downloadedBytes: 0, totalBytes: null, message: '',
+          },
+        } }
+      }
+      if (method === 'getFeedbackContext') {
+        return { ok: true, value: {
+          schemaVersion: 1, generatedAt: 1,
+          app: { version: '0.9.0', electron: '44.0.0', node: '22.14.0', platform: 'win32', arch: 'x64', osRelease: '10.0.19045', packaged: true },
+          acquisition: null,
+          decoder: { mode: 'auto', directComposition: 'auto', hardwareAccelerationDisabled: false, hardwareAccelerationReason: null },
+          network: { domesticRouting: 'direct', mediaRouting: 'platform', systemProxyType: 'direct', hasCustomProxy: false, hasPlatformProxy: false },
+          login: { douyu: false, bilibili: false, huya: false, douyin: false, youtube: false, twitch: false },
+          log: { available: false, text: '', truncated: false, lineCount: 0 },
+        } }
+      }
+      return fallbackInvoke ? fallbackInvoke(method) : { ok: true, value: {} }
+    })
+    try {
+      mount(null, current)
+      expect(screen.queryByText(/最近卡顿/)).toBeNull()
+      generalPage('取流工具')
+      const tools = within(screen.getByRole('region', { name: '取流工具' }))
+      await tools.findByText('暂无取流工具')
+      expect(tools.getByText('画面最近卡顿').closest('div')).toHaveTextContent('2.5 秒，播放器未收到新数据')
+      expect(tools.getByText('解说最近卡顿').closest('div')).toHaveTextContent('4.1 秒（尚未恢复），已收到数据但画面未更新')
+      expect(tools.queryByRole('button', { name: '导出诊断报告' })).toBeNull()
+      expect(tools.queryByRole('button', { name: '导出播放诊断' })).toBeNull()
+      generalPage('关于')
+      const feedback = within(screen.getAllByRole('region', { name: '反馈问题' })[0]!)
+      expect(await feedback.findByLabelText('反馈内容预览')).toHaveTextContent('Fy1Sync: 0.9.0')
+      expect(feedback.getByRole('button', { name: '在 GitHub 上反馈' })).toBeEnabled()
+      generalPage('对齐')
+      expect(screen.queryByText(/最近卡顿/)).toBeNull()
+    } finally {
+      if (fallbackInvoke) invoke.mockImplementation(fallbackInvoke)
+    }
   })
 })
 
