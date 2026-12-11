@@ -653,7 +653,14 @@ export class AutoSyncController {
               && hasTimelineJump(beforeSeekStates[role], afterSeekStates[role], { allowActiveSeek: outcome.dispatched }))
           const peerInterrupted = beforeSeekStates !== null && afterSeekStates !== null
             && hasTimelineJump(beforeSeekStates[peer], afterSeekStates[peer])
+          const isLiveRole = beforeSeek[role]?.timebase.kind === 'live'
           if (targetInterrupted || peerInterrupted) {
+            // Even if a live seek settled with an internal hole-skip or ambiguous flag, remember
+            // that this live role already attempted a coarse seek so verification can converge
+            // sub-GOP residuals via smooth rate nudging instead of repeating coarse seeks forever.
+            if (isLiveRole && outcome.settled) {
+              impreciseLiveRoles.add(role)
+            }
             // Unconfirmed/interrupted landing: discard stale target seeks and fall into fresh verification.
             stageASeekInterrupted = true
             limited = false
@@ -679,7 +686,6 @@ export class AutoSyncController {
             publishRewind(settled.applied)
             stageATargetOffset = settled.targetOffset
           }
-          const isLiveRole = beforeSeek[role]?.timebase.kind === 'live'
           if (isLiveRole && (!outcome.ok || landingMiss > SEEK_TOLERANCE_SECONDS)) {
             impreciseLiveRoles.add(role)
           }
@@ -1255,7 +1261,12 @@ export class AutoSyncController {
             && hasTimelineJump(beforeSeekStates[seek.role], afterSeekStates[seek.role], { allowActiveSeek: outcome.dispatched }))
         const peerInterrupted = beforeSeekStates !== null && afterSeekStates !== null
           && hasTimelineJump(beforeSeekStates[peer], afterSeekStates[peer])
+        const isLiveSeek = before[seek.role]?.timebase.kind === 'live'
         if (targetInterrupted || peerInterrupted) {
+          if (isLiveSeek && outcome.settled) {
+            impreciseLiveRoles.add(seek.role)
+            verifiedLiveSeekRoles.add(seek.role)
+          }
           verificationSeekInterrupted = true
           break
         }
@@ -1275,7 +1286,6 @@ export class AutoSyncController {
         const peerAdvance = peerBefore !== undefined && peerAfter !== undefined ? peerAfter - peerBefore : 0
         const landingMiss = after ? Math.abs((after.currentTime - peerAdvance) - seekTarget) : Infinity
         const seekMissed = !outcome.ok || landingMiss > SEEK_TOLERANCE_SECONDS
-        const isLiveSeek = before[seek.role]?.timebase.kind === 'live'
         if (isLiveSeek) {
           executedLiveRoles.add(seek.role)
           verifiedLiveSeekRoles.add(seek.role)

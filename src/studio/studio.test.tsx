@@ -1616,6 +1616,20 @@ describe('the studio', () => {
     expect(officialVideo.isConnected).toBe(true)
     expect(commentaryVideo.isConnected).toBe(true)
     expect(commentaryVideo.parentElement?.classList.contains('pip-parked')).toBe(true)
+    // Dual-stream hidden preview stays live-painted so Chromium keeps driving rVFC frame matching.
+    expect(commentaryVideo.parentElement?.classList.contains('is-live')).toBe(true)
+
+    // Low-power PiP disables live-paint on the hidden parked host.
+    await act(async () => {
+      session.setPresentationReduced(true)
+      session.flush()
+    })
+    expect(commentaryVideo.parentElement?.classList.contains('is-live')).toBe(false)
+    await act(async () => {
+      session.setPresentationReduced(false)
+      session.flush()
+    })
+    expect(commentaryVideo.parentElement?.classList.contains('is-live')).toBe(true)
 
     // Simulate auto-switch taking over mainRole to commentary & returning to official.
     await act(async () => {
