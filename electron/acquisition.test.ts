@@ -3752,6 +3752,8 @@ describe('audit regressions: signal isolation, release hygiene, YouTube fallback
       networkRuntimePath: path.resolve('electron/networkRuntime.cjs'),
       spawn: (() => {
         runnerCalls++
+        // Simulate mid-extraction freshness cookie rotation adding a cookie while auth identity stays unchanged.
+        if (runnerCalls === 1) youtubeStatus = { ...youtubeStatus, cookieCount: youtubeStatus.cookieCount + 1 }
         const child = Object.assign(new EventEmitter(), { stdout: new EventEmitter(), stderr: new EventEmitter(), kill: vi.fn() })
         queueMicrotask(() => {
           child.stdout.emit('data', Buffer.from(JSON.stringify({
@@ -3795,6 +3797,12 @@ describe('audit regressions: signal isolation, release hygiene, YouTube fallback
 
       // Same account + same effective egress -> cache HIT!
       expect((await h.acquisition.switchQuality('official', '300')).ok).toBe(true)
+      expect(runnerCalls).toBe(1)
+
+      // 0. Freshness cookie rotation that changes cookieCount mid-extraction and between quality switches
+      // without bumping youtubeAuthRevision MUST NOT discard extraction or invalidate cache.
+      youtubeStatus = { ...youtubeStatus, cookieCount: youtubeStatus.cookieCount + 2 }
+      expect((await h.acquisition.switchQuality('official', '301')).ok).toBe(true)
       expect(runnerCalls).toBe(1)
 
       // 1. Account logout invalidates cache immediately even if loginStatus stub did not change yet.

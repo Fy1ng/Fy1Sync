@@ -2636,7 +2636,6 @@ export class Acquisition implements AcquisitionService {
             loginSource: yt.loginSource ?? null,
             nickname: yt.nickname ?? null,
             expiresAt: yt.expiresAt ?? null,
-            cookieCount: yt.cookieCount,
             hasSessionCookies: Boolean(yt.hasSessionCookies),
             authKeysPresent: [...(yt.authKeysPresent ?? [])].sort(),
           }

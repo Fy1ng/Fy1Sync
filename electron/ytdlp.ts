@@ -84,6 +84,7 @@ export interface YoutubeCookieControls {
   sync(): { hadAuth: boolean; hasAuth: boolean; stale?: boolean }
   reset?(): void
   checkpoint?(): (options?: { keep?: boolean; allowAuthLoss?: boolean }) => void
+  setAllowAuthLoss?(allowed: boolean): void
   signal?: AbortSignal
 }
 
@@ -225,6 +226,15 @@ function isCookiesInvalidatedError(error: unknown): boolean {
 const NON_AUTH_YOUTUBE_CODES = new Set<DiagnosticCode>([
   'not-live',
   'geo-restricted',
+  'private',
+])
+
+const AUTH_REFUSAL_YOUTUBE_CODES = new Set<DiagnosticCode>([
+  'cookies-invalidated',
+  'bot-check',
+  'sign-in',
+  'members-only',
+  'age-restricted',
 ])
 
 const NON_FALLBACK_CODES = new Set<DiagnosticCode>([
@@ -418,7 +428,17 @@ export class YtDlpRunner {
         }
         if (this.disposed) throw new Error('取流服务已关闭')
         if (context.signal?.aborted) throw Object.assign(new Error('yt-dlp 超时或已取消'), { code: 'cancelled' })
-        const primaryCheckpoint = controls?.checkpoint?.()
+        // Fail closed against accidental auth loss: only an explicit primary auth refusal may strip LOGIN_INFO.
+        controls?.setAllowAuthLoss?.(false)
+        let primarySucceeded = false
+        let primaryCheckpoint = controls?.checkpoint?.()
+        const protectPrimaryAuthAfterSuccess = () => {
+          primarySucceeded = true
+          // If yt-dlp exited 0 after stripping LOGIN_INFO from the temp file, restore pre-run auth
+          // before entering supplementary clients or committing on exit.
+          primaryCheckpoint?.({ keep: true, allowAuthLoss: false })
+          primaryCheckpoint = controls?.checkpoint?.()
+        }
         const args = [
           '--ignore-config', '--no-cache-dir', '--no-playlist', '--no-progress',
           '--socket-timeout', '20', '--retries', '1', '--extractor-retries', '1',
@@ -463,10 +483,12 @@ export class YtDlpRunner {
                 if (this.disposed || context.signal?.aborted) throw Object.assign(new Error('yt-dlp 超时或已取消'), { code: 'cancelled' })
                 // Rebuild temporary cookies in case the failed/killed run left them truncated.
                 controls?.reset?.()
+                primaryCheckpoint = controls?.checkpoint?.()
                 // A broken provider must not disable the plain, cookie-aware HLS path.
                 providerFailed = true
                 info = await this.runChild(executable, args, 'hls', proxyUrl, context)
               }
+              protectPrimaryAuthAfterSuccess()
               if (!providerFailed && isLiveMetadata(info) && !youtubeAdaptiveFormats(info, 0).length) {
                 if (this.disposed || context.signal?.aborted) throw Object.assign(new Error('yt-dlp 超时或已取消'), { code: 'cancelled' })
                 const hasPlayableHls = youtubeFormats(info).length > 0 || youtubeSeparatedHlsFormats(info, 0).length > 0
@@ -501,12 +523,21 @@ export class YtDlpRunner {
           }
           if (this.disposed || context.signal?.aborted) throw Object.assign(new Error('yt-dlp 超时或已取消'), { code: 'cancelled' })
           context.emit({ stage: 'adaptive', status: 'skipped', client: 'web', providerConfigured: false, providerOutcome: 'not-requested' })
-          const recovered = await this.recoverHls(executable, args, await this.runChild(executable, args, 'hls', proxyUrl, context), proxyUrl, adaptive, context, undefined, controls)
+          const primaryInfo = await this.runChild(executable, args, 'hls', proxyUrl, context)
+          protectPrimaryAuthAfterSuccess()
+          const recovered = await this.recoverHls(executable, args, primaryInfo, proxyUrl, adaptive, context, undefined, controls)
           return bindResult(recovered, false)
         } catch (error) {
           const failureCode = errorCode(error, 'extractor-failed')
-          // Single-stream non-auth errors or transport/cancellation failures must never overwrite persisted auth cookies.
-          if (NON_AUTH_YOUTUBE_CODES.has(failureCode) || failureCode === 'cancelled' || failureCode === 'timeout' || error instanceof StreamFailureError) {
+          const isPrimaryAuthRefusal = !primarySucceeded
+            && !(error instanceof StreamFailureError)
+            && AUTH_REFUSAL_YOUTUBE_CODES.has(failureCode)
+          // Only an explicit primary auth refusal may overwrite persisted LOGIN_INFO;
+          // single-stream non-auth errors, transport/rate-limit failures, and post-success supplementary errors never strip auth.
+          if (isPrimaryAuthRefusal) {
+            controls?.setAllowAuthLoss?.(true)
+          } else {
+            controls?.setAllowAuthLoss?.(false)
             primaryCheckpoint?.({ keep: false })
           }
           if (cookiePath && controls) {
@@ -518,7 +549,7 @@ export class YtDlpRunner {
                   ...(error && typeof error === 'object' && 'detail' in error ? { detail: (error as { detail?: unknown }).detail } : {}),
                 })
               }
-            } else if (!synced.stale && synced.hadAuth && !synced.hasAuth && error instanceof Error
+            } else if (!primarySucceeded && !synced.stale && synced.hadAuth && !synced.hasAuth && error instanceof Error
               && /^YouTube (?:bot check|sign in required|members only|age restricted)$/.test(error.message)) {
               throw Object.assign(new Error('YouTube cookies invalidated'), {
                 code: 'cookies-invalidated',
@@ -743,14 +774,30 @@ export class YtDlpRunner {
             event({ ...completed, status: 'failed', code: fixedCode(failure.code, 'extractor-failed'), stopped: false })
             reject(new StreamFailureError(failure)); return
           }
-          // Single-stream non-auth failures (offline, geo-restricted) take precedence over cookie rotation
+          // Single-stream non-auth failures (offline, geo-restricted, private) take precedence over cookie rotation
           // warnings so an unrelated stream error never strips persisted YouTube LOGIN_INFO credentials.
           if (stage !== 'huya' && NON_AUTH_YOUTUBE_CODES.has(ytCode)) {
             event({ ...completed, status: 'failed', code: ytCode, stopped: false })
             reject(Object.assign(new Error(youtubeFailureLabel(fatal)), { code: ytCode, detail: diagnosticDetails({ exitCode: code, stderr }) }))
             return
           }
-          if (stage !== 'huya' && context.credentialed && (youtubeCookiesInvalidated(stderr) || context.cookiesInvalidated?.())) {
+          // Non-auth transport, rate-limit (429), and upstream 5xx failures take precedence over
+          // non-fatal cookie rotation warnings when YouTube did not return a specific auth refusal.
+          if (stage !== 'huya' && ytCode === 'extractor-failed' && classified
+            && (classified.stage === 'connect' || classified.code === 'http-429' || /^http-5\d{2}$/.test(classified.code))) {
+            const failure = proxyUrl ? classifyNetworkFailure(new Error(fatal), 'proxy') : classified
+            event({ ...completed, status: 'failed', code: fixedCode(failure.code, 'extractor-failed'), stopped: false })
+            reject(new StreamFailureError(failure))
+            return
+          }
+          // Only treat a cookie-invalidation warning as credential loss when corroborated by an auth refusal,
+          // HTTP 401/403, or an explicit fatal invalidation error; generic extractor errors (e.g. unavailable
+          // formats) must never strip an otherwise valid persisted LOGIN_INFO.
+          const authFailureCorroborated = AUTH_REFUSAL_YOUTUBE_CODES.has(ytCode)
+            || classified?.code === 'http-401'
+            || classified?.code === 'http-403'
+            || youtubeCookiesInvalidated(fatal)
+          if (stage !== 'huya' && context.credentialed && authFailureCorroborated && (youtubeCookiesInvalidated(stderr) || context.cookiesInvalidated?.())) {
             context.onCookiesInvalidated?.(true)
             event({ ...completed, status: 'failed', code: 'cookies-invalidated', stopped: false })
             reject(Object.assign(new Error('YouTube cookies invalidated'), {
