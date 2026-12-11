@@ -4,17 +4,19 @@ import { spawn } from 'node:child_process'
 import type { ChildProcess, SpawnOptions } from 'node:child_process'
 import type { Readable, Writable } from 'node:stream'
 import { CookieStore, filterStorableBrowserCookies, hasAuthenticationCookies, isLoginPlatform, isStorableBrowserCookie, LOGIN_PLATFORMS, douyinBrowserCookieFingerprint, validAccountIdentity } from './cookies'
-import type { BrowserCookie, BrowserAccountIdentity, CookieHeaderPlatform, CookieScopeProvenance, CookieStoreOptions, LoginBrowserKind, LoginCookieSession, LoginPlatform, LoginResult, LoginStatus, TemporaryCookieControls, YoutubeCookieSession } from './cookies'
+import type { BrowserCookie, BrowserAccountIdentity, CookieHeaderPlatform, CookieScopeProvenance, CookieStoreOptions, LoginBrowserKind, LoginCookieSession, LoginPlatform, LoginResult, LoginStatus, TemporaryCookieControls, YoutubeCookieRotationHook, YoutubeCookieSession } from './cookies'
 import { assertRegularPath, containedPath, powershellEnvironment } from './privateStorage'
 import type { EmbeddedLoginDriver } from './embeddedLoginContracts'
 import { diagnosticDetails } from '../server/errorDetails'
 import { douyinCookieFingerprint, parseDouyinSigningSnapshot, type DouyinSigningLookup, type DouyinSigningMaterial, type DouyinSigningSnapshot } from '../server/douyin/signingMaterial'
+import { proxyUrlHasCredentials, validMediaProxyUrl, type MediaNetworkOptions } from '../server/mediaNetworkOptions'
 import type { DouyinSigningStore } from './douyinSigningStore'
+import type { YouTubeCookieRotatorLike } from './youtubeCookieRotator'
 
 export type { LoginBrowserKind, LoginPlatform, LoginResult, LoginSource, LoginStatus, PlatformLoginStatus } from './cookies'
 export type LoginDestination = 'yuba' | `room:${string}` | `fish-act:${string}`
 
-export type LoginErrorCode = 'chrome-not-found' | 'login-busy' | 'login-cancelled' | 'login-failed' | 'login-incomplete' | 'cookie-storage-failed'
+export type LoginErrorCode = 'chrome-not-found' | 'login-busy' | 'login-cancelled' | 'login-failed' | 'login-incomplete' | 'cookie-storage-failed' | 'proxy-unsupported'
 export class LoginError extends Error {
   readonly detail?: import('../src/core/errorDetails').ErrorDetails
   constructor(readonly code: LoginErrorCode, platform?: LoginPlatform, cause?: unknown) {
@@ -22,7 +24,8 @@ export class LoginError extends Error {
       'login-busy': '该平台正在登录，请先关闭已有的登录页面', 'login-cancelled': '登录已取消',
       'login-failed': '平台登录或账号读取失败，请关闭此平台的登录页面后重试',
       'login-incomplete': '登录未完成，原账号已保留，请重试',
-      'cookie-storage-failed': '登录信息保存失败，请重试' }[code])
+      'cookie-storage-failed': '登录信息保存失败，请重试',
+      'proxy-unsupported': '当前 YouTube 自定义代理包含鉴权或不被所选登录浏览器支持，请改用无鉴权的本地 HTTP/SOCKS5 代理或换用 Chrome/Edge 后重试' }[code])
     this.name = 'LoginError'
     if (cause !== undefined) this.detail = diagnosticDetails(cause)
   }
@@ -44,6 +47,7 @@ export interface LoginManagerOptions extends CookieStoreOptions {
   findBrowser?: () => SystemLoginBrowser | undefined
   store?: CookieStore
   douyinSigning?: Pick<DouyinSigningStore,'save'|'load'|'clear'|'dispose'>
+  youtubeRotator?: YouTubeCookieRotatorLike
   /** Reads the nickname and avatar of the account behind verified cookies; null when signed out. */
   identify?: (platform: LoginPlatform, cookies: BrowserCookie[], signal: AbortSignal) => Promise<unknown>
 }
@@ -108,6 +112,81 @@ export function findSystemBrowser(environment: NodeJS.ProcessEnv = process.env, 
 }
 
 const CHROME_FLAGS = ['--no-first-run', '--no-default-browser-check', '--disable-sync', '--disable-background-mode']
+/** Disable Chromium DBSC on disposable YouTube login profiles so Google does not issue 10-minute TPM-bound cookies. */
+export const YOUTUBE_CHROMIUM_DISABLE_DBSC_FLAG =
+  '--disable-features=EnableBoundSessionCredentials,DeviceBoundSessions,DeviceBoundSessionsForRestrictedSites'
+
+export type LoginBrowserProxy =
+  | { kind: 'direct' }
+  | { kind: 'proxy'; proxyUrl: string }
+  | { kind: 'unsupported' }
+
+/** Align standalone YouTube login egress with Fy1Sync's explicit YouTube media routing without ever exposing credentials. */
+export function resolveLoginBrowserProxy(
+  media: Readonly<MediaNetworkOptions>,
+  platform: LoginPlatform,
+): LoginBrowserProxy | undefined {
+  if (platform !== 'youtube') return undefined
+  if (media.routing === 'direct') return { kind: 'direct' }
+  const explicit = media.routing === 'custom'
+    ? media.proxyUrl
+    : media.routing === 'platform' && media.youtubeProxyUrl
+      ? media.youtubeProxyUrl
+      : undefined
+  if (explicit === undefined) return undefined
+  if (!validMediaProxyUrl(explicit) || proxyUrlHasCredentials(explicit)) return { kind: 'unsupported' }
+  return { kind: 'proxy', proxyUrl: explicit }
+}
+
+function parseUncredentialedBrowserProxy(proxyUrl: string): { scheme: 'http' | 'https' | 'socks5'; hostname: string; bareHost: string; port: number } {
+  if (!validMediaProxyUrl(proxyUrl) || proxyUrlHasCredentials(proxyUrl)) {
+    throw new LoginError('proxy-unsupported', 'youtube')
+  }
+  const url = new URL(proxyUrl)
+  const scheme = url.protocol === 'https:' ? 'https' : url.protocol === 'socks5:' ? 'socks5' : url.protocol === 'http:' ? 'http' : null
+  if (!scheme) throw new LoginError('proxy-unsupported', 'youtube')
+  const defaultPort = scheme === 'https' ? 443 : scheme === 'socks5' ? 1080 : 80
+  const port = url.port ? Number(url.port) : defaultPort
+  const hostname = url.hostname
+  const bareHost = hostname.replace(/^\[|\]$/g, '')
+  if (!bareHost || /[\s\x00-\x1f\x7f;,"']/.test(hostname) || !Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new LoginError('proxy-unsupported', 'youtube')
+  }
+  return { scheme, hostname, bareHost, port }
+}
+
+export function formatChromiumProxyArgs(proxy: LoginBrowserProxy | undefined): string[] {
+  if (!proxy) return []
+  if (proxy.kind === 'direct') return ['--no-proxy-server']
+  if (proxy.kind === 'unsupported') throw new LoginError('proxy-unsupported', 'youtube')
+  const { scheme, hostname, port } = parseUncredentialedBrowserProxy(proxy.proxyUrl)
+  return [`--proxy-server=${scheme}://${hostname}:${port}`]
+}
+
+export function formatFirefoxProxyPrefs(proxy: LoginBrowserProxy | undefined): string[] {
+  if (!proxy) return []
+  if (proxy.kind === 'direct') return ['user_pref("network.proxy.type", 0);']
+  if (proxy.kind === 'unsupported') throw new LoginError('proxy-unsupported', 'youtube')
+  const { scheme, bareHost, port } = parseUncredentialedBrowserProxy(proxy.proxyUrl)
+  if (scheme === 'https') throw new LoginError('proxy-unsupported', 'youtube')
+  if (scheme === 'socks5') {
+    return [
+      'user_pref("network.proxy.type", 1);',
+      `user_pref("network.proxy.socks", ${JSON.stringify(bareHost)});`,
+      `user_pref("network.proxy.socks_port", ${port});`,
+      'user_pref("network.proxy.socks_version", 5);',
+      'user_pref("network.proxy.socks_remote_dns", true);',
+    ]
+  }
+  return [
+    'user_pref("network.proxy.type", 1);',
+    `user_pref("network.proxy.http", ${JSON.stringify(bareHost)});`,
+    `user_pref("network.proxy.http_port", ${port});`,
+    `user_pref("network.proxy.ssl", ${JSON.stringify(bareHost)});`,
+    `user_pref("network.proxy.ssl_port", ${port});`,
+  ]
+}
+
 const FIREFOX_PREFS = [
   'user_pref("browser.shell.checkDefaultBrowser", false);',
   'user_pref("datareporting.policy.dataSubmissionPolicyBypassNotification", true);',
@@ -124,6 +203,7 @@ export interface ChromeLoginDriverOptions {
   platform?: NodeJS.Platform
   hasWindow?: (pid: number, signal?: AbortSignal) => boolean | Promise<boolean>
   killTree?: (child: ChildProcess) => Promise<void>
+  resolveProxy?: (platform: LoginPlatform) => LoginBrowserProxy | undefined | Promise<LoginBrowserProxy | undefined>
   loginTimeoutMs?: number
   cookieTimeoutMs?: number
   windowPollMs?: number
@@ -263,9 +343,9 @@ export class ChromeLoginDriver implements BrowserLoginDriver {
     }
   }
 
-  private async readCookies(executable: string, profile: string, platform: LoginPlatform, signal: AbortSignal): Promise<BrowserCookie[]> {
+  private async readCookies(executable: string, profile: string, platform: LoginPlatform, signal: AbortSignal, extraArgs: readonly string[] = []): Promise<BrowserCookie[]> {
     cancelled(signal)
-    const child = this.spawn(executable, [`--user-data-dir=${profile}`, ...CHROME_FLAGS, '--disable-background-networking', '--headless=new', '--remote-debugging-pipe', 'about:blank'], {
+    const child = this.spawn(executable, [`--user-data-dir=${profile}`, ...CHROME_FLAGS, ...extraArgs, '--disable-background-networking', '--headless=new', '--remote-debugging-pipe', 'about:blank'], {
       shell: false, detached: this.platform !== 'win32', windowsHide: true, stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'],
     })
     let closeRequested = false
@@ -350,14 +430,15 @@ export class ChromeLoginDriver implements BrowserLoginDriver {
     }
   }
 
-  private prepareFirefoxProfile(profile: string): void {
+  private prepareFirefoxProfile(profile: string, extraPrefs: readonly string[] = []): void {
     try {
       const root = path.resolve(profile)
       fs.mkdirSync(root, { recursive: true })
       assertRegularPath(root, true)
       const prefs = containedPath(root, path.join(root, 'user.js'))
       if (fs.existsSync(prefs)) assertRegularPath(prefs, false)
-      fs.writeFileSync(prefs, FIREFOX_PREFS, { encoding: 'utf8', mode: 0o600 })
+      const content = extraPrefs.length ? `${FIREFOX_PREFS}${extraPrefs.join('\n')}\n` : FIREFOX_PREFS
+      fs.writeFileSync(prefs, content, { encoding: 'utf8', mode: 0o600 })
       assertRegularPath(prefs, false)
     } catch (error) {
       throw new LoginError('cookie-storage-failed', undefined, error)
@@ -431,13 +512,27 @@ export class ChromeLoginDriver implements BrowserLoginDriver {
     cancelled(signal)
     if ((platform !== 'youtube' && platform !== 'twitch' && platform !== 'douyu' && platform !== 'douyin') || !isLoginDestination(platform, destination)) throw new LoginError('login-failed')
     if (browser !== 'chrome' && browser !== 'edge' && browser !== 'firefox') throw new LoginError('login-failed')
+    let proxy: LoginBrowserProxy | undefined
+    if (this.options.resolveProxy) {
+      try {
+        proxy = await this.options.resolveProxy(platform)
+      } catch (error) {
+        if (error instanceof LoginError) throw error
+        // Never attach raw errors that may carry a credentialed proxy URL.
+        throw new LoginError('proxy-unsupported', platform)
+      }
+      cancelled(signal)
+    }
     const url = destination === 'yuba' ? 'https://yuba.douyu.com/'
       : destination?.startsWith('room:') ? `https://www.douyu.com/${destination.slice(5)}`
       : destination?.startsWith('fish-act:') ? `https://www.douyu.com/pages/fish-act?rid=${destination.slice(9)}` : LOGIN_PLATFORMS[platform].url
-    if (browser === 'firefox') this.prepareFirefoxProfile(profile)
+    const chromiumExtraArgs = browser === 'firefox'
+      ? []
+      : [...(platform === 'youtube' ? [YOUTUBE_CHROMIUM_DISABLE_DBSC_FLAG] : []), ...formatChromiumProxyArgs(proxy)]
+    if (browser === 'firefox') this.prepareFirefoxProfile(profile, formatFirefoxProxyPrefs(proxy))
     const args = browser === 'firefox'
       ? ['-profile', profile, '-no-remote', url]
-      : [`--user-data-dir=${profile}`, ...CHROME_FLAGS, '--new-window', url]
+      : [`--user-data-dir=${profile}`, ...CHROME_FLAGS, ...chromiumExtraArgs, '--new-window', url]
     const child = this.spawn(executable, args, {
       shell: false, detached: this.platform !== 'win32', windowsHide: false, stdio: 'ignore',
     })
@@ -446,7 +541,7 @@ export class ChromeLoginDriver implements BrowserLoginDriver {
     await delay(this.options.releaseDelayMs ?? 1_500, signal)
     return browser === 'firefox'
       ? await this.readFirefoxCookies(profile, platform, signal)
-      : await this.readCookies(executable, profile, platform, signal)
+      : await this.readCookies(executable, profile, platform, signal, chromiumExtraArgs)
   }
 }
 
@@ -478,6 +573,7 @@ export class LoginManager {
     if (this.operations.has(platform) || this.loggingOut.has(platform)) return Promise.reject(new LoginError('login-busy'))
     this.revisions[platform]++
     this.identityRetryAt.delete(platform)
+    if (platform === 'youtube') this.options.youtubeRotator?.abortAndReset()
     const revision = this.revisions[platform]
     const controller = new AbortController()
     const promise = (async () => {
@@ -558,7 +654,10 @@ export class LoginManager {
             return { ...result, signingReady: ready, ...(this.signingProblem ? { signingProblem: this.signingProblem } : {}) }
           }
           this.revisions[platform]++
-          if (platform === 'youtube') this.cancelYoutubeCookieWaiters()
+          if (platform === 'youtube') {
+            this.cancelYoutubeCookieWaiters()
+            this.options.youtubeRotator?.resetState(true)
+          }
           return result
         } catch (error) { throw new LoginError('cookie-storage-failed', platform, error) }
       } catch (error) {
@@ -652,6 +751,7 @@ export class LoginManager {
     if (!safeIdentity) return Promise.reject(new LoginError('cookie-storage-failed', platform))
     this.identityRetryAt.set(platform, this.isIdentityComplete(platform, safeIdentity) ? Infinity : this.seconds() + IDENTITY_RETRY_SECONDS)
     const revision = ++this.revisions[platform]
+    if (platform === 'youtube') this.options.youtubeRotator?.abortAndReset()
     const controller = new AbortController()
     const abort = () => controller.abort()
     signal?.addEventListener('abort', abort, { once: true })
@@ -690,7 +790,10 @@ export class LoginManager {
           this.revisions[platform]++
           return { ...result, signingReady: false, ...(this.signingProblem ? { signingProblem: this.signingProblem } : {}) }
         }
-        if (platform === 'youtube') this.cancelYoutubeCookieWaiters()
+        if (platform === 'youtube') {
+          this.cancelYoutubeCookieWaiters()
+          this.options.youtubeRotator?.abortAndReset()
+        }
         return result
       } catch (error) {
         throw new LoginError(controller.signal.aborted || !current() ? 'login-cancelled' : 'cookie-storage-failed', platform, error)
@@ -817,17 +920,37 @@ export class LoginManager {
     if (reset) this.youtubeWaitAbort = new AbortController()
   }
 
+  async rotateYoutubeCookiesInBackground(rotate: YoutubeCookieRotationHook): Promise<'rotated' | 'unchanged' | 'skipped'> {
+    if (this.disposed || this.loginInProgress('youtube')) return 'skipped'
+    const revision = this.revisions.youtube
+    const lifecycleSignal = this.youtubeWaitAbort.signal
+    const current = () => !this.disposed && !this.loginInProgress('youtube') && revision === this.revisions.youtube
+    return await this.store.rotateYoutubeCookies(
+      async context => {
+        if (!current()) return null
+        return await rotate(context)
+      },
+      { skipIfBusy: true, current, signal: lifecycleSignal },
+    )
+  }
+
   async withTemporaryCookies<T>(platform: 'youtube', callback: (file?: string, controls?: TemporaryCookieControls) => Promise<T>, signal?: AbortSignal): Promise<T> {
     if (this.disposed || this.loggingOut.has(platform)) throw new LoginError('login-cancelled')
     const revision = this.revisions[platform]
     const lifecycleSignal = this.youtubeWaitAbort.signal
     const current = () => !this.disposed && !this.loggingOut.has(platform) && revision === this.revisions[platform]
     const queueSignal = signal ? AbortSignal.any([signal, lifecycleSignal]) : lifecycleSignal
+    const beforeMaterialize: YoutubeCookieRotationHook | undefined = this.options.youtubeRotator
+      ? async context => {
+          if (!current()) return null
+          return await this.options.youtubeRotator!.ensureFreshForExtraction(context)
+        }
+      : undefined
     try {
       return await this.store.withTemporaryCookies(platform, async (file, controls) => {
         if (!current()) throw new LoginError('login-cancelled')
         return callback(file, controls ? { ...controls, signal: lifecycleSignal } : undefined)
-      }, current, queueSignal)
+      }, current, queueSignal, beforeMaterialize)
     } catch (error) {
       if (!current()) throw new LoginError('login-cancelled')
       throw error
@@ -855,7 +978,10 @@ export class LoginManager {
     this.revisions[platform]++
     this.identityRetryAt.delete(platform)
     this.loggingOut.add(platform)
-    if (platform === 'youtube') this.cancelYoutubeCookieWaiters()
+    if (platform === 'youtube') {
+      this.cancelYoutubeCookieWaiters()
+      this.options.youtubeRotator?.abortAndReset()
+    }
     try {
       const operation = this.operations.get(platform)
       operation?.controller.abort()
@@ -877,6 +1003,7 @@ export class LoginManager {
     const operations = [...this.operations.values()]
     for (const operation of operations) operation.controller.abort()
     await Promise.allSettled(operations.map(operation => operation.promise))
+    this.options.youtubeRotator?.dispose()
     this.options.douyinSigning?.dispose()
   }
 }

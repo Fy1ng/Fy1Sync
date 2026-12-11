@@ -32,7 +32,8 @@ import { ApplicationLifecycle, ProcessExitCoordinator, createStartupFailureRepor
 import { createWorkspaceHandlers, stopPlayerConnections, WindowWorkspace, type ManagedWindowPort } from './windowWorkspace'
 import { BufferManager } from './bufferManager'
 import { pullAdaptive, AdaptivePullError } from './adaptivePuller'
-import { ChromeLoginDriver, LoginManager, type LoginPlatform } from './login'
+import { ChromeLoginDriver, LoginManager, resolveLoginBrowserProxy, type LoginPlatform } from './login'
+import { YouTubeCookieRotator } from './youtubeCookieRotator'
 import { DouyinEmbeddedLoginFixtures } from './douyinEmbeddedLoginFixtures'
 import { CookieStore } from './cookies'
 import { EmbeddedLoginController } from './embeddedLogin'
@@ -507,7 +508,14 @@ async function start(): Promise<void> {
   const officialRoomFixture: string[] = []
   let renewalFixture: { stock: number; outcome: 'receipt-received' | 'unknown' } | null = null
   const renewalDonationsFixture: Array<Omit<DouyuBackpackDonation, 'expectedUid'>> = []
-  const browserLogin = new ChromeLoginDriver()
+  const browserLogin = new ChromeLoginDriver({
+    resolveProxy: platform => platform === 'youtube' ? resolveLoginBrowserProxy(preferences.mediaOptions(), platform) : undefined,
+  })
+  const youtubeRotator = new YouTubeCookieRotator({
+    enabled: !offlineE2e,
+    proxy,
+    network: () => network.mediaContext('youtube'),
+  })
   mkdirSync(userDataDir,{recursive:true})
   let douyinSigning: DouyinSigningStore | undefined
   try { douyinSigning = new DouyinSigningStore(userDataDir, { protection: safeStorage }) }
@@ -559,6 +567,7 @@ async function start(): Promise<void> {
     // The offline suite has no platform to ask.
     ...(offlineE2e ? {} : { identify: identityVerifier }),
     ...(douyinSigning && resolve(directory)===resolve(userDataDir) ? {douyinSigning} : {}),
+    ...(resolve(directory) === resolve(userDataDir) ? { youtubeRotator } : {}),
     embeddedDriver: { async login(request) {
       const { platform, signal, destination } = request
       if (!app.isPackaged && offlineE2e && douyuToolsFixture && platform === 'douyu') {
@@ -576,6 +585,9 @@ async function start(): Promise<void> {
     } },
   })
   const logins = createLogin(userDataDir)
+  if (!offlineE2e) {
+    youtubeRotator.startBackground(rotate => logins.rotateYoutubeCookiesInBackground(rotate))
+  }
   let publishHuyaAccount: ((event: { accountEpoch: number }) => void) | undefined
   const browserImportFixtures = !app.isPackaged && offlineE2e ? new BrowserImportFixtures() : null
   const douyinSendFixture = !app.isPackaged && offlineE2e ? new DouyinMessageFixtures() : null
@@ -775,6 +787,7 @@ async function start(): Promise<void> {
       ? douyuAccounts ? douyuAccounts.activeCookieHeader(url) : Promise.resolve('')
       : logins.cookieHeader(platform, url),
     twitchAuthorization: (url?: string) => logins.twitchAuthorization(url),
+    youtubeAuthRevision: () => logins.credentialRevision('youtube'),
   }
   const browserImports = new BrowserLoginImport({
     supported: process.platform === 'win32' || !!browserImportFixtures,
