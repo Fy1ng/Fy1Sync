@@ -39,7 +39,7 @@ body:
     attributes:
       label: Fy1Sync 版本
       description: 可在「设置 → 通用 → 关于」查看；从应用内点击反馈时会自动填充。
-      placeholder: "0.9.0"
+      placeholder: "0.9.1"
     validations:
       required: true
 
