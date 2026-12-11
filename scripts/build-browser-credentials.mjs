@@ -1,17 +1,68 @@
 import { spawn } from 'node:child_process'
 import { mkdir, cp, readFile, writeFile, readdir } from 'node:fs/promises'
 import { createHash } from 'node:crypto'
+import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const root = fileURLToPath(new URL('../', import.meta.url))
-export async function buildBrowserCredentials() {
+
+async function detectRustcHost() {
+  return await new Promise((resolve, reject) => {
+    const child = spawn('rustc', ['-vV'], { cwd: root, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })
+    const chunks = []
+    child.stdout.on('data', bytes => chunks.push(bytes))
+    child.stderr.resume()
+    child.once('error', reject)
+    child.once('close', code => {
+      if (code !== 0) {
+        reject(new Error('无法查询 rustc 工具链信息.'))
+        return
+      }
+      const match = /^host:\s*(\S+)/m.exec(Buffer.concat(chunks).toString('utf8'))
+      resolve(match ? match[1] : '')
+    })
+  })
+}
+
+export function deterministicRustFlags({ repoRoot, hostTriple, env = process.env, homedir = os.homedir() }) {
+  const existing = env.CARGO_ENCODED_RUSTFLAGS
+    ? env.CARGO_ENCODED_RUSTFLAGS.split('\x1f').filter(Boolean)
+    : env.RUSTFLAGS
+      ? env.RUSTFLAGS.trim().split(/\s+/).filter(Boolean)
+      : []
+  const cargoHome = path.resolve(env.CARGO_HOME || path.join(homedir, '.cargo'))
+  const rustupHome = path.resolve(env.RUSTUP_HOME || path.join(homedir, '.rustup'))
+  const normalizedRoot = path.resolve(repoRoot)
+  const flags = [
+    ...existing,
+    `--remap-path-prefix=${normalizedRoot}=/fy1sync`,
+    `--remap-path-prefix=${cargoHome}=/cargo`,
+    `--remap-path-prefix=${rustupHome}=/rustup`,
+  ]
+  if (hostTriple.includes('msvc')) {
+    flags.push(
+      '-C', 'link-arg=/BREPRO',
+      '-C', 'link-arg=/INCREMENTAL:NO',
+      '-C', 'link-arg=/PDBALTPATH:%_PDB%',
+    )
+  } else if (hostTriple.includes('gnu')) {
+    flags.push('-C', 'link-arg=-Wl,--no-insert-timestamp')
+  }
+  return flags
+}
+
+export async function buildBrowserCredentials(options = {}) {
   if (process.platform !== 'win32') return
   const manifest = path.join(root, 'crates', 'browser-credentials', 'Cargo.toml')
-  const target = path.join(root, '.runtime-cache', 'browser-credentials-build')
+  const target = options.targetDir ?? path.join(root, '.runtime-cache', 'browser-credentials-build')
+  const hostTriple = await detectRustcHost()
+  const encodedRustFlags = deterministicRustFlags({ repoRoot: root, hostTriple }).join('\x1f')
+  const buildEnv = { ...process.env, CARGO_ENCODED_RUSTFLAGS: encodedRustFlags }
+  delete buildEnv.RUSTFLAGS
   await new Promise((resolve, reject) => {
     const child = spawn('cargo', ['build', '--manifest-path', manifest, '--locked', '--release', '--target-dir', target],
-      { cwd: root, windowsHide: true, stdio: 'inherit' })
+      { cwd: root, env: buildEnv, windowsHide: true, stdio: 'inherit' })
     child.once('error', reject)
     child.once('exit', code => code === 0 ? resolve() : reject(new Error('浏览器凭据助手构建失败.')))
   })

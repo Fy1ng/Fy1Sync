@@ -88,7 +88,8 @@ for (const [label, folder] of [['unpacked', path.join(root, '.release', 'win-unp
   let application, result
   try {
     const exe = path.join(folder, 'Fy1Sync.exe'), tools = path.join(folder, 'resources', 'tools')
-    const runtimePath = path.join(folder, 'resources', 'app.asar.unpacked', 'electron', 'network-runtime.cjs')
+    const coreRuntimePath = path.join(folder, 'resources', 'core', 'a', 'network-runtime.cjs')
+    const runtimePath = await stat(coreRuntimePath).then(() => coreRuntimePath, () => path.join(folder, 'resources', 'app.asar.unpacked', 'electron', 'network-runtime.cjs'))
     const runtimeEnv = { ...cleanEnv, TEMP: path.join(profile, 'temp'), TMP: path.join(profile, 'temp') }
     const env = { ...runtimeEnv, STREAM_SYNC_E2E: '1', STREAM_SYNC_OFFLINE_E2E: '1', STREAM_SYNC_USER_DATA_DIR: profile, STREAM_SYNC_DATA_DIR: path.join(profile, 'data') }
     const childEnv = { ...runtimeEnv, ELECTRON_RUN_AS_NODE: '1', XDG_CACHE_HOME: path.join(profile, 'provider-cache') }

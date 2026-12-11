@@ -4,7 +4,7 @@ import { createOnlineUpdateHandlers } from './onlineUpdateHandlers'
 import type { OnlineUpdateState } from './onlineUpdateContracts'
 
 function fixture() {
-  const item = { phase: 'ready' as const, version: '0.3.0', notes: '', downloadedBytes: 1024, totalBytes: 1024, message: '' }
+  const item = { phase: 'ready' as const, mode: 'full' as const, fallbackReason: null, version: '0.3.0', notes: '', downloadedBytes: 1024, totalBytes: 1024, message: '' }
   const state: OnlineUpdateState = { phase: 'idle', source: 'github', availableSources: ['github', 'gitcode'], currentAppVersion: '0.2.0',
     checkedAt: null, message: '', application: item }
   const options = {

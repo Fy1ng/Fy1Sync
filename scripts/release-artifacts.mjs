@@ -3,15 +3,14 @@ import { createReadStream } from 'node:fs'
 import { lstat, readFile, readdir, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { expectedReleasePackages } from './render-release-notes.mjs'
 
 const root = fileURLToPath(new URL('../', import.meta.url))
 const { version } = JSON.parse(await readFile(path.join(root, 'package.json'), 'utf8'))
 const directory = path.resolve(process.argv[2] ?? path.join(root, '.release'))
-const expected = [`Fy1Sync-${version}-win-x64-nsis.exe`, `Fy1Sync-${version}-win-x64-portable.zip`,
-  ...['x64', 'arm64'].flatMap(arch => ['dmg', 'zip'].map(ext => `Fy1Sync-${version}-mac-${arch}.${ext}`)),
-  ...['x64', 'arm64'].flatMap(arch => ['deb', 'AppImage', 'tar.gz'].map(ext => `Fy1Sync-${version}-linux-${arch}.${ext}`))].sort()
+const expected = expectedReleasePackages(version)
 const actual = (await readdir(directory)).filter(name => name !== 'SHA256SUMS.txt').sort()
-if (JSON.stringify(actual) !== JSON.stringify(expected)) throw new Error('发布产物必须完整且仅包含当前版本的 12 个安装/便携包')
+if (JSON.stringify(actual) !== JSON.stringify(expected)) throw new Error(`发布产物必须完整且仅包含当前版本的 ${expected.length} 个发布包`)
 const lines = []
 for (const name of expected) {
   const file = path.join(directory, name), info = await lstat(file)

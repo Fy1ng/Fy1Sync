@@ -17,6 +17,8 @@ function makeState(overrides: Partial<OnlineUpdateState> = {}, appOverrides: Par
     ...overrides,
     application: {
       phase: 'current',
+      mode: 'full',
+      fallbackReason: null,
       version: '0.8.0',
       notes: null,
       downloadedBytes: 0,
