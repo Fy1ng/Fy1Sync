@@ -6,6 +6,7 @@ import {
 } from '../../electron/feedbackContracts'
 import {
   buildGitHubFeedbackUrl,
+  formatCrashFallbackReport,
   formatFeedbackPlatformOs,
   formatFeedbackReport,
   formatFeedbackVersion,
@@ -194,6 +195,45 @@ describe('formatFeedbackReport', () => {
     expect(withoutLog).not.toContain('## 最近日志')
     expect(formatFeedbackVersion(ctx.app)).toBe('0.9.0')
     expect(formatFeedbackPlatformOs(ctx.app)).toBe('Windows 10.0.19045 (x64)')
+  })
+
+  it('includes scrubbed triggering error and telemetry summary when launched from an in-app problem entry', () => {
+    const report = formatFeedbackReport({
+      context: makeContext(),
+      playback: null,
+      settings: pickSafeRendererSettings(DEFAULT_SETTINGS),
+      includeLog: false,
+      trigger: {
+        summary: '拉流失败 https://[::1]:8443/live/PRIVATE_KEY.m3u8',
+        detail: {
+          code: 'upstream-request-failed',
+          status: 502,
+          message: 'Error at /项目/private/loader.ts access_key=SECRET_VAL',
+          stack: 'Error: boom\n    at C:\\Users\\Alice\\app.js:12',
+          token: 'SECRET_TOKEN',
+        },
+        telemetrySummary: 'Fy1Sync 播放统计摘要\nFPS: 60\n```injected```\nhttps://cdn.example/secret/key.m3u8',
+      },
+    })
+    expect(report).toContain('## 触发报错')
+    expect(report).toContain('upstream-request-failed')
+    expect(report).toContain('status: 502')
+    expect(report).toContain('## 实时播放统计')
+    expect(report).toContain('FPS: 60')
+    expect(report).not.toMatch(/PRIVATE_KEY|8443|\/项目\/|SECRET_VAL|SECRET_TOKEN|Alice|app\.js|cdn\.example|```injected```/)
+
+    const crashReport = formatCrashFallbackReport(
+      Object.assign(
+        new Error('EACCES: permission denied, open C:\\Users\\alice\\Private Project\\Fy1Sync\\update.json https://evil.test/live/KEY.m3u8'),
+        { code: 'ERR_RENDER' },
+      ),
+      'win32',
+      'zh-CN',
+    )
+    expect(crashReport).toContain('渲染界面异常崩溃')
+    expect(crashReport).toContain('ERR_RENDER')
+    expect(crashReport).not.toMatch(/alice|Private Project|update\.json|evil\.test|KEY\.m3u8|ErrorBoundary\.tsx/)
+    expect(crashReport).toContain('[path]')
   })
 })
 

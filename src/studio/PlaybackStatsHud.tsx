@@ -25,6 +25,7 @@ import {
 } from '../media/playbackTelemetry'
 import { Icon } from './kit'
 import { ROLE_LABEL } from './sources'
+import { useFeedbackEntry } from '../ui/feedbackEntry'
 import './PlaybackStatsHud.css'
 
 const EDITABLE_SELECTOR = 'input, textarea, select, [contenteditable]:not([contenteditable="false"])'
@@ -376,6 +377,7 @@ function PlaybackStatsHudPanel({
     )
   }, [telemetry])
 
+  const openFeedback = useFeedbackEntry()
   const order: SourceRole[] = [mainRole, ...SOURCE_ROLES.filter(role => role !== mainRole)]
 
   return (
@@ -401,6 +403,15 @@ function PlaybackStatsHudPanel({
           >
             {copyStatus === 'copied' ? '已复制' : copyStatus === 'failed' ? '复制失败' : '复制摘要'}
           </button>
+          {openFeedback && (
+            <button
+              type="button"
+              className="stats-hud-copy"
+              onClick={() => openFeedback({ telemetrySummary: formatTelemetrySummaryText(telemetry) })}
+            >
+              反馈问题
+            </button>
+          )}
           <button
             type="button"
             className="stats-hud-close"

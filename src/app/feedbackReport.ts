@@ -9,9 +9,18 @@ import {
   type FeedbackNetworkSummary,
 } from '../../electron/feedbackContracts'
 import { sanitizeDiagnosticReport } from '../../electron/diagnosticSanitizer'
-import { redactErrorText } from '../core/errorDetails'
+import { errorDetails, redactErrorText, type ErrorDetails } from '../core/errorDetails'
 import { createFeedbackReport } from './diagnosticReport'
 import type { AppSettings } from './settings'
+
+export interface FeedbackTrigger {
+  /** Human-readable summary of the triggering problem or error. */
+  summary?: string
+  /** Optional raw or redacted error object; always rebuilt and scrubbed before display or export. */
+  detail?: unknown
+  /** Optional sanitized playback telemetry snapshot when launched from PlaybackStatsHud. */
+  telemetrySummary?: string
+}
 
 export interface FeedbackIdentity {
   userDataDir?: string | null
@@ -44,6 +53,7 @@ export interface FormatFeedbackReportInput {
   settings?: Partial<FeedbackRendererSettings> | null
   includeLog: boolean
   locale?: string | null
+  trigger?: FeedbackTrigger | null
 }
 
 export interface GitHubFeedbackUrlResult {
@@ -178,6 +188,8 @@ export function scrubFeedbackText(value: string, identity: FeedbackIdentity = {}
     .replace(/(?:\\{4}|\\{2})[^\s\\/"'`<>|*?,;:()[\]{}]+(?:\\{2}|\\)[^\s"'`<>|*?\]}]+/g, '[unc-path]')
     // Remove Windows drive paths (both raw C:\... and JSON-escaped C:\\... and C:/...).
     .replace(/\b[A-Za-z]:(?:\\{2}|\\|\/)[^\r\n"'`<>|*?\]}]+/g, '[path]')
+    // Remove trailing path segments left after prior [user]/[app-data] prefix redaction (e.g. [user]\Private Project\file.json).
+    .replace(/\[(?:user|app-data)\](?:\\{1,2}|\/)[^\r\n"'`<>|*?\]}]+/gi, '[path]')
     // Remove multi-segment POSIX absolute paths (any root including non-ASCII segments like /项目/private/file.txt).
     .replace(/(^|[\s([{"'`:=])\/[^\s"'`<>|*?)\]}/]+(?:\/[^\s"'`<>|*?)\]}/]+)+/g, '$1[path]')
     // Remove email addresses.
@@ -276,6 +288,57 @@ function neutralizeFences(text: string): string {
   return text.replace(/`{3,}/g, match => match.split('').join(' '))
 }
 
+const SAFE_TRIGGER_DETAIL_KEYS = ['name', 'code', 'reason', 'errno', 'syscall', 'status', 'statusCode', 'stage', 'kind', 'message'] as const
+
+function extractSafeTriggerFields(raw: unknown): Record<string, string | number | boolean> | null {
+  if (raw === null || raw === undefined) return null
+  const fields: ErrorDetails = errorDetails(raw)
+  const out: Record<string, string | number | boolean> = {}
+  const collect = (source: ErrorDetails, prefix: string, depth: number): void => {
+    for (const key of SAFE_TRIGGER_DETAIL_KEYS) {
+      const value = source[key]
+      const targetKey = prefix ? `${prefix}.${key}` : key
+      if (typeof value === 'boolean' || (typeof value === 'number' && Number.isFinite(value))) {
+        if (!(targetKey in out)) out[targetKey] = value
+      } else if (typeof value === 'string') {
+        const cleaned = cleanSingleLine(scrubFeedbackText(value), 200)
+        if (cleaned && !(targetKey in out)) out[targetKey] = cleaned
+      }
+    }
+    if (depth >= 2) return
+    for (const childKey of ['detail', 'cause'] as const) {
+      const nested = source[childKey]
+      if (nested && typeof nested === 'object' && !Array.isArray(nested)) {
+        collect(nested, prefix ? `${prefix}.${childKey}` : childKey, depth + 1)
+      }
+    }
+  }
+  collect(fields, '', 0)
+  return Object.keys(out).length > 0 ? out : null
+}
+
+/** Build a standalone scrubbed report for the ErrorBoundary crash screen when Settings cannot mount. */
+export function formatCrashFallbackReport(error: unknown, platform?: string, locale?: string): string {
+  const safeFields = extractSafeTriggerFields(error)
+  const lines: string[] = [
+    '## 环境',
+    '',
+    `- 触发场景: 渲染界面异常崩溃（ErrorBoundary）`,
+    `- 平台: ${cleanSingleLine(platform, 32) || 'unknown'}`,
+  ]
+  const cleanLocale = cleanSingleLine(locale, 32)
+  if (cleanLocale) lines.push(`- 语言: ${cleanLocale}`)
+  lines.push('', '## 触发报错', '')
+  if (safeFields) {
+    for (const [key, value] of Object.entries(safeFields)) {
+      lines.push(`- ${key}: ${String(value)}`)
+    }
+  } else {
+    lines.push('- 未能提取结构化报错信息')
+  }
+  return lines.join('\n') + '\n'
+}
+
 /**
  * Render a deterministic, privacy-safe Markdown report shared across preview, clipboard,
  * saved text file, and GitHub issue prefill.
@@ -295,6 +358,32 @@ export function formatFeedbackReport(input: FormatFeedbackReportInput): string {
     `- 运行时: Electron ${cleanSingleLine(app.electron, 32) || '未知'} / Node ${cleanSingleLine(app.node, 32) || '未知'}`,
   ]
   if (locale) lines.push(`- 语言: ${locale}`)
+
+  if (input.trigger) {
+    const cleanSummary = cleanSingleLine(
+      typeof input.trigger.summary === 'string' ? scrubFeedbackText(input.trigger.summary) : '',
+      200,
+    )
+    const safeFields = extractSafeTriggerFields(input.trigger.detail)
+    if (cleanSummary || safeFields) {
+      lines.push('', '## 触发报错', '')
+      if (cleanSummary) lines.push(`- 提示: ${cleanSummary}`)
+      if (safeFields) {
+        for (const [key, value] of Object.entries(safeFields)) {
+          if (key === 'message' && value === cleanSummary) continue
+          lines.push(`- ${key}: ${String(value)}`)
+        }
+      }
+    }
+    if (typeof input.trigger.telemetrySummary === 'string' && input.trigger.telemetrySummary.trim()) {
+      const cleanTelemetry = neutralizeFences(
+        sliceCodePointSafe(scrubFeedbackText(input.trigger.telemetrySummary).trim(), 1200),
+      )
+      if (cleanTelemetry) {
+        lines.push('', '## 实时播放统计', '', `${LOG_FENCE}text`, cleanTelemetry, LOG_FENCE)
+      }
+    }
+  }
 
   lines.push('', '## 工具与登录态', '')
   if (sanitizedAcquisition) {

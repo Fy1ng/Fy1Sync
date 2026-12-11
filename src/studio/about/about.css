@@ -332,6 +332,20 @@
   line-height: 1.6;
 }
 
+.studio .about-feedback-trigger {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  border: 1px solid rgb(111 211 168 / 30%);
+  border-radius: var(--r-sm);
+  background: rgb(111 211 168 / 8%);
+  color: var(--lock);
+  font-size: 12px;
+}
+
 .studio .about-feedback-controls {
   display: flex;
   flex-wrap: wrap;

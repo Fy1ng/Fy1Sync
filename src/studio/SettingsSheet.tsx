@@ -1,4 +1,5 @@
 import { ErrorText, useErrorState } from '../ui/ErrorDetails'
+import type { FeedbackTrigger } from '../ui/feedbackEntry'
 import { displayError } from '../core/errorDetails'
 /**
  * 设置: everything that is not watching, in one window. Sections run across the top; each
@@ -43,7 +44,14 @@ export type SettingsSection = 'accounts' | 'records' | 'insights' | 'frame-match
 export type GeneralPage = 'align' | 'quality' | 'shortcuts' | 'network' | 'decoding' | 'pip' | 'capture' | 'tools' | 'about'
 
 /** Where 设置 opens, and for 弹幕记录 which page and user. */
-export interface SettingsTarget { section: SettingsSection; general?: GeneralPage; account?: LoginPlatform; records?: { tab: RecordsTab; uid?: string } }
+export interface SettingsTarget {
+  section: SettingsSection
+  general?: GeneralPage
+  account?: LoginPlatform
+  records?: { tab: RecordsTab; uid?: string }
+  focusFeedback?: number
+  feedbackTrigger?: FeedbackTrigger | null
+}
 
 const SECTIONS: { id: SettingsSection; label: string }[] = [
   { id: 'general', label: '通用' },
@@ -63,14 +71,37 @@ export function SettingsSheet({ target, room, onClose, onWatch, onFill, onStartO
   onStartOnboarding?: () => void
 }): React.ReactNode {
   const [section, setSection] = useState<SettingsSection>(target.section)
+  const [feedbackScrollToken, setFeedbackScrollToken] = useState<number>(() => target.focusFeedback ?? 0)
+  const [feedbackTrigger, setFeedbackTrigger] = useState<FeedbackTrigger | null>(() => target.feedbackTrigger ?? null)
+  const [generalOverride, setGeneralOverride] = useState<{ page: GeneralPage; token: number } | null>(() => (
+    target.general ? { page: target.general, token: target.focusFeedback ?? 1 } : null
+  ))
   const tabsRef = useRef<HTMLElement | null>(null)
   const bodyRef = useRef<HTMLDivElement | null>(null)
   const bodyAnimRef = useRef<Animation | null>(null)
   const prevSectionRef = useRef(section)
   const { box: tabBox, animate: tabAnimate } = useSlidingIndicator(tabsRef, section)
   const huya = isReadOnlyDanmakuRoom(room)
-  useEffect(() => { if (target.section !== section) setSection(target.section) }, [target])
+  useEffect(() => {
+    setSection(target.section)
+    if (target.general) {
+      setGeneralOverride(current => ({ page: target.general!, token: (current?.token ?? 0) + 1 }))
+    }
+    if (target.focusFeedback !== undefined) {
+      setFeedbackScrollToken(current => Math.max(current + 1, target.focusFeedback!))
+    }
+    if (target.feedbackTrigger !== undefined) {
+      setFeedbackTrigger(target.feedbackTrigger ?? null)
+    } else if (target.focusFeedback === undefined) {
+      setFeedbackTrigger(null)
+    }
+  }, [target])
   useEffect(() => { remember('settings:section', section) }, [section])
+  const jumpToFeedback = (): void => {
+    setSection('general')
+    setGeneralOverride(current => ({ page: 'about', token: (current?.token ?? 0) + 1 }))
+    setFeedbackScrollToken(current => current + 1)
+  }
   useLayoutEffect(() => {
     if (prevSectionRef.current === section) return
     prevSectionRef.current = section
@@ -93,34 +124,49 @@ export function SettingsSheet({ target, room, onClose, onWatch, onFill, onStartO
   return (
     <Sheet title="设置" onClose={onClose} wide>
       <div className="settings">
-        <nav ref={tabsRef} className="settings-tabs" role="tablist" aria-label="设置分区" data-sliding={tabBox ? 'true' : undefined}>
-          {SECTIONS.map((item) => {
-            const active = section === item.id
-            return (
-              <button key={item.id} type="button" role="tab" aria-selected={active}
-                className={active ? 'is-on' : undefined}
-                data-slide-active={active ? 'true' : undefined}
-                onClick={() => { if (item.id !== section) setSection(item.id) }}>
-                {item.label}
-              </button>
-            )
-          })}
-          {tabBox && (
-            <span
-              className="settings-tab-indicator"
-              aria-hidden="true"
-              data-animate={tabAnimate ? 'true' : undefined}
-              style={{
-                width: `${Math.max(0, tabBox.width - 28)}px`,
-                transform: `translate3d(${tabBox.left + 14}px, 0, 0)`,
-              }}
-            />
-          )}
-        </nav>
+        <div className="settings-header-bar">
+          <nav ref={tabsRef} className="settings-tabs" role="tablist" aria-label="设置分区" data-sliding={tabBox ? 'true' : undefined}>
+            {SECTIONS.map((item) => {
+              const active = section === item.id
+              return (
+                <button key={item.id} type="button" role="tab" aria-selected={active}
+                  className={active ? 'is-on' : undefined}
+                  data-slide-active={active ? 'true' : undefined}
+                  onClick={() => { if (item.id !== section) setSection(item.id) }}>
+                  {item.label}
+                </button>
+              )
+            })}
+            {tabBox && (
+              <span
+                className="settings-tab-indicator"
+                aria-hidden="true"
+                data-animate={tabAnimate ? 'true' : undefined}
+                style={{
+                  width: `${Math.max(0, tabBox.width - 28)}px`,
+                  transform: `translate3d(${tabBox.left + 14}px, 0, 0)`,
+                }}
+              />
+            )}
+          </nav>
+          <button
+            type="button"
+            className="settings-feedback-jump"
+            onClick={jumpToFeedback}
+          >
+            反馈问题
+          </button>
+        </div>
         <div ref={bodyRef} className="settings-body" role="tabpanel" aria-label={SECTIONS.find((item) => item.id === section)?.label}>
           {section === 'general' && (
             <General
               target={target}
+              generalOverride={generalOverride}
+              onConsumeGeneralOverride={() => setGeneralOverride(null)}
+              feedbackScrollToken={feedbackScrollToken}
+              onConsumeFeedbackScroll={() => setFeedbackScrollToken(0)}
+              feedbackTrigger={feedbackTrigger}
+              onClearFeedbackTrigger={() => setFeedbackTrigger(null)}
               onStartOnboarding={onStartOnboarding ? () => { onClose(); onStartOnboarding() } : undefined}
             />
           )}
@@ -181,10 +227,34 @@ const GENERAL: { id: GeneralPage; label: string }[] = [
   { id: 'about', label: '关于' },
 ]
 
-function General({ target, onStartOnboarding }: { target: SettingsTarget; onStartOnboarding?: () => void }): React.ReactNode {
-  const [saved, setPage] = useRemembered<GeneralPage>('settings:general', target.general ?? 'align')
+function General({
+  target,
+  generalOverride,
+  onConsumeGeneralOverride,
+  feedbackScrollToken,
+  onConsumeFeedbackScroll,
+  feedbackTrigger,
+  onClearFeedbackTrigger,
+  onStartOnboarding,
+}: {
+  target: SettingsTarget
+  generalOverride: { page: GeneralPage; token: number } | null
+  onConsumeGeneralOverride: () => void
+  feedbackScrollToken: number
+  onConsumeFeedbackScroll: () => void
+  feedbackTrigger: FeedbackTrigger | null
+  onClearFeedbackTrigger: () => void
+  onStartOnboarding?: () => void
+}): React.ReactNode {
+  const [saved, setPage] = useRemembered<GeneralPage>('settings:general', generalOverride?.page ?? target.general ?? 'align')
   const page = GENERAL.some(item => item.id === saved) ? saved : 'align'
-  useEffect(() => { if (target.general) setPage(target.general) }, [target, setPage])
+  const consumeOverrideRef = useRef(onConsumeGeneralOverride)
+  consumeOverrideRef.current = onConsumeGeneralOverride
+  useEffect(() => {
+    if (!generalOverride) return
+    setPage(generalOverride.page)
+    consumeOverrideRef.current()
+  }, [generalOverride, setPage])
   return (
     <SideTabs label="通用" value={page} onChange={setPage} tabs={GENERAL}>
       <div className="settings-page">
@@ -198,7 +268,14 @@ function General({ target, onStartOnboarding }: { target: SettingsTarget; onStar
         {page === 'tools' && <Tools onOpenNetwork={() => setPage('network')} />}
         {page === 'about' && <>
           <Group title="关于"><AppUpdateSettings onStartOnboarding={onStartOnboarding} /></Group>
-          <Group title="反馈问题"><FeedbackReport /></Group>
+          <Group title="反馈问题">
+            <FeedbackReport
+              trigger={feedbackTrigger}
+              onClearTrigger={onClearFeedbackTrigger}
+              scrollToken={feedbackScrollToken}
+              onScrollConsumed={onConsumeFeedbackScroll}
+            />
+          </Group>
         </>}
       </div>
     </SideTabs>

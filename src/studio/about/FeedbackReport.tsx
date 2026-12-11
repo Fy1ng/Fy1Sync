@@ -10,7 +10,9 @@ import { useSession, useSessionSnapshot } from '../../app/SessionContext'
 import type { FeedbackContext } from '../../../electron/feedbackContracts'
 import { displayError } from '../../core/errorDetails'
 import { ErrorText, useErrorState } from '../../ui/ErrorDetails'
+import { FeedbackEntryProvider, type FeedbackTrigger } from '../../ui/feedbackEntry'
 import { Icon } from '../kit'
+import { prefersReducedMotion } from '../motion'
 import './about.css'
 
 type FeedbackAction = 'github' | 'copy' | 'save' | 'open-log'
@@ -90,10 +92,21 @@ async function tryWriteClipboard(text: string): Promise<boolean> {
   }
 }
 
-export function FeedbackReport(): React.ReactNode {
+export function FeedbackReport({
+  trigger = null,
+  onClearTrigger,
+  scrollToken = 0,
+  onScrollConsumed,
+}: {
+  trigger?: FeedbackTrigger | null
+  onClearTrigger?: () => void
+  scrollToken?: number
+  onScrollConsumed?: () => void
+} = {}): React.ReactNode {
   const session = useSession()
   const { settings } = useSessionSnapshot()
   const includeLogId = useId()
+  const sectionRef = useRef<HTMLElement | null>(null)
   const [context, setContext] = useState<FeedbackContext | null>(null)
   const [playbackSnapshot, setPlaybackSnapshot] = useState<unknown>(null)
   const [includeLog, setIncludeLog] = useState(true)
@@ -146,6 +159,19 @@ export function FeedbackReport(): React.ReactNode {
     }
   }, [loadContext])
 
+  const onScrollConsumedRef = useRef(onScrollConsumed)
+  onScrollConsumedRef.current = onScrollConsumed
+
+  useEffect(() => {
+    if (scrollToken <= 0) return
+    const node = sectionRef.current
+    if (!node) return
+    if (typeof node.scrollIntoView === 'function') {
+      node.scrollIntoView({ behavior: prefersReducedMotion() ? 'auto' : 'smooth', block: 'nearest' })
+    }
+    onScrollConsumedRef.current?.()
+  }, [scrollToken])
+
   const locale = typeof navigator !== 'undefined' && typeof navigator.language === 'string' ? navigator.language : ''
 
   const reportText = useMemo(() => {
@@ -156,8 +182,9 @@ export function FeedbackReport(): React.ReactNode {
       settings: pickSafeRendererSettings(settings),
       includeLog,
       locale,
+      trigger,
     })
-  }, [context, playbackSnapshot, settings, includeLog, locale])
+  }, [context, playbackSnapshot, settings, includeLog, locale, trigger])
 
   const hasReport = Boolean(context && reportText)
   const actionDisabled = !hasReport || loading || busy !== null
@@ -276,10 +303,25 @@ export function FeedbackReport(): React.ReactNode {
   }
 
   return (
-    <section className="about-feedback" aria-label="反馈问题">
-      <p className="muted about-feedback-hint">
-        发送、复制或保存的就是下方内容。登录凭据、代理地址、直播间链接与本机路径已自动隐藏；想先删改可保存为文件再编辑。
-      </p>
+    <FeedbackEntryProvider onOpenFeedback={null}>
+      <section ref={sectionRef} className="about-feedback" aria-label="反馈问题">
+        <p className="muted about-feedback-hint">
+          发送、复制或保存的就是下方内容。登录凭据、代理地址、直播间链接与本机路径已自动隐藏；想先删改可保存为文件再编辑。
+        </p>
+        {trigger && (trigger.summary || trigger.detail || trigger.telemetrySummary) && (
+          <div className="about-feedback-trigger" role="status">
+            <span>
+              {trigger.telemetrySummary
+                ? '已附带当前播放统计信息（已脱敏）'
+                : '已附带刚才触发的报错信息（已脱敏）'}
+            </span>
+            {onClearTrigger && (
+              <button type="button" className="btn-quiet small" disabled={busy !== null} onClick={onClearTrigger}>
+                移除
+              </button>
+            )}
+          </div>
+        )}
       <div className="about-feedback-controls">
         <label className="about-feedback-check" htmlFor={includeLogId}>
           <input
@@ -368,6 +410,7 @@ export function FeedbackReport(): React.ReactNode {
           <ErrorText error={actionErrorDetail ?? actionError} message={actionError} />
         </p>
       )}
-    </section>
+      </section>
+    </FeedbackEntryProvider>
   )
 }

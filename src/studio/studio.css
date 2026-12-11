@@ -6260,12 +6260,41 @@ html[data-titlebar='custom']:not(:has(:fullscreen)) .notice-center {
   overflow: hidden;
 }
 
+.studio .settings-header-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 0 20px;
+  border-bottom: 1px solid var(--line);
+}
+
 .studio .settings-tabs {
   position: relative;
   display: flex;
   gap: 2px;
-  padding: 0 20px;
-  border-bottom: 1px solid var(--line);
+  min-width: 0;
+}
+
+.studio .settings-feedback-jump {
+  flex: none;
+  height: 28px;
+  padding: 0 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  background: rgb(255 255 255 / 4%);
+  color: var(--ash);
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: color 140ms var(--ease), border-color 140ms var(--ease), background 140ms var(--ease);
+}
+
+.studio .settings-feedback-jump:hover {
+  color: var(--chalk);
+  border-color: var(--line-2);
+  background: rgb(255 255 255 / 8%);
 }
 
 .studio .settings-tab-indicator {
