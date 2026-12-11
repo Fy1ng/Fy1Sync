@@ -1,4 +1,5 @@
 import { ErrorText, useErrorState } from '../ui/ErrorDetails'
+import type { FeedbackTrigger } from '../ui/feedbackEntry'
 import { displayError } from '../core/errorDetails'
 /**
  * 设置: everything that is not watching, in one window. Sections run across the top; each
@@ -9,7 +10,6 @@ import { displayError } from '../core/errorDetails'
 
 import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 import { apiClient } from '../app/apiClient'
-import { createFeedbackReport } from '../app/diagnosticReport'
 import { useSession, useSessionSnapshot } from '../app/SessionContext'
 import type { DecoderPreferenceState, DecoderPreferenceUpdate } from '../../electron/decoderPreferences'
 import type { HardwareAccelerationDisableReason, HardwareAccelerationState } from '../../electron/startupGuard'
@@ -21,6 +21,7 @@ import type { ToolsStatus } from '../../electron/toolsService'
 import { DOUYIN_LOGIN_CHANGED_EVENT, type DouyinSendState } from '../core/douyinMessage'
 import { subscribeLoginStateChanged } from '../core/loginEvents'
 import { AppUpdateSettings } from './about/AppUpdate'
+import { FeedbackReport } from './about/FeedbackReport'
 import { CaptureSettings } from './capture/Capture'
 import { DouyuDesk } from './douyu/DouyuDesk'
 import { RoomInsights } from './insights/RoomInsights'
@@ -43,7 +44,14 @@ export type SettingsSection = 'accounts' | 'records' | 'insights' | 'frame-match
 export type GeneralPage = 'align' | 'quality' | 'shortcuts' | 'network' | 'decoding' | 'pip' | 'capture' | 'tools' | 'about'
 
 /** Where 设置 opens, and for 弹幕记录 which page and user. */
-export interface SettingsTarget { section: SettingsSection; general?: GeneralPage; account?: LoginPlatform; records?: { tab: RecordsTab; uid?: string } }
+export interface SettingsTarget {
+  section: SettingsSection
+  general?: GeneralPage
+  account?: LoginPlatform
+  records?: { tab: RecordsTab; uid?: string }
+  focusFeedback?: number
+  feedbackTrigger?: FeedbackTrigger | null
+}
 
 const SECTIONS: { id: SettingsSection; label: string }[] = [
   { id: 'general', label: '通用' },
@@ -63,14 +71,37 @@ export function SettingsSheet({ target, room, onClose, onWatch, onFill, onStartO
   onStartOnboarding?: () => void
 }): React.ReactNode {
   const [section, setSection] = useState<SettingsSection>(target.section)
+  const [feedbackScrollToken, setFeedbackScrollToken] = useState<number>(() => target.focusFeedback ?? 0)
+  const [feedbackTrigger, setFeedbackTrigger] = useState<FeedbackTrigger | null>(() => target.feedbackTrigger ?? null)
+  const [generalOverride, setGeneralOverride] = useState<{ page: GeneralPage; token: number } | null>(() => (
+    target.general ? { page: target.general, token: target.focusFeedback ?? 1 } : null
+  ))
   const tabsRef = useRef<HTMLElement | null>(null)
   const bodyRef = useRef<HTMLDivElement | null>(null)
   const bodyAnimRef = useRef<Animation | null>(null)
   const prevSectionRef = useRef(section)
   const { box: tabBox, animate: tabAnimate } = useSlidingIndicator(tabsRef, section)
   const huya = isReadOnlyDanmakuRoom(room)
-  useEffect(() => { if (target.section !== section) setSection(target.section) }, [target])
+  useEffect(() => {
+    setSection(target.section)
+    if (target.general) {
+      setGeneralOverride(current => ({ page: target.general!, token: (current?.token ?? 0) + 1 }))
+    }
+    if (target.focusFeedback !== undefined) {
+      setFeedbackScrollToken(current => Math.max(current + 1, target.focusFeedback!))
+    }
+    if (target.feedbackTrigger !== undefined) {
+      setFeedbackTrigger(target.feedbackTrigger ?? null)
+    } else if (target.focusFeedback === undefined) {
+      setFeedbackTrigger(null)
+    }
+  }, [target])
   useEffect(() => { remember('settings:section', section) }, [section])
+  const jumpToFeedback = (): void => {
+    setSection('general')
+    setGeneralOverride(current => ({ page: 'about', token: (current?.token ?? 0) + 1 }))
+    setFeedbackScrollToken(current => current + 1)
+  }
   useLayoutEffect(() => {
     if (prevSectionRef.current === section) return
     prevSectionRef.current = section
@@ -93,34 +124,49 @@ export function SettingsSheet({ target, room, onClose, onWatch, onFill, onStartO
   return (
     <Sheet title="设置" onClose={onClose} wide>
       <div className="settings">
-        <nav ref={tabsRef} className="settings-tabs" role="tablist" aria-label="设置分区" data-sliding={tabBox ? 'true' : undefined}>
-          {SECTIONS.map((item) => {
-            const active = section === item.id
-            return (
-              <button key={item.id} type="button" role="tab" aria-selected={active}
-                className={active ? 'is-on' : undefined}
-                data-slide-active={active ? 'true' : undefined}
-                onClick={() => { if (item.id !== section) setSection(item.id) }}>
-                {item.label}
-              </button>
-            )
-          })}
-          {tabBox && (
-            <span
-              className="settings-tab-indicator"
-              aria-hidden="true"
-              data-animate={tabAnimate ? 'true' : undefined}
-              style={{
-                width: `${Math.max(0, tabBox.width - 28)}px`,
-                transform: `translate3d(${tabBox.left + 14}px, 0, 0)`,
-              }}
-            />
-          )}
-        </nav>
+        <div className="settings-header-bar">
+          <nav ref={tabsRef} className="settings-tabs" role="tablist" aria-label="设置分区" data-sliding={tabBox ? 'true' : undefined}>
+            {SECTIONS.map((item) => {
+              const active = section === item.id
+              return (
+                <button key={item.id} type="button" role="tab" aria-selected={active}
+                  className={active ? 'is-on' : undefined}
+                  data-slide-active={active ? 'true' : undefined}
+                  onClick={() => { if (item.id !== section) setSection(item.id) }}>
+                  {item.label}
+                </button>
+              )
+            })}
+            {tabBox && (
+              <span
+                className="settings-tab-indicator"
+                aria-hidden="true"
+                data-animate={tabAnimate ? 'true' : undefined}
+                style={{
+                  width: `${Math.max(0, tabBox.width - 28)}px`,
+                  transform: `translate3d(${tabBox.left + 14}px, 0, 0)`,
+                }}
+              />
+            )}
+          </nav>
+          <button
+            type="button"
+            className="settings-feedback-jump"
+            onClick={jumpToFeedback}
+          >
+            反馈问题
+          </button>
+        </div>
         <div ref={bodyRef} className="settings-body" role="tabpanel" aria-label={SECTIONS.find((item) => item.id === section)?.label}>
           {section === 'general' && (
             <General
               target={target}
+              generalOverride={generalOverride}
+              onConsumeGeneralOverride={() => setGeneralOverride(null)}
+              feedbackScrollToken={feedbackScrollToken}
+              onConsumeFeedbackScroll={() => setFeedbackScrollToken(0)}
+              feedbackTrigger={feedbackTrigger}
+              onClearFeedbackTrigger={() => setFeedbackTrigger(null)}
               onStartOnboarding={onStartOnboarding ? () => { onClose(); onStartOnboarding() } : undefined}
             />
           )}
@@ -181,10 +227,34 @@ const GENERAL: { id: GeneralPage; label: string }[] = [
   { id: 'about', label: '关于' },
 ]
 
-function General({ target, onStartOnboarding }: { target: SettingsTarget; onStartOnboarding?: () => void }): React.ReactNode {
-  const [saved, setPage] = useRemembered<GeneralPage>('settings:general', target.general ?? 'align')
+function General({
+  target,
+  generalOverride,
+  onConsumeGeneralOverride,
+  feedbackScrollToken,
+  onConsumeFeedbackScroll,
+  feedbackTrigger,
+  onClearFeedbackTrigger,
+  onStartOnboarding,
+}: {
+  target: SettingsTarget
+  generalOverride: { page: GeneralPage; token: number } | null
+  onConsumeGeneralOverride: () => void
+  feedbackScrollToken: number
+  onConsumeFeedbackScroll: () => void
+  feedbackTrigger: FeedbackTrigger | null
+  onClearFeedbackTrigger: () => void
+  onStartOnboarding?: () => void
+}): React.ReactNode {
+  const [saved, setPage] = useRemembered<GeneralPage>('settings:general', generalOverride?.page ?? target.general ?? 'align')
   const page = GENERAL.some(item => item.id === saved) ? saved : 'align'
-  useEffect(() => { if (target.general) setPage(target.general) }, [target, setPage])
+  const consumeOverrideRef = useRef(onConsumeGeneralOverride)
+  consumeOverrideRef.current = onConsumeGeneralOverride
+  useEffect(() => {
+    if (!generalOverride) return
+    setPage(generalOverride.page)
+    consumeOverrideRef.current()
+  }, [generalOverride, setPage])
   return (
     <SideTabs label="通用" value={page} onChange={setPage} tabs={GENERAL}>
       <div className="settings-page">
@@ -196,7 +266,17 @@ function General({ target, onStartOnboarding }: { target: SettingsTarget; onStar
         {page === 'pip' && <Group title="画中画"><PipSettings /></Group>}
         {page === 'capture' && <Group title="截图与 GIF"><CaptureSettings /></Group>}
         {page === 'tools' && <Tools onOpenNetwork={() => setPage('network')} />}
-        {page === 'about' && <Group title="关于"><AppUpdateSettings onStartOnboarding={onStartOnboarding} /></Group>}
+        {page === 'about' && <>
+          <Group title="关于"><AppUpdateSettings onStartOnboarding={onStartOnboarding} /></Group>
+          <Group title="反馈问题">
+            <FeedbackReport
+              trigger={feedbackTrigger}
+              onClearTrigger={onClearFeedbackTrigger}
+              scrollToken={feedbackScrollToken}
+              onScrollConsumed={onConsumeFeedbackScroll}
+            />
+          </Group>
+        </>}
       </div>
     </SideTabs>
   )
@@ -1617,7 +1697,6 @@ function formatToolSpeed(bytesPerSecond: number): string {
 }
 
 export function Tools({ onOpenNetwork }: { onOpenNetwork?: () => void } = {}): React.ReactNode {
-  const session = useSession()
   const { playbackDiagnostics } = useSessionSnapshot()
   const mounted = useMounted()
   const [status, setStatus] = useRemembered<ToolsStatus | null>('tools-status', null)
@@ -1631,10 +1710,6 @@ export function Tools({ onOpenNetwork }: { onOpenNetwork?: () => void } = {}): R
   const actionInFlight = useRef(false)
   const cancelInFlight = useRef(false)
   const pendingNetworkRefresh = useRef(false)
-  const exportPending = useRef(false)
-  const [exporting, setExporting] = useState(false)
-  const [exportMessage, setExportMessage] = useState('')
-  const [exportError, setExportError, exportErrorDetail] = useErrorState()
   const updating = action === 'update' || (!!status && ['checking', 'downloading', 'verifying'].includes(status.update.phase))
   const updatingRef = useRef(updating)
   updatingRef.current = updating
@@ -1789,33 +1864,6 @@ export function Tools({ onOpenNetwork }: { onOpenNetwork?: () => void } = {}): R
   const progressTitle = update?.phase === 'downloading'
     ? (update.downloadedVersion ? `正在下载 yt-dlp ${update.downloadedVersion}` : update.message || '正在下载…')
     : update?.phase === 'verifying' ? '正在校验 yt-dlp…' : update?.message || '正在检查更新…'
-  const exportReport = async (): Promise<void> => {
-    if (exportPending.current) return
-    exportPending.current = true
-    setExporting(true)
-    setExportMessage('')
-    setExportError('')
-    let url: string | undefined
-    try {
-      const result = await apiClient.getAcquisitionDiagnostics()
-      if (!mounted.current) return
-      if (!result.ok) { setExportError(displayError(result, '诊断报告暂时无法生成，请重试')); return }
-      const report = createFeedbackReport(result.value, session.exportPlaybackDiagnostics())
-      const blob = new Blob([JSON.stringify(report, null, 2)], { type: 'application/json' })
-      url = URL.createObjectURL(blob)
-      const link = document.createElement('a')
-      link.href = url
-      link.download = 'Fy1Sync-diagnostics.json'
-      link.click()
-      setExportMessage('诊断报告已导出')
-    } catch (error) {
-      if (mounted.current) setExportError(displayError(error, '诊断报告导出失败，请重试'))
-    } finally {
-      if (url) URL.revokeObjectURL(url)
-      exportPending.current = false
-      if (mounted.current) setExporting(false)
-    }
-  }
   return (
     <Group title="取流工具">
       {!status && !loadError && <p className="muted" role="status">正在读取取流工具状态</p>}
@@ -1925,14 +1973,6 @@ export function Tools({ onOpenNetwork }: { onOpenNetwork?: () => void } = {}): R
           </div>
         })}
       </dl>}
-      <p className="muted">诊断报告仅保存到本机</p>
-      <div className="row-end">
-        <button type="button" className="btn-quiet small" disabled={exporting} onClick={() => void exportReport()}>
-          {exporting ? '正在导出' : '导出诊断报告'}
-        </button>
-      </div>
-      {exportMessage && <p className="muted" role="status">{exportMessage}</p>}
-      {exportError && <p className="form-error" role="alert"><ErrorText error={exportErrorDetail ?? exportError} message={exportError} /></p>}
     </Group>
   )
 }

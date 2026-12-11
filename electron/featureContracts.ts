@@ -22,6 +22,12 @@ import type { ClientToServerMessage } from '../sync-relay/protocol'
 import type { PeerSyncTransportStatus } from './peerSyncService'
 import type { ChatPopoutWindowState, WindowState } from './contracts'
 import type { OnboardingBootstrap } from './onboardingBootstrap'
+import type {
+  FeedbackContext,
+  OpenFeedbackIssueInput,
+  OpenFeedbackIssueResult,
+  OpenFeedbackLogFolderResult,
+} from './feedbackContracts'
 import type { LiveSearchRequest, LiveSearchResponse } from '../server/search/types'
 export type { Cs2Schedule, Cs2Match, Cs2Team, Cs2Stream, HuyaOfficialLookupInput, HuyaOfficialMatch, StreamTitle, StreamTitleInput } from '../server/esports/types'
 export type {
@@ -156,6 +162,9 @@ export interface FeatureMethods extends BackendMethods, BilibiliLotteryMethods, 
   getChatPopoutWindowState: { args: undefined; result: ChatPopoutWindowState | null }
   controlChatPopoutWindow: { args: { action: ChatPopoutWindowControlAction }; result: ChatPopoutWindowState }
   getOnboardingBootstrap: { args: undefined; result: OnboardingBootstrap }
+  getFeedbackContext: { args: undefined; result: FeedbackContext }
+  openFeedbackIssue: { args: OpenFeedbackIssueInput; result: OpenFeedbackIssueResult }
+  openFeedbackLogFolder: { args: undefined; result: OpenFeedbackLogFolderResult }
 }
 
 export type FeatureMethod = keyof FeatureMethods
@@ -183,4 +192,5 @@ export const FEATURE_METHODS = [
   'getSecondaryPopoutWindowState', 'controlSecondaryPopoutWindow',
   'getChatPopoutWindowState', 'controlChatPopoutWindow',
   'getOnboardingBootstrap',
+  'getFeedbackContext', 'openFeedbackIssue', 'openFeedbackLogFolder',
 ] as const satisfies readonly FeatureMethod[]

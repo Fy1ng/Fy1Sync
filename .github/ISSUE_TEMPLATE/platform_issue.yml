@@ -1,0 +1,65 @@
+name: 直播间打不开 / 平台失效
+description: 某个直播平台解析失败、画质缺失或弹幕无法连接
+labels:
+  - platform
+body:
+  - type: markdown
+    attributes:
+      value: |
+        直播平台接口随时可能变动。提交前请先确认：
+        1. 该直播间正在直播，且在普通浏览器中可以正常观看；
+        2. YouTube 出现异常时，先到 **设置 → 通用 → 取流工具** 尝试更新 `yt-dlp`；
+        3. 到 **设置 → 通用 → 关于 → 反馈问题** 复制脱敏诊断内容贴到下方，定位会快很多。
+
+  - type: dropdown
+    id: platform
+    attributes:
+      label: 涉及平台
+      options:
+        - 斗鱼
+        - 哔哩哔哩
+        - 虎牙
+        - 抖音
+        - YouTube
+        - Twitch
+        - 纯流直链（m3u8 / flv / rtmp）
+    validations:
+      required: true
+
+  - type: dropdown
+    id: symptom
+    attributes:
+      label: 问题类型
+      options:
+        - 无法解析 / 打不开直播间
+        - 缺少原画或高画质档位
+        - 播放频繁卡顿或中断
+        - 弹幕无法接收或发送失败
+        - 登录或 Cookie 导入异常
+        - 其他
+    validations:
+      required: true
+
+  - type: textarea
+    id: detail
+    attributes:
+      label: 具体现象与报错提示
+      description: 请描述界面上的提示文字，以及是否需要登录或开启代理才可观看（请勿粘贴个人 Cookie 或带签名的私有流地址）。
+    validations:
+      required: true
+
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: 脱敏诊断报告
+      description: 请在「设置 → 通用 → 关于 → 反馈问题」点击「复制反馈内容」后粘贴到此处。
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: 提交前排查
+      options:
+        - label: 已确认目标直播间当前正在开播，且浏览器中可正常播放。
+          required: true
+        - label: 已确认内容中不含 Cookie、代理密码等个人凭据。
+          required: true

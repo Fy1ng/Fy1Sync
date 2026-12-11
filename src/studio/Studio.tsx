@@ -20,6 +20,7 @@ import { errorDetails, errorMessage } from '../core/errorDetails'
 import { SOURCE_ROLES, type SourceRole } from '../core/types'
 import type { WindowMode, WorkspacePlayerCommand, WorkspacePlayerReport, WorkspaceSlotSnapshot } from '../../electron/workspaceContracts'
 import { CameraOverlay } from '../ui/CameraOverlay'
+import { FeedbackEntryProvider, type FeedbackTrigger } from '../ui/feedbackEntry'
 import type { StageInsets } from '../ui/floatingWindow'
 import { INITIAL_UPSCALE_STATE } from '../ui/useCameraUpscale'
 import { CameraButton } from './CameraButton'
@@ -192,6 +193,7 @@ export function Studio({ windowMode = 'single' }: { windowMode?: WindowMode } = 
   const [settingsAt, setSettingsAt] = useState<SettingsTarget | null>(null)
   const [giftOpen, setGiftOpen] = useState(false)
   const giftBusyRef = useRef(false)
+  const feedbackFocusRef = useRef(0)
   const splitWindow = windowMode === 'split'
   const handleSourceAttaching = useCallback(() => {
     if (splitWindow) void apiClient.feature('presentPlayerWindow', undefined)
@@ -204,6 +206,14 @@ export function Studio({ windowMode = 'single' }: { windowMode?: WindowMode } = 
     setGiftOpen(false)
     setSettingsAt(target)
   }, [session])
+  const openFeedback = useCallback((trigger?: FeedbackTrigger) => {
+    openSettingsTarget({
+      section: 'general',
+      general: 'about',
+      focusFeedback: ++feedbackFocusRef.current,
+      feedbackTrigger: trigger ?? null,
+    })
+  }, [openSettingsTarget])
   const guardedSetSettingsAt = useCallback<React.Dispatch<React.SetStateAction<SettingsTarget | null>>>((next) => {
     if (typeof next !== 'function') {
       if (next !== null) {
@@ -220,26 +230,28 @@ export function Studio({ windowMode = 'single' }: { windowMode?: WindowMode } = 
     })
   }, [openSettingsTarget])
   return (
-    <SourceLoaderProvider onOpenSettings={openSettingsTarget} onSourceAttaching={splitWindow ? handleSourceAttaching : undefined}>
-      <DanmakuLaunchProvider>
-        <ComposerProvider>
-          <PlatformComposerProvider>
-            <HuyaComposerProvider>
-              <DouyinComposerProvider>
-                <StudioView
-                  settingsAt={settingsAt}
-                  setSettingsAt={guardedSetSettingsAt}
-                  giftOpen={giftOpen}
-                  setGiftOpen={setGiftOpen}
-                  giftBusyRef={giftBusyRef}
-                  windowMode={windowMode}
-                />
-              </DouyinComposerProvider>
-            </HuyaComposerProvider>
-          </PlatformComposerProvider>
-        </ComposerProvider>
-      </DanmakuLaunchProvider>
-    </SourceLoaderProvider>
+    <FeedbackEntryProvider onOpenFeedback={openFeedback}>
+      <SourceLoaderProvider onOpenSettings={openSettingsTarget} onSourceAttaching={splitWindow ? handleSourceAttaching : undefined}>
+        <DanmakuLaunchProvider>
+          <ComposerProvider>
+            <PlatformComposerProvider>
+              <HuyaComposerProvider>
+                <DouyinComposerProvider>
+                  <StudioView
+                    settingsAt={settingsAt}
+                    setSettingsAt={guardedSetSettingsAt}
+                    giftOpen={giftOpen}
+                    setGiftOpen={setGiftOpen}
+                    giftBusyRef={giftBusyRef}
+                    windowMode={windowMode}
+                  />
+                </DouyinComposerProvider>
+              </HuyaComposerProvider>
+            </PlatformComposerProvider>
+          </ComposerProvider>
+        </DanmakuLaunchProvider>
+      </SourceLoaderProvider>
+    </FeedbackEntryProvider>
   )
 }
 

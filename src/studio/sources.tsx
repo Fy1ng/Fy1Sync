@@ -22,11 +22,12 @@ import { LAST_SOURCES_STORAGE_KEY, lastSource, loadLastSources, saveLastSources,
 import type { BufferState } from '../../electron/bufferManager'
 import type { LoginPlatform, LoginStatus } from '../../electron/login'
 import { streamFailureHint } from '../../server/networkFailure'
-import { displayError, errorDetails, errorMessage, type ErrorDetails } from '../core/errorDetails'
+import { displayError, errorDetails, errorMessage, shouldShowErrorDetails, type ErrorDetails } from '../core/errorDetails'
 import { notifyLoginStateChanged, subscribeLoginStateChanged } from '../core/loginEvents'
 import { isHlsNonDecodeMediaError, type MediaError } from '../media/hlsController'
 import { detectUnsupportedYoutubeCodecs, isDouyuQualitySteppedDown } from '../media/quality'
 import { ErrorActionRow } from '../ui/ErrorDetails'
+import { useFeedbackEntry } from '../ui/feedbackEntry'
 import { bufferStatusText } from '../ui/bufferStatus'
 import { refreshLoginStatus } from './login/status'
 import { BrowserImportButton } from './login/BrowserLoginImport'
@@ -1367,16 +1368,24 @@ export function SourceIssue({ role, className }: { role: SourceRole; className?:
   const mediaError = !load.problem && state.status === 'error' ? state.error ?? null : null
   const problem = load.problem
   const buffer = snapshot.buffers[role]
+  const openFeedback = useFeedbackEntry()
   const currentBuffer = buffer && (!load.busy || buffer !== load.staleBuffer) ? buffer : null
   if (!problem && (load.busy || !mediaError) && currentBuffer && (currentBuffer.failure || currentBuffer.state === 'failed')) {
     const summary = bufferStatusText(currentBuffer)
+    const bufferError = currentBuffer.failure ?? { reason: currentBuffer.reason, message: summary }
     const canRetry = !load.busy || currentBuffer.state === 'reconnecting' || currentBuffer.state === 'failed'
+    const canReport = Boolean(openFeedback && shouldShowErrorDetails(bufferError, undefined, summary))
     return (
       <div className={`source-issue ${className ?? 'muted'}`}>
         <p className="source-issue-text">{summary}</p>
-        <ErrorActionRow error={currentBuffer.failure ?? { reason: currentBuffer.reason, message: summary }} summary={summary}>
+        <ErrorActionRow error={bufferError} summary={summary}>
           <button type="button" className="btn-quiet small" disabled={!canRetry || load.loggingIn || load.updatingTool}
             onClick={() => void loader.retry(role)}>重试</button>
+          {canReport && (
+            <button type="button" className="btn-quiet small" onClick={() => openFeedback?.({ summary, detail: bufferError })}>
+              反馈问题
+            </button>
+          )}
         </ErrorActionRow>
       </div>
     )
@@ -1390,6 +1399,7 @@ export function SourceIssue({ role, className }: { role: SourceRole; className?:
   const actions = deriveProblemActions(problem, mediaError, load)
   const busy = load.busy || load.loggingIn || load.updatingTool
   const loginName = load.login ? spaced(LOGIN_LABEL[load.login]) : ''
+  const canReport = Boolean(openFeedback && shouldShowErrorDetails(rawError, undefined, text))
 
   return (
     <div className={className ? `source-issue ${className}` : 'source-issue'} role="alert">
@@ -1421,6 +1431,11 @@ export function SourceIssue({ role, className }: { role: SourceRole; className?:
         {actions.canRetryPlain && (
           <button type="button" className="btn-quiet small" disabled={busy} onClick={() => void loader.retry(role)}>
             重试
+          </button>
+        )}
+        {canReport && (
+          <button type="button" className="btn-quiet small" onClick={() => openFeedback?.({ summary: text, detail: rawError })}>
+            反馈问题
           </button>
         )}
       </ErrorActionRow>

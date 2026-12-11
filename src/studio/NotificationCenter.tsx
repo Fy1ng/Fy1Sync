@@ -13,7 +13,9 @@ import { createPortal } from 'react-dom'
 import type { Notice } from '../app/session'
 import { useSession, useSessionSnapshot } from '../app/SessionContext'
 import type { PlatformId } from '../core/types'
+import { shouldShowErrorDetails } from '../core/errorDetails'
 import { ErrorDetailsButton } from '../ui/ErrorDetails'
+import { useFeedbackEntry } from '../ui/feedbackEntry'
 import { Icon } from './kit'
 import { applyScrollOffsets, canAnimateElement, cloneVisualSubtree, EASE_EXIT, EASE_OUT, supportsMotion } from './motion'
 import {
@@ -937,7 +939,9 @@ function PersistentNoticeCard({
 }): React.ReactNode {
   // Latch initial mount decision so immediate announcement re-renders never cancel the CSS enter animation.
   const [noEnter] = useState(suppressEnter)
+  const openFeedback = useFeedbackEntry()
   const hasActions = Boolean(item.actions && item.actions.length > 0)
+  const canReport = Boolean(openFeedback && item.kind !== 'info' && item.detail !== undefined && shouldShowErrorDetails(item.detail, undefined, item.text))
   return (
     <div
       className={`toast is-${item.kind} is-persistent${item.accent ? ` is-${item.accent}` : ''}${hasActions ? ' has-actions' : ''}`}
@@ -956,6 +960,18 @@ function PersistentNoticeCard({
             open={expanded}
             onOpenChange={onExpandedChange}
           />
+        )}
+        {canReport && (
+          <button
+            type="button"
+            className="error-details-toggle"
+            onClick={event => {
+              event.stopPropagation()
+              openFeedback?.({ summary: item.text, detail: item.detail })
+            }}
+          >
+            反馈问题
+          </button>
         )}
       </span>
       {item.onDismiss && (
@@ -1020,8 +1036,10 @@ function SessionNoticeCard({
 }): React.ReactNode {
   const cardRef = useRef<HTMLDivElement | null>(null)
   const [noEnter] = useState(suppressEnter)
+  const openFeedback = useFeedbackEntry()
   const onHoldRef = useRef(onHold)
   onHoldRef.current = onHold
+  const canReport = Boolean(openFeedback && notice.kind !== 'info' && notice.detail && shouldShowErrorDetails(notice.detail, undefined, notice.text))
 
   // Moving across a modal <dialog> portal unmounts the old card without firing pointerleave/blur.
   // Clear transient pointer & focus holds on unmount and only re-hold pointer if genuinely hovered on mount.
@@ -1080,6 +1098,18 @@ function SessionNoticeCard({
             open={expanded}
             onOpenChange={open => onHold(groupKey, 'expanded', open)}
           />
+        )}
+        {canReport && (
+          <button
+            type="button"
+            className="error-details-toggle"
+            onClick={event => {
+              event.stopPropagation()
+              openFeedback?.({ summary: notice.text, detail: notice.detail })
+            }}
+          >
+            反馈问题
+          </button>
         )}
       </span>
       <button
