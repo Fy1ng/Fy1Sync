@@ -88,6 +88,20 @@ export function CameraOverlay({
   const commentaryDescriptor = snapshot.media?.commentary?.descriptor
   const video = session.engine.element('commentary')
   const canvas = useRef<HTMLCanvasElement | null>(null)
+  const canvas2dCtxRef = useRef<{ canvas: HTMLCanvasElement; ctx: CanvasRenderingContext2D } | null>(null)
+  const last2dFrameRef = useRef<{
+    target: HTMLCanvasElement
+    video: HTMLVideoElement
+    currentTime: number
+    videoWidth: number
+    videoHeight: number
+    cropX: number
+    cropY: number
+    cropW: number
+    cropH: number
+    width: number
+    height: number
+  } | null>(null)
   const [stage, setStage] = useState({ width: 0, height: 0 })
   const [draft, setDraft] = useState<CameraWindow | null>(null)
   const box = useRef<HTMLDivElement | null>(null)
@@ -227,6 +241,7 @@ export function CameraOverlay({
     ignoredPointers.current.clear()
     drag.current = null
     clearStageDragging()
+    setInteractionRef.current?.({ dragging: false, resizing: false })
   }, [cancelWindowAnimations, clearAuthorizedClick, clearStageDragging])
 
   useEffect(() => {
@@ -263,16 +278,25 @@ export function CameraOverlay({
   const videoAspect = liveVideoAspect ?? trackedVideoAspect
   // Crop fractions are of the video frame, so the on-screen aspect is crop aspect x frame aspect.
   const screenAspect = aspect * videoAspect
-  const win = draft ?? (fitStage || (stage.width > 0 && stage.height > 0)
+  const settledWin = fitStage || (stage.width > 0 && stage.height > 0)
     ? clampWindow(config.window, stage, screenAspect, safeInsets)
-    : config.window)
+    : config.window
+  const win = draft ?? settledWin
   const widthPx = win.width * stage.width
   const heightPx = widthPx / screenAspect
-  const upscale = useCameraUpscale(config, widthPx, heightPx)
+  const settledWidthPx = settledWin.width * stage.width
+  const settledHeightPx = settledWidthPx / screenAspect
+  const upscale = useCameraUpscale(config, settledWidthPx, settledHeightPx, draft !== null)
+  const setInteractionRef = useRef(upscale.setInteraction)
+  setInteractionRef.current = upscale.setInteraction
   const { mode, tier, reason, effectiveTier, scale } = upscale.state
   const { displayCanvas, needsFallbackPaint, notifyFallbackPainted } = upscale
   const setDisplayCanvas = useCallback((node: HTMLCanvasElement | null) => {
     canvas.current = node
+    if (!node || canvas2dCtxRef.current?.canvas !== node) {
+      canvas2dCtxRef.current = null
+      last2dFrameRef.current = null
+    }
     if (displayCanvas) displayCanvas.current = node
   }, [displayCanvas])
 
@@ -280,7 +304,7 @@ export function CameraOverlay({
     onUpscaleState?.(upscale.state)
   }, [onUpscaleState, upscale.state])
 
-  const draw2dFallback = useCallback((): boolean => {
+  const draw2dFallback = useCallback((force = false): boolean => {
     const target = canvas.current
     const currentVideo = session.engine.element('commentary')
     if (!target || !currentVideo || currentVideo.readyState < 2 || !currentVideo.videoWidth) return false
@@ -292,28 +316,97 @@ export function CameraOverlay({
     // Preserve the legacy backing store and cap whenever GPU presentation is inactive.
     const width = Math.round(Math.min(sw, 960))
     const height = Math.round(width * (sh / sw))
+    const prev = last2dFrameRef.current
+    if (
+      !force
+      && currentVideo.currentTime > 0
+      && prev
+      && prev.target === target
+      && prev.video === currentVideo
+      && prev.currentTime === currentVideo.currentTime
+      && prev.videoWidth === currentVideo.videoWidth
+      && prev.videoHeight === currentVideo.videoHeight
+      && prev.cropX === crop.x
+      && prev.cropY === crop.y
+      && prev.cropW === crop.w
+      && prev.cropH === crop.h
+      && prev.width === width
+      && prev.height === height
+      && target.width === width
+      && target.height === height
+    ) {
+      return true
+    }
     if (target.width !== width || target.height !== height) {
       target.width = width
       target.height = height
     }
-    const ctx = target.getContext('2d')
-    if (!ctx) return false
+    let ctx = canvas2dCtxRef.current?.canvas === target ? canvas2dCtxRef.current.ctx : null
+    if (!ctx) {
+      ctx = target.getContext('2d', { alpha: false }) ?? target.getContext('2d')
+      if (!ctx) return false
+      canvas2dCtxRef.current = { canvas: target, ctx }
+    }
     ctx.drawImage(currentVideo, sx, sy, sw, sh, 0, 0, width, height)
+    last2dFrameRef.current = {
+      target,
+      video: currentVideo,
+      currentTime: currentVideo.currentTime,
+      videoWidth: currentVideo.videoWidth,
+      videoHeight: currentVideo.videoHeight,
+      cropX: crop.x,
+      cropY: crop.y,
+      cropW: crop.w,
+      cropH: crop.h,
+      width,
+      height,
+    }
     return true
   }, [config, session])
 
   // Paint 2D synchronously right after DOM mount/switch or during a background reconfigure handoff.
   useLayoutEffect(() => {
     if (!config.enabled || stage.width <= 0 || (mode === 'webgpu' && !needsFallbackPaint)) return
-    if (draw2dFallback() && needsFallbackPaint) notifyFallbackPainted?.()
+    if (draw2dFallback(true) && needsFallbackPaint) notifyFallbackPainted?.()
   }, [config.enabled, stage.width, mode, needsFallbackPaint, draw2dFallback, notifyFallbackPainted])
 
+  const supportsVideoFrameCallback = Boolean(video && typeof video.requestVideoFrameCallback === 'function')
+  const use2dVideoCallback = config.enabled && stage.width > 0 && mode !== 'webgpu' && !needsFallbackPaint && supportsVideoFrameCallback
+  const use2dRafFallback = config.enabled && (Boolean(needsFallbackPaint) || (mode !== 'webgpu' && !supportsVideoFrameCallback))
+
+  // In steady-state 2D mode, redraw only when a new decoded video frame arrives instead of spinning at 120–240Hz.
+  useEffect(() => {
+    if (!use2dVideoCallback || !video) return
+    let active = true
+    let handle = 0
+    const onVideoFrame: VideoFrameRequestCallback = () => {
+      handle = 0
+      if (!active) return
+      draw2dFallback(true)
+      handle = video.requestVideoFrameCallback(onVideoFrame)
+    }
+    const onPausedFrame = (): void => {
+      if (active && video.paused && !video.seeking) draw2dFallback(true)
+    }
+    handle = video.requestVideoFrameCallback(onVideoFrame)
+    video.addEventListener('seeked', onPausedFrame)
+    video.addEventListener('loadeddata', onPausedFrame)
+    return () => {
+      active = false
+      if (handle) {
+        try { video.cancelVideoFrameCallback?.(handle) } catch { /* Ignore detached video. */ }
+      }
+      video.removeEventListener('seeked', onPausedFrame)
+      video.removeEventListener('loadeddata', onPausedFrame)
+    }
+  }, [use2dVideoCallback, video, draw2dFallback])
+
   useAnimationFrame(() => {
-    if (draw2dFallback() && needsFallbackPaint) notifyFallbackPainted?.()
-  }, config.enabled && (mode !== 'webgpu' || Boolean(needsFallbackPaint)))
+    if (draw2dFallback(Boolean(needsFallbackPaint)) && needsFallbackPaint) notifyFallbackPainted?.()
+  }, use2dRafFallback)
 
   const applyTranslate = (tx: number, ty: number): void => {
-    const value = tx === 0 && ty === 0 ? '' : `translate(${tx}px, ${ty}px)`
+    const value = tx === 0 && ty === 0 ? '' : `translate3d(${tx}px, ${ty}px, 0)`
     if (bodyRef.current) bodyRef.current.style.transform = value
     if (handlesRef.current) handlesRef.current.style.transform = value
   }
@@ -335,13 +428,19 @@ export function CameraOverlay({
       armSuppressedAccepted()
       try { bodyRef.current?.setPointerCapture?.(state.pointerId) } catch { /* Window listeners stay active. */ }
       markDragging()
+      setInteractionRef.current?.({ dragging: true, resizing: state.mode !== 'move' })
     }
     const next = state.mode === 'move'
       ? clampWindow({ ...state.origin, x: state.origin.x + dxPx / stage.width, y: state.origin.y + dyPx / stage.height }, stage, screenAspect, safeInsets)
       : clampWindow(resizeAspectWindow(state.origin, state.mode, dxPx, dyPx, stage, screenAspect, CAMERA_WIDTH_BOUNDS, safeInsets), stage, screenAspect, safeInsets)
     state.next = next
     if (state.mode === 'move') {
-      applyTranslate((next.x - state.origin.x) * stage.width, (next.y - state.origin.y) * stage.height)
+      state.frame ??= requestAnimationFrame(() => {
+        state.frame = null
+        if (drag.current === state && state.next) {
+          applyTranslate((state.next.x - state.origin.x) * stage.width, (state.next.y - state.origin.y) * stage.height)
+        }
+      })
       return
     }
     state.frame ??= requestAnimationFrame(() => {
@@ -368,6 +467,7 @@ export function CameraOverlay({
     applyTranslate(0, 0)
     clearStageDragging()
     setDraft(null)
+    setInteractionRef.current?.({ dragging: false, resizing: false })
     if (state.started || cancelled) {
       armSuppressedAccepted()
     } else if (state.mode === 'move') {
@@ -381,6 +481,7 @@ export function CameraOverlay({
   }, [armMultiPointerOverlap, armSuppressedAccepted, clearAuthorizedClick, clearStageDragging, onWindow, stepGesture])
 
   const cancelActiveDrag = useCallback(() => {
+    pendingDanmaku.current = null
     if (drag.current) {
       end(drag.current.pointerId, true)
     }
@@ -499,6 +600,8 @@ export function CameraOverlay({
       armSuppressedAccepted()
       try { event.currentTarget.setPointerCapture?.(event.pointerId) } catch { /* Synthetic pointer in tests. */ }
       markDragging()
+      setInteractionRef.current?.({ dragging: true, resizing: true })
+      setDraft(win)
       drag.current = {
         mode: gestureMode,
         pointerId: event.pointerId,
@@ -524,11 +627,6 @@ export function CameraOverlay({
     }
   }
 
-  const move = (event: React.PointerEvent<HTMLElement>): void => {
-    if (!drag.current || drag.current.pointerId !== event.pointerId) return
-    stepGesture(event.clientX, event.clientY)
-  }
-
   // Keep hover affordance steady and hand off press-and-drag when a scrolling danmaku sits over the camera body.
   const latestWin = useRef(win)
   useLayoutEffect(() => {
@@ -546,13 +644,18 @@ export function CameraOverlay({
     }
 
     const syncPointerInside = (event: PointerEvent): void => {
+      if (drag.current?.started) return
       const overlayNode = box.current
       if (!overlayNode) return
       const target = event.target
-      const overHigherWindow = target instanceof Element && target.closest('.pip, .extra-streams, .dm-menu') !== null
-      if (!overHigherWindow && insideCamera(event.clientX, event.clientY)) {
-        overlayNode.setAttribute('data-pointer-inside', 'true')
-      } else {
+      const overCameraDom = target instanceof Node && overlayNode.contains(target)
+      const inside = overCameraDom || (
+        !(target instanceof Element && target.closest('.pip, .extra-streams, .dm-menu') !== null)
+        && insideCamera(event.clientX, event.clientY)
+      )
+      if (inside) {
+        if (!overlayNode.hasAttribute('data-pointer-inside')) overlayNode.setAttribute('data-pointer-inside', 'true')
+      } else if (overlayNode.hasAttribute('data-pointer-inside')) {
         overlayNode.removeAttribute('data-pointer-inside')
       }
     }
@@ -564,7 +667,7 @@ export function CameraOverlay({
     const onWindowMove = (event: PointerEvent): void => {
       const pending = pendingDanmaku.current
       if (pending && event.pointerId === pending.pointerId) {
-        if (drag.current) {
+        if (drag.current || (event.pointerType === 'mouse' && (event.buttons & 1) === 0)) {
           pendingDanmaku.current = null
           return
         }
@@ -572,6 +675,7 @@ export function CameraOverlay({
         pendingDanmaku.current = null
         armSuppressedAccepted()
         markDragging()
+        setInteractionRef.current?.({ dragging: true, resizing: false })
         try { bodyRef.current?.setPointerCapture?.(event.pointerId) } catch { /* Fallback window listeners stay active. */ }
         drag.current = {
           mode: 'move',
@@ -615,10 +719,10 @@ export function CameraOverlay({
       pendingDanmaku.current = { pointerId: event.pointerId, x: event.clientX, y: event.clientY, origin: latestWin.current }
     }
 
-    stageNode.addEventListener('pointermove', syncPointerInside)
+    stageNode.addEventListener('pointermove', syncPointerInside, { passive: true })
     stageNode.addEventListener('pointerleave', clearPointerInside)
     stageNode.addEventListener('pointerdown', onStagePointerDown)
-    window.addEventListener('pointermove', onWindowMove)
+    window.addEventListener('pointermove', onWindowMove, { passive: true })
     window.addEventListener('pointerup', onWindowEnd)
     window.addEventListener('pointercancel', onWindowEnd)
     return () => {
@@ -717,7 +821,6 @@ export function CameraOverlay({
           borderRadius: '0px',
         }}
         onPointerDown={begin('move')}
-        onPointerMove={move}
         onPointerUp={(event) => end(event.pointerId, false, { x: event.clientX, y: event.clientY })}
         onPointerCancel={(event) => end(event.pointerId, true)}
         onLostPointerCapture={(event) => end(event.pointerId, true)}
@@ -766,7 +869,6 @@ export function CameraOverlay({
             className={`camera-handle camera-handle-${handle}${handle === 'se' ? ' camera-resize' : ''}`}
             data-handle={handle}
             onPointerDown={begin(handle)}
-            onPointerMove={move}
             onPointerUp={(event) => end(event.pointerId, false, { x: event.clientX, y: event.clientY })}
             onPointerCancel={(event) => end(event.pointerId, true)}
             onLostPointerCapture={(event) => end(event.pointerId, true)}

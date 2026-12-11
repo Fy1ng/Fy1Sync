@@ -409,6 +409,10 @@ export class CameraUpscaler {
   private configuredContext = false
   private pendingCallbackFrame: { now: number; mediaTime: number; droppedFrame: boolean } | null = null
   private compareOriginal = false
+  private originalValid = false
+  private interacting = false
+  private bypassedSpanDuringInteraction = false
+  private readonly textureViews = new WeakMap<GpuTexture, object>()
   private callback = 0
   private usesVideoCallback = false
   private frames = 0
@@ -438,6 +442,8 @@ export class CameraUpscaler {
   private readonly invalidate = (): void => {
     this.temporal?.invalidate()
     this.hasOutput = false
+    this.originalValid = false
+    this.bypassedSpanDuringInteraction = false
     this.snapshotEpoch++
     this.lastProcessedTime = null
     this.previousCallbackNow = null
@@ -450,6 +456,11 @@ export class CameraUpscaler {
   }
   private readonly pausedFrame = (): void => {
     if (this.config.video.paused && !this.config.video.seeking) {
+      this.frame(performance.now(), this.config.video.currentTime)
+    }
+  }
+  private readonly onVideoPause = (): void => {
+    if (this.bypassedSpanDuringInteraction && !this.interacting && !this.config.video.seeking) {
       this.frame(performance.now(), this.config.video.currentTime)
     }
   }
@@ -509,6 +520,7 @@ export class CameraUpscaler {
     this.config.video.addEventListener('loadedmetadata', this.metadataChanged)
     this.config.video.addEventListener('seeked', this.pausedFrame)
     this.config.video.addEventListener('loadeddata', this.pausedFrame)
+    this.config.video.addEventListener('pause', this.onVideoPause)
     this.listenersAttached = true
   }
 
@@ -714,6 +726,8 @@ export class CameraUpscaler {
     this.stageBuffers = []
     this.stageTextures = []
     this.hasOutput = false
+    this.originalValid = false
+    this.bypassedSpanDuringInteraction = false
   }
 
   private releaseGpuWorkingSets(): void {
@@ -1099,11 +1113,20 @@ export class CameraUpscaler {
     })
   }
 
+  private viewOf(texture: GpuTexture): object {
+    let view = this.textureViews.get(texture)
+    if (!view) {
+      view = texture.createView()
+      this.textureViews.set(texture, view)
+    }
+    return view
+  }
+
   private draw(encoder: GpuEncoder, stage: Stage, source: GpuTexture | null, timestampWrites?: Descriptor): void {
     const entries: Descriptor[] = [{ binding: 0, resource: { buffer: stage.uniform } }]
-    if (source) entries.push({ binding: 1, resource: source.createView() })
+    if (source) entries.push({ binding: 1, resource: this.viewOf(source) })
     else entries.push({ binding: 1, resource: this.device.importExternalTexture({ source: this.config.video }) }, { binding: 2, resource: this.sampler! })
-    const pass = encoder.beginRenderPass({ colorAttachments: [{ view: stage.target.createView(), loadOp: 'clear', storeOp: 'store', clearValue: [0, 0, 0, 1] }],
+    const pass = encoder.beginRenderPass({ colorAttachments: [{ view: this.viewOf(stage.target), loadOp: 'clear', storeOp: 'store', clearValue: [0, 0, 0, 1] }],
       ...(timestampWrites ? { timestampWrites } : {}),
     })
     pass.setPipeline(stage.pipeline)
@@ -1151,6 +1174,24 @@ export class CameraUpscaler {
         this.device.pushErrorScope!('validation')
       }
 
+      const bypassSpan = this.interacting && this.presented && !this.compareOriginal
+        && Boolean(this.spanOutput) && this.stages.length >= 2
+      if (bypassSpan) {
+        const encoder = this.device.createCommandEncoder()
+        const crop = this.stages[0]!
+        const direct = this.stages[1]!
+        this.draw(encoder, crop, null)
+        this.draw(encoder, direct, crop.target)
+        encoder.copyTextureToTexture({ texture: direct.target }, { texture: this.context.getCurrentTexture() }, { ...direct.size })
+        this.device.queue.submit([encoder.finish()])
+        this.bypassedSpanDuringInteraction = true
+        this.originalValid = true
+        this.hasOutput = true
+        this.frames++
+        this.lastProcessedTime = mediaTime
+        return
+      }
+
       const infer = Boolean(this.spanOutput) && (!this.hasOutput || now >= this.nextInference - 0.5)
       const refresh = !this.spanOutput || infer
       let validationPromise: Promise<{ message: string } | null> | null = null
@@ -1171,8 +1212,14 @@ export class CameraUpscaler {
           this.inferenceFrames++
         }
         if (refresh) {
-          // Raw and enhanced use the same imported crop, transfer function and final format.
-          this.draw(encoder, this.stages[1]!, crop.target)
+          // Keep the matched raw pair on SPAN inference frames (subsequent non-infer frames overwrite
+          // `crop.target` for temporal cleaning); non-SPAN tiers rasterize `original` lazily on demand.
+          if (this.compareOriginal || infer) {
+            this.draw(encoder, this.stages[1]!, crop.target)
+            this.originalValid = true
+          } else {
+            this.originalValid = false
+          }
           for (let i = 2; i < this.stages.length; i++) {
             const stage = this.stages[i]!
             this.draw(encoder, stage, source, timer && i === this.stages.length - 1 ? { querySet: timer.query, endOfPassWriteIndex: 1 } : undefined)
@@ -1201,7 +1248,10 @@ export class CameraUpscaler {
       }
 
       if (!submitted) return
-      if (refresh) this.hasOutput = true
+      if (refresh) {
+        this.hasOutput = true
+        this.bypassedSpanDuringInteraction = false
+      }
       this.frames++
       this.lastProcessedTime = mediaTime
 
@@ -1272,6 +1322,21 @@ export class CameraUpscaler {
     } catch { this.fail('render-error') }
   }
 
+  setInteracting(active: boolean): void {
+    if (!this.canOperate() || this.interacting === active) return
+    this.interacting = active
+    if (!active && this.bypassedSpanDuringInteraction) {
+      this.temporal?.invalidate()
+      this.nextInference = -Infinity
+      this.lastProcessedTime = null
+      this.previousCallbackNow = null
+      if (this.initialized && this.prepareState === 'ready' && !this.dirty
+        && !this.config.video.seeking && this.config.video.readyState >= 2 && this.config.video.videoWidth > 0) {
+        this.frame(performance.now(), this.config.video.currentTime)
+      }
+    }
+  }
+
   setCompareOriginal(active: boolean): void {
     if (!this.canOperate() || this.compareOriginal === active) return
     this.compareOriginal = active
@@ -1283,6 +1348,10 @@ export class CameraUpscaler {
         try {
           const stage = active ? this.stages[1]! : this.stages.at(-1)!
           const encoder = this.device.createCommandEncoder()
+          if (active && !this.originalValid && this.stages[0] && this.stages[1]) {
+            this.draw(encoder, this.stages[1]!, this.stages[0]!.target)
+            this.originalValid = true
+          }
           encoder.copyTextureToTexture({ texture: stage.target }, { texture: this.context.getCurrentTexture() }, { ...stage.size })
           this.device.queue.submit([encoder.finish()])
         } catch { this.fail('render-error'); return }
@@ -1353,7 +1422,7 @@ export class CameraUpscaler {
   }
 
   async readback(original = this.compareOriginal): Promise<{ width: number; height: number; pixels: number[] }> {
-    const stage = original ? this.stages[1] : this.stages.at(-1)
+    const stage = original || this.bypassedSpanDuringInteraction ? this.stages[1] : this.stages.at(-1)
     if (!this.canOperate() || !this.hasOutput || !stage) throw new Error('Camera output unavailable')
     if (this.readbackInFlight) throw new Error('Camera readback already in progress')
     const { width, height } = stage.size
@@ -1377,6 +1446,10 @@ export class CameraUpscaler {
         buffer = this.device.createBuffer({ size: readbackBytes, usage: bufferUsage.COPY_DST | bufferUsage.MAP_READ })
         this.activeReadbackBuffer = buffer
         const encoder = this.device.createCommandEncoder()
+        if (original && !this.originalValid && this.stages[0] && this.stages[1]) {
+          this.draw(encoder, this.stages[1]!, this.stages[0]!.target)
+          this.originalValid = true
+        }
         encoder.copyTextureToBuffer({ texture: stage.target }, { buffer, bytesPerRow, rowsPerImage: height }, { width, height })
         this.device.queue.submit([encoder.finish()])
       } finally {
@@ -1433,6 +1506,7 @@ export class CameraUpscaler {
       this.config.video.removeEventListener('loadedmetadata', this.metadataChanged)
       this.config.video.removeEventListener('seeked', this.pausedFrame)
       this.config.video.removeEventListener('loadeddata', this.pausedFrame)
+      this.config.video.removeEventListener('pause', this.onVideoPause)
     }
   }
 

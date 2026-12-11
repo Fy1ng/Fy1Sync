@@ -1128,4 +1128,62 @@ describe('camera renderer scheduling, original comparison, seeking, and readback
     expect(onDowngrade).not.toHaveBeenCalled()
     expect(renderer.diagnostics().tier).toBe('performance')
   })
+
+  it('preserves matched SPAN raw/enhanced pairs across non-infer frames, skips unused original pass on non-SPAN tiers, and immediately restores enhanced output when interaction ends', async () => {
+    const onDowngrade = vi.fn()
+    renderer = await CameraUpscaler.create({ canvas, video: videoCtl.video, options, onDowngrade })
+    await Promise.resolve()
+    present(1)
+    expect(renderer.diagnostics().effectiveTier).toBe('quality')
+
+    // On an intervening non-SPAN frame, `crop` updates for temporal cleaning, while `camera-original`
+    // must NOT be re-drawn from the newer frame when entering compare mode.
+    const beginPass = vi.mocked(harness.device.createCommandEncoder)
+    present(2) // 16.67ms later -> non-infer frame
+    const encodersBeforeCompare = beginPass.mock.calls.length
+    renderer.setCompareOriginal(true)
+    expect(harness.copies.at(-1)?.label).toBe('camera-original')
+    const compareEncoder = beginPass.mock.results[encodersBeforeCompare]?.value
+    expect(compareEncoder.beginRenderPass).not.toHaveBeenCalled()
+    renderer.setCompareOriginal(false)
+
+    // Active drag/resize bypasses heavy SPAN inference and keeps live frames presenting via crop -> original -> canvas.
+    mocks.infer.mockClear()
+    mocks.clean.mockClear()
+    mocks.invalidate.mockClear()
+    harness.copies.length = 0
+    renderer.setInteracting(true)
+    for (let frame = 3; frame <= 10; frame++) present(frame)
+    expect(mocks.infer).not.toHaveBeenCalled()
+    expect(mocks.clean).not.toHaveBeenCalled()
+    expect(harness.copies.at(-1)?.label).toBe('camera-original')
+    expect(onDowngrade).not.toHaveBeenCalled()
+
+    // Releasing interaction invalidates stale temporal history and IMMEDIATELY re-renders the enhanced SPAN
+    // frame before any subsequent video callback (so pausing right after release never freezes on raw output).
+    renderer.setInteracting(false)
+    expect(mocks.invalidate).toHaveBeenCalledTimes(1)
+    expect(mocks.clean).toHaveBeenCalledTimes(1)
+    expect(mocks.infer).toHaveBeenCalledTimes(1)
+    expect(harness.copies.at(-1)?.label).toBe('camera-bilinear')
+    const enhancedRead = await renderer.readback()
+    expect(enhancedRead.width).toBe(313)
+    expect(enhancedRead.height).toBe(177)
+
+    // Non-SPAN performance tier skips drawing `camera-original` on normal frames and renders it lazily on demand.
+    renderer.dispose()
+    harness = makeDeviceHarness()
+    vi.spyOn(canvas, 'getContext').mockReturnValue(harness.context as unknown as RenderingContext)
+    installGpu(harness)
+    renderer = await CameraUpscaler.create({ canvas, video: videoCtl.video, options: { ...options, tier: 'performance' } })
+    const perfEncoders = vi.mocked(harness.device.createCommandEncoder)
+    perfEncoders.mockClear()
+    present(11)
+    // Only crop + easu + rcas (3 render passes), NOT the unused 4th `original` pass.
+    const frameEncoder = perfEncoders.mock.results[0]?.value
+    expect(frameEncoder.beginRenderPass).toHaveBeenCalledTimes(3)
+    const lazyRaw = await renderer.readback(true)
+    expect(lazyRaw.width).toBe(313)
+    expect(lazyRaw.height).toBe(177)
+  })
 })
