@@ -399,10 +399,10 @@ export async function resolveBilibili(
 
 /**
  * Match the actual quality across HLS (fMP4 / TS) and HTTP-FLV renditions.
- * Exact qn matches win first, then muxable containers (avoiding FLV+E-AC-3),
+ * Muxable containers (avoiding FLV+E-AC-3) win first, then exact qn matches,
  * then renditions within the requested qn budget (`<= requested`, preferring compatible AAC then
  * highest actual qn; if all exceed `requested`, preferring closest qn above then compatible AAC),
- * then AVC over HEVC on equal qn, then fMP4 > TS > FLV, and finally official CDNs over PCDN-only pools.
+ * then AVC over HEVC on equal qn, then official CDNs over PCDN-only pools, and finally fMP4 > TS > FLV.
  */
 function selectRenditions(payload: PlayInfoResponse, requested: number, lineAttempt = 0, disableDolby = false): RenditionCandidate[] {
   const streams = payload.data?.playurl_info?.playurl?.stream ?? []
@@ -494,22 +494,33 @@ function selectRenditions(payload: PlayInfoResponse, requested: number, lineAtte
       || Number(withinB) - Number(withinA)
       || (withinA ? (audioDiff || distDiff) : (distDiff || audioDiff))
       || Number(b.codec.codec_name === 'avc') - Number(a.codec.codec_name === 'avc')
-      || (FORMAT_RANK[b.format] ?? 0) - (FORMAT_RANK[a.format] ?? 0)
       || Number(b.hasOfficialUrl) - Number(a.hasOfficialUrl)
+      || (FORMAT_RANK[b.format] ?? 0) - (FORMAT_RANK[a.format] ?? 0)
   })
 }
 
-function isBilibiliPcdnUrl(rawUrl: string): boolean {
-  let host: string
+export function isBilibiliPcdnUrl(rawUrl: string): boolean {
+  let parsed: URL
   try {
-    host = new URL(rawUrl).hostname.toLowerCase().replace(/\.$/, '')
+    parsed = new URL(rawUrl)
   } catch {
     return false
   }
-  return /(?:^|\.)mcdn(?:[.-]|$)/.test(host)
-    || /(?:^|\.)pcdn(?:[.-]|$)/.test(host)
+  const host = parsed.hostname.toLowerCase().replace(/\.$/, '')
+  const osParam = parsed.searchParams.get('os')?.toLowerCase()
+  const nonDefaultPort = parsed.port !== ''
+    && !((parsed.protocol === 'https:' && parsed.port === '443') || (parsed.protocol === 'http:' && parsed.port === '80'))
+  return /(?:^|[.-])mcdn(?:[.-]|\d|$)/.test(host)
+    || /(?:^|[.-])pcdn(?:[.-]|\d|$)/.test(host)
     || /(?:^|\.)szbdyd\.com$/.test(host)
-    || /^xy\d+x\d+x\d+x\d+xy\./.test(host)
+    || /(?:^|\.)mountaintoys\.cn$/.test(host)
+    || /(?:^|\.)(?:nexusedgeio|ahdohpiechei)\.com$/.test(host)
+    || /^xy[0-9a-f]{1,4}(?:x[0-9a-f]{1,4}){3,}xy\./.test(host)
+    || /^(?:\d{1,3}\.){3}\d{1,3}$/.test(host)
+    || (host.startsWith('[') && host.endsWith(']'))
+    || nonDefaultPort
+    || osParam === 'mcdn'
+    || osParam === 'pcdn'
 }
 
 /** Prefer official/regular CDNs while retaining mcdn/PCDN hosts at the tail of the rotation pool. */

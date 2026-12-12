@@ -466,4 +466,132 @@ describe('Douyu multi-CDN rotation and cookie downgrade transparency', () => {
     const fallbackOnHttp = await resolveDouyu('9999', deps({ douyuCookie: 'acf_uid=1', preferHighestQuality: true, fetchJson: throw2k }))
     expect(fallbackOnHttp).toMatchObject({ ok: true, stream: { quality: '0', notes: [] } })
   })
+
+  it('deprioritizes a shared scdn default behind regular CDNs and switches off scdn on attempt 0', async () => {
+    expect(parseDouyuCdns([
+      { name: '线路1', cdn: 'scdncmccnemg' },
+      { name: '线路5', cdn: 'tct-h5' },
+      { name: '线路7', cdn: 'hw-h5' },
+      { name: '共享2', cdn: 'scdncuh5' },
+    ], 'scdncmccnemg')).toEqual(['tct-h5', 'hw-h5', 'scdncmccnemg', 'scdncuh5'])
+
+    // When only shared scdn lines exist, keep the active shared CDN at index 0 to avoid a redundant POST.
+    expect(parseDouyuCdns([
+      { name: '共享1', cdn: 'scdncth5' },
+      { name: '共享2', cdn: 'scdncuh5' },
+    ], 'scdncuh5')).toEqual(['scdncuh5', 'scdncth5'])
+
+    const cdnsWithName = [
+      { name: '线路1', cdn: 'scdncmccnemg' },
+      { name: '线路5', cdn: 'tct-h5' },
+      { name: '线路7', cdn: 'hw-h5' },
+    ]
+    const playBodies: string[] = []
+    const makeFetch = (failCdn?: string) => vi.fn(async (url: string, init?: RequestInit) => {
+      if (url.includes('getEncryption')) return { error: 0, data: encryption }
+      const requestedCdn = new URLSearchParams(String(init?.body)).get('cdn') ?? ''
+      playBodies.push(requestedCdn)
+      if (failCdn && requestedCdn === failCdn) return { error: 500, msg: 'cdn unavailable' }
+      const actualCdn = requestedCdn || 'scdncmccnemg'
+      return {
+        error: 0,
+        data: {
+          ...play.data,
+          rtmp_cdn: actualCdn,
+          rtmp_url: `http://${actualCdn}.douyucdn.invalid/live`,
+          rtmp_live: '9999.flv?signature=fixture',
+          cdnsWithName,
+        },
+      }
+    })
+
+    // Attempt 0: detects scdn default and immediately rotates to regular CDN tct-h5.
+    const r0 = await resolveDouyu('9999', deps({ fetchJson: makeFetch(), lineAttempt: 0 }))
+    expect(r0).toMatchObject({ ok: true, stream: { cdnLineCount: 3, douyuWatchCdn: 'tct-h5', url: 'http://tct-h5.douyucdn.invalid/live/9999.flv?signature=fixture' } })
+    expect(playBodies).toEqual(['', 'tct-h5'])
+
+    // Attempt 1: rotates to second regular CDN hw-h5.
+    playBodies.length = 0
+    const r1 = await resolveDouyu('9999', deps({ fetchJson: makeFetch(), lineAttempt: 1 }))
+    expect(r1).toMatchObject({ ok: true, stream: { cdnLineCount: 3, douyuWatchCdn: 'hw-h5', url: 'http://hw-h5.douyucdn.invalid/live/9999.flv?signature=fixture' } })
+    expect(playBodies).toEqual(['', 'hw-h5'])
+
+    // Attempt 2: only after regular CDNs are exhausted, falls back to scdncmccnemg without a redundant POST.
+    playBodies.length = 0
+    const r2 = await resolveDouyu('9999', deps({ fetchJson: makeFetch(), lineAttempt: 2 }))
+    expect(r2).toMatchObject({ ok: true, stream: { cdnLineCount: 3, douyuWatchCdn: 'scdncmccnemg', url: 'http://scdncmccnemg.douyucdn.invalid/live/9999.flv?signature=fixture' } })
+    expect(playBodies).toEqual([''])
+
+    // If regular tct-h5 rejects on attempt 0, gracefully keeps the working scdn stream instead of failing startup.
+    playBodies.length = 0
+    const rFallback = await resolveDouyu('9999', deps({ fetchJson: makeFetch('tct-h5'), lineAttempt: 0 }))
+    expect(rFallback).toMatchObject({ ok: true, stream: { douyuWatchCdn: 'scdncmccnemg' } })
+    expect(playBodies).toEqual(['', 'tct-h5'])
+
+    // If regular tct-h5 silently downgrades rate=0 -> rate=4 AND omits rate=0 from its multirates list,
+    // reject the downgrade using the original active multirates menu and preserve confirmed rate=0.
+    playBodies.length = 0
+    const rTruncatedDowngrade = await resolveDouyu('9999', deps({
+      lineAttempt: 0,
+      fetchJson: vi.fn(async (url: string, init?: RequestInit) => {
+        if (url.includes('getEncryption')) return { error: 0, data: encryption }
+        const requestedCdn = new URLSearchParams(String(init?.body)).get('cdn') ?? ''
+        playBodies.push(requestedCdn)
+        if (requestedCdn === 'tct-h5') {
+          return {
+            error: 0,
+            data: {
+              ...play.data,
+              rate: 4,
+              rtmp_cdn: 'tct-h5',
+              rtmp_url: 'http://tct-h5.douyucdn.invalid/live',
+              cdnsWithName,
+              multirates: [{ name: '蓝光4M', rate: 4 }, { name: '超清', rate: 3 }, { name: '高清', rate: 2 }],
+            },
+          }
+        }
+        return {
+          error: 0,
+          data: {
+            ...play.data,
+            rate: 0,
+            rtmp_cdn: 'scdncmccnemg',
+            rtmp_url: 'http://scdncmccnemg.douyucdn.invalid/live',
+            cdnsWithName,
+            multirates,
+          },
+        }
+      }),
+    }))
+    expect(rTruncatedDowngrade).toMatchObject({
+      ok: true,
+      stream: {
+        quality: '0',
+        douyuWatchCdn: 'scdncmccnemg',
+        url: 'http://scdncmccnemg.douyucdn.invalid/live/9999.flv?signature=fixture',
+      },
+    })
+    expect(playBodies).toEqual(['', 'tct-h5'])
+
+    // When only scdn CDNs exist, attempt 0 makes a single POST with no redundant switch.
+    playBodies.length = 0
+    const scdnOnly = await resolveDouyu('9999', deps({
+      lineAttempt: 0,
+      fetchJson: vi.fn(async (url: string, init?: RequestInit) => {
+        if (url.includes('getEncryption')) return { error: 0, data: encryption }
+        playBodies.push(new URLSearchParams(String(init?.body)).get('cdn') ?? '')
+        return {
+          error: 0,
+          data: {
+            ...play.data,
+            rtmp_cdn: 'scdncmccnemg',
+            rtmp_url: 'http://scdncmccnemg.douyucdn.invalid/live',
+            cdnsWithName: [{ name: '共享1', cdn: 'scdncmccnemg' }, { name: '共享2', cdn: 'scdncuh5' }],
+          },
+        }
+      }),
+    }))
+    expect(scdnOnly).toMatchObject({ ok: true, stream: { cdnLineCount: 2, douyuWatchCdn: 'scdncmccnemg' } })
+    expect(playBodies).toEqual([''])
+  })
 })

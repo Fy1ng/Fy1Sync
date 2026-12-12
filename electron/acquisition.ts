@@ -7,7 +7,7 @@ import { mediaChild, mediaEntry, type MediaAccess } from '../server/mediaAccess'
 import { probeMediaKind } from '../server/mediaProbe'
 import { inspectDirectHlsStream } from '../server/platforms/directHls'
 import { detectPlatform, resolveStream, type PlatformKind, type QualityOption, type ResolveResult, type ResolvedStream } from '../server/platforms'
-import type { ResolveFailure, YouTubeLowBitrateCodec } from '../server/platforms/types'
+import type { ResolveFailure, VideoCodec, YouTubeLowBitrateCodec } from '../server/platforms/types'
 import { isYouTubeRefusal, YOUTUBE_REFUSALS, youtubeAdaptiveFormats, youtubeFormats, youtubeSeparatedHlsFormats } from '../server/platforms/youtube'
 import { isHuyaRestrictedQuality, normalizeHuyaEndpoint, orderHuyaFallbackQualities } from '../server/platforms/huya'
 import { hasExplicitDirectHeaders, type DirectStreamOptions } from '../src/core/directStream'
@@ -17,7 +17,7 @@ import { checkUrlSyntax, ProxyError, type Resolver } from '../server/safeFetch'
 import { directNetwork, networkContext, parseCustomProxyRoute, type NetworkContext } from '../server/networkPolicy'
 import { StreamFailureError, classifyNetworkFailure, sanitizeRefusalDetail, streamFailureForCode, type StreamFailure } from '../server/networkFailure'
 import { isExtraStreamId, isStreamId, type StreamId } from './streamIdentity'
-import { isPostPublishQualityFallbackFailure, type BufferInput, type BufferManager, type BufferResolveOptions, type BufferStartOptions, type BufferState, type BufferStreamMetadata, type StagedBuffer } from './bufferManager'
+import { isPostPublishQualityFallbackFailure, type BufferInput, type BufferLastRunInfo, type BufferManager, type BufferResolveOptions, type BufferStartOptions, type BufferState, type BufferStreamMetadata, type StagedBuffer } from './bufferManager'
 import { createRtmpRedirectState, type RtmpRedirectState } from './rtmpClient'
 import type { LoginManager } from './login'
 import { getYouTubeExtractionBinding, youtubeSingleRouteDigest, type YtDlpDiagnostic } from './ytdlp'
@@ -138,6 +138,8 @@ const DETERMINISTIC_REFUSAL_CODES = new Set([
 const MAX_HUYA_AUTH_FALLBACKS = 5
 const MAX_HUYA_PRE_SEGMENT_CDNS = 3
 const MAX_BILIBILI_CODEC_FALLBACKS = 4
+const BILIBILI_POST_PUBLISH_FORMAT_FALLBACK_FAILURES = 2
+const MAX_BILIBILI_POST_PUBLISH_FORMAT_PROBES = 2
 /** Compact DVR retention window (seconds) for extra split-screen streams in extreme performance mode. */
 const COMPACT_EXTRA_RETAIN_SECONDS = 45
 
@@ -740,6 +742,16 @@ export class Acquisition implements AcquisitionService {
         unpublishedStrategyAuthProof = undefined
       }
       let hasPublishedSegment = false
+      let publishedLowLatency: boolean | undefined
+      const biliPostPublishExcludedFormats = new Set<'fmp4' | 'ts' | 'flv'>()
+      let biliUnstableFormat: 'fmp4' | 'ts' | 'flv' | undefined
+      let biliUnstableFormatFailures = 0
+      let biliFormatCycleOffset = 0
+      let biliCurrentRunFormat: 'fmp4' | 'ts' | 'flv' | undefined
+      let publishedBiliQualityNumeric: number | undefined
+      let publishedBiliQualityId: string | undefined
+      let publishedBiliVideoCodec: VideoCodec | 'avc' | undefined
+      let publishedBiliAudioCodec: 'eac3' | undefined
       const triedHuyaEndpoints = new Set<string>()
       const huyaUnstableEndpoints = new Set<string>()
       let huyaUnstableFailures = 0
@@ -802,7 +814,6 @@ export class Acquisition implements AcquisitionService {
           failedFormatIds.add(lastResolvedFormatId)
         }
         const reuse = initial && !hlsOnly
-        const attemptIndex = reuse ? 0 : ++reconnectAttempt
         const reconnect = !reuse && detected === 'youtube' ? this.deps.diagnostics?.begin(role, hlsOnly ? 'hls-recovery' : 'reconnect') : undefined
         const stillOwned = () => attemptActive && !this.disposed && (
           attemptCommitted
@@ -859,6 +870,45 @@ export class Acquisition implements AcquisitionService {
             resolved = attemptFirst
           } else {
             const lastRun = resolveOptions?.lastRun
+            const biliInlineFormatFallbackAllowed = attemptFirst.stream.platform === 'bilibili'
+              && (attemptCommitted || hasPublishedSegment)
+              && publishedLowLatency === false
+            let biliSwitchedFormat = false
+            if (biliInlineFormatFallbackAllowed && lastRun) {
+              if (lastRun.stable) {
+                biliUnstableFormat = undefined
+                biliUnstableFormatFailures = 0
+                biliFormatCycleOffset = 0
+              } else if (biliCurrentRunFormat && isBilibiliPostPublishFormatFallbackFailure(lastRun)) {
+                // Non-blamable local DNS/proxy failures are intentionally ignored without advancing or erasing upstream counts.
+                if (biliUnstableFormat === biliCurrentRunFormat) {
+                  biliUnstableFormatFailures += 1
+                } else {
+                  biliUnstableFormat = biliCurrentRunFormat
+                  biliUnstableFormatFailures = 1
+                }
+                if (biliUnstableFormatFailures >= BILIBILI_POST_PUBLISH_FORMAT_FALLBACK_FAILURES) {
+                  biliPostPublishExcludedFormats.add(biliCurrentRunFormat)
+                  biliUnstableFormat = undefined
+                  biliUnstableFormatFailures = 0
+                  biliSwitchedFormat = true
+                }
+              }
+            }
+            const attemptIndex = (() => {
+              if (lastRun?.stable) {
+                reconnectAttempt = 0
+                return 0
+              }
+              if (biliSwitchedFormat) {
+                reconnectAttempt = biliFormatCycleOffset
+                return biliFormatCycleOffset
+              }
+              if (lastRun?.reason === 'source-resolve-failed') {
+                return reconnectAttempt
+              }
+              return ++reconnectAttempt
+            })()
             const hasHuyaFallbackCandidates = (qualities: readonly QualityOption[] | undefined, extraExcluded?: string): boolean => {
               if (huyaBudget.remaining <= 0) return false
               const excluded = new Set(triedHuyaQualities)
@@ -917,6 +967,25 @@ export class Acquisition implements AcquisitionService {
                   : (huyaRestrictedPostCommit && huyaCanPostCommitFallback && huyaUnstableEndpoints.size > 0
                     ? huyaUnstableEndpoints
                     : undefined)
+            const biliFormatFallbackActive = biliInlineFormatFallbackAllowed && biliPostPublishExcludedFormats.size > 0
+            const buildBiliExcludeFormats = (): ReadonlySet<'fmp4' | 'ts' | 'flv'> => (
+              biliPostPublishExcludedFormats.size > 0
+                ? new Set([...biliExcludeFormats, ...biliPostPublishExcludedFormats])
+                : biliExcludeFormats
+            )
+            const effectiveBiliTargetQuality = (() => {
+              if (!biliFormatFallbackActive || !publishedBiliQualityId) return effectiveTargetQuality
+              const targetNum = Number(effectiveTargetQuality)
+              if (
+                !effectiveTargetQuality
+                || effectiveTargetQuality === 'auto'
+                || (publishedBiliQualityNumeric !== undefined && Number.isFinite(targetNum) && targetNum > publishedBiliQualityNumeric)
+              ) {
+                return publishedBiliQualityId
+              }
+              return effectiveTargetQuality
+            })()
+            const effectivePreferHighestQuality = biliFormatFallbackActive ? false : options.preferHighestQuality
             const canFallbackDouyuAuto = detected === 'douyu' && pinnedDouyuAuto
               && Boolean(targetQuality) && targetQuality !== 'auto' && targetQuality !== '0'
             let douyuPinnedError: unknown
@@ -932,11 +1001,11 @@ export class Acquisition implements AcquisitionService {
             } else {
               try {
                 resolved = await this.runWithExtractionGuard(network, usedAdaptiveReconnect, guardedNetwork =>
-                  this.resolveInput(reconnectInput, platform, effectiveTargetQuality, forcedHlsOnly ? false : preferAdaptive, forcedHlsOnly, selection.stream.sourceRoom, guardedNetwork, reconnect ?? diagnostic, selection.direct, attemptIndex, {
+                  this.resolveInput(reconnectInput, platform, effectiveBiliTargetQuality, forcedHlsOnly ? false : preferAdaptive, forcedHlsOnly, selection.stream.sourceRoom, guardedNetwork, reconnect ?? diagnostic, selection.direct, attemptIndex, {
                     disableDolby: biliDisableDolby,
-                    excludeFormats: biliExcludeFormats,
+                    excludeFormats: biliFormatFallbackActive ? buildBiliExcludeFormats() : biliExcludeFormats,
                     preferHardwareCodecs,
-                    preferHighestQuality: options.preferHighestQuality,
+                    preferHighestQuality: effectivePreferHighestQuality,
                     compactStream: options.compactStream,
                     excludeVideoCodecs: options.excludeVideoCodecs,
                     ...(detected === 'youtube' && forcedHlsOnly && failedFormatIds.size > 0
@@ -957,6 +1026,74 @@ export class Acquisition implements AcquisitionService {
                 }
                 douyuPinnedError = error
                 resolved = { ok: false, failure: { code: 'upstream-error', message: '原画质暂不可用' } }
+              }
+            }
+            // Post-publish Bilibili container fallback guard & self-lock reset:
+            // reject upward quality jumps, unmuxable FLV+E-AC-3, or codec flips that would break the
+            // established rewind buffer boundary; probe remaining formats within a strict bound, and
+            // clear post-publish exclusions once exhausted while advancing `biliFormatCycleOffset`
+            // so multi-CDN formats never stall before reaching later CDN slots (e.g. index 2+).
+            const isHardRejectedBiliPostPublishStream = (stream: ResolvedStream): boolean => {
+              if (publishedBiliQualityNumeric !== undefined) {
+                const actualNum = Number(stream.quality)
+                if (Number.isFinite(actualNum) && actualNum > publishedBiliQualityNumeric) return true
+              }
+              if (stream.inputContainer === 'flv' && stream.audioCodec === 'eac3') return true
+              return false
+            }
+            if (biliFormatFallbackActive && stillOwned()) {
+              const isFormatExhaustedResult = (res: ResolveResult): boolean =>
+                !res.ok && (res.failure.code === 'needs-manual-url' || res.failure.code === 'unsupported-url')
+              const isRejectedFallbackStream = (stream: ResolvedStream): boolean =>
+                isHardRejectedBiliPostPublishStream(stream)
+                || (publishedBiliVideoCodec !== undefined && (stream.videoCodec ?? 'avc') !== publishedBiliVideoCodec)
+                || publishedBiliAudioCodec !== stream.audioCodec
+              let probes = 0
+              while (resolved.ok && isRejectedFallbackStream(resolved.stream) && probes < MAX_BILIBILI_POST_PUBLISH_FORMAT_PROBES && stillOwned()) {
+                probes += 1
+                if (resolved.stream.inputContainer) {
+                  biliPostPublishExcludedFormats.add(resolved.stream.inputContainer)
+                } else {
+                  break
+                }
+                resolved = await this.runWithExtractionGuard(network, false, guardedNetwork =>
+                  this.resolveInput(reconnectInput, platform, effectiveBiliTargetQuality, preferAdaptive, false, selection.stream.sourceRoom, guardedNetwork, reconnect ?? diagnostic, selection.direct, biliFormatCycleOffset, {
+                    disableDolby: biliDisableDolby,
+                    excludeFormats: buildBiliExcludeFormats(),
+                    preferHardwareCodecs,
+                    preferHighestQuality: false,
+                    compactStream: options.compactStream,
+                    excludeVideoCodecs: options.excludeVideoCodecs,
+                  }),
+                )
+              }
+              const exhausted = isFormatExhaustedResult(resolved)
+                || (resolved.ok && isRejectedFallbackStream(resolved.stream))
+              if (exhausted && stillOwned()) {
+                biliPostPublishExcludedFormats.clear()
+                biliUnstableFormat = undefined
+                biliUnstableFormatFailures = 0
+                biliFormatCycleOffset += BILIBILI_POST_PUBLISH_FORMAT_FALLBACK_FAILURES
+                reconnectAttempt = biliFormatCycleOffset
+                resolved = await this.runWithExtractionGuard(network, false, guardedNetwork =>
+                  this.resolveInput(reconnectInput, platform, effectiveBiliTargetQuality, preferAdaptive, false, selection.stream.sourceRoom, guardedNetwork, reconnect ?? diagnostic, selection.direct, biliFormatCycleOffset, {
+                    disableDolby: biliDisableDolby,
+                    excludeFormats: biliExcludeFormats,
+                    preferHardwareCodecs,
+                    preferHighestQuality: false,
+                    compactStream: options.compactStream,
+                    excludeVideoCodecs: options.excludeVideoCodecs,
+                  }),
+                )
+                if (resolved.ok && isHardRejectedBiliPostPublishStream(resolved.stream)) {
+                  resolved = {
+                    ok: false,
+                    failure: {
+                      code: 'upstream-error',
+                      message: '哔哩哔哩暂未返回兼容画质的直播流',
+                    },
+                  }
+                }
               }
             }
             // Post-publish Huya fallback: if a 4K/restricted tier exhausts all CDNs without stabilizing
@@ -1249,6 +1386,11 @@ export class Acquisition implements AcquisitionService {
         if (runResolvedStream.platform === 'youtube') {
           lastResolvedFormatId = runResolvedStream.quality
         }
+        if (runResolvedStream.platform === 'bilibili') {
+          biliCurrentRunFormat = runResolvedStream.inputContainer
+        } else {
+          biliCurrentRunFormat = undefined
+        }
         if (runResolvedStream.platform === 'huya') {
           const normalizedEndpoint = normalizeHuyaEndpoint(runResolvedStream.url)
           huyaCurrentRunEndpoint = normalizedEndpoint
@@ -1408,6 +1550,17 @@ export class Acquisition implements AcquisitionService {
           runPublished = true
           if (attemptCommitted) detachThisRunAuthWatcher()
           hasPublishedSegment = true
+          const nextLowLatency = lowLatency !== undefined ? lowLatency : Boolean(this.deps.buffer.stateOf?.(role)?.lowLatency)
+          publishedLowLatency = nextLowLatency
+          if (runResolvedStream.platform === 'bilibili' && biliPostPublishExcludedFormats.size === 0) {
+            const pubQn = Number(runResolvedStream.quality)
+            if (Number.isFinite(pubQn) && pubQn > 0) {
+              publishedBiliQualityNumeric = pubQn
+              publishedBiliQualityId = runResolvedStream.quality
+            }
+            publishedBiliVideoCodec = runResolvedStream.videoCodec ?? 'avc'
+            publishedBiliAudioCodec = runResolvedStream.audioCodec
+          }
           triedHuyaEndpoints.clear()
           selection.stream = retainAdaptiveQualities(selection.stream, runResolvedStream)
           selection.quality = selection.stream.quality ?? selection.quality
@@ -1441,7 +1594,6 @@ export class Acquisition implements AcquisitionService {
           active.lastDeterministicRefusal = undefined
           const prev = active.publicStream
           const rotated = containerRotated || prev.url !== publishedUrl
-          const nextLowLatency = lowLatency !== undefined ? lowLatency : Boolean(this.deps.buffer.stateOf?.(role)?.lowLatency)
           const codecChanged = prev.videoCodec !== selection.stream.videoCodec
             || prev.audioCodec !== selection.stream.audioCodec
             || Boolean(prev.lowLatency) !== nextLowLatency
@@ -1605,7 +1757,10 @@ export class Acquisition implements AcquisitionService {
           headers: media ? undefined : runResolvedStream.headers
             ?? (!media && runResolvedStream.platform === 'bilibili' ? { Referer: 'https://live.bilibili.com/' } : undefined),
           ...(runResolvedStream.platform === 'direct' || runResolvedStream.platform === 'twitch' || runResolvedStream.audioUrl ? { fmp4: true } : {}),
-          ...(options.compactStream && isExtraStreamId(role) ? { lowLatency: false } : {}),
+          ...((options.compactStream && isExtraStreamId(role))
+            || (runResolvedStream.platform === 'bilibili' && (attemptCommitted || hasPublishedSegment) && publishedLowLatency === false)
+            ? { lowLatency: false }
+            : {}),
           ...(directNonAac ? { aacAdtsToAsc: false } : {}),
           ...(runResolvedStream.adaptive ? { adaptive: runResolvedStream.adaptive, refreshAdaptive } : {}),
           ...(videoCodec ? { videoCodec } : {}),
@@ -1846,6 +2001,16 @@ export class Acquisition implements AcquisitionService {
         const liveBufferState = this.deps.buffer.stateOf?.(role)
         const liveLowLatency = Boolean(liveBufferState?.lowLatency)
         const liveRetainSeconds = liveBufferState?.retainSeconds ?? effectiveRetainSeconds
+        if (publishedLowLatency === undefined) publishedLowLatency = liveLowLatency
+        if (selection.stream.platform === 'bilibili' && publishedBiliVideoCodec === undefined) {
+          const pubQn = Number(selection.stream.quality)
+          if (Number.isFinite(pubQn) && pubQn > 0) {
+            publishedBiliQualityNumeric = pubQn
+            publishedBiliQualityId = selection.stream.quality
+          }
+          publishedBiliVideoCodec = selection.stream.videoCodec ?? 'avc'
+          publishedBiliAudioCodec = selection.stream.audioCodec
+        }
         const publicSelection = toPublicStream(selection.stream, localUrl, bufferGeneration, notes, generation, liveLowLatency, liveRetainSeconds)
         this.activeSlots.set(role, {
           generation,
@@ -3851,6 +4016,29 @@ function isMediaAuthDeniedFailure(failure: { status?: number; source?: string })
 function isCodecRemuxFailure(failure: { code?: string; reason?: string }): boolean {
   const code = failure.reason ?? failure.code
   return code === 'media-codec-unsupported' || code === 'media-format-invalid'
+}
+
+const BILIBILI_LOCAL_TRANSPORT_FAILURE_CODES = new Set([
+  'dns-failed',
+  'connection-refused',
+  'tls-certificate',
+  'tls-failed',
+  'proxy-resolution-failed',
+  'proxy-unreachable',
+  'proxy-rejected',
+  'proxy-failed',
+  'media-network-boundary',
+  'policy-rejected',
+])
+
+function isBilibiliPostPublishFormatFallbackFailure(lastRun: BufferLastRunInfo): boolean {
+  if (lastRun.stable) return false
+  if (lastRun.reason !== 'upstream-ended' && lastRun.reason !== 'upstream-stalled' && lastRun.reason !== 'playback-not-ready') {
+    return false
+  }
+  if (lastRun.failure?.stage === 'proxy' || lastRun.failure?.stage === 'resolve') return false
+  if (lastRun.failure?.code && BILIBILI_LOCAL_TRANSPORT_FAILURE_CODES.has(lastRun.failure.code)) return false
+  return true
 }
 
 function qualityLabel(stream: ResolvedStream, fallbackId?: string): string {
