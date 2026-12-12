@@ -6,6 +6,8 @@ export interface FrameHashConfig {
   regions: Record<SourceRole, RoiRect>
   masks: RoiRect[]
   commentaryCameraCrop?: RoiRect | null
+  /** Optional visual scene sensitivity (0..100, default 50) forwarded to `evaluateSceneRelation`. */
+  sceneSensitivity?: number
 }
 export type HashRequest =
   | { type: 'reset'; role?: SourceRole; preserveHistory?: boolean }
@@ -20,6 +22,7 @@ export type HashRequest =
       nowWall?: number
       minCapturedAt?: number
       requireVerifiedMapping?: boolean
+      sensitivity?: number
       verifiedMapping?: SceneVerifiedMapping | null
       verifiedMappingHistoryGen?: Record<SourceRole, number>
     }

@@ -16,6 +16,11 @@ import { normalizeSteps } from '../ui/controls/manualOffset'
 import type { RoiRect } from '../core/profileSchema'
 import type { SourceRole } from '../core/types'
 import { normalizeBasicClockMemory, type BasicClockMemoryEntry } from '../core/basicClockMemory'
+import {
+  DEFAULT_AUTO_SWITCH_SENSITIVITY,
+  normalizeAutoSwitchSensitivity,
+  type AutoSwitchSensitivitySettings,
+} from '../sync/autoSwitchCommentary'
 import { DEFAULT_SHORTCUTS, normalizeShortcuts, type ShortcutBindings } from './shortcuts'
 
 export const SETTINGS_KEY = 'stream-sync.settings.v1'
@@ -64,6 +69,8 @@ export interface AppSettings {
   autoSwitchCommentary: boolean
   /** Automatically return to official once diverged streams consistently match again. */
   autoSwitchBackToOfficial: boolean
+  /** Sensitivity preset and custom fine-tuning parameters for automatic commentary switching. */
+  autoSwitchSensitivity: AutoSwitchSensitivitySettings
   /** Imperceptibly catch up small live-stream drift via micro playbackRate nudging. */
   liveAutoDriftCatchup: boolean
   /** Show the manual alignment nudge/readout capsule in the player dock. Hidden by default; shortcuts stay active. */
@@ -115,6 +122,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   autoSyncIntervalSeconds: 30,
   autoSwitchCommentary: false,
   autoSwitchBackToOfficial: true,
+  autoSwitchSensitivity: { ...DEFAULT_AUTO_SWITCH_SENSITIVITY },
   liveAutoDriftCatchup: true,
   showManualAdjustControls: false,
   recognitionMode: 'frame-hash',
@@ -235,6 +243,7 @@ export function mergeSettings(raw: unknown): AppSettings {
     autoSyncIntervalSeconds: clamp(stored.autoSyncIntervalSeconds, 10, 600, 30),
     autoSwitchCommentary: boolean(stored.autoSwitchCommentary, defaults.autoSwitchCommentary),
     autoSwitchBackToOfficial: boolean(stored.autoSwitchBackToOfficial, defaults.autoSwitchBackToOfficial),
+    autoSwitchSensitivity: normalizeAutoSwitchSensitivity(stored.autoSwitchSensitivity),
     liveAutoDriftCatchup: boolean(stored.liveAutoDriftCatchup, defaults.liveAutoDriftCatchup),
     showManualAdjustControls: boolean(stored.showManualAdjustControls, defaults.showManualAdjustControls),
     savedRoomSystemNotice: boolean(stored.savedRoomSystemNotice, defaults.savedRoomSystemNotice),

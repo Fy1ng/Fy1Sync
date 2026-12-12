@@ -145,6 +145,7 @@ self.onmessage = (event: MessageEvent<HashRequest>) => {
           appliedOffsetSeconds: request.appliedOffsetSeconds,
           verifiedMapping: usableMapping,
           requireVerifiedMapping: request.requireVerifiedMapping,
+          ...(request.sensitivity !== undefined ? { sensitivity: request.sensitivity } : {}),
           nowWall: request.nowWall,
           minCapturedAt: request.minCapturedAt,
         })

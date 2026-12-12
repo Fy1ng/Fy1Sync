@@ -12,6 +12,7 @@ import { sanitizeDiagnosticReport } from '../../electron/diagnosticSanitizer'
 import { errorDetails, redactErrorText, type ErrorDetails } from '../core/errorDetails'
 import { createFeedbackReport } from './diagnosticReport'
 import type { AppSettings } from './settings'
+import { resolveAutoSwitchSensitivity, type AutoSwitchSensitivitySettings } from '../sync/autoSwitchCommentary'
 
 export interface FeedbackTrigger {
   /** Human-readable summary of the triggering problem or error. */
@@ -35,6 +36,7 @@ export interface FeedbackRendererSettings {
   performanceMode: boolean
   autoSwitchCommentary: boolean
   autoSwitchBackToOfficial: boolean
+  autoSwitchSensitivity?: AutoSwitchSensitivitySettings
   liveAutoDriftCatchup: boolean
   showManualAdjustControls: boolean
   largeStepSeconds: number
@@ -133,6 +135,23 @@ const CAMERA_UPSCALE_LABEL: Record<string, string> = {
   quality: '清晰',
 }
 
+const AUTO_SWITCH_SENSITIVITY_LABEL: Record<AutoSwitchSensitivitySettings['preset'], string> = {
+  conservative: '保守',
+  balanced: '标准',
+  sensitive: '灵敏',
+  custom: '自定义',
+}
+
+function formatAutoSwitchSensitivity(raw: AutoSwitchSensitivitySettings | undefined): string {
+  if (!raw) return ''
+  const resolved = resolveAutoSwitchSensitivity(raw)
+  const label = AUTO_SWITCH_SENSITIVITY_LABEL[resolved.preset]
+  if (resolved.preset === 'custom') {
+    return `，灵敏度 ${label}(差异${resolved.visual}%/切出${resolved.divergeSeconds}s/切回${resolved.recoverSeconds}s)`
+  }
+  return `，灵敏度 ${label}`
+}
+
 function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 }
@@ -209,6 +228,7 @@ export function pickSafeRendererSettings(settings: AppSettings): FeedbackRendere
     performanceMode: settings.performanceMode,
     autoSwitchCommentary: settings.autoSwitchCommentary,
     autoSwitchBackToOfficial: settings.autoSwitchBackToOfficial,
+    autoSwitchSensitivity: { ...settings.autoSwitchSensitivity },
     liveAutoDriftCatchup: settings.liveAutoDriftCatchup,
     showManualAdjustControls: settings.showManualAdjustControls,
     largeStepSeconds: settings.largeStepSeconds,
@@ -412,7 +432,8 @@ export function formatFeedbackReport(input: FormatFeedbackReportInput): string {
     const stepText = typeof s.largeStepSeconds === 'number' && typeof s.smallStepSeconds === 'number'
       ? `${s.largeStepSeconds}s / Shift ${s.smallStepSeconds}s` : '未知'
     const thresholdText = typeof s.seekThresholdSeconds === 'number' ? `${s.seekThresholdSeconds}s` : '未知'
-    lines.push(`- 对齐与控制: 画面不一致切解说 ${onOff(s.autoSwitchCommentary)}（自动切回 ${onOff(s.autoSwitchBackToOfficial)}） / 防漂移 ${onOff(s.liveAutoDriftCatchup)} / 步长 ${stepText} / 跳转门槛 ${thresholdText} / 快捷键 ${onOff(s.shortcutsEnabled)}`)
+    const sensitivityText = formatAutoSwitchSensitivity(s.autoSwitchSensitivity)
+    lines.push(`- 对齐与控制: 画面不一致切解说 ${onOff(s.autoSwitchCommentary)}（自动切回 ${onOff(s.autoSwitchBackToOfficial)}${sensitivityText}） / 防漂移 ${onOff(s.liveAutoDriftCatchup)} / 步长 ${stepText} / 跳转门槛 ${thresholdText} / 快捷键 ${onOff(s.shortcutsEnabled)}`)
     lines.push(`- 弹幕: ${onOff(s.danmakuEnabled)} / 浮于摄像头上方 ${onOff(s.danmakuOverCamera)} / 悬停暂停 ${onOff(s.danmakuHoverPause)}`)
   }
 

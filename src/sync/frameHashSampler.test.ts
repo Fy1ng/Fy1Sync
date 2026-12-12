@@ -1660,4 +1660,109 @@ describe('FrameHashSampler scene checks & real-worker invariants', () => {
       self.onmessage = origOnMessage
     }
   })
+
+  it('forwards sceneSensitivity to the worker, discards stale replies on mid-flight sensitivity change, and preserves verifiedMapping', async () => {
+    let monoClock = 10_000
+    let sceneSensitivity = 50
+    const videos = { official: makeVideo('official', 0), commentary: makeVideo('commentary', 0) }
+
+    const sampler = new FrameHashSampler({
+      video: role => videos[role],
+      revision: () => ({
+        sourceGeneration: 1,
+        attachmentGeneration: 1,
+        mediaResetRevision: 0,
+        observationRevision: 0,
+        continuity: '1:0:0',
+        seekRevision: 0,
+        nativeSeekRevision: 0,
+        readinessDropRevision: 0,
+      }),
+      config: () => ({
+        regions: { official: { x: 0, y: 0, w: 1, h: 1 }, commentary: { x: 0, y: 0, w: 1, h: 1 } },
+        masks: [],
+        sceneSensitivity,
+      }),
+      monotonicNow: () => monoClock,
+      onStatus: () => {},
+    })
+
+    const worker = workerInstance!
+    const origOnMessage = self.onmessage
+    const seenRequests: HashRequest[] = []
+    let heldReply: Extract<HashResponse, { type: 'scene' }> | null = null
+    let holdNextSceneReply = false
+    vi.stubGlobal('postMessage', (data: HashResponse) => {
+      if (data.type === 'scene' && holdNextSceneReply) {
+        holdNextSceneReply = false
+        heldReply = data
+        return
+      }
+      worker.onmessage?.(new MessageEvent('message', { data }))
+    })
+    vi.resetModules()
+    await import('./frameHash.worker')
+    const realHandler = self.onmessage
+    worker.handleWorkerRequest = (event: MessageEvent<HashRequest>) => {
+      seenRequests.push(event.data)
+      realHandler?.call(self, event)
+    }
+
+    let nextO = renderPatternRgba(0)
+    let nextC = renderPatternRgba(0)
+    grabScaledAsync.mockImplementation(async (video?: HTMLVideoElement) => ({
+      ok: true,
+      frame: {
+        width: 128,
+        height: 72,
+        pixels: (video?.dataset.role === 'official' ? nextO : nextC).slice(),
+        mediaTime: video?.currentTime ?? 0,
+        wallTime: performance.now(),
+      },
+    }))
+
+    const feed = async (pts: number, differentC = false) => {
+      monoClock += 200
+      await vi.advanceTimersByTimeAsync(200)
+      nextO = renderPatternRgba(pts, false, false)
+      nextC = renderPatternRgba(pts, differentC, false)
+      Object.defineProperty(videos.official, 'currentTime', { configurable: true, value: pts })
+      Object.defineProperty(videos.commentary, 'currentTime', { configurable: true, value: pts })
+      frameCallbackOfficial!(pts)
+      frameCallbackCommentary!(pts)
+      await vi.advanceTimersByTimeAsync(0)
+    }
+
+    try {
+      for (let i = 0; i < 12; i++) await feed(10 + i * 0.2, false)
+      const matched = await sampler.checkScene(0, { requireVerifiedMapping: true })
+      expect(matched.status).toBe('matched')
+      const firstSceneReq = seenRequests.filter((m): m is Extract<HashRequest, { type: 'scene' }> => m.type === 'scene').at(-1)!
+      expect(firstSceneReq.sensitivity).toBeUndefined()
+
+      // Switch sensitivity to 80 and start an in-flight scene check on diverged frames; mutate sensitivity mid-flight -> discarded!
+      sceneSensitivity = 80
+      for (let i = 0; i < 8; i++) await feed(12.4 + i * 0.2, true)
+      holdNextSceneReply = true
+      const stalePromise = sampler.checkScene(0, { requireVerifiedMapping: true })
+      await Promise.resolve()
+      expect(heldReply).not.toBeNull()
+      const secondSceneReq = seenRequests.filter((m): m is Extract<HashRequest, { type: 'scene' }> => m.type === 'scene').at(-1)!
+      expect(secondSceneReq.sensitivity).toBe(80)
+
+      sceneSensitivity = 25
+      worker.onmessage?.(new MessageEvent('message', { data: heldReply! }))
+      expect((await stalePromise).status).toBe('insufficient')
+
+      // Next check with fresh frames under sensitivity 25 succeeds immediately using the preserved verifiedMapping!
+      await feed(14.2, true)
+      const accepted = await sampler.checkScene(0, { requireVerifiedMapping: true })
+      expect(accepted.status).toBe('diverged')
+      const thirdSceneReq = seenRequests.filter((m): m is Extract<HashRequest, { type: 'scene' }> => m.type === 'scene').at(-1)!
+      expect(thirdSceneReq.sensitivity).toBe(25)
+    } finally {
+      sampler.dispose()
+      self.onmessage = origOnMessage
+    }
+  })
 })

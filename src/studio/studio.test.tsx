@@ -1592,12 +1592,25 @@ describe('the studio', () => {
     const { container } = renderStudio(session)
     await flush()
 
-    // 1. Align options popover exposes the master auto-switch toggle.
+    // 1. Align options popover exposes the master auto-switch toggle and quick sensitivity selector once enabled.
     fireEvent.click(screen.getByRole('button', { name: '对齐选项' }))
     const toggle = screen.getByRole('switch', { name: '画面不一致时自动切解说' })
     expect(toggle).not.toBeChecked()
+    expect(screen.queryByRole('radiogroup', { name: '切换灵敏度' })).toBeNull()
     await act(async () => { fireEvent.click(toggle) })
     expect(session.settings.autoSwitchCommentary).toBe(true)
+    const quickSensitivity = screen.getByRole('radiogroup', { name: '切换灵敏度' })
+    expect(within(quickSensitivity).getByRole('radio', { name: '标准' })).toBeChecked()
+    await act(async () => { fireEvent.click(within(quickSensitivity).getByRole('radio', { name: '自定义' })) })
+    expect(session.settings.autoSwitchSensitivity.preset).toBe('custom')
+    const fineTuneBtn = screen.getByRole('button', { name: '微调参数' })
+    fireEvent.click(fineTuneBtn)
+    await flush()
+    expect(screen.getByRole('dialog', { name: '设置' })).toBeInTheDocument()
+    expect(screen.getByRole('slider', { name: '画面差异灵敏度' })).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: '关闭' }))
+    await flush()
+    session.updateSettings({ autoSwitchSensitivity: { preset: 'balanced' } })
 
     // 2. Load both sources, hide the secondary preview -> secondary video stays connected in `.pip-parked`
     // across auto-switch to commentary and return to official (zero unmount/detach).

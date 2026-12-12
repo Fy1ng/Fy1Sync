@@ -2,7 +2,7 @@ import { FrameGrabber, FULL_FRAME_ROI, startFrameLoop } from '../recognition/fra
 import { SOURCE_ROLES, type SourceRole } from '../core/types'
 import type { RoiRect } from '../core/profileSchema'
 import type { FrameHashConfig, HashRequest, HashResponse } from './frameHashProtocol'
-import type { HashFrame, HashMatch, SceneRelation, SceneVerifiedMapping } from './frameHashCore.mjs'
+import { DEFAULT_SCENE_SENSITIVITY, type HashFrame, type HashMatch, type SceneRelation, type SceneVerifiedMapping } from './frameHashCore.mjs'
 import type { OffsetEstimate } from '../core/offsetEstimator'
 import { isContinuousPlaybackPosition } from './peerSyncModel'
 import { projectCropToRegion } from './autoSwitchCommentary'
@@ -10,6 +10,8 @@ import { projectCropToRegion } from './autoSwitchCommentary'
 export interface SceneCheckOptions {
   minCapturedAt?: number
   requireVerifiedMapping?: boolean
+  /** Optional visual scene sensitivity (0..100, default 50); overrides `config().sceneSensitivity` when set. */
+  sensitivity?: number
   /** When true, caller must invoke `result.commitVerifiedMapping?.()` after its own acceptance guards pass. */
   deferMappingCommit?: boolean
 }
@@ -785,6 +787,12 @@ export class FrameHashSampler {
     )
   }
 
+  private resolveSceneSensitivity(explicit: number | undefined, config: FrameHashConfig): number {
+    const raw = explicit !== undefined ? explicit : config.sceneSensitivity
+    if (typeof raw !== 'number' || !Number.isFinite(raw)) return DEFAULT_SCENE_SENSITIVITY
+    return Math.min(100, Math.max(0, raw))
+  }
+
   private commentarySceneMasks(config: FrameHashConfig): RoiRect[] {
     const projected = projectCropToRegion(config.commentaryCameraCrop, config.regions.commentary)
     return projected ? [projected] : []
@@ -852,6 +860,7 @@ export class FrameHashSampler {
     const nowBefore = this.monotonicNow()
     const beforeWorkerGen = this.workerGeneration
     const beforeConfig = this.options.config()
+    const beforeSensitivity = this.resolveSceneSensitivity(options?.sensitivity, beforeConfig)
     const commentaryMasks = this.commentarySceneMasks(beforeConfig)
     const beforeConfigKey = this.sceneConfigKey(beforeConfig, commentaryMasks)
     const beforeGuard = {
@@ -924,6 +933,7 @@ export class FrameHashSampler {
         nowWall: nowBefore,
         ...(minCapturedAt !== undefined ? { minCapturedAt } : {}),
         ...(options?.requireVerifiedMapping ? { requireVerifiedMapping: true } : {}),
+        ...(beforeSensitivity !== DEFAULT_SCENE_SENSITIVITY ? { sensitivity: beforeSensitivity } : {}),
         ...(usableVerifiedMapping ? {
           verifiedMapping: usableVerifiedMapping.mapping,
           ...(usableVerifiedMapping.workerHistoryGen ? { verifiedMappingHistoryGen: usableVerifiedMapping.workerHistoryGen } : {}),
@@ -951,13 +961,14 @@ export class FrameHashSampler {
     }
 
     const afterConfig = this.options.config()
+    const afterSensitivity = this.resolveSceneSensitivity(options?.sensitivity, afterConfig)
     const afterMasks = this.commentarySceneMasks(afterConfig)
     const afterConfigKey = this.sceneConfigKey(afterConfig, afterMasks)
     const afterGuard = {
       official: this.readSceneGuard('official'),
       commentary: this.readSceneGuard('commentary'),
     }
-    if (afterConfigKey !== beforeConfigKey || !this.sceneGuardMatches(beforeGuard, afterGuard)) {
+    if (afterSensitivity !== beforeSensitivity || afterConfigKey !== beforeConfigKey || !this.sceneGuardMatches(beforeGuard, afterGuard)) {
       return { status: 'insufficient' }
     }
 

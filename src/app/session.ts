@@ -60,8 +60,11 @@ import {
 import type { HashFrame, HashMatch, SceneRelation, SceneRelationStatus } from '../sync/frameHashCore.mjs'
 import {
   AutoSwitchCommentaryController,
+  normalizeAutoSwitchSensitivity,
   RESET_COOLDOWN_MS,
+  resolveAutoSwitchSensitivity,
   type AutoSwitchAction,
+  type AutoSwitchSensitivitySettings,
   type RealignOutcome,
 } from '../sync/autoSwitchCommentary'
 import type { RoiRect } from '../core/profileSchema'
@@ -294,11 +297,12 @@ interface DroppedSelfCandidate {
   at: number
 }
 
-export type AppSettingsPatch = Partial<Omit<AppSettings, 'volume' | 'muted' | 'shortcuts' | 'frameHashRegions' | 'danmaku'>> & {
+export type AppSettingsPatch = Partial<Omit<AppSettings, 'volume' | 'muted' | 'shortcuts' | 'frameHashRegions' | 'danmaku' | 'autoSwitchSensitivity'>> & {
   volume?: Partial<AppSettings['volume']>
   muted?: Partial<AppSettings['muted']>
   shortcuts?: Partial<ShortcutBindings>
   frameHashRegions?: Partial<AppSettings['frameHashRegions']>
+  autoSwitchSensitivity?: Partial<AutoSwitchSensitivitySettings>
   danmaku?: Partial<Omit<DanmakuSettings, 'filter'>> & {
     filter?: Partial<DanmakuSettings['filter']>
   }
@@ -352,6 +356,9 @@ function applySettingsPatch(base: AppSettings, patch: AppSettingsPatch): AppSett
     muted: patch.muted ? { ...base.muted, ...patch.muted } : base.muted,
     shortcuts,
     frameHashRegions: patch.frameHashRegions ? { ...base.frameHashRegions, ...patch.frameHashRegions } : base.frameHashRegions,
+    autoSwitchSensitivity: patch.autoSwitchSensitivity
+      ? normalizeAutoSwitchSensitivity({ ...base.autoSwitchSensitivity, ...patch.autoSwitchSensitivity })
+      : base.autoSwitchSensitivity,
     danmaku: patch.danmaku ? {
       ...base.danmaku,
       ...patch.danmaku,
@@ -540,7 +547,7 @@ export interface SessionOptions {
   /** Optional deterministic scene-comparison seam for unit tests without a Web Worker. */
   checkScene?: (
     appliedOffsetSeconds: number,
-    options?: { minCapturedAt?: number; requireVerifiedMapping?: boolean },
+    options?: { minCapturedAt?: number; requireVerifiedMapping?: boolean; sensitivity?: number },
   ) => Promise<SceneCheckResult | SceneRelation | SceneRelationStatus>
   now?: () => number
   /** Monotonic millisecond clock used for manual/auto rate-nudge and settle deadlines; defaults to `performance.now()`. */
@@ -1592,6 +1599,7 @@ export class Session {
         regions: this.settingsValue.frameHashRegions,
         masks: this.settingsValue.frameHashMasks,
         commentaryCameraCrop: this.settingsValue.autoSwitchCommentary ? this.readActiveCommentaryCameraCrop() : null,
+        sceneSensitivity: resolveAutoSwitchSensitivity(this.settingsValue.autoSwitchSensitivity).visual,
       }),
       monotonicNow: this.monotonicNow,
       paused: (role, measuring) => {
@@ -2084,6 +2092,8 @@ export class Session {
       || next.seekThresholdSeconds !== previous.seekThresholdSeconds
     const autoSwitchDisabled = previous.autoSwitchCommentary && !next.autoSwitchCommentary
     const autoSwitchEnabled = !previous.autoSwitchCommentary && next.autoSwitchCommentary
+    const autoSwitchVisualChanged = resolveAutoSwitchSensitivity(next.autoSwitchSensitivity).visual
+      !== resolveAutoSwitchSensitivity(previous.autoSwitchSensitivity).visual
     const liveDriftDisabled = previous.liveAutoDriftCatchup && !next.liveAutoDriftCatchup
     this.settingsValue = next
     if (liveDriftDisabled) this.suspendLiveDrift(0, false)
@@ -2092,6 +2102,10 @@ export class Session {
       this.onAutoSwitchDisabled()
     } else if (autoSwitchEnabled && this.isAutoSwitchBaselineAlignedFromSync()) {
       this.autoSwitch.markAligned({ clearCooldown: true })
+    } else if (!regionsChanged && autoSwitchVisualChanged && next.autoSwitchCommentary) {
+      // Visual thresholds changed: discard in-flight scene replies and reset transient timers
+      // while preserving alignedBaseline, verifiedMapping, and active auto-switch ownership.
+      this.bumpAutoSwitchObservationEpoch()
     }
     if (audioChanged) this.applyAudioSettings()
     this.reconcileAutoSwitchMute()
@@ -8129,7 +8143,7 @@ export class Session {
 
   private async runSceneCheckWithTimeout(
     appliedOffsetSeconds: number,
-    options: { minCapturedAt?: number; requireVerifiedMapping?: boolean },
+    options: { minCapturedAt?: number; requireVerifiedMapping?: boolean; sensitivity?: number },
   ): Promise<SceneCheckResult> {
     const invoke = (): Promise<SceneCheckResult> => {
       if (this.checkSceneOverride) {
@@ -8139,7 +8153,13 @@ export class Session {
       }
       this.refreshFrameCapture()
       if (!this.frameSampler) return Promise.resolve({ status: 'insufficient' })
-      return this.frameSampler.checkScene(appliedOffsetSeconds, { ...options, deferMappingCommit: true })
+      // Omit `sensitivity` override so FrameHashSampler reads live `config().sceneSensitivity`
+      // before and after worker execution to discard replies if sensitivity changes mid-flight.
+      return this.frameSampler.checkScene(appliedOffsetSeconds, {
+        ...(options.minCapturedAt !== undefined ? { minCapturedAt: options.minCapturedAt } : {}),
+        ...(options.requireVerifiedMapping ? { requireVerifiedMapping: true } : {}),
+        deferMappingCommit: true,
+      })
     }
 
     let timer: ReturnType<typeof setTimeout> | null = null
@@ -8161,6 +8181,7 @@ export class Session {
     if (this.sceneCheckInFlight || !this.canCheckAutoSwitchScene()) return
     const seq = ++this.activeSceneCheckSeq
     const before = this.captureSceneGuardSnapshot()
+    const beforeSensitivity = resolveAutoSwitchSensitivity(this.settingsValue.autoSwitchSensitivity)
     const minCapturedAt = Number.isFinite(this.sceneEvidenceNotBeforeWall)
       ? this.sceneEvidenceNotBeforeWall
       : undefined
@@ -8170,6 +8191,7 @@ export class Session {
       result = await this.runSceneCheckWithTimeout(before.appliedOffset, {
         ...(minCapturedAt !== undefined ? { minCapturedAt } : {}),
         requireVerifiedMapping: true,
+        sensitivity: beforeSensitivity.visual,
       })
     } finally {
       if (seq === this.activeSceneCheckSeq) {
@@ -8199,6 +8221,7 @@ export class Session {
       result.commitVerifiedMapping?.()
     }
 
+    const activeSensitivity = resolveAutoSwitchSensitivity(this.settingsValue.autoSwitchSensitivity)
     const wasAutoSwitched = this.autoSwitch.autoSwitched
     const action = this.autoSwitch.step({
       at: this.monotonicNow(),
@@ -8210,6 +8233,12 @@ export class Session {
       playable: true,
       canAutoRealign: this.canAutoSwitchRealign(),
       suppressed: this.isAutoSwitchSuppressed(),
+      timing: {
+        divergeSwitchMs: activeSensitivity.divergeSwitchMs,
+        recoverSwitchMs: activeSensitivity.recoverSwitchMs,
+        minDwellMs: activeSensitivity.minDwellMs,
+        reswitchHysteresisMs: activeSensitivity.reswitchHysteresisMs,
+      },
     })
     if (wasAutoSwitched && !this.autoSwitch.autoSwitched && action.type === 'none') {
       // `autoSwitchBackToOfficial === false` relinquished ownership after recovery: shift only auto-switch to manual.

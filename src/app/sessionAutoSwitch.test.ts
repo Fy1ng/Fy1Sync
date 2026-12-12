@@ -2341,4 +2341,84 @@ describe('Session auto-switch commentary integration', () => {
       hlsLoader.load = originalLoad
     }
   })
+
+  it('applies preset and custom sensitivity timing/thresholds and discards stale in-flight scene checks without losing ownership', async () => {
+    let pendingResolve: ((rel: SceneCheckResult) => void) | null = null
+    const seenSensitivities: Array<number | undefined> = []
+    let immediateRelation: SceneRelationStatus = 'matched'
+    const h = await createHarness({
+      settings: {
+        autoSwitchCommentary: true,
+        autoSwitchBackToOfficial: true,
+        autoSwitchSensitivity: { preset: 'sensitive', visual: 85, divergeSeconds: 2.5, recoverSeconds: 1.5 },
+      },
+      checkScene: (_offset, options) => {
+        seenSensitivities.push(options?.sensitivity)
+        if (pendingResolve !== null) {
+          throw new Error('unexpected overlapping checkScene')
+        }
+        if (immediateRelation === 'uncertain') {
+          return new Promise<SceneCheckResult>(resolve => { pendingResolve = resolve })
+        }
+        return Promise.resolve({ status: immediateRelation })
+      },
+    })
+    try {
+      // 1. Sensitive preset sends visual = 75 and switches after 3 s (7 ticks: anchor at 0 + 6 * 500 ms = 3000 ms).
+      immediateRelation = 'matched'
+      await h.tick(4)
+      expect(seenSensitivities.at(-1)).toBe(75)
+
+      immediateRelation = 'diverged'
+      await h.tick(6)
+      expect(h.session.snapshot.mainRole).toBe('official')
+      await h.tick(1)
+      expect(h.session.snapshot.mainRole).toBe('commentary')
+      expect(h.session.snapshot.mainRoleOwner).toBe('auto-switch')
+
+      // 2. While auto-switched on commentary, start an in-flight checkScene then switch to custom (visual 85, diverge 2.5 s, recover 1.5 s).
+      // The stale in-flight reply MUST be discarded, while active auto-switch ownership is preserved!
+      immediateRelation = 'uncertain'
+      await h.tick(1)
+      expect(pendingResolve).not.toBeNull()
+      h.session.updateSettings({ autoSwitchSensitivity: { preset: 'custom' } })
+      expect(h.session.settings.autoSwitchSensitivity).toEqual({
+        preset: 'custom',
+        visual: 85,
+        divergeSeconds: 2.5,
+        recoverSeconds: 1.5,
+      })
+      const resolveStale = pendingResolve!
+      pendingResolve = null
+      resolveStale({ status: 'matched' })
+      await Promise.resolve()
+      expect(h.session.snapshot.mainRole).toBe('commentary')
+      expect(h.session.snapshot.mainRoleOwner).toBe('auto-switch')
+
+      // 3. After dwell + 1.5 s continuous matched under custom timing (visual 85), auto-switch returns to official cleanly.
+      immediateRelation = 'matched'
+      await h.tick(8)
+      expect(seenSensitivities.at(-1)).toBe(85)
+      expect(h.session.snapshot.mainRole).toBe('official')
+      expect(h.session.snapshot.mainRoleOwner).toBe('default')
+
+      // 4. Switching to conservative and back to custom preserves the custom fine-tuning parameters.
+      h.session.updateSettings({ autoSwitchSensitivity: { preset: 'conservative' } })
+      expect(h.session.settings.autoSwitchSensitivity).toEqual({
+        preset: 'conservative',
+        visual: 85,
+        divergeSeconds: 2.5,
+        recoverSeconds: 1.5,
+      })
+      h.session.updateSettings({ autoSwitchSensitivity: { preset: 'custom' } })
+      expect(h.session.settings.autoSwitchSensitivity).toEqual({
+        preset: 'custom',
+        visual: 85,
+        divergeSeconds: 2.5,
+        recoverSeconds: 1.5,
+      })
+    } finally {
+      h.session.dispose()
+    }
+  })
 })

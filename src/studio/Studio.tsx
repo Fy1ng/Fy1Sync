@@ -1758,7 +1758,10 @@ function StudioView({ settingsAt, setSettingsAt, giftOpen, setGiftOpen, giftBusy
               </div>
               <div className="dock-center" data-tour="dock-align">
                 {snapshot.settings.showManualAdjustControls && <SyncCapsule />}
-                <AutoAlign onOpenFrameSettings={() => openSettings('frame-matching')} />
+                <AutoAlign
+                  onOpenFrameSettings={() => openSettings('frame-matching')}
+                  onOpenAlignSettings={() => setSettingsAt({ section: 'general', general: 'align' })}
+                />
                 <PeerSyncControl />
               </div>
               <div className="dock-right" data-tour="dock-right">

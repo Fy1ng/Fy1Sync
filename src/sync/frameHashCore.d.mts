@@ -54,6 +54,25 @@ export function matchFrames(a: HashFrame[], b: HashFrame[], options?: {
 export function comparePair(a: FrameFingerprint, b: FrameFingerprint, extraMasks?: MaskBox[]): {
   coarse: number; detail: number; luma: number; cost: number; blocks: number
 } | null
+export interface SceneThresholds {
+  sensitivity: number
+  sameCoarse: number
+  sameDetail: number
+  sameLuma: number
+  sameTightDetail: number
+  sameTightLuma: number
+  shiftedCoarse: number
+  shiftedDetail: number
+  shiftedLuma: number
+  shiftedTightDetail: number
+  shiftedTightLuma: number
+  divergeCoarse: number
+  divergeDetail: number
+  divergeStrongDetail: number
+  divergeLuma: number
+}
+export const DEFAULT_SCENE_SENSITIVITY: number
+export function resolveSceneThresholds(sensitivity?: number): SceneThresholds
 export function evaluateSceneRelation(a: TimedHashFrame[], b: TimedHashFrame[], options?: {
   commentaryMasks?: MaskBox[]
   historyA?: TimedHashFrame[]
@@ -61,6 +80,7 @@ export function evaluateSceneRelation(a: TimedHashFrame[], b: TimedHashFrame[], 
   appliedOffsetSeconds?: number
   verifiedMapping?: SceneVerifiedMapping | null
   requireVerifiedMapping?: boolean
+  sensitivity?: number
   nowWall?: number
   minCapturedAt?: number
   maxWorkMs?: number

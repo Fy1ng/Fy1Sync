@@ -21,6 +21,10 @@ import { canAnimateElement, EASE_OUT, EASE_SPRING } from './motion'
 import { NotificationRack, type PersistentNotice } from './NotificationCenter'
 import { ErrorText } from '../ui/ErrorDetails'
 import { useSourceLoader } from './sources'
+import {
+  AUTO_SWITCH_SENSITIVITY_OPTIONS,
+  formatCompactSensitivitySummary,
+} from './autoSwitchSensitivityUi'
 
 const clampOffset = (value: number): number =>
   Math.round(Math.min(MAX_OFFSET_SECONDS, Math.max(-MAX_OFFSET_SECONDS, value)) * 100) / 100
@@ -278,7 +282,13 @@ export function startAutoAlign(session: Session): void {
   void session.syncNow()
 }
 
-export function AutoAlign({ onOpenFrameSettings }: { onOpenFrameSettings?: () => void } = {}): React.ReactNode {
+export function AutoAlign({
+  onOpenFrameSettings,
+  onOpenAlignSettings,
+}: {
+  onOpenFrameSettings?: () => void
+  onOpenAlignSettings?: () => void
+} = {}): React.ReactNode {
   const session = useSession()
   const snapshot = useSessionSnapshot()
   const menu = usePopover()
@@ -327,6 +337,28 @@ export function AutoAlign({ onOpenFrameSettings }: { onOpenFrameSettings?: () =>
         <Switch label="画面不一致时自动切解说"
           checked={settings.autoSwitchCommentary}
           onChange={(checked) => session.setAutoSwitchCommentary(checked)} />
+        {settings.autoSwitchCommentary && (
+          <div className="align-sensitivity">
+            <Segmented
+              label="切换灵敏度"
+              value={settings.autoSwitchSensitivity.preset}
+              onChange={(preset) => session.updateSettings({ autoSwitchSensitivity: { preset } })}
+              options={AUTO_SWITCH_SENSITIVITY_OPTIONS}
+            />
+            <div className="align-sensitivity-meta">
+              <span>{formatCompactSensitivitySummary(settings.autoSwitchSensitivity, settings.autoSwitchBackToOfficial)}</span>
+              {settings.autoSwitchSensitivity.preset === 'custom' && onOpenAlignSettings && (
+                <button
+                  type="button"
+                  className="btn-quiet small"
+                  onClick={() => { menu.close(); onOpenAlignSettings() }}
+                >
+                  微调参数
+                </button>
+              )}
+            </div>
+          </div>
+        )}
         <Switch label="显示手动调整按钮"
           detail="关闭后仅隐藏底栏按钮，仍可用快捷键"
           checked={settings.showManualAdjustControls}
