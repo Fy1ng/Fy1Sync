@@ -45,7 +45,12 @@ import {
   rateNudgeAction,
   resolveRoleRateLimits,
 } from './rateNudge'
-import type { FrameMatchFailureReason, FrameMeasurement, FrameMeasureRequest } from './frameHashSampler'
+import type {
+  FrameMatchFailureReason,
+  FrameMeasurement,
+  FrameMeasureRequest,
+  FreshCaptureBoundary,
+} from './frameHashSampler'
 import { hasTimelineJump, type TimelineStamp } from './timelineRevision'
 
 export type AutoSyncMode = 'manual' | 'silent'
@@ -105,6 +110,10 @@ export interface AutoSyncRunResult {
 export interface AutoSyncDeps {
   /** Optional content measurement; null selects the existing countdown path. */
   measureFrames?: (request: FrameMeasureRequest) => Promise<FrameMeasurement> | null
+  /** Optional hook to begin active-cadence fresh evidence accumulation once post-seek settle observes clean progress. */
+  beginFreshPreCapture?: () => FreshCaptureBoundary | null
+  /** Optional hook to disarm any pending settle pre-capture window on stall, abort, or completion. */
+  endFreshPreCapture?: () => void
   /** Sample both sources for `windowMs`, feeding outcomes to the callback. */
   sample: (
     windowMs: number,
@@ -756,7 +765,7 @@ export class AutoSyncController {
 
       this.setPhase('verifying')
       const verification = await this.verifyAndCorrect(
-        token, appliedValue, publishRewind, samples, jumps, mode, impreciseLiveRoles, stageAInterruptedLiveRoles,
+        token, appliedValue, publishRewind, samples, jumps, mode, impreciseLiveRoles, stageAInterruptedLiveRoles, !stageASeekInterrupted,
       )
       const divergence = verification.divergence
       const finalPlan = actualPlan(verification.plan ?? plan) ?? plan
@@ -854,7 +863,7 @@ export class AutoSyncController {
   }
 
   /** Require observed progress on a monotonic deadline, not just seeked or poll counts. */
-  private async settlePlayback(token: number): Promise<boolean> {
+  private async settlePlayback(token: number, onStability?: (stableSamples: number) => void): Promise<boolean> {
     const settleMs = Math.max(200, (this.options.settleSeconds ?? DEFAULTS.settleSeconds) * 1000)
     const maxWaitMs = 8_000
     const maxStepMs = 1_000
@@ -885,6 +894,7 @@ export class AutoSyncController {
       if (!Number.isFinite(stepMs) || stepMs <= 0 || stepMs > maxStepMs) {
         stableMs = 0
         stableSamples = 0
+        onStability?.(0)
         previous = current
         continue
       }
@@ -899,9 +909,11 @@ export class AutoSyncController {
       if (advancing) {
         stableMs += stepMs
         stableSamples += 1
+        onStability?.(stableSamples)
       } else {
         stableMs = 0
         stableSamples = 0
+        onStability?.(0)
       }
       if (stableSamples >= 2 && stableMs >= settleMs) return true
       previous = current
@@ -928,6 +940,7 @@ export class AutoSyncController {
     samples: Record<SourceRole, number>,
     allJumps: Record<SourceRole, ClockJumpEvent[]>,
     estimateOptions: EstimateOptions,
+    freshBoundary: FreshCaptureBoundary | null = null,
   ): Promise<{
     fresh: Record<SourceRole, ClockJumpEvent[]>; interrupted: boolean; ready: boolean; endedEarly: boolean; readingsFresh: boolean
     frameEstimate?: OffsetEstimate; frameFailure?: string; frameFailureReason?: FrameMatchFailureReason
@@ -935,8 +948,13 @@ export class AutoSyncController {
   }> {
     const beforeStates = this.capturePlaybackStates()
     const selfForFrames = this
-    const frames = this.deps.measureFrames?.({ windowMs, appliedOffsetSeconds: estimateOptions.appliedOffsetSeconds ?? 0,
-      fresh: this.phaseValue === 'verifying', signal: { get aborted() { return selfForFrames.stale(token) } } })
+    const frames = this.deps.measureFrames?.({
+      windowMs,
+      appliedOffsetSeconds: estimateOptions.appliedOffsetSeconds ?? 0,
+      fresh: this.phaseValue === 'verifying',
+      ...(freshBoundary ? { freshBoundary } : {}),
+      signal: { get aborted() { return selfForFrames.stale(token) } },
+    })
     if (frames) {
       const result = await frames
       for (const role of SOURCE_ROLES) samples[role] += result.samples[role]
@@ -1058,6 +1076,7 @@ export class AutoSyncController {
     mode: AutoSyncMode,
     initialImpreciseLiveRoles: ReadonlySet<SourceRole> = new Set(),
     initialStageAInterruptedLiveRoles: ReadonlySet<SourceRole> = new Set(),
+    allowInitialPreCapture = false,
   ): Promise<{ divergence: number | null; failure: AutoSyncFailure | null; plan?: OffsetPlan }> {
     let carried = initialApplied
     let divergence: number | null = null
@@ -1093,14 +1112,27 @@ export class AutoSyncController {
         ...(allowedRoles ? { allowedRoles } : {}),
       }
     }
+    try {
     for (let pass = 0; pass <= passes; pass++) {
       this.setPhase('verifying')
+      let freshBoundary: FreshCaptureBoundary | null = null
       if (!alreadySettled) {
         const beforeSettle = this.collectSnapshots()
         const beforeSettleState = this.capturePlaybackStates()
         const offsetBeforeSettle = offsetFromRewind(carried)
-        const stable = await this.settlePlayback(token)
-        if (this.stale(token)) return { divergence, failure: cancelled() }
+        const allowPreCapture = pass === 0 && allowInitialPreCapture && Boolean(this.deps.beginFreshPreCapture)
+        const stable = await this.settlePlayback(token, allowPreCapture ? (stableSamples) => {
+          if (stableSamples === 1 && freshBoundary === null) {
+            freshBoundary = this.deps.beginFreshPreCapture?.() ?? null
+          } else if (stableSamples === 0 && freshBoundary !== null) {
+            freshBoundary = null
+            this.deps.endFreshPreCapture?.()
+          }
+        } : undefined)
+        if (this.stale(token)) {
+          this.deps.endFreshPreCapture?.()
+          return { divergence, failure: cancelled() }
+        }
         const afterSettle = this.collectSnapshots()
         const afterSettleState = this.capturePlaybackStates()
         const settleInterrupted = this.hasAnyTimelineInterrupt(beforeSettleState, afterSettleState)
@@ -1108,14 +1140,22 @@ export class AutoSyncController {
           update(this.progressRewind(carried, beforeSettle))
           const settleDelta = offsetFromRewind(carried) - offsetBeforeSettle
           if (Math.abs(settleDelta) > tolerance) {
+            freshBoundary = null
+            this.deps.endFreshPreCapture?.()
             // Positive settleDelta means commentary advanced further than official (official stalled).
             const driftedRole: SourceRole = settleDelta > 0 ? 'official' : 'commentary'
             if (afterSettle[driftedRole]?.timebase.kind === 'live') {
               impreciseLiveRoles.add(driftedRole)
             }
           }
+        } else {
+          freshBoundary = null
+          this.deps.endFreshPreCapture?.()
         }
-        if (!stable) return { divergence, failure: failed('复核时播放仍在暂停或缓冲，尚未确认对齐') }
+        if (!stable) {
+          this.deps.endFreshPreCapture?.()
+          return { divergence, failure: failed('复核时播放仍在暂停或缓冲，尚未确认对齐') }
+        }
       }
       alreadySettled = false
 
@@ -1128,7 +1168,8 @@ export class AutoSyncController {
       }
       const evidence = await this.sampleClockEvidence(token,
         Math.max(3, this.options.verificationWindowSeconds ?? DEFAULTS.verificationWindowSeconds) * 1000,
-        samples, allJumps, estimateOptions)
+        samples, allJumps, estimateOptions, freshBoundary)
+      this.deps.endFreshPreCapture?.()
       if (this.stale(token)) return { divergence, failure: cancelled() }
       const afterSampleState = this.capturePlaybackStates()
       const sampleTimelineInterrupted = evidence.interrupted
@@ -1421,6 +1462,9 @@ export class AutoSyncController {
       }
     }
     return { divergence, failure: failed('复核未完成') }
+    } finally {
+      this.deps.endFreshPreCapture?.()
+    }
   }
 
   private canRecoverLiveKeyframeSnap(

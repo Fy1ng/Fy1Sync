@@ -1817,4 +1817,96 @@ describe('unplanned live-lag absorption in AutoSyncController', () => {
     expect(rateLog.some(entry => entry.role === 'official' && entry.rate < 1)).toBe(true)
     expect(Math.abs(currentResidual())).toBeLessThanOrEqual(0.15)
   })
+
+  it('arms settle pre-capture on clean progress, discards it on stall, and preserves non-overlapping rewind accounting', async () => {
+    const positions = { official: 196, commentary: 160 }
+    let now = 10_000
+    let stallOnceDuringSettle = true
+    let settleStep = 0
+    const beginCalls: number[] = []
+    let endCalls = 0
+    const receivedBoundaries: Array<unknown> = []
+    const appliedOffsetsDuringVerify: number[] = []
+    const advance = async (ms: number) => {
+      now += ms
+      if (stallOnceDuringSettle && settleStep === 2) {
+        // Stall official for 100 ms during settle to force stability reset and pre-capture invalidation.
+        positions.commentary += ms / 1000
+        stallOnceDuringSettle = false
+        return
+      }
+      positions.official += ms / 1000
+      positions.commentary += ms / 1000
+    }
+    const officialZeroAt = 196
+    const commentaryZeroAt = 160 + 4.0
+    const currentResidual = () => (positions.official - officialZeroAt) - (positions.commentary - commentaryZeroAt)
+
+    const deps: AutoSyncDeps = {
+      now: () => now,
+      monotonicNow: () => now,
+      readingClock: () => now,
+      sleep: async ms => {
+        settleStep += 1
+        await advance(ms)
+      },
+      snapshot: role => ({
+        role,
+        currentTime: positions[role],
+        ready: true,
+        timebase: { kind: 'live', seekableStart: 100, seekableEnd: positions[role] + 4 },
+      }),
+      playbackState: () => ({
+        paused: false, seeking: false, ended: false, readyState: 4, busy: false,
+        observationRevision: 0, discontinuities: 0, playbackRate: 1,
+      }),
+      beginFreshPreCapture: () => {
+        const id = beginCalls.length + 1
+        beginCalls.push(id)
+        return { __brand: 'FreshCaptureBoundary', id } as unknown as ReturnType<NonNullable<AutoSyncDeps['beginFreshPreCapture']>>
+      },
+      endFreshPreCapture: () => { endCalls += 1 },
+      setPlaybackRate: () => {},
+      seek: async () => false,
+      seekManualDetailed: async (role, target) => {
+        positions[role] = target
+        settleStep = 0
+        return { ok: true, dispatched: true, settled: true, clean: true, generation: 1, reason: 'landed' }
+      },
+      sample: async () => {},
+      measureFrames: async req => {
+        if (req.fresh) {
+          receivedBoundaries.push(req.freshBoundary ?? null)
+          appliedOffsetsDuringVerify.push(req.appliedOffsetSeconds)
+        }
+        await advance(400)
+        const residual = currentResidual()
+        const total = Math.round((req.appliedOffsetSeconds + residual) * 1000) / 1000
+        return {
+          samples: { official: 30, commentary: 30 },
+          estimate: {
+            status: 'ok',
+            residualSeconds: Math.round(residual * 1000) / 1000,
+            totalOffsetSeconds: total,
+            direction: Math.abs(total) <= 0.1 ? 'none' : total > 0 ? 'official' : 'commentary',
+            rewindSeconds: Math.abs(total),
+            confidence: 0.95,
+            officialAnchorSpread: 0.01,
+            commentaryAnchorSpread: 0.01,
+            officialEvents: 30,
+            commentaryEvents: 30,
+          },
+        }
+      },
+    }
+
+    const result = await new AutoSyncController(deps).run({ official: 0, commentary: 0 }, 'manual')
+    expect(result.phase, JSON.stringify(result)).toBe('done')
+    // First boundary (id=1) was armed on step 1, invalidated on step 2 stall, and a fresh boundary (id=2) was armed after recovery.
+    expect(beginCalls).toEqual([1, 2])
+    expect(endCalls).toBeGreaterThanOrEqual(2)
+    expect(receivedBoundaries[0]).toEqual({ __brand: 'FreshCaptureBoundary', id: 2 })
+    // The 0.1 s stall drift during settle was already accounted before fresh verification started (4.0 + 0.1 = 4.1 s).
+    expect(appliedOffsetsDuringVerify[0]).toBeCloseTo(4.1, 2)
+  })
 })

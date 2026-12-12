@@ -105,44 +105,165 @@ export function detailDistance(a, b) {
   return count ? sum / count / 255 : Infinity
 }
 
+function packSingleFrame(frame) {
+  const fp = frame.fp
+  const srcHashes = fp.hashes
+  const hashLen = srcHashes.length
+  const hashes = new Int32Array(hashLen)
+  let hashMask = 0
+  let hashesIn16Bit = hashLen <= 30
+  for (let h = 0; h < hashLen; h++) {
+    const value = srcHashes[h]
+    if (value !== null) {
+      hashes[h] = value
+      if (h < 30) hashMask |= 1 << h
+      if ((value & ~0xffff) !== 0) hashesIn16Bit = false
+    }
+  }
+  const detail = fp.detail
+  const valid = fp.valid
+  let validCount = 0
+  for (let k = 0; k < detail.length; k++) {
+    if (valid[k]) validCount++
+  }
+  return {
+    pts: frame.pts,
+    fp,
+    hashes,
+    hashLen,
+    hashMask,
+    allHashesValid: hashesIn16Bit && hashMask === ((1 << hashLen) - 1),
+    hashesIn16Bit,
+    detail,
+    valid,
+    validCount,
+    allValid: validCount === detail.length,
+  }
+}
+
 function packMatchFrames(frames) {
   const packed = new Array(frames.length)
   for (let i = 0; i < frames.length; i++) {
-    const fp = frames[i].fp
-    const srcHashes = fp.hashes
-    const hashLen = srcHashes.length
-    const hashes = new Int32Array(hashLen)
-    let hashMask = 0
-    let hashesIn16Bit = hashLen <= 30
-    for (let h = 0; h < hashLen; h++) {
-      const value = srcHashes[h]
-      if (value !== null) {
-        hashes[h] = value
-        if (h < 30) hashMask |= 1 << h
-        if ((value & ~0xffff) !== 0) hashesIn16Bit = false
-      }
-    }
-    const detail = fp.detail
-    const valid = fp.valid
-    let validCount = 0
-    for (let k = 0; k < detail.length; k++) {
-      if (valid[k]) validCount++
-    }
-    packed[i] = {
-      pts: frames[i].pts,
-      fp,
-      hashes,
-      hashLen,
-      hashMask,
-      allHashesValid: hashesIn16Bit && hashMask === ((1 << hashLen) - 1),
-      hashesIn16Bit,
-      detail,
-      valid,
-      validCount,
-      allValid: validCount === detail.length,
-    }
+    packed[i] = packSingleFrame(frames[i])
   }
   return packed
+}
+
+/**
+ * Bounded, lazily-allocated pairwise distance cache for incremental fine matching.
+ *
+ * Stores ONLY pure pairwise distance outcomes (state + IEEE-754 Float64 cost) keyed by
+ * monotonic per-role `frameId` slots so repeated match polls skip already-evaluated pairs
+ * while preserving exact row-major traversal, float accumulation order, `refined` counts,
+ * DP tie-breaking, and bit-identical results with stateless `matchFrames()`.
+ */
+export class FramePairDistanceCache {
+  constructor(capacity = 720) {
+    this.capacity = Math.max(1, Math.floor(capacity))
+    this.maxCoarse = Number.NaN
+    this.maxDetail = Number.NaN
+    this.rowIds = new Float64Array(this.capacity)
+    this.colIds = new Float64Array(this.capacity)
+    this.rowPacked = new Array(this.capacity).fill(null)
+    this.colPacked = new Array(this.capacity).fill(null)
+    this.seenRowGen = new Uint32Array(this.capacity)
+    this.seenColGen = new Uint32Array(this.capacity)
+    this.gen = 0
+    this.stateMatrix = null
+    this.costMatrix = null
+  }
+
+  clear() {
+    this.rowIds.fill(0)
+    this.colIds.fill(0)
+    this.rowPacked.fill(null)
+    this.colPacked.fill(null)
+    if (this.stateMatrix) this.stateMatrix.fill(0)
+  }
+
+  clearRole(side) {
+    if (side === 'a' || side === 'official') {
+      this.rowIds.fill(0)
+      this.rowPacked.fill(null)
+    } else if (side === 'b' || side === 'commentary') {
+      this.colIds.fill(0)
+      this.colPacked.fill(null)
+    } else {
+      this.clear()
+    }
+  }
+
+  prepare(a, b, maxCoarse, maxDetail) {
+    const cap = this.capacity
+    if (a.length > cap || b.length > cap) return null
+    if (this.maxCoarse !== maxCoarse || this.maxDetail !== maxDetail) {
+      this.clear()
+      this.maxCoarse = maxCoarse
+      this.maxDetail = maxDetail
+    }
+    if (!this.stateMatrix || !this.costMatrix) {
+      this.stateMatrix = new Uint8Array(cap * cap)
+      this.costMatrix = new Float64Array(cap * cap)
+    }
+    this.gen += 1
+    if (this.gen >= 0xffffffff) {
+      this.seenRowGen.fill(0)
+      this.seenColGen.fill(0)
+      this.gen = 1
+    }
+    const gen = this.gen
+    const stateMatrix = this.stateMatrix
+    const rowIds = this.rowIds
+    const colIds = this.colIds
+    const rowPacked = this.rowPacked
+    const colPacked = this.colPacked
+    const seenRowGen = this.seenRowGen
+    const seenColGen = this.seenColGen
+
+    // Pre-validate IDs and modulo slot uniqueness before mutating cache rows/columns.
+    const slotsA = new Int32Array(a.length)
+    for (let i = 0; i < a.length; i++) {
+      const id = a[i].frameId
+      if (!Number.isSafeInteger(id) || id <= 0) return null
+      const slot = id % cap
+      if (seenRowGen[slot] === gen) return null
+      seenRowGen[slot] = gen
+      slotsA[i] = slot
+    }
+    const slotsB = new Int32Array(b.length)
+    for (let j = 0; j < b.length; j++) {
+      const id = b[j].frameId
+      if (!Number.isSafeInteger(id) || id <= 0) return null
+      const slot = id % cap
+      if (seenColGen[slot] === gen) return null
+      seenColGen[slot] = gen
+      slotsB[j] = slot
+    }
+
+    const packedA = new Array(a.length)
+    for (let i = 0; i < a.length; i++) {
+      const slot = slotsA[i]
+      const id = a[i].frameId
+      if (rowIds[slot] !== id) {
+        rowIds[slot] = id
+        rowPacked[slot] = packSingleFrame(a[i])
+        stateMatrix.fill(0, slot * cap, (slot + 1) * cap)
+      }
+      packedA[i] = rowPacked[slot]
+    }
+    const packedB = new Array(b.length)
+    for (let j = 0; j < b.length; j++) {
+      const slot = slotsB[j]
+      const id = b[j].frameId
+      if (colIds[slot] !== id) {
+        colIds[slot] = id
+        colPacked[slot] = packSingleFrame(b[j])
+        for (let r = 0; r < cap; r++) stateMatrix[r * cap + slot] = 0
+      }
+      packedB[j] = colPacked[slot]
+    }
+    return { cap, slotsA, slotsB, packedA, packedB, stateMatrix, costMatrix: this.costMatrix }
+  }
 }
 
 function coarseDistancePacked(pa, pb, maxCoarse) {
@@ -233,25 +354,71 @@ export function matchFrames(a, b, options = {}) {
   const maxCost = maxDetail + maxCoarse * 0.03
   // Scale cost scoring with relaxed coarse thresholds so valid candidates stay strictly positive.
   const costScale = maxDetail === 0.055 && maxCoarse === 0.28 ? 0.065 : Math.max(0.065, maxCost + 0.005)
-  const packedA = packMatchFrames(a)
-  const packedB = packMatchFrames(b)
+  const cached = options.pairCache?.prepare?.(a, b, maxCoarse, maxDetail) ?? null
   const candidates = []
   const buckets = new Map()
   let refined = 0
   // Offset hypotheses make the subsequent monotone alignment a narrow search.
-  for (let i = 0; i < packedA.length; i++) {
-    const pa = packedA[i]
-    for (let j = 0; j < packedB.length; j++) {
-      const pb = packedB[j]
-      const coarse = coarseDistancePacked(pa, pb, maxCoarse)
-      if (coarse > maxCoarse) continue
-      refined++
-      const detail = detailDistanceBounded(pa, pb, maxDetail)
-      if (detail > maxDetail) continue
-      const candidate = { i, j, offset: pa.pts - pb.pts, cost: detail + coarse * 0.03 }
-      candidates.push(candidate)
-      const bucket = Math.round(candidate.offset / stepTolerance)
-      buckets.set(bucket, (buckets.get(bucket) ?? 0) + Math.max(0, 1 - candidate.cost / costScale))
+  if (cached) {
+    const { cap, slotsA, slotsB, packedA, packedB, stateMatrix, costMatrix } = cached
+    for (let i = 0; i < packedA.length; i++) {
+      const pa = packedA[i]
+      const rowBase = slotsA[i] * cap
+      for (let j = 0; j < packedB.length; j++) {
+        const cell = rowBase + slotsB[j]
+        const state = stateMatrix[cell]
+        if (state === 0) {
+          const pb = packedB[j]
+          const coarse = coarseDistancePacked(pa, pb, maxCoarse)
+          if (coarse > maxCoarse) {
+            stateMatrix[cell] = 1
+            continue
+          }
+          refined++
+          const detail = detailDistanceBounded(pa, pb, maxDetail)
+          if (detail > maxDetail) {
+            stateMatrix[cell] = 2
+            continue
+          }
+          const cost = detail + coarse * 0.03
+          costMatrix[cell] = cost
+          stateMatrix[cell] = 3
+          const candidate = { i, j, offset: pa.pts - pb.pts, cost }
+          candidates.push(candidate)
+          const bucket = Math.round(candidate.offset / stepTolerance)
+          buckets.set(bucket, (buckets.get(bucket) ?? 0) + Math.max(0, 1 - candidate.cost / costScale))
+        } else if (state === 1) {
+          continue
+        } else if (state === 2) {
+          refined++
+          continue
+        } else {
+          refined++
+          const cost = costMatrix[cell]
+          const candidate = { i, j, offset: pa.pts - packedB[j].pts, cost }
+          candidates.push(candidate)
+          const bucket = Math.round(candidate.offset / stepTolerance)
+          buckets.set(bucket, (buckets.get(bucket) ?? 0) + Math.max(0, 1 - candidate.cost / costScale))
+        }
+      }
+    }
+  } else {
+    const packedA = packMatchFrames(a)
+    const packedB = packMatchFrames(b)
+    for (let i = 0; i < packedA.length; i++) {
+      const pa = packedA[i]
+      for (let j = 0; j < packedB.length; j++) {
+        const pb = packedB[j]
+        const coarse = coarseDistancePacked(pa, pb, maxCoarse)
+        if (coarse > maxCoarse) continue
+        refined++
+        const detail = detailDistanceBounded(pa, pb, maxDetail)
+        if (detail > maxDetail) continue
+        const candidate = { i, j, offset: pa.pts - pb.pts, cost: detail + coarse * 0.03 }
+        candidates.push(candidate)
+        const bucket = Math.round(candidate.offset / stepTolerance)
+        buckets.set(bucket, (buckets.get(bucket) ?? 0) + Math.max(0, 1 - candidate.cost / costScale))
+      }
     }
   }
   if (!candidates.length) return { status: 'rejected', reason: 'no-candidates', refined }

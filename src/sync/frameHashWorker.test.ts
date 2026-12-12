@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { fingerprint, matchFrames, WIDTH, HEIGHT, type HashFrame } from './frameHashCore.mjs'
+import { fingerprint, FramePairDistanceCache, matchFrames, WIDTH, HEIGHT, type HashFrame } from './frameHashCore.mjs'
 import type { HashRequest, HashResponse } from './frameHashProtocol'
 
 function renderDynamicRgba(phase: number, brightnessShift = 0): Uint8ClampedArray<ArrayBuffer> {
@@ -322,5 +322,30 @@ describe('frameHash.worker peer-match isolation and fallback acceptance', () => 
     } finally {
       vi.stubGlobal('postMessage', origPostMessage)
     }
+  })
+
+  it('produces bit-identical results with FramePairDistanceCache across incremental growth, eviction, masks, and role resets', () => {
+    const cache = new FramePairDistanceCache(48)
+    const masks = [{ x: 0.72, y: 0.68, width: 0.28, height: 0.32 }]
+    const a: HashFrame[] = []
+    const b: HashFrame[] = []
+    for (let i = 1; i <= 60; i += 1) {
+      const t = 10 + i * 0.05
+      a.push({ frameId: i, pts: t, fp: fingerprint(renderDynamicGray(t, 1.0), masks) })
+      b.push({ frameId: i, pts: t + 0.35, fp: fingerprint(renderDynamicGray(t, 1.0), masks) })
+      // Maintain rolling 40-frame windows that wrap modulo capacity (48) on i > 48.
+      if (a.length > 40) a.shift()
+      if (b.length > 40) b.shift()
+      if (i === 28 || i === 40 || i === 55 || i === 60) {
+        const expected = matchFrames(a, b, { temporalStep: 3 })
+        const actual = matchFrames(a, b, { temporalStep: 3, pairCache: cache })
+        expect(actual).toEqual(expected)
+      }
+    }
+    // Role reset clears cached rows and still matches stateless baseline after fresh IDs arrive.
+    cache.clearRole('official')
+    const aAfter = a.map((frame, idx) => ({ ...frame, frameId: 100 + idx }))
+    expect(matchFrames(aAfter, b, { temporalStep: 3, pairCache: cache }))
+      .toEqual(matchFrames(aAfter, b, { temporalStep: 3 }))
   })
 })

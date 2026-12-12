@@ -40,8 +40,16 @@ export interface FrameMeasurement {
   measuredOffsetSeconds?: number
   samples: Record<SourceRole, number>
 }
+/** Opaque token issued by `FrameHashSampler.beginFreshPreCapture()` to reuse clean settle-phase frames. */
+export interface FreshCaptureBoundary {
+  readonly __brand: 'FreshCaptureBoundary'
+}
 export interface FrameMeasureRequest {
-  windowMs: number; appliedOffsetSeconds: number; fresh: boolean; signal: { readonly aborted: boolean }
+  windowMs: number
+  appliedOffsetSeconds: number
+  fresh: boolean
+  freshBoundary?: FreshCaptureBoundary | null
+  signal: { readonly aborted: boolean }
 }
 interface Anchor { media: number; wall: number; rate: number }
 interface CaptureRevision {
@@ -66,6 +74,8 @@ interface InFlightFrame {
   id: number
   seq: number
   epoch: string
+  pts: number
+  wall: number
   capturedAt: number
   historyVersion: number
   shortWindowVersion: number
@@ -157,7 +167,12 @@ const ACTIVE_PHASE_FALLBACK_PREBUFFERED_SAMPLES = 40
 const ACTIVE_FULL_RATE_BURST_MS = 3_000
 const ACTIVE_PEER_FULL_RATE_DELAY_MS = 1_500
 const SYNC_FALLBACK_ACTIVE_INTERVAL_SECONDS = 1 / 15
+const FRESH_MIN_QUERY_INTERVAL_MS = 70
+const NORMAL_MIN_QUERY_INTERVAL_MS = 110
 const MEASURE_POLL_INTERVAL_MS = 250
+const MAX_PRECAPTURE_AGE_MS = 1_500
+const FRESH_MIN_ACCEPTED_PAIRS = 20
+const FRESH_MIN_ACCEPTED_SPAN_SECONDS = 1.25
 const ANCHOR_FRESHNESS_MS = 350
 const FINE_MAX_RESIDUAL_SECONDS = 0.045
 const COARSE_MAX_RESIDUAL_SECONDS = 0.1
@@ -200,6 +215,33 @@ export class FrameHashSampler {
   private readonly pending = new Map<number, (response: HashResponse | null) => void>()
   private id = 0
   private active = false
+  private preCaptureActive = false
+  private acceptedEvidenceRevision = 0
+  private activePreCapture: {
+    boundary: FreshCaptureBoundary
+    sinceWallMs: number
+    workerGeneration: number
+    guards: Record<SourceRole, ReturnType<FrameHashSampler['readSceneGuard']>>
+    baselineAckSeq: Record<SourceRole, number>
+    counts: Record<SourceRole, number>
+    officialFirstPts: number | null
+    officialLastPts: number | null
+  } | null = null
+  private activeFreshTracker: {
+    since: number
+    counts: Record<SourceRole, number>
+    officialFirstPts: number | null
+    officialLastPts: number | null
+  } | null = null
+  private measureWake: {
+    timer: ReturnType<typeof setTimeout>
+    resolve: () => void
+    minReadyAt: number
+    freshGate: boolean
+    baselineEvidenceRev: number
+    scheduledEarly: boolean
+    cleanupAbort?: () => void
+  } | null = null
   private disposed = false
   private fatalError = ''
   private softError = ''
@@ -223,13 +265,14 @@ export class FrameHashSampler {
           this.consecutiveGrabFailures[role] = 0
         }
         const inSyncFallback = wall < this.syncFallbackUntil[role] && typeof this.grabbers[role].grabScaled === 'function'
-        // Solo capture only needs the history cadence. Active matching defaults to ~30 fps so 60/120 fps
-        // streams do not bloat the 12 s fine buffer, temporarily lifting to full rate on unmatched polls
-        // to break odd-frame 60 fps phase aliasing without ever dropping in-phase frames.
+        // Solo capture only needs the history cadence. Active matching (and clean settle pre-capture)
+        // defaults to ~30 fps so 60/120 fps streams do not bloat the 12 s fine buffer, temporarily
+        // lifting to full rate on unmatched polls to break odd-frame 60 fps phase aliasing.
+        const activeCapture = this.active || this.preCaptureActive
         const fullRateActive = this.active && wall < this.activeFullRateUntil[role]
         const interval = inSyncFallback
-          ? (this.active ? SYNC_FALLBACK_ACTIVE_INTERVAL_SECONDS : 0.19)
-          : (this.active
+          ? (activeCapture ? SYNC_FALLBACK_ACTIVE_INTERVAL_SECONDS : 0.19)
+          : (activeCapture
               ? (fullRateActive ? 0 : ACTIVE_CAPTURE_INTERVAL_SECONDS)
               : allowed.length === 1 ? 0.19 : 1 / 15)
         if (media < this.lastCapture[role] - 0.05) this.lastCapture[role] = -Infinity
@@ -262,6 +305,8 @@ export class FrameHashSampler {
             id,
             seq,
             epoch: observation.shortEpoch,
+            pts: media,
+            wall: presented,
             capturedAt,
             historyVersion,
             shortWindowVersion,
@@ -346,6 +391,8 @@ export class FrameHashSampler {
     this.lastAcceptedScene = null
     this.verifiedMapping = null
     this.sceneRequestInFlightId = null
+    this.endFreshPreCapture()
+    this.wakeMeasureNow()
     let worker: Worker
     try {
       worker = new Worker(new URL('./frameHash.worker.ts', import.meta.url), { type: 'module', name: 'frame-matching' })
@@ -390,6 +437,41 @@ export class FrameHashSampler {
                   nativeSeekRevision: inflight.nativeSeekRevision,
                   readinessDropRevision: inflight.readinessDropRevision,
                 }
+                this.acceptedEvidenceRevision += 1
+                if (this.activePreCapture !== null) {
+                  const currentGuards = {
+                    official: this.readSceneGuard('official'),
+                    commentary: this.readSceneGuard('commentary'),
+                  }
+                  if (
+                    this.activePreCapture.workerGeneration !== generation
+                    || !this.sceneGuardMatches(this.activePreCapture.guards, currentGuards)
+                  ) {
+                    this.endFreshPreCapture()
+                  } else if (inflight.wall >= this.activePreCapture.sinceWallMs) {
+                    this.activePreCapture.counts[result.role] += 1
+                    if (result.role === 'official') {
+                      if (this.activePreCapture.officialFirstPts === null || inflight.pts < this.activePreCapture.officialFirstPts) {
+                        this.activePreCapture.officialFirstPts = inflight.pts
+                      }
+                      if (this.activePreCapture.officialLastPts === null || inflight.pts > this.activePreCapture.officialLastPts) {
+                        this.activePreCapture.officialLastPts = inflight.pts
+                      }
+                    }
+                  }
+                }
+                if (this.activeFreshTracker !== null && inflight.wall >= this.activeFreshTracker.since) {
+                  this.activeFreshTracker.counts[result.role] += 1
+                  if (result.role === 'official') {
+                    if (this.activeFreshTracker.officialFirstPts === null || inflight.pts < this.activeFreshTracker.officialFirstPts) {
+                      this.activeFreshTracker.officialFirstPts = inflight.pts
+                    }
+                    if (this.activeFreshTracker.officialLastPts === null || inflight.pts > this.activeFreshTracker.officialLastPts) {
+                      this.activeFreshTracker.officialLastPts = inflight.pts
+                    }
+                  }
+                }
+                this.notifyMeasureWake(false)
               }
             }
           }
@@ -400,6 +482,8 @@ export class FrameHashSampler {
         this.softError = result.message
         this.softErrorUntil = performance.now() + SOFT_ERROR_COOLDOWN_MS
         this.options.onStatus(result.message)
+        // Soft recoverable errors must settle in-flight requests without waking a sleeping
+        // measure() loop ahead of its min query interval / error cooldown.
         this.resolveAllPendingNull()
       } else {
         if (result.type === 'scene' && result.id === this.sceneRequestInFlightId) {
@@ -446,7 +530,9 @@ export class FrameHashSampler {
     this.lastAcceptedScene = null
     this.verifiedMapping = null
     this.sceneRequestInFlightId = null
+    this.endFreshPreCapture()
     this.resolveAllPendingNull()
+    this.wakeMeasureNow()
     if (this.restartTimer !== null) return
     if (this.workerStartedAt > 0 && performance.now() - this.workerStartedAt >= WORKER_STABILITY_MS) {
       this.restartCount = 0
@@ -520,10 +606,12 @@ export class FrameHashSampler {
     this.lastAckedFrame[role] = null
     this.lastAcceptedScene = null
     this.verifiedMapping = null
+    this.endFreshPreCapture()
     this.historyVersion[role]++
     this.shortWindowVersion[role]++
     this.grabbers[role].cancel()
     this.post({ type: 'reset', role })
+    this.wakeMeasureNow()
   }
 
   private resetShortWindow(role: SourceRole, clearInFlight = true): void {
@@ -532,10 +620,12 @@ export class FrameHashSampler {
     if (clearInFlight) this.inFlight[role] = null
     this.lastAckedFrame[role] = null
     this.lastAcceptedScene = null
+    this.endFreshPreCapture()
     delete this.anchors[role]
     this.shortWindowVersion[role]++
     this.grabbers[role].cancel()
     this.post({ type: 'reset', role, preserveHistory: true })
+    this.wakeMeasureNow()
   }
 
   private captureEpochs(role: SourceRole) {
@@ -647,8 +737,9 @@ export class FrameHashSampler {
 
   private canCapture(role: SourceRole): boolean {
     const video = this.options.video(role)
-    return !this.disposed && !this.options.paused?.(role, this.active)
-      && !video.paused && !video.seeking && !video.ended && video.readyState >= (this.active ? 3 : 2)
+    const activeLike = this.active || this.preCaptureActive
+    return !this.disposed && !this.options.paused?.(role, activeLike)
+      && !video.paused && !video.seeking && !video.ended && video.readyState >= (activeLike ? 3 : 2)
       && video.videoWidth > 0 && video.videoHeight > 0
   }
 
@@ -988,7 +1079,141 @@ export class FrameHashSampler {
       ? { match: response.match, localSpan: response.localSpan } : null
   }
 
+  /**
+   * Arm active-cadence frame accumulation during post-seek playback settle so subsequent fresh
+   * verification can reuse strictly validated, contiguous frames without overlapping rewind accounting.
+   */
+  beginFreshPreCapture(): FreshCaptureBoundary | null {
+    if (this.disposed || this.fatalError || !this.worker || this.active) return null
+    const now = performance.now()
+    for (const role of SOURCE_ROLES) {
+      const video = this.options.video(role)
+      if (this.observations[role] && Number.isFinite(video.currentTime)) {
+        this.observe(role, video.currentTime, now)
+      }
+    }
+    this.preCaptureActive = true
+    if (!this.playable()) {
+      this.preCaptureActive = false
+      this.activePreCapture = null
+      return null
+    }
+    const boundary = {} as FreshCaptureBoundary
+    const guards = {
+      official: this.readSceneGuard('official'),
+      commentary: this.readSceneGuard('commentary'),
+    }
+    this.activePreCapture = {
+      boundary,
+      sinceWallMs: performance.now(),
+      workerGeneration: this.workerGeneration,
+      guards,
+      baselineAckSeq: {
+        official: this.lastAckedFrame.official?.seq ?? 0,
+        commentary: this.lastAckedFrame.commentary?.seq ?? 0,
+      },
+      counts: { official: 0, commentary: 0 },
+      officialFirstPts: null,
+      officialLastPts: null,
+    }
+    return boundary
+  }
+
+  /** Disarm any pending settle pre-capture window. */
+  endFreshPreCapture(): void {
+    this.preCaptureActive = false
+    this.activePreCapture = null
+  }
+
+  private isFreshTrackerReady(): boolean {
+    const tr = this.activeFreshTracker
+    return tr !== null
+      && tr.counts.official >= FRESH_MIN_ACCEPTED_PAIRS
+      && tr.counts.commentary >= FRESH_MIN_ACCEPTED_PAIRS
+      && tr.officialFirstPts !== null
+      && tr.officialLastPts !== null
+      && tr.officialLastPts - tr.officialFirstPts >= FRESH_MIN_ACCEPTED_SPAN_SECONDS
+  }
+
+  private wakeMeasureNow(): void {
+    const waiter = this.measureWake
+    if (!waiter) return
+    this.measureWake = null
+    clearTimeout(waiter.timer)
+    waiter.cleanupAbort?.()
+    waiter.resolve()
+  }
+
+  private notifyMeasureWake(immediate: boolean): void {
+    const waiter = this.measureWake
+    if (!waiter) return
+    if (immediate) {
+      this.wakeMeasureNow()
+      return
+    }
+    if (this.acceptedEvidenceRevision <= waiter.baselineEvidenceRev) return
+    if (waiter.freshGate && !this.isFreshTrackerReady()) return
+    const now = performance.now()
+    const effectiveReadyAt = Math.max(waiter.minReadyAt, this.softErrorUntil)
+    if (now >= effectiveReadyAt) {
+      this.wakeMeasureNow()
+      return
+    }
+    if (!waiter.scheduledEarly) {
+      const remaining = Math.max(1, Math.ceil(effectiveReadyAt - now))
+      clearTimeout(waiter.timer)
+      waiter.scheduledEarly = true
+      waiter.timer = setTimeout(() => this.wakeMeasureNow(), remaining)
+    }
+  }
+
+  private waitForNextMeasurePoll(
+    signal: { readonly aborted: boolean },
+    minIntervalMs: number,
+    lastQueryAt: number,
+    freshGate: boolean,
+    baselineEvidenceRev: number,
+  ): Promise<void> {
+    this.wakeMeasureNow()
+    const now = performance.now()
+    const minReadyAt = Math.max(
+      lastQueryAt > -Infinity ? lastQueryAt + minIntervalMs : now,
+      this.softErrorUntil,
+    )
+    // If new evidence already arrived while the previous query was in flight and passes the gate,
+    // wait only the remaining floor instead of the full 250 ms fallback interval.
+    const alreadyHasNewEvidence = this.acceptedEvidenceRevision > baselineEvidenceRev
+      && (!freshGate || this.isFreshTrackerReady())
+    const cooldownRemaining = Math.max(0, Math.ceil(this.softErrorUntil - now))
+    const baseDelay = alreadyHasNewEvidence
+      ? Math.max(1, Math.min(MEASURE_POLL_INTERVAL_MS, Math.ceil(minReadyAt - now)))
+      : MEASURE_POLL_INTERVAL_MS
+    const initialDelay = Math.max(baseDelay, cooldownRemaining)
+    if (alreadyHasNewEvidence && now >= minReadyAt) {
+      return Promise.resolve()
+    }
+    return new Promise(resolve => {
+      const waiter: NonNullable<FrameHashSampler['measureWake']> = {
+        timer: setTimeout(() => this.wakeMeasureNow(), initialDelay),
+        resolve,
+        minReadyAt,
+        freshGate,
+        baselineEvidenceRev,
+        scheduledEarly: alreadyHasNewEvidence,
+      }
+      if (typeof (signal as AbortSignal).addEventListener === 'function') {
+        const abortSignal = signal as AbortSignal
+        const onAbort = () => this.wakeMeasureNow()
+        abortSignal.addEventListener('abort', onAbort, { once: true })
+        waiter.cleanupAbort = () => abortSignal.removeEventListener('abort', onAbort)
+      }
+      this.measureWake = waiter
+    })
+  }
+
   async measure(request: FrameMeasureRequest): Promise<FrameMeasurement> {
+    const preCapture = this.activePreCapture
+    this.endFreshPreCapture()
     this.active = true
     this.activeFullRateUntil.official = -Infinity
     this.activeFullRateUntil.commentary = -Infinity
@@ -1007,10 +1232,53 @@ export class FrameHashSampler {
     let failureReason: FrameMatchFailureReason = 'no-match'
     let commentaryBurstAt = -Infinity
     let officialBurstTriggered = false
-    if (request.fresh) this.post({ type: 'fresh', since: started })
+    let lastMeasureStatus: string | null = null
+    let freshSince = started
+    if (request.fresh) {
+      const currentGuards = {
+        official: this.readSceneGuard('official'),
+        commentary: this.readSceneGuard('commentary'),
+      }
+      const preCaptureValid = Boolean(
+        request.freshBoundary
+        && preCapture
+        && preCapture.boundary === request.freshBoundary
+        && preCapture.workerGeneration === this.workerGeneration
+        && this.sceneGuardMatches(preCapture.guards, currentGuards)
+        && started - preCapture.sinceWallMs >= 0
+        && started - preCapture.sinceWallMs <= MAX_PRECAPTURE_AGE_MS
+        && preCapture.counts.official > 0
+        && preCapture.counts.commentary > 0
+        && (this.lastAckedFrame.official?.seq ?? 0) > preCapture.baselineAckSeq.official
+        && (this.lastAckedFrame.commentary?.seq ?? 0) > preCapture.baselineAckSeq.commentary,
+      )
+      if (preCaptureValid && preCapture) {
+        freshSince = preCapture.sinceWallMs
+        this.activeFreshTracker = {
+          since: freshSince,
+          counts: { ...preCapture.counts },
+          officialFirstPts: preCapture.officialFirstPts,
+          officialLastPts: preCapture.officialLastPts,
+        }
+      } else {
+        this.activeFreshTracker = {
+          since: started,
+          counts: { official: 0, commentary: 0 },
+          officialFirstPts: null,
+          officialLastPts: null,
+        }
+      }
+      this.post({ type: 'fresh', since: freshSince })
+    } else {
+      this.activeFreshTracker = null
+    }
     try {
       const duration = Math.max(request.windowMs, request.fresh ? 6000 : 9000)
+      const minQueryIntervalMs = request.fresh ? FRESH_MIN_QUERY_INTERVAL_MS : NORMAL_MIN_QUERY_INTERVAL_MS
       let firstPoll = true
+      let lastQueryAt = -Infinity
+      let lastQueriedEvidenceRev = this.acceptedEvidenceRevision
+      let freshWindowSatisfied = this.isFreshTrackerReady()
       while (performance.now() - started < duration) {
         if (request.signal.aborted || this.disposed) return { samples, reason: 'cancelled', message: '画面匹配已取消' }
         if (!this.playable()) return { samples, reason: 'not-playable', message: '两路画面需要保持播放，请等待缓冲完成后重试' }
@@ -1019,22 +1287,30 @@ export class FrameHashSampler {
         const nowBeforePoll = performance.now()
         const aReady = this.anchors.official
         const bReady = this.anchors.commentary
+        const anchorsFresh = Boolean(aReady && bReady
+          && nowBeforePoll - aReady.wall <= ANCHOR_FRESHNESS_MS
+          && nowBeforePoll - bReady.wall <= ANCHOR_FRESHNESS_MS)
         const canQueryImmediately = firstPoll
-          && !request.fresh
           && this.worker !== null
-          && Boolean(aReady && bReady
-            && nowBeforePoll - aReady.wall <= ANCHOR_FRESHNESS_MS
-            && nowBeforePoll - bReady.wall <= ANCHOR_FRESHNESS_MS)
+          && anchorsFresh
+          && nowBeforePoll >= this.softErrorUntil
+          && (!request.fresh || freshWindowSatisfied)
         firstPoll = false
         if (!canQueryImmediately) {
-          await new Promise(resolve => setTimeout(resolve, MEASURE_POLL_INTERVAL_MS))
+          await this.waitForNextMeasurePoll(
+            request.signal,
+            minQueryIntervalMs,
+            lastQueryAt,
+            request.fresh && !freshWindowSatisfied,
+            lastQueriedEvidenceRev,
+          )
         }
         if (request.signal.aborted || this.disposed) return { samples, reason: 'cancelled', message: '画面匹配已取消' }
         if (this.fatalError) return { samples, reason: 'worker-error', message: this.fatalError }
         if (SOURCE_ROLES.some((role, i) => measureEpoch(role) !== epochs[i])) {
           return { samples, reason: 'interrupted', message: '画面匹配期间发生换源或跳转，请重试' }
         }
-        if (!this.worker) continue
+        if (!this.worker || performance.now() < this.softErrorUntil) continue
         const beforeMatchWorkerGen = this.workerGeneration
         const beforeMatchConfig = this.options.config()
         const beforeMatchMasks = this.commentarySceneMasks(beforeMatchConfig)
@@ -1043,6 +1319,8 @@ export class FrameHashSampler {
           official: this.readSceneGuard('official'),
           commentary: this.readSceneGuard('commentary'),
         }
+        lastQueryAt = performance.now()
+        lastQueriedEvidenceRev = this.acceptedEvidenceRevision
         const response = await this.query(request.fresh)
         if (request.signal.aborted || this.disposed) return { samples, reason: 'cancelled', message: '画面匹配已取消' }
         if (this.fatalError) return { samples, reason: 'worker-error', message: this.fatalError }
@@ -1055,6 +1333,9 @@ export class FrameHashSampler {
         }
         Object.assign(samples, response.counts)
         const match = response.match
+        if (request.fresh && match.reason !== 'short-window') {
+          freshWindowSatisfied = true
+        }
         if (match.status !== 'ok' || match.offset === undefined || (match.pairs?.length ?? 0) < 20
           || (match.span ?? 0) < 1.25 || (match.residual ?? Infinity) > (response.coarse ? COARSE_MAX_RESIDUAL_SECONDS : FINE_MAX_RESIDUAL_SECONDS)) {
           const minSamples = Math.min(samples.official, samples.commentary)
@@ -1078,7 +1359,10 @@ export class FrameHashSampler {
           failureReason = match.reason === 'ambiguous-sequence' || match.reason === 'static-sequence'
             || match.reason === 'inconsistent-motion' ? match.reason : 'no-match'
           message = describeRejection(match.reason, response.historySpan ?? { official: 0, commentary: 0 })
-          this.options.onStatus(message)
+          if (message !== lastMeasureStatus) {
+            lastMeasureStatus = message
+            this.options.onStatus(message)
+          }
           continue
         }
         const a = this.anchors.official, b = this.anchors.commentary
@@ -1145,8 +1429,10 @@ export class FrameHashSampler {
       return { samples, reason: failureReason, message }
     } finally {
       this.active = false
+      this.activeFreshTracker = null
       this.activeFullRateUntil.official = -Infinity
       this.activeFullRateUntil.commentary = -Infinity
+      this.wakeMeasureNow()
     }
   }
 
@@ -1155,6 +1441,9 @@ export class FrameHashSampler {
     this.sceneRequestInFlightId = null
     this.lastAcceptedScene = null
     this.verifiedMapping = null
+    this.endFreshPreCapture()
+    this.activeFreshTracker = null
+    this.wakeMeasureNow()
     if (this.restartTimer !== null) {
       clearTimeout(this.restartTimer)
       this.restartTimer = null

@@ -1,12 +1,14 @@
-import { evaluateSceneRelation, fingerprint, matchFrames, WIDTH, HEIGHT, type HashFrame } from './frameHashCore.mjs'
+import { evaluateSceneRelation, fingerprint, FramePairDistanceCache, matchFrames, WIDTH, HEIGHT, type HashFrame } from './frameHashCore.mjs'
 import type { HashRequest, HashResponse } from './frameHashProtocol'
 import type { SourceRole } from '../core/types'
 
-interface Frame extends HashFrame { wall: number; capturedAt: number; seq: number }
+interface Frame extends HashFrame { frameId: number; wall: number; capturedAt: number; seq: number }
 const buffers = { official: [] as Frame[], commentary: [] as Frame[] }
 const history = { official: [] as Frame[], commentary: [] as Frame[] }
 const historyGen: Record<SourceRole, number> = { official: 0, commentary: 0 }
 const historyVersion: Record<SourceRole, number> = { official: 0, commentary: 0 }
+const nextFineFrameId: Record<SourceRole, number> = { official: 0, commentary: 0 }
+const finePairCache = new FramePairDistanceCache(720)
 let lastCoarseScan: { key: string; match: ReturnType<typeof matchFrames> } | null = null
 const epochs = { official: '', commentary: '' }
 let since = -Infinity
@@ -14,6 +16,7 @@ function send(message: HashResponse): void { postMessage(message) }
 function reset(role: SourceRole, preserveHistory = false): void {
   buffers[role] = []
   epochs[role] = ''
+  finePairCache.clearRole(role)
   if (!preserveHistory) {
     history[role] = []
     historyGen[role] += 1
@@ -114,6 +117,7 @@ self.onmessage = (event: MessageEvent<HashRequest>) => {
         gray[y * WIDTH + x] = Math.round(pixels[index]! * 0.299 + pixels[index + 1]! * 0.587 + pixels[index + 2]! * 0.114)
       }
       const frame: Frame = {
+        frameId: ++nextFineFrameId[role],
         pts,
         wall,
         capturedAt: request.capturedAt ?? wall,
@@ -203,7 +207,7 @@ self.onmessage = (event: MessageEvent<HashRequest>) => {
           || spanOf(a) < MIN_ACCEPTED_SPAN)
       let result: ReturnType<typeof matchFrames> = freshTooShort
         ? { status: 'rejected', reason: 'short-window' }
-        : matchFrames(a, b, { temporalStep: 3 })
+        : matchFrames(a, b, { temporalStep: 3, pairCache: finePairCache })
       let coarse = false
       // Fall back to the 75 s coarse history whenever the 12 s fine buffer does not meet
       // the full acceptance gate (e.g. ~11 s live offset edge overlap or 25/30 fps jitter).

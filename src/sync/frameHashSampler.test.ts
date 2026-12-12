@@ -1505,4 +1505,159 @@ describe('FrameHashSampler scene checks & real-worker invariants', () => {
       self.onmessage = origOnMessage
     }
   })
+
+  it('reuses clean settle pre-capture frames and wakes immediately on strict accepted ACKs while deduplicating repeated status updates', async () => {
+    let monoClock = 20_000
+    const videos = { official: makeVideo('official', 30), commentary: makeVideo('commentary', 30) }
+    const revisions = {
+      official: { sourceGeneration: 1, attachmentGeneration: 1, observationRevision: 0, continuity: '1:0:0', seekRevision: 0, nativeSeekRevision: 0, readinessDropRevision: 0 },
+      commentary: { sourceGeneration: 1, attachmentGeneration: 1, observationRevision: 0, continuity: '1:0:0', seekRevision: 0, nativeSeekRevision: 0, readinessDropRevision: 0 },
+    }
+    const statusLog: string[] = []
+    const sampler = new FrameHashSampler({
+      video: role => videos[role],
+      revision: role => revisions[role],
+      monotonicNow: () => monoClock,
+      config: () => ({
+        regions: { official: { x: 0, y: 0, w: 1, h: 1 }, commentary: { x: 0, y: 0, w: 1, h: 1 } },
+        masks: [],
+      }),
+      onStatus: msg => { statusLog.push(msg) },
+    })
+    const origOnMessage = self.onmessage
+    const worker = workerInstance!
+    vi.stubGlobal('postMessage', (data: HashResponse) => worker.onmessage?.(new MessageEvent('message', { data })))
+    vi.resetModules()
+    await import('./frameHash.worker')
+    worker.handleWorkerRequest = self.onmessage
+
+    let currentImg = renderPatternRgba(30, false, false)
+    grabScaledAsync.mockImplementation(async (video?: HTMLVideoElement) => ({
+      ok: true,
+      frame: {
+        width: 128,
+        height: 72,
+        pixels: currentImg.slice(),
+        mediaTime: video?.currentTime ?? 0,
+        wallTime: performance.now(),
+      },
+    }))
+
+    let pts = 30
+    const step30 = async () => {
+      const dtMs = 1000 / 30
+      monoClock += dtMs
+      await vi.advanceTimersByTimeAsync(dtMs)
+      pts += dtMs / 1000
+      currentImg = renderPatternRgba(pts, false, false)
+      Object.defineProperty(videos.official, 'currentTime', { configurable: true, value: pts })
+      Object.defineProperty(videos.commentary, 'currentTime', { configurable: true, value: pts })
+      frameCallbackOfficial!(pts)
+      frameCallbackCommentary!(pts)
+      await vi.advanceTimersByTimeAsync(0)
+    }
+
+    try {
+      // Prime observations before settle begins.
+      await step30()
+      const boundary = sampler.beginFreshPreCapture()
+      expect(boundary).not.toBeNull()
+      // Collect ~400 ms (12 frames @ 30fps) during clean post-seek settle.
+      for (let i = 0; i < 12; i += 1) await step30()
+
+      // Formal fresh verification reuses those ~400 ms of frames and wakes right as 1.25 s span completes (~900 ms).
+      const measureStart = performance.now()
+      const ac = new AbortController()
+      const pending = sampler.measure({
+        windowMs: 2500,
+        appliedOffsetSeconds: 0,
+        fresh: true,
+        freshBoundary: boundary,
+        signal: ac.signal,
+      })
+      let settled = false
+      void pending.finally(() => { settled = true })
+      for (let i = 0; i < 60 && !settled; i += 1) await step30()
+      const measured = await pending
+      expect(measured.estimate?.status, JSON.stringify(measured)).toBe('ok')
+      expect(Math.abs(measured.estimate?.residualSeconds ?? 99)).toBeLessThan(0.05)
+      // Reusing ~400 ms from settle + event-driven wakeup completes well below the 1.25 s standalone fresh floor!
+      expect(performance.now() - measureStart).toBeLessThan(1_050)
+
+      // Invalidating pre-capture (via seekRevision bump before measure) safely falls back to formal start time.
+      const staleBoundary = sampler.beginFreshPreCapture()
+      expect(staleBoundary).not.toBeNull()
+      for (let i = 0; i < 12; i += 1) await step30()
+      revisions.official.seekRevision += 1
+      await step30()
+      const fallbackStart = performance.now()
+      const fallbackPromise = sampler.measure({
+        windowMs: 2500,
+        appliedOffsetSeconds: 0,
+        fresh: true,
+        freshBoundary: staleBoundary,
+        signal: new AbortController().signal,
+      })
+      let fallbackDone = false
+      void fallbackPromise.finally(() => { fallbackDone = true })
+      for (let i = 0; i < 70 && !fallbackDone; i += 1) await step30()
+      const fallbackRes = await fallbackPromise
+      expect(fallbackRes.estimate?.status).toBe('ok')
+      // Because staleBoundary was rejected, it had to collect the full >= 1.25 s fresh window after fallbackStart.
+      expect(performance.now() - fallbackStart).toBeGreaterThanOrEqual(1_200)
+
+      // Repeated identical rejection statuses during polling are deduplicated.
+      statusLog.length = 0
+      worker.handleWorkerRequest = null
+      worker.nextResponse = {
+        match: { status: 'rejected', reason: 'no-candidates' },
+        counts: { official: 10, commentary: 10 },
+        historySpan: { official: 10, commentary: 10 },
+        coarse: false,
+      }
+      const dedupAc = new AbortController()
+      const dedupRun = sampler.measure({ windowMs: 2000, appliedOffsetSeconds: 0, fresh: false, signal: dedupAc.signal })
+      await vi.advanceTimersByTimeAsync(900)
+      dedupAc.abort()
+      await vi.advanceTimersByTimeAsync(50)
+      await dedupRun
+      const repeatedRejections = statusLog.filter(msg => msg.includes('暂未对上'))
+      expect(repeatedRejections).toHaveLength(1)
+
+      // Non-fatal worker soft error messages must respect the full 500ms cooldown (never bypass via
+      // early wakeups, 250ms clamping, or mid-wait soft errors) and resume cleanly after cooldown expires.
+      const matchTimes: number[] = []
+      const origPost = worker.postMessage.bind(worker)
+      worker.postMessage = (msg: HashRequest) => {
+        if (msg.type === 'match') matchTimes.push(performance.now())
+        origPost(msg)
+      }
+      const errAc = new AbortController()
+      const errRun = sampler.measure({ windowMs: 2000, appliedOffsetSeconds: 0, fresh: false, signal: errAc.signal })
+      await vi.advanceTimersByTimeAsync(260)
+      let lastErrorAt = 0
+      for (let i = 0; i < 4; i += 1) {
+        await vi.advanceTimersByTimeAsync(10)
+        lastErrorAt = performance.now()
+        worker.onmessage?.({ data: { type: 'error', message: '忽略区域过大，请至少保留四分之一画面' } } as MessageEvent<HashResponse>)
+      }
+      const countAtLastError = matchTimes.length
+      // Advance 450ms (< 500ms cooldown): ZERO match queries may be dispatched during cooldown.
+      await vi.advanceTimersByTimeAsync(450)
+      expect(matchTimes.length).toBe(countAtLastError)
+      // Advance another 100ms (past 500ms cooldown): querying resumes cleanly and respects cooldown.
+      await vi.advanceTimersByTimeAsync(100)
+      expect(matchTimes.length).toBeGreaterThan(countAtLastError)
+      expect(matchTimes[countAtLastError]! - lastErrorAt).toBeGreaterThanOrEqual(500)
+      errAc.abort()
+      await vi.advanceTimersByTimeAsync(50)
+      await errRun
+      for (let i = 1; i < matchTimes.length; i += 1) {
+        expect(matchTimes[i]! - matchTimes[i - 1]!).toBeGreaterThanOrEqual(110)
+      }
+    } finally {
+      sampler.dispose()
+      self.onmessage = origOnMessage
+    }
+  })
 })
