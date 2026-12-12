@@ -10604,7 +10604,7 @@ export class Session {
         const message = value.message || UNCERTAIN_SEND_MESSAGE
         input.onBeforeRetract?.({ status: failStatus, message })
         if (optimisticId) this.retractHuyaOptimisticSend(optimisticId)
-        this.notice('warn', message, value.detail ?? value.diagnostic ?? value)
+        this.notice('warn', message, value.detail ?? value.diagnostic)
         input.onRejected?.()
         input.onRefreshAccount?.()
         return false
@@ -11272,7 +11272,7 @@ export class Session {
       this.failPendingDouyuSend(
         pending,
         value.message || UNCERTAIN_SEND_MESSAGE,
-        errorDetails(value.detail ?? value),
+        value.detail ? errorDetails(value.detail) : undefined,
         value.status === 'failed' ? 'failed' : 'waiting-user',
       )
       return false
@@ -11511,7 +11511,7 @@ export class Session {
         const message = value.message || UNCERTAIN_SEND_MESSAGE
         input.onBeforeRetract?.({ status: failStatus, message })
         if (localId) this.retractBilibiliOptimisticSend(localId)
-        this.notice('warn', message, value.detail ?? value.diagnostic ?? value)
+        this.notice('warn', message, value.detail ?? value.diagnostic)
         input.onRejected?.()
         input.onRefreshAccount?.()
         return false
@@ -11710,7 +11710,7 @@ export class Session {
         const message = value.message || UNCERTAIN_SEND_MESSAGE
         input.onBeforeRetract?.({ status: failStatus, message })
         if (localId) this.retractDouyinOptimisticSend(localId)
-        this.notice('warn', message, value.detail ?? value.diagnostic ?? value)
+        this.notice('warn', message, value.detail ?? value.diagnostic)
         input.onRejected?.()
         input.onRefreshAccount?.()
         return false

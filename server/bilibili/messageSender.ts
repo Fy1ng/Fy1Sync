@@ -22,6 +22,7 @@ import {
   parseBilibiliCookieHeader,
   type BilibiliSetColorInput,
   type BilibiliSetColorOutcome,
+  type BilibiliSilentFilterType,
   type PlatformMessageInput,
   type PlatformMessageOutcome,
   type PlatformSendState,
@@ -51,6 +52,53 @@ const MAX_COLOR_CACHE_ENTRIES = 64
 const MAX_OUTBOUND_COOKIE_HEADER_BYTES = 8_192
 const MAX_ROOM_COOLDOWNS = 64
 const UNCERTAIN = '未能确认发送结果。请先到官方直播间核对，不要重复发送。'
+const BILIBILI_OK_NOTICES = new Set(['', '0', 'ok', 'success'])
+
+/** Ignore known harmless Bilibili success placeholders (`""`, `"0"`, `"ok"`, `"success"`). */
+function normalizeBilibiliSilentNotice(value: unknown): string {
+  if (typeof value !== 'string') return ''
+  const trimmed = value.trim()
+  return BILIBILI_OK_NOTICES.has(trimmed.toLowerCase()) ? '' : trimmed
+}
+
+/** Map Bilibili `/msg/send` `code === 0` filter tokens to allowlisted categories and user-facing copy without echoing raw upstream text. */
+function classifyBilibiliSilentFilter(notice: string): {
+  filterType: BilibiliSilentFilterType
+  message: string
+} {
+  switch (notice.toLowerCase()) {
+    case 'f':
+      return {
+        filterType: 'global-keyword',
+        message: '弹幕触发哔哩哔哩全站敏感词，已被平台过滤未上屏（属于平台官方风控，非软件故障）。不会自动重发。',
+      }
+    case 'k':
+      return {
+        filterType: 'room-keyword',
+        message: '弹幕包含当前直播间屏蔽词，已被房间过滤未上屏（非软件故障）。不会自动重发。',
+      }
+    case 'fire':
+      return {
+        filterType: 'prohibited-word',
+        message: '弹幕触发哔哩哔哩违禁词限制，已被平台过滤未上屏（属于平台官方风控，非软件故障）。不会自动重发。',
+      }
+    case 'msg repeat':
+      return {
+        filterType: 'repeat',
+        message: '弹幕内容与近期发言重复，已被平台拦截。不会自动重发。',
+      }
+    case 'max limit exceeded':
+      return {
+        filterType: 'limit-exceeded',
+        message: '弹幕触发平台发言上限限制，未上屏。不会自动重发。',
+      }
+    default:
+      return {
+        filterType: 'unknown',
+        message: '弹幕已被哔哩哔哩平台过滤，未上屏（属于平台风控拦截，非软件故障）。不会自动重发。',
+      }
+  }
+}
 const DEFAULT_USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
 const PRIORITY_OUTBOUND_COOKIES = [
   'SESSDATA',
@@ -1323,10 +1371,11 @@ export class BilibiliMessageSender {
         }
       }
 
+      const nowSeconds = String(Math.floor(this.now() / 1000))
       const form = new URLSearchParams({
         roomid: roomId,
         msg: text,
-        rnd: String(Math.floor(this.now() / 1000)),
+        rnd: nowSeconds,
         fontsize: '25',
         color: String(effectiveColor),
         mode: '1',
@@ -1344,9 +1393,12 @@ export class BilibiliMessageSender {
         form.set('reply_attr', '0')
         form.set('replay_dmid', reply.dmid)
       }
+      const sendUrl = identity.wbiKey
+        ? `${SEND_URL}?${signBilibili({ web_location: '444.8', wts: nowSeconds }, identity.wbiKey)}`
+        : SEND_URL
 
       check()
-      const response = await this.request(SEND_URL, ['api.live.bilibili.com'], latestSendHeader, signal, {
+      const response = await this.request(sendUrl, ['api.live.bilibili.com'], latestSendHeader, signal, {
         method: 'POST',
         referer: `${LIVE_ORIGIN}/${roomId}`,
         contentType: 'application/x-www-form-urlencoded; charset=UTF-8',
@@ -1363,22 +1415,34 @@ export class BilibiliMessageSender {
         value: PlatformMessageOutcome,
         reason: NonNullable<PlatformMessageOutcome['diagnostic']>['reason'],
         platformCode?: number,
+        extra?: { filterType?: BilibiliSilentFilterType },
       ): PlatformMessageOutcome => ({
         ...value,
         diagnostic: {
           reason,
           httpStatus: response.status,
           ...(platformCode === undefined ? {} : { platformCode }),
+          ...(extra?.filterType ? { filterType: extra.filterType } : {}),
         },
         ...(value.status === 'accepted'
           ? {}
           : {
-              detail: diagnosticDetails(value.detail ?? {
-                reason,
-                status: response.status,
-                statusText: response.statusText,
-                ...(platformCode === undefined ? {} : { platformCode }),
-              }),
+              detail: diagnosticDetails(
+                value.detail
+                  ? {
+                      ...value.detail,
+                      reason,
+                      ...(platformCode === undefined ? {} : { platformCode }),
+                      ...(extra?.filterType ? { filterType: extra.filterType } : {}),
+                    }
+                  : {
+                      reason,
+                      status: response.status,
+                      statusText: response.statusText,
+                      ...(platformCode === undefined ? {} : { platformCode }),
+                      ...(extra?.filterType ? { filterType: extra.filterType } : {}),
+                    },
+              ),
             }),
       })
 
@@ -1436,19 +1500,20 @@ export class BilibiliMessageSender {
         return report(outcome('waiting-user', UNCERTAIN, this.readCooldown(roomId, authKey)), 'invalid-receipt', platformCode)
       }
 
-      const messageField = typeof root.message === 'string' ? root.message.trim() : ''
-      const msgField = typeof root.msg === 'string' ? root.msg.trim() : ''
+      const messageField = normalizeBilibiliSilentNotice(root.message)
+      const msgField = normalizeBilibiliSilentNotice(root.msg)
       const silentNotice = messageField || msgField
       if (silentNotice !== '') {
-        if (silentNotice === 'msg in 1s') {
+        if (silentNotice.toLowerCase() === 'msg in 1s') {
           return report(outcome('waiting-user', '发送间隔过短，请稍后再试。不会自动重发。', this.readCooldown(roomId, authKey)), 'rate-limited', 0)
         }
-        const silentMessage = silentNotice === 'msg repeat'
-          ? '弹幕内容与近期发言重复，已被平台拦截。不会自动重发。'
-          : silentNotice === 'max limit exceeded'
-            ? '弹幕触发平台发言上限限制，未上屏。不会自动重发。'
-            : '弹幕已被平台过滤，未上屏。不会自动重发。'
-        return report(outcome('failed', silentMessage, this.readCooldown(roomId, authKey)), 'silent-filtered', 0)
+        const classified = classifyBilibiliSilentFilter(silentNotice)
+        return report(
+          outcome('failed', classified.message, this.readCooldown(roomId, authKey)),
+          'silent-filtered',
+          0,
+          { filterType: classified.filterType },
+        )
       }
 
       if (cachedLimit && cachedLimit.revision === revision && cachedLimit.authentication === authKey) {

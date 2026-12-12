@@ -133,7 +133,7 @@ describe('BilibiliMessageSender', () => {
       const url = String(input)
       if (url.startsWith('https://api.bilibili.com/x/web-interface/nav')) return Response.json(NAV_OK)
       if (url.includes('getInfoByUser')) return Response.json({ code: -352, message: '风控校验失败' })
-      if (url === 'https://api.live.bilibili.com/msg/send') {
+      if (url.startsWith('https://api.live.bilibili.com/msg/send')) {
         sendCalls++
         return Response.json({ code: 0, message: '', msg: '', data: {} })
       }
@@ -155,15 +155,17 @@ describe('BilibiliMessageSender', () => {
     expect(sendCalls).toBe(1)
   })
 
-  it('sends form-urlencoded body with optional native reply fields and extracts id_str when present', async () => {
+  it('sends WBI-signed form-urlencoded body with optional native reply fields and extracts id_str when present', async () => {
+    let capturedUrl = ''
     let capturedBody = ''
     let capturedHeaders = new Headers()
     let now = 1_700_000_000_000
     const fetchImpl: typeof fetch = async (input, init) => {
       const url = String(input)
       if (url.startsWith('https://api.bilibili.com/x/web-interface/nav')) return Response.json(NAV_OK)
-      if (url === 'https://api.live.bilibili.com/msg/send') {
+      if (url.startsWith('https://api.live.bilibili.com/msg/send')) {
         expect(init?.method).toBe('POST')
+        capturedUrl = url
         capturedBody = String(init?.body ?? '')
         capturedHeaders = new Headers(init?.headers)
         return Response.json({
@@ -191,9 +193,17 @@ describe('BilibiliMessageSender', () => {
     expect(capturedHeaders.get('origin')).toBe('https://live.bilibili.com')
     expect(capturedHeaders.get('referer')).toBe('https://live.bilibili.com/600001')
 
+    const parsedUrl = new URL(capturedUrl)
+    expect(parsedUrl.origin).toBe('https://api.live.bilibili.com')
+    expect(parsedUrl.pathname).toBe('/msg/send')
+    expect(parsedUrl.searchParams.get('web_location')).toBe('444.8')
+    expect(parsedUrl.searchParams.get('wts')).toBe('1700000000')
+    expect(parsedUrl.searchParams.get('w_rid')).toMatch(/^[0-9a-f]{32}$/)
+
     const params = new URLSearchParams(capturedBody)
     expect(params.get('roomid')).toBe('600001')
     expect(params.get('msg')).toBe('收到')
+    expect(params.get('rnd')).toBe('1700000000')
     expect(params.get('csrf')).toBe('csrf-token-abc')
     expect(params.get('csrf_token')).toBe('csrf-token-abc')
     expect(params.get('reply_mid')).toBe('88888')
@@ -214,18 +224,86 @@ describe('BilibiliMessageSender', () => {
     expect(stickerParams.get('msg')).toBe('room_600001_88')
     expect(stickerParams.get('dm_type')).toBe('1')
     expect(stickerParams.get('reply_mid')).toBeNull()
+
+    // Falls back to bare /msg/send when /nav omits wbi_img.
+    let unsignedUrl = ''
+    const unsignedSender = createSender({
+      fetchImpl: async input => {
+        const url = String(input)
+        if (url.includes('/nav')) return Response.json({ code: 0, data: { isLogin: true, mid: 42001, uname: '测试UP' } })
+        unsignedUrl = url
+        return Response.json({ code: 0, message: '', msg: '', data: {} })
+      },
+    })
+    expect((await unsignedSender.send({ room: 'bilibili:600001', text: '无WBI回退', expectedUid: '42001' })).status).toBe('accepted')
+    expect(unsignedUrl).toBe('https://api.live.bilibili.com/msg/send')
   })
 
-  it('treats code=0 with non-empty message/msg as not accepted and never retries', async () => {
-    const cases: Array<{ payload: Record<string, unknown>; status: 'failed' | 'waiting-user'; reason: string }> = [
-      { payload: { code: 0, message: 'f', msg: 'f' }, status: 'failed', reason: 'silent-filtered' },
-      { payload: { code: 0, message: 'fire', msg: 'fire' }, status: 'failed', reason: 'silent-filtered' },
-      { payload: { code: 0, message: 'k', msg: 'k' }, status: 'failed', reason: 'silent-filtered' },
-      { payload: { code: 0, message: 'msg repeat', msg: 'msg repeat' }, status: 'failed', reason: 'silent-filtered' },
-      { payload: { code: 0, message: 'max limit exceeded', msg: '' }, status: 'failed', reason: 'silent-filtered' },
-      { payload: { code: 0, message: '', msg: 'msg in 1s' }, status: 'waiting-user', reason: 'rate-limited' },
+  it('classifies code=0 silent-filter tokens with allowlisted filterType, accepts harmless ok placeholders, and never echoes raw upstream text', async () => {
+    const filterCases: Array<{
+      payload: Record<string, unknown>
+      status: 'failed' | 'waiting-user'
+      reason: string
+      filterType?: string
+      messageMatch: RegExp
+    }> = [
+      {
+        payload: { code: 0, message: 'f', msg: 'f' },
+        status: 'failed',
+        reason: 'silent-filtered',
+        filterType: 'global-keyword',
+        messageMatch: /全站敏感词.*已被平台过滤.*非软件故障/,
+      },
+      {
+        payload: { code: 0, message: '0', msg: 'f' },
+        status: 'failed',
+        reason: 'silent-filtered',
+        filterType: 'global-keyword',
+        messageMatch: /全站敏感词.*非软件故障/,
+      },
+      {
+        payload: { code: 0, message: 'fire', msg: 'fire' },
+        status: 'failed',
+        reason: 'silent-filtered',
+        filterType: 'prohibited-word',
+        messageMatch: /违禁词限制.*非软件故障/,
+      },
+      {
+        payload: { code: 0, message: 'k', msg: 'k' },
+        status: 'failed',
+        reason: 'silent-filtered',
+        filterType: 'room-keyword',
+        messageMatch: /当前直播间屏蔽词.*已被房间过滤.*非软件故障/,
+      },
+      {
+        payload: { code: 0, message: 'msg repeat', msg: 'msg repeat' },
+        status: 'failed',
+        reason: 'silent-filtered',
+        filterType: 'repeat',
+        messageMatch: /近期发言重复/,
+      },
+      {
+        payload: { code: 0, message: 'max limit exceeded', msg: '' },
+        status: 'failed',
+        reason: 'silent-filtered',
+        filterType: 'limit-exceeded',
+        messageMatch: /发言上限限制/,
+      },
+      {
+        payload: { code: 0, message: 'RAW_UPSTREAM_FILTER_SECRET_999', msg: 'RAW_UPSTREAM_FILTER_SECRET_999' },
+        status: 'failed',
+        reason: 'silent-filtered',
+        filterType: 'unknown',
+        messageMatch: /已被哔哩哔哩平台过滤.*非软件故障/,
+      },
+      {
+        payload: { code: 0, message: '', msg: 'msg in 1s' },
+        status: 'waiting-user',
+        reason: 'rate-limited',
+        messageMatch: /发送间隔过短/,
+      },
     ]
-    for (const item of cases) {
+    for (const item of filterCases) {
       let sendCalls = 0
       const sender = createSender({
         fetchImpl: async input => {
@@ -239,6 +317,29 @@ describe('BilibiliMessageSender', () => {
       expect(sendCalls).toBe(1)
       expect(result.status).toBe(item.status)
       expect(result.diagnostic?.reason).toBe(item.reason)
+      expect(result.diagnostic?.filterType).toBe(item.filterType)
+      expect(result.detail).toMatchObject({
+        reason: item.reason,
+        ...(item.filterType ? { filterType: item.filterType } : {}),
+      })
+      expect(result.message).toMatch(item.messageMatch)
+      expect(result.message).not.toContain('RAW_UPSTREAM_FILTER_SECRET_999')
+      expect(JSON.stringify(result)).not.toContain('RAW_UPSTREAM_FILTER_SECRET_999')
+    }
+
+    // Harmless Bilibili success placeholders (`"0"`, `"ok"`, `"success"`) must be accepted.
+    for (const okPayload of [
+      { code: 0, message: '0', msg: '0', data: {} },
+      { code: 0, message: 'ok', msg: '', data: {} },
+      { code: 0, message: 'OK', msg: 'success', data: {} },
+      { code: 0, message: '', msg: 'SUCCESS', data: {} },
+    ]) {
+      const sender = createSender({
+        fetchImpl: async input => String(input).includes('/nav') ? Response.json(NAV_OK) : Response.json(okPayload),
+      })
+      const result = await sender.send({ room: 'bilibili:600001', text: '正常弹幕', expectedUid: '42001' })
+      expect(result.status).toBe('accepted')
+      expect(result.diagnostic).toEqual({ reason: 'receipt-received', httpStatus: 200, platformCode: 0 })
     }
   })
 
@@ -282,6 +383,7 @@ describe('BilibiliMessageSender', () => {
     expect(sendCalls).toBe(1)
     expect(res429.status).toBe('waiting-user')
     expect(res429.diagnostic?.reason).toBe('rate-limited')
+    expect(res429.detail).toMatchObject({ reason: 'rate-limited', status: 429 })
     expect(res429.nextAllowedAt).toBe(now + 12_000)
 
     let failedCalls = 0

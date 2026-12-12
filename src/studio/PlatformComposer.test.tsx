@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { Session } from '../app/session'
 import { SessionProvider } from '../app/SessionContext'
@@ -8,6 +8,8 @@ import type { DanmakuMessage } from '../core/danmakuTimeline'
 import type { PlatformSendState } from '../core/bilibiliMessage'
 import { PlatformComposerProvider, usePlatformComposer } from './platformComposerContext'
 import { PlatformComposer } from './PlatformComposer'
+import { Toasts } from './Toasts'
+import { FeedbackEntryProvider } from '../ui/feedbackEntry'
 import { bilibiliReplyTargetFor, canRepeatBilibiliMessage } from './platformChatSupport'
 import { notifyLoginStateChanged } from '../core/loginEvents'
 
@@ -528,5 +530,75 @@ describe('PlatformComposer (Bilibili)', () => {
       text: '青色弹幕',
       color: 65532,
     }))
+  })
+
+  it('suppresses raw error & bug feedback controls on silent-filtered and local preflight failures, while preserving them on technical failures', async () => {
+    const onOpenFeedback = vi.fn()
+    const session = await createBilibiliSession()
+    render(
+      <SessionProvider session={session}>
+        <FeedbackEntryProvider onOpenFeedback={onOpenFeedback}>
+          <PlatformComposerProvider>
+            <ActionHarness />
+          </PlatformComposerProvider>
+          <Toasts />
+        </FeedbackEntryProvider>
+      </SessionProvider>,
+    )
+
+    const input = screen.getByRole('textbox', { name: '哔哩哔哩弹幕内容' })
+    await waitFor(() => expect(input).toBeEnabled())
+
+    // 1) Bilibili silent filter (f): restores draft, shows clear non-bug copy, hides raw error & feedback buttons.
+    vi.mocked(apiClient.sendPlatformMessage).mockResolvedValueOnce({
+      ok: true,
+      value: {
+        status: 'failed',
+        message: '弹幕触发哔哩哔哩全站敏感词，已被平台过滤未上屏（属于平台官方风控，非软件故障）。不会自动重发。',
+        nextAllowedAt: null,
+        diagnostic: { reason: 'silent-filtered', httpStatus: 200, platformCode: 0, filterType: 'global-keyword' },
+        detail: { reason: 'silent-filtered', status: 200, platformCode: 0, filterType: 'global-keyword' },
+      },
+    })
+    fireEvent.change(input, { target: { value: '触发敏感词弹幕' } })
+    fireEvent.click(screen.getByRole('button', { name: '发送' }))
+    const rack = await screen.findByRole('region', { name: '通知栏' })
+    await within(rack).findByText(/全站敏感词.*非软件故障/)
+    expect(input).toHaveValue('触发敏感词弹幕')
+    expect(within(rack).queryByRole('button', { name: '查看原始错误' })).toBeNull()
+    expect(within(rack).queryByRole('button', { name: '反馈问题' })).toBeNull()
+
+    // 2) Local preflight guard without detail/diagnostic: must not leak `{ status: 'failed' }` into raw error or feedback.
+    vi.mocked(apiClient.sendPlatformMessage).mockResolvedValueOnce({
+      ok: true,
+      value: {
+        status: 'failed',
+        message: '弹幕超过当前直播间字数上限（最多 20 字），未发送弹幕。',
+        nextAllowedAt: null,
+      },
+    })
+    fireEvent.change(input, { target: { value: '本地预检拦截' } })
+    fireEvent.click(screen.getByRole('button', { name: '发送' }))
+    await within(rack).findByText(/超过当前直播间字数上限/)
+    expect(within(rack).queryByRole('button', { name: '查看原始错误' })).toBeNull()
+    expect(within(rack).queryByRole('button', { name: '反馈问题' })).toBeNull()
+
+    // 3) Real technical failure (http-rejected 502): retains both raw error inspection and bug feedback entry.
+    vi.mocked(apiClient.sendPlatformMessage).mockResolvedValueOnce({
+      ok: true,
+      value: {
+        status: 'waiting-user',
+        message: '未能确认发送结果。请先到官方直播间核对，不要重复发送。',
+        nextAllowedAt: null,
+        diagnostic: { reason: 'http-rejected', httpStatus: 502 },
+        detail: { reason: 'http-rejected', status: 502, statusText: 'Bad Gateway' },
+      },
+    })
+    fireEvent.change(input, { target: { value: '技术异常弹幕' } })
+    fireEvent.click(screen.getByRole('button', { name: '发送' }))
+    await within(rack).findByText(/未能确认发送结果/)
+    expect(within(rack).getByRole('button', { name: '查看原始错误' })).toBeInTheDocument()
+    fireEvent.click(within(rack).getByRole('button', { name: '反馈问题' }))
+    expect(onOpenFeedback).toHaveBeenCalledOnce()
   })
 })

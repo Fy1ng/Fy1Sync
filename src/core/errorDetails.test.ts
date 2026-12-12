@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { displayError, errorDetails, ERROR_DETAIL_LIMITS, hasAdditionalErrorDetails, isBasicSelfExplanatoryError } from './errorDetails'
+import { displayError, errorDetails, ERROR_DETAIL_LIMITS, hasAdditionalErrorDetails, isBasicSelfExplanatoryError, shouldShowErrorDetails } from './errorDetails'
 
 describe('local error details', () => {
   it('retains the original exception, network code and cause beside a public summary', () => {
@@ -113,6 +113,54 @@ describe('local error details', () => {
     'manual-cookie-expired',
   ])('treats manual cookie validation error %s as self-explanatory', (code) => {
     expect(isBasicSelfExplanatoryError({ ok: false, code, message: '手动导入提示' })).toBe(true)
+  })
+
+  it('treats platform danmaku business rules as self-explanatory while keeping technical send failures inspectable', () => {
+    const selfExplanatoryCases = [
+      { reason: 'silent-filtered', status: 200, platformCode: 0, filterType: 'global-keyword' },
+      { reason: 'silent-filtered', status: 200, platformCode: 0, filterType: 'room-keyword' },
+      { reason: 'silent-filtered', status: 200, platformCode: 0, filterType: 'prohibited-word' },
+      { reason: 'rate-limited', status: 429, retryAfter: '30' },
+      { reason: 'rate-limited', status: 200, platformCode: 10031 },
+      { reason: 'length-exceeded', status: 200, platformCode: 1003212 },
+      { reason: 'color-not-unlocked', httpStatus: 200, platformCode: -500 },
+      { status: 'failed', message: '尚未解锁颜色', diagnostic: { reason: 'color-not-unlocked', httpStatus: 200, platformCode: -500 } },
+      { code: 'douyu-cooldown-active', reason: 'cooldown-active' },
+      { code: 'douyu-length-exceeded', reason: 'length-exceeded' },
+      { code: 'douyu-account-not-eligible', reason: 'account-not-eligible' },
+      { code: 'douyu-chatres-rejected', reason: 'chatres-rejected', res: 2, match: 'match' },
+      { code: 'douyu-chatres-rejected', reason: 'chatres-rejected', res: 289, match: 'match' },
+      { code: 'douyu-chatres-rejected', reason: 'chatres-rejected', res: 290, match: 'match' },
+      { reason: 'bind-phone-required', platformCode: 905 },
+      { code: 'huya-room-locked' },
+      { reason: 'room-locked' },
+      { code: 'huya-account-changed' },
+    ]
+    for (const item of selfExplanatoryCases) {
+      expect(isBasicSelfExplanatoryError(item)).toBe(true)
+      expect(shouldShowErrorDetails(item, errorDetails(item), '提示文案')).toBe(false)
+    }
+
+    const inspectableTechnicalCases = [
+      { code: 'network', reason: 'rate-limited', status: 429, retryAfterSeconds: 60 },
+      { ok: false, code: 'network', detail: { reason: 'rate-limited', status: 429 } },
+      { code: 'douyin-room-invalid', status: 200 },
+      { reason: 'http-rejected', status: 502, statusText: 'Bad Gateway' },
+      { reason: 'invalid-receipt', status: 200, statusText: 'OK' },
+      { reason: 'csrf-invalid', status: 200, platformCode: -111 },
+      { reason: 'platform-rejected', status: 200, platformCode: -400 },
+      { reason: 'verify-cookie-failed', validateCode: 4 },
+      { reason: 'channel-unavailable', code: 'huya-send-channel-unavailable' },
+      { reason: 'verification-required', status: 200, guardResult: 6 },
+      { code: 'douyu-chatres-rejected', reason: 'chatres-rejected', res: 289, match: 'unassociated' },
+      { code: 'douyu-chatres-rejected', reason: 'chatres-rejected', res: 206, match: 'match' },
+      { code: 'douyu-gateway-closed-after-dispatch', reason: 'gateway-closed-after-dispatch', closeCode: 1006 },
+      new TypeError('fetch failed'),
+    ]
+    for (const item of inspectableTechnicalCases) {
+      expect(isBasicSelfExplanatoryError(item)).toBe(false)
+      expect(shouldShowErrorDetails(item, errorDetails(item), '提示文案')).toBe(true)
+    }
   })
 
   it('redacts RTMP/RTMPS credentials, stream keys, query tails, and truncated RTMP strings in error details', () => {
