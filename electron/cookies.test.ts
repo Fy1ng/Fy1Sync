@@ -3,7 +3,7 @@ import path from 'node:path'
 import os from 'node:os'
 import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { CookieStore, cookieDomainAllowed, filterStorableBrowserCookies, hasAuthenticationCookies, isLoginPlatform, isStorableBrowserCookie, validAccountIdentity, type CookieProtection } from './cookies'
+import { CookieStore, cookieDomainAllowed, detectYoutubeBoundSession, filterStorableBrowserCookies, hasAuthenticationCookies, isLoginPlatform, isStorableBrowserCookie, validAccountIdentity, type CookieProtection } from './cookies'
 import { messageCredentials } from '../server/douyu/messageProtocol'
 import type { BrowserCookie } from './cookies'
 import { containedPath, LOGIN_COOKIES_DIR, powershellEnvironment, privateDirectory } from './privateStorage'
@@ -1706,5 +1706,117 @@ describe('display identity of a saved login', () => {
     })
     expect((await manager.status()).youtube.loggedIn).toBe(false)
     expect(manager.credentialRevision('youtube')).toBe(revBeforeInvalidate + 1)
+  })
+
+  it('detects Chromium DBSC short-lived YouTube bound session cookies without flagging standard long-lived cookies', () => {
+    expect(detectYoutubeBoundSession([
+      cookie({ domain: '.youtube.com', name: '__Secure-1PSIDRTS', expirationDate: now + 600 }),
+    ], now)).toBe(true)
+    expect(detectYoutubeBoundSession([
+      cookie({ domain: '.google.com', name: '__Secure-3PSIDRTS', expirationDate: now + 3600 }),
+    ], now)).toBe(true)
+    expect(detectYoutubeBoundSession([
+      cookie({ domain: '.youtube.com', name: '__Secure-1PSIDTS', expirationDate: now + 600 }),
+    ], now)).toBe(true)
+    expect(detectYoutubeBoundSession([
+      cookie({ domain: '.youtube.com', name: '__Secure-3PSIDTS', expirationDate: now + 1800 }),
+    ], now)).toBe(true)
+
+    // Standard 180-day PSIDTS, session cookies, expired cookies, or non-YouTube domains must NOT trigger.
+    expect(detectYoutubeBoundSession([
+      cookie({ domain: '.youtube.com', name: '__Secure-1PSIDTS', expirationDate: now + 180 * 86400 }),
+      cookie({ domain: '.youtube.com', name: '__Secure-3PSIDTS', expirationDate: now + 180 * 86400 }),
+      cookie({ domain: '.youtube.com', name: 'LOGIN_INFO', expirationDate: now + 365 * 86400 }),
+    ], now)).toBe(false)
+    expect(detectYoutubeBoundSession([
+      cookie({ domain: '.youtube.com', name: '__Secure-1PSIDRTS', session: true, expirationDate: undefined }),
+      cookie({ domain: '.youtube.com', name: '__Secure-1PSIDTS', expirationDate: 0 }),
+    ], now)).toBe(false)
+    expect(detectYoutubeBoundSession([
+      cookie({ domain: '.youtube.com', name: '__Secure-1PSIDRTS', expirationDate: now - 10 }),
+    ], now)).toBe(false)
+    expect(detectYoutubeBoundSession([
+      cookie({ domain: '.example.com', name: '__Secure-1PSIDRTS', expirationDate: now + 600 }),
+    ], now)).toBe(false)
+  })
+
+  it('persists, preserves across rotation/identity attachment, clears on auth loss, and validates youtubeKeepalive metadata', async () => {
+    const manager = store()
+    const baseCookies = [
+      cookie({ name: 'LOGIN_INFO', value: 'stable-login', httpOnly: true, expirationDate: now + 86400 }),
+      cookie({ name: 'SAPISID', value: 'stable-sapisid', httpOnly: false, expirationDate: now + 86400 }),
+      cookie({ name: '__Secure-1PSIDTS', value: 'ts-initial', httpOnly: true, expirationDate: now + 86400 }),
+    ]
+
+    // Manual YouTube import with keepalive persists metadata and exposes youtubeKeepalive: true.
+    manager.write('youtube', baseCookies, { username: '孤立频道', uid: 'uc-1' }, 'browser-import', 'verified', true)
+    expect((await manager.status()).youtube).toMatchObject({
+      loggedIn: true,
+      loginSource: 'browser-import',
+      youtubeKeepalive: true,
+      nickname: '孤立频道',
+    })
+
+    // Non-YouTube platforms ignore youtubeKeepalive.
+    manager.write('bilibili', [
+      cookie({ domain: '.bilibili.com', name: 'SESSDATA', value: 'bili-secret' }),
+      cookie({ domain: '.bilibili.com', name: 'DedeUserID', value: '12345' }),
+    ], undefined, 'browser-import', 'verified', true)
+    expect((await manager.status()).bilibili.youtubeKeepalive).toBeUndefined()
+
+    // attachIdentityDetailed preserves youtubeKeepalive.
+    const attachResult = await manager.attachIdentityDetailed('youtube', async () => ({
+      username: '更新频道',
+      uid: 'uc-1',
+      avatar: 'data:image/png;base64,iVBORw0KGgo=',
+    }))
+    expect(attachResult.updated).toBe(true)
+    expect((await manager.status()).youtube).toMatchObject({
+      loggedIn: true,
+      loginSource: 'browser-import',
+      youtubeKeepalive: true,
+      nickname: '更新频道',
+    })
+
+    // rotateYoutubeCookies receives keepalive: true and preserves the flag after committing rotated tokens.
+    let hookKeepalive: boolean | undefined
+    const rotated = await manager.rotateYoutubeCookies(async ({ cookies: current, loginSource, keepalive }) => {
+      expect(loginSource).toBe('browser-import')
+      hookKeepalive = keepalive
+      return current.map(item => item.name === '__Secure-1PSIDTS' ? { ...item, value: 'ts-rotated' } : item)
+    })
+    expect(rotated).toBe('rotated')
+    expect(hookKeepalive).toBe(true)
+    expect((await manager.status()).youtube).toMatchObject({
+      loggedIn: true,
+      loginSource: 'browser-import',
+      youtubeKeepalive: true,
+    })
+
+    // withTemporaryCookies passes keepalive: true to beforeMaterialize and preserves it across sync.
+    let preExtractKeepalive: boolean | undefined
+    await manager.withTemporaryCookies('youtube', async file => {
+      const content = fs.readFileSync(file!, 'utf8')
+      expect(content).toContain('ts-rotated-2')
+      return 'ok'
+    }, () => true, undefined, async ({ cookies: current, keepalive }) => {
+      preExtractKeepalive = keepalive
+      return current.map(item => item.name === '__Secure-1PSIDTS' ? { ...item, value: 'ts-rotated-2' } : item)
+    })
+    expect(preExtractKeepalive).toBe(true)
+    expect((await manager.status()).youtube.youtubeKeepalive).toBe(true)
+
+    // Invalidating auth clears youtubeKeepalive.
+    await manager.withTemporaryCookies('youtube', async (file, controls) => {
+      fs.writeFileSync(file!, '# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t0\tVISITOR_INFO1_LIVE\tabc\n', 'utf8')
+      controls?.invalidate()
+    })
+    expect((await manager.status()).youtube).toMatchObject({ loggedIn: false })
+    expect((await manager.status()).youtube.youtubeKeepalive).toBeUndefined()
+
+    // Malformed # Fy1Sync-Youtube-Keepalive header fails closed.
+    const filePath = path.join(root, LOGIN_COOKIES_DIR, 'youtube.txt')
+    fs.writeFileSync(filePath, '# Netscape HTTP Cookie File\n# Fy1Sync-Youtube-Keepalive\t2\n.youtube.com\tTRUE\t/\tTRUE\t0\tSAPISID\tx\n', 'utf8')
+    await expect(manager.status()).rejects.toThrow('账号数据读写失败，未返回任何 cookie 数据')
   })
 })

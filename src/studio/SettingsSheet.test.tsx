@@ -1614,4 +1614,88 @@ describe('decoding hardware acceleration safe-mode status and recovery', () => {
     expect(session.settings.showManualAdjustControls).toBe(false)
     expect(loadSettings().showManualAdjustControls).toBe(false)
   })
+
+  it('displays calm keepalive status for manual YouTube import with youtubeKeepalive enabled', async () => {
+    const base = { douyu: anonymous, bilibili: anonymous, huya: anonymous, douyin: anonymous, twitch: anonymous }
+    vi.spyOn(apiClient, 'loginStatus').mockResolvedValue({
+      ok: true,
+      value: {
+        ...base,
+        youtube: {
+          ...anonymous,
+          loggedIn: true,
+          loginSource: 'browser-import',
+          youtubeKeepalive: true,
+          nickname: '无痕保活频道',
+          cookieCount: 4,
+          authKeysPresent: ['LOGIN_INFO', 'SAPISID'],
+        },
+      },
+    })
+    mount()
+    section('账号')
+    platform('YouTube')
+    expect(await screen.findByText('（手动导入 · 自动续期）')).toBeInTheDocument()
+    expect(screen.getByText(/当前手动导入的登录态已开启后台自动续期/)).toBeInTheDocument()
+    expect(screen.queryByText('（浏览器导入，易失效）')).toBeNull()
+    expect(screen.getByText(/独立窗口不加载浏览器代理插件.*尝试其他方式/)).toBeInTheDocument()
+  })
+
+  it('refreshes live OS system proxy state on 重新检测 and shows detailed SOCKS4 guidance', async () => {
+    const getPrefs = vi.spyOn(apiClient, 'getNetworkPreferences')
+      .mockResolvedValueOnce({
+        ok: true,
+        value: {
+          ...networkPreferences,
+          systemProxy: { type: 'SOCKS', fallbackReason: 'socks4-unsupported' },
+        },
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        value: {
+          ...networkPreferences,
+          systemProxy: { type: 'direct' },
+        },
+      })
+    mount()
+    generalPage('网络')
+    expect(await screen.findByText(/系统代理被识别为 SOCKS4.*HTTP／混合端口.*自定义代理/)).toBeInTheDocument()
+    const refreshBtn = screen.getByRole('button', { name: '重新检测' })
+    expect(refreshBtn).toBeEnabled()
+    fireEvent.click(refreshBtn)
+    await waitFor(() => expect(getPrefs).toHaveBeenCalledTimes(2))
+    expect(await screen.findByText('未设置，直接连接')).toBeInTheDocument()
+    expect(screen.queryByText(/系统代理被识别为 SOCKS4/)).toBeNull()
+  })
+
+  it('re-enables 重新检测 even when an auto-save completes while a manual refresh request is still in flight', async () => {
+    let finishSecondRead!: (result: { ok: true; value: NetworkPreferenceState }) => void
+    const getPrefs = vi.spyOn(apiClient, 'getNetworkPreferences')
+      .mockResolvedValueOnce({ ok: true, value: networkPreferences })
+      .mockImplementationOnce(() => new Promise(resolve => { finishSecondRead = resolve }))
+    const save = vi.spyOn(apiClient, 'setNetworkPreferences').mockResolvedValueOnce({
+      ok: true,
+      value: { ...networkPreferences, domesticRouting: 'system' },
+    })
+
+    mount()
+    generalPage('网络')
+    const refreshBtn = await screen.findByRole('button', { name: '重新检测' })
+    expect(refreshBtn).toBeEnabled()
+
+    // Start manual refresh (stays in flight).
+    fireEvent.click(refreshBtn)
+    await waitFor(() => expect(getPrefs).toHaveBeenCalledTimes(2))
+    expect(screen.getByRole('button', { name: '检测中…' })).toBeDisabled()
+
+    // Trigger an auto-save that resolves BEFORE the earlier refresh completes.
+    fireEvent.click(screen.getByRole('switch', { name: /^国内平台直接连接/ }))
+    await waitFor(() => expect(save).toHaveBeenCalledTimes(1))
+    await screen.findByText('已自动保存')
+
+    // Refresh button must already be restored and stay enabled after the stale read finishes.
+    expect(screen.getByRole('button', { name: '重新检测' })).toBeEnabled()
+    await act(async () => { finishSecondRead({ ok: true, value: networkPreferences }) })
+    expect(screen.getByRole('button', { name: '重新检测' })).toBeEnabled()
+  })
 })

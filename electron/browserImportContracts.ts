@@ -12,6 +12,7 @@ export interface BrowserImportProfile {
 export interface BrowserImportSources {
   supported: boolean
   profiles: BrowserImportProfile[]
+  defaultBrowser?: ImportBrowser
 }
 export type BrowserAccountState = 'ready' | 'signed-out' | 'unavailable'
 export interface BrowserImportAccount {
@@ -22,6 +23,8 @@ export interface BrowserImportAccount {
   avatar?: string
   message?: string
   cookieCount: number
+  /** True when YouTube cookies carry Chromium DBSC short-lived (~10 min) device-bound indicators. */
+  youtubeBoundSession?: boolean
 }
 export interface BrowserImportPreview {
   id: string
@@ -62,7 +65,7 @@ export interface BrowserImportMethods {
     result: ManualCookieImportPreview
   }
   importBrowserLogins: {
-    args: { previewId: string; accountIds: string[]; douyuTarget?: DouyuImportTarget }
+    args: { previewId: string; accountIds: string[]; douyuTarget?: DouyuImportTarget; youtubeKeepalive?: boolean }
     result: { outcomes: BrowserImportOutcome[] }
   }
   closeImportBrowser: {

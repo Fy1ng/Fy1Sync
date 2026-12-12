@@ -33,6 +33,7 @@ export function ManualCookieImportDialog({ request, onImported, onClose }: {
   const [preview, setPreview] = useState<ManualCookieImportPreview | null>(null)
   const [confirmed, setConfirmed] = useState(true)
   const [confirmYoutube, setConfirmYoutube] = useState(false)
+  const [youtubeKeepalive, setYoutubeKeepalive] = useState(false)
   const [youtubeOfficialLogin, setYoutubeOfficialLogin] = useState(() =>
     platform === 'youtube' && hasOfficialYoutubeLogin(remembered<LoginStatus>('login-status')))
   const [sourceFileName, setSourceFileName] = useState('')
@@ -128,6 +129,7 @@ export function ManualCookieImportDialog({ request, onImported, onClose }: {
     }
     setPreview(null)
     setConfirmYoutube(false)
+    setYoutubeKeepalive(false)
     setOutcomes([])
     setPhase('input')
   }
@@ -154,6 +156,7 @@ export function ManualCookieImportDialog({ request, onImported, onClose }: {
     setPhase('verifying')
     setError('')
     setConfirmYoutube(false)
+    setYoutubeKeepalive(false)
     setOutcomes([])
     if (fromFile) {
       setSourceFileName(fromFile)
@@ -238,6 +241,7 @@ export function ManualCookieImportDialog({ request, onImported, onClose }: {
         previewId: preview.id,
         accountIds: [preview.account.id],
         ...(platform === 'douyu' ? { douyuTarget: target } : {}),
+        ...(platform === 'youtube' && youtubeKeepalive && !preview.account.youtubeBoundSession ? { youtubeKeepalive: true } : {}),
       })
       if (result.ok) {
         savedOutcomes = result.value.outcomes
@@ -326,8 +330,8 @@ export function ManualCookieImportDialog({ request, onImported, onClose }: {
       {platform === 'youtube' && phase !== 'result' && (
         <p className="note-warn" role="note">
           {youtubeOfficialLogin
-            ? '检测到已有 YouTube 独立窗口登录态，不建议使用手动导入 Cookie 覆盖。手动导出的 Cookie 不会自动续期，且易受原浏览器后台轮换影响而失效。'
-            : '直接从日常浏览器导出的 YouTube Cookie 会因后台轮换凭据而快速失效，且不会自动续期。建议优先在账号设置中点击 YouTube「登录」使用独立窗口登录；若需手动导入，请在无痕/隐私窗口登录 YouTube 后访问 https://www.youtube.com/robots.txt 导出 Cookie 并立即关闭无痕窗口，且保持与取流相同的代理出口。'}
+            ? '检测到已有 YouTube 独立窗口登录态，不建议使用手动导入 Cookie 覆盖。手动导出的 Cookie 默认不会自动续期，且易受原浏览器后台轮换影响而失效。'
+            : '直接从日常浏览器导出的 YouTube Cookie 会因后台轮换凭据而快速失效。建议优先在账号设置中点击 YouTube「登录」使用独立窗口登录；若需手动导入，请在无痕/隐私窗口登录 YouTube 后访问 https://www.youtube.com/robots.txt 导出 Cookie 并立即关闭无痕窗口（验证通过后可勾选开启后台自动续期），且保持与取流相同的代理出口。'}
         </p>
       )}
       {showInputArea && <>
@@ -404,14 +408,36 @@ export function ManualCookieImportDialog({ request, onImported, onClose }: {
                 {preview.skippedCount > 0 ? `（已忽略 ${preview.skippedCount} 条非目标或不支持项）` : ''}
               </small>
               {needsYoutubeWarning && <small>已有官方登录态，不建议使用手动导入 Cookie 覆盖</small>}
+              {platform === 'youtube' && preview.account.youtubeBoundSession && (
+                <small className="note-warn">检测到硬件设备绑定（DBSC）短期票据，导入后约 10 分钟即失效，建议改用独立窗口登录</small>
+              )}
             </span>
             <span className="browser-import-account-state">已验证</span>
           </label>
         </div>
+        {platform === 'youtube' && phase === 'preview' && (
+          <label className={`browser-import-account ${preview.account.youtubeBoundSession ? 'is-unavailable' : ''}`}>
+            <input
+              type="checkbox"
+              aria-label="开启 YouTube 后台自动续期"
+              checked={youtubeKeepalive && !preview.account.youtubeBoundSession}
+              disabled={busy || !confirmed || Boolean(preview.account.youtubeBoundSession)}
+              onChange={event => setYoutubeKeepalive(event.target.checked)}
+            />
+            <span className="browser-import-account-text">
+              <b>来自无痕／独立窗口，开启后台自动续期</b>
+              <small>
+                {preview.account.youtubeBoundSession
+                  ? '该会话已启用硬件设备绑定（DBSC），无法通过后台续期保活，请使用独立窗口登录。'
+                  : '仅在导出后立刻关闭该无痕窗口且不再于浏览器中打开 YouTube 时勾选；切勿对日常浏览器 Cookie 勾选，以免互相轮换顶掉线。'}
+              </small>
+            </span>
+          </label>
+        )}
         {confirmYoutube && phase === 'preview' && (
           <div className="writes-confirm browser-import-close-confirm" role="alertdialog" aria-label="确认勾选 YouTube 手动导入 Cookie">
             <p className="note-warn">
-              检测到已有官方登录态，不建议使用手动导入 Cookie 覆盖。手动导出的 Cookie 不会自动续期，若原浏览器在后台轮换 Google 登录凭据，导入后很容易失效并触发真人验证。
+              检测到已有官方登录态，不建议使用手动导入 Cookie 覆盖。手动导出的 Cookie 默认不会自动续期，若原浏览器在后台轮换 Google 登录凭据，导入后很容易失效并触发真人验证。
             </p>
             <span className="row-end">
               <button type="button" ref={cancelYoutubeConfirmRef} className="btn-quiet small" disabled={busy}

@@ -33,6 +33,7 @@ import { createWorkspaceHandlers, stopPlayerConnections, WindowWorkspace, type M
 import { BufferManager } from './bufferManager'
 import { pullAdaptive, AdaptivePullError } from './adaptivePuller'
 import { ChromeLoginDriver, LoginManager, resolveLoginBrowserProxy, type LoginPlatform } from './login'
+import { detectDefaultBrowser, toLoginBrowserKind } from './defaultBrowser'
 import { YouTubeCookieRotator } from './youtubeCookieRotator'
 import { DouyinEmbeddedLoginFixtures } from './douyinEmbeddedLoginFixtures'
 import { CookieStore } from './cookies'
@@ -622,11 +623,16 @@ async function start(): Promise<void> {
     const image = nativeImage.createFromBuffer(Buffer.from(bytes))
     return image.isEmpty() ? undefined : image.resize({ width: 64, height: 64, quality: 'good' }).toDataURL()
   })
+  const resolveSystemDefaultBrowser = () => detectDefaultBrowser({
+    getApplicationInfoForProtocol: url => app.getApplicationInfoForProtocol(url),
+    getApplicationNameForProtocol: url => app.getApplicationNameForProtocol(url),
+  })
   const createLogin = (directory: string) => new LoginManager(directory, {
     driver: app.isPackaged && offlineE2e
       ? { login: () => Promise.reject(new Error('默认离线测试禁止外部浏览器登录')) }
       : browserLogin,
     protection: safeStorage,
+    ...(offlineE2e ? {} : { detectDefaultBrowser: () => resolveSystemDefaultBrowser().then(toLoginBrowserKind) }),
     // The offline suite has no platform to ask.
     ...(offlineE2e ? {} : { identify: identityVerifier }),
     ...(douyinSigning && resolve(directory)===resolve(userDataDir) ? {douyinSigning} : {}),
@@ -856,7 +862,11 @@ async function start(): Promise<void> {
     supported: process.platform === 'win32' || !!browserImportFixtures,
     offlineDisabled: offlineE2e && !browserImportFixtures,
     userAgent: douyinBrowserUserAgent(app.userAgentFallback),
-    ...(browserImportFixtures ? { discover: browserImportFixtures.discover, closeBrowser: browserImportFixtures.closeBrowser } : {}),
+    ...(browserImportFixtures
+      ? { discover: browserImportFixtures.discover, closeBrowser: browserImportFixtures.closeBrowser }
+      : offlineE2e
+        ? {}
+        : { detectDefaultBrowser: resolveSystemDefaultBrowser }),
     read: browserImportFixtures?.read ?? (offlineE2e
       ? () => Promise.reject(new BrowserImportError('browser-import-verification-failed'))
       : browserCookieReader({ executable: app.isPackaged
@@ -875,7 +885,7 @@ async function start(): Promise<void> {
       if (platform === 'bilibili') bilibiliMessages.invalidate()
       if (platform === 'huya') huyaMessages.invalidate()
       try {
-        const result = await logins.importCookies(platform, cookies, identity, signal, options?.douyinSigning, options?.cookieScope)
+        const result = await logins.importCookies(platform, cookies, identity, signal, options?.douyinSigning, options?.cookieScope, options?.youtubeKeepalive)
         return result.signingReady === undefined ? {} : { signingReady: result.signingReady }
       } finally {
         if (platform === 'douyin') douyinMessages.invalidate()

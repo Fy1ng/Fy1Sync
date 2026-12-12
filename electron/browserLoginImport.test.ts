@@ -331,4 +331,176 @@ describe('browser login import transactions', () => {
 
     service.dispose()
   })
+
+  it('reports detected defaultBrowser from sources() and tolerates detector errors', async () => {
+    const data = new BrowserImportFixtures()
+    data.enable('accounts')
+    const write = vi.fn(async () => ({}))
+    const withDefault = new BrowserLoginImport({
+      supported: true,
+      discover: data.discover,
+      detectDefaultBrowser: async () => 'chrome',
+      read: data.read,
+      verify: data.verify,
+      write,
+    })
+    expect(await withDefault.sources()).toMatchObject({ supported: true, defaultBrowser: 'chrome' })
+    withDefault.dispose()
+
+    const failingDetector = new BrowserLoginImport({
+      supported: true,
+      discover: data.discover,
+      detectDefaultBrowser: async () => { throw new Error('registry unavailable') },
+      read: data.read,
+      verify: data.verify,
+      write,
+    })
+    const fallbackSources = await failingDetector.sources()
+    expect(fallbackSources.supported).toBe(true)
+    expect(fallbackSources.defaultBrowser).toBeUndefined()
+    failingDetector.dispose()
+  })
+
+  it('flags DBSC youtubeBoundSession in browser & manual previews and restricts youtubeKeepalive strictly to manual non-bound YouTube imports', async () => {
+    const fixedNowMs = 2_000_000_000 * 1000
+    const nowSec = fixedNowMs / 1000
+    const data = new BrowserImportFixtures()
+    data.enable('accounts')
+    const write = vi.fn(async () => ({}))
+    const verify = vi.fn(async (platform: import('./cookies').LoginPlatform) => ({ uid: 'u-yt', username: `账号-${platform}` }))
+
+    const service = new BrowserLoginImport({
+      supported: true,
+      discover: data.discover,
+      now: () => fixedNowMs,
+      read: async () => ({
+        skipped: 0,
+        cookies: [
+          { domain: '.youtube.com', path: '/', name: 'LOGIN_INFO', value: 'login-info-secret', secure: true, httpOnly: true, expirationDate: nowSec + 86400 },
+          { domain: '.youtube.com', path: '/', name: 'SAPISID', value: 'sapisid-secret', secure: true, expirationDate: nowSec + 86400 },
+          { domain: '.youtube.com', path: '/', name: '__Secure-1PSIDRTS', value: 'dbsc-token', secure: true, httpOnly: true, expirationDate: nowSec + 600 },
+        ],
+      }),
+      verify,
+      write,
+    })
+
+    // 1. Browser DB scan flags DBSC bound session and strictly rejects youtubeKeepalive: true.
+    const browserPreview = await service.scan({ requestId: id, profileId: 'e'.repeat(32), platforms: ['youtube'] })
+    expect(browserPreview.accounts[0]).toMatchObject({ platform: 'youtube', state: 'ready', youtubeBoundSession: true })
+    await expect(service.apply({ previewId: id, accountIds: [browserPreview.accounts[0]!.id], youtubeKeepalive: true }))
+      .rejects.toMatchObject({ code: 'browser-import-invalid-request' })
+    await expect(service.apply({ previewId: id, accountIds: [browserPreview.accounts[0]!.id], youtubeKeepalive: 'yes' as unknown as boolean }))
+      .rejects.toMatchObject({ code: 'browser-import-invalid-request' })
+    expect(write).not.toHaveBeenCalled()
+    service.cancel(id)
+
+    // 2. Manual preview with DBSC short-TTL cookies flags youtubeBoundSession and rejects youtubeKeepalive: true.
+    const reqBound = '2'.repeat(32)
+    const boundNetscape = [
+      '# Netscape HTTP Cookie File',
+      `.youtube.com\tTRUE\t/\tTRUE\t${nowSec + 86400}\tLOGIN_INFO\tlogin-secret`,
+      `.youtube.com\tTRUE\t/\tTRUE\t${nowSec + 86400}\tSAPISID\tsapisid-secret`,
+      `.youtube.com\tTRUE\t/\tTRUE\t${nowSec + 600}\t__Secure-1PSIDTS\tshort-ts`,
+    ].join('\n')
+    const boundPreview = await service.previewManual({ requestId: reqBound, platform: 'youtube', rawText: boundNetscape })
+    expect(boundPreview.account.youtubeBoundSession).toBe(true)
+    await expect(service.apply({ previewId: reqBound, accountIds: [boundPreview.account.id], youtubeKeepalive: true }))
+      .rejects.toMatchObject({ code: 'browser-import-invalid-request' })
+    expect(write).not.toHaveBeenCalled()
+    service.cancel(reqBound)
+
+    // 3. Manual non-YouTube preview rejects youtubeKeepalive: true.
+    const reqBili = '3'.repeat(32)
+    const biliPreview = await service.previewManual({
+      requestId: reqBili,
+      platform: 'bilibili',
+      rawText: 'Cookie: DedeUserID=42; SESSDATA=bili-secret',
+    })
+    await expect(service.apply({ previewId: reqBili, accountIds: [biliPreview.account.id], youtubeKeepalive: true }))
+      .rejects.toMatchObject({ code: 'browser-import-invalid-request' })
+    expect(write).not.toHaveBeenCalled()
+    service.cancel(reqBili)
+
+    // 4. Manual non-bound YouTube preview accepts youtubeKeepalive: true and forwards it to write().
+    const reqManualYt = '4'.repeat(32)
+    const standardNetscape = [
+      '# Netscape HTTP Cookie File',
+      `.youtube.com\tTRUE\t/\tTRUE\t${nowSec + 180 * 86400}\tLOGIN_INFO\tlogin-secret`,
+      `.youtube.com\tTRUE\t/\tTRUE\t${nowSec + 180 * 86400}\tSAPISID\tsapisid-secret`,
+      `.youtube.com\tTRUE\t/\tTRUE\t${nowSec + 180 * 86400}\t__Secure-1PSIDTS\tlong-ts`,
+    ].join('\n')
+    const ytPreview = await service.previewManual({ requestId: reqManualYt, platform: 'youtube', rawText: standardNetscape })
+    expect(ytPreview.account.youtubeBoundSession).toBeUndefined()
+    const outcome = await service.apply({ previewId: reqManualYt, accountIds: [ytPreview.account.id], youtubeKeepalive: true })
+    expect(outcome.outcomes).toEqual([
+      {
+        platform: 'youtube',
+        imported: true,
+        username: '账号-youtube',
+        message: '已导入账号（已开启后台自动续期，请勿在原无痕或独立窗口外继续使用该会话）',
+      },
+    ])
+    expect(write).toHaveBeenCalledWith(
+      'youtube',
+      expect.any(Array),
+      { uid: 'u-yt', username: '账号-youtube' },
+      undefined,
+      expect.any(AbortSignal),
+      expect.objectContaining({ youtubeKeepalive: true }),
+    )
+    service.dispose()
+  })
+
+  it('re-evaluates DBSC TTL thresholds at apply() time (both before and after async verify) so borderline cookies cannot bypass keepalive rejection', async () => {
+    let currentNowMs = 2_000_000_000 * 1000
+    const initialNowSec = currentNowMs / 1000
+    const write = vi.fn(async () => ({}))
+    const verify = vi.fn(async () => ({ uid: 'u-yt', username: '临界号' }))
+    const service = new BrowserLoginImport({
+      supported: false,
+      now: () => currentNowMs,
+      read: async () => ({ cookies: [], skipped: 0 }),
+      verify,
+      write,
+    })
+
+    // 1. At preview time, __Secure-1PSIDTS has TTL = 1850s (> 1800s -> not flagged yet).
+    const req1 = '5'.repeat(32)
+    const borderlineNetscape = [
+      '# Netscape HTTP Cookie File',
+      `.youtube.com\tTRUE\t/\tTRUE\t${initialNowSec + 86400}\tLOGIN_INFO\tlogin-secret`,
+      `.youtube.com\tTRUE\t/\tTRUE\t${initialNowSec + 86400}\tSAPISID\tsapisid-secret`,
+      `.youtube.com\tTRUE\t/\tTRUE\t${initialNowSec + 1850}\t__Secure-1PSIDTS\tborderline-ts`,
+    ].join('\n')
+    const preview1 = await service.previewManual({ requestId: req1, platform: 'youtube', rawText: borderlineNetscape })
+    expect(preview1.account.youtubeBoundSession).toBeUndefined()
+
+    // 60 seconds pass before apply -> remaining TTL is now 1790s (<= 1800s -> DBSC bound).
+    currentNowMs += 60 * 1000
+    await expect(service.apply({ previewId: req1, accountIds: [preview1.account.id], youtubeKeepalive: true }))
+      .rejects.toMatchObject({ code: 'browser-import-invalid-request' })
+    expect(write).not.toHaveBeenCalled()
+    service.cancel(req1)
+
+    // 2. TTL crosses threshold DURING async verify -> apply() refuses to write keepalive.
+    const req2 = '6'.repeat(32)
+    const nowSec2 = currentNowMs / 1000
+    const borderline2 = [
+      '# Netscape HTTP Cookie File',
+      `.youtube.com\tTRUE\t/\tTRUE\t${nowSec2 + 86400}\tLOGIN_INFO\tlogin-secret`,
+      `.youtube.com\tTRUE\t/\tTRUE\t${nowSec2 + 86400}\tSAPISID\tsapisid-secret`,
+      `.youtube.com\tTRUE\t/\tTRUE\t${nowSec2 + 1805}\t__Secure-1PSIDTS\tborderline-ts-2`,
+    ].join('\n')
+    const preview2 = await service.previewManual({ requestId: req2, platform: 'youtube', rawText: borderline2 })
+    expect(preview2.account.youtubeBoundSession).toBeUndefined()
+    verify.mockImplementationOnce(async () => {
+      currentNowMs += 10 * 1000 // crosses 1800s while verify() is in flight
+      return { uid: 'u-yt', username: '临界号' }
+    })
+    const outcome2 = await service.apply({ previewId: req2, accountIds: [preview2.account.id], youtubeKeepalive: true })
+    expect(outcome2.outcomes[0]?.imported).toBe(false)
+    expect(write).not.toHaveBeenCalled()
+    service.dispose()
+  })
 })

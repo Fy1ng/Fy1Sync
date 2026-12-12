@@ -280,7 +280,13 @@ function BrowserImportDialog({ request, onSwitchToManual, onImported, onClose }:
       if (!live.current) return
       if (!result.ok) { setError(result.message); setErrorCode(result.code); return }
       setProfiles(result.value.profiles); setSupported(result.value.supported)
-      const first = result.value.profiles.find(profile => profile.browserName === 'Microsoft Edge' && profile.isDefault) ?? result.value.profiles[0]
+      const preferredBrowser = result.value.defaultBrowser
+      const first = (preferredBrowser
+        ? result.value.profiles.find(profile => profile.browser === preferredBrowser && profile.isDefault)
+          ?? result.value.profiles.find(profile => profile.browser === preferredBrowser)
+        : undefined)
+        ?? result.value.profiles.find(profile => profile.browserName === 'Microsoft Edge' && profile.isDefault)
+        ?? result.value.profiles[0]
       setBrowserName(first?.browserName ?? ''); setProfileId(first?.id ?? '')
     } finally { pending.current = false; if (live.current) setPhase('choose') }
   }
@@ -458,6 +464,7 @@ function BrowserImportDialog({ request, onSwitchToManual, onImported, onClose }:
   const selectedProfile = profiles.find(profile => profile.id === profileId) ?? null
   const suggestClose = errorCode === 'browser-import-browser-in-use' || errorCode === 'browser-import-timeout'
   const hasDouyu = preview?.accounts.some(account => account.platform === 'douyu' && selected.includes(account.id))
+  const confirmYoutubeAccount = confirmYoutubeId ? preview?.accounts.find(account => account.id === confirmYoutubeId) : undefined
   const title = request.platform ? `从浏览器导入 ${IMPORT_PLATFORM_NAMES[request.platform]} 账号` : '批量导入账号'
 
   return <Sheet title={title} onClose={close}>
@@ -538,9 +545,13 @@ function BrowserImportDialog({ request, onSwitchToManual, onImported, onClose }:
         </div>
         {confirmYoutubeId && phase === 'preview' && <div className="writes-confirm browser-import-close-confirm" role="alertdialog" aria-label="确认勾选 YouTube 浏览器导入">
           <p className="note-warn">
-            {youtubeLogin === 'official'
-              ? '检测到已有独立窗口登录态，不建议使用浏览器导入覆盖。日常浏览器在后台会自动轮换 Google 登录凭据，导入后很容易失效并触发真人验证。'
-              : '不建议从日常浏览器导入 YouTube。日常浏览器在后台会自动轮换 Google 登录凭据，导入后很容易频繁失效并触发真人验证；更稳妥的方式是在 YouTube 账号页使用独立窗口登录。'}
+            {confirmYoutubeAccount?.youtubeBoundSession
+              ? (youtubeLogin === 'official'
+                ? '检测到已有独立窗口登录态，且该浏览器开启了硬件设备绑定（DBSC），导入的 YouTube 凭据通常约 10 分钟就会失效并触发真人验证。强烈建议保留独立窗口登录态。'
+                : '检测到该浏览器开启了硬件设备绑定（DBSC），导入的 YouTube 凭据通常约 10 分钟就会失效并触发真人验证。强烈建议在 YouTube 账号页使用「独立窗口登录」以长期稳定保活。')
+              : youtubeLogin === 'official'
+                ? '检测到已有独立窗口登录态，不建议使用浏览器导入覆盖。日常浏览器在后台会自动轮换 Google 登录凭据，导入后很容易失效并触发真人验证。'
+                : '不建议从日常浏览器导入 YouTube。日常浏览器在后台会自动轮换 Google 登录凭据，导入后很容易频繁失效并触发真人验证；更稳妥的方式是在 YouTube 账号页使用独立窗口登录。'}
           </p>
           <span className="row-end">
             <button type="button" ref={cancelYoutubeConfirmRef} className="btn-quiet small" disabled={busy} onClick={cancelYoutubeConfirm}>暂不勾选</button>
@@ -578,7 +589,9 @@ function AccountChoice({ account, checked, disabled, youtubeWarning, onChange }:
   const name = IMPORT_PLATFORM_NAMES[account.platform]
   const username = account.username || name
   const warningNote = !account.message && account.state === 'ready' && youtubeWarning
-    ? (youtubeWarning === 'official' ? '已有独立窗口登录态，不建议使用浏览器导入' : '日常浏览器会轮换凭据，导入后易失效，建议使用独立窗口登录')
+    ? (account.youtubeBoundSession
+      ? '检测到硬件设备绑定（DBSC），导入后约 10 分钟即失效，建议改用独立窗口登录'
+      : youtubeWarning === 'official' ? '已有独立窗口登录态，不建议使用浏览器导入' : '日常浏览器会轮换凭据，导入后易失效，建议使用独立窗口登录')
     : undefined
   const note = account.message ?? warningNote
   return <label className={`browser-import-account ${account.state === 'ready' ? '' : 'is-unavailable'}`}>

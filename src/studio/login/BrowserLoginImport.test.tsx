@@ -427,4 +427,41 @@ describe('YouTube browser import protection', () => {
     fireEvent.click(within(dialog2).getByRole('button', { name: '关闭' }))
     expect(onClose).toHaveBeenLastCalledWith(true)
   })
+
+  it('preselects the OS defaultBrowser profile when detected and surfaces DBSC 10-minute warning on bound YouTube sessions', async () => {
+    vi.mocked(apiClient.listBrowserImportProfiles).mockResolvedValue({
+      ok: true,
+      value: { supported: true, profiles: [profile, chromeProfile], defaultBrowser: 'chrome' },
+    })
+    vi.mocked(apiClient.previewBrowserLogins).mockImplementation(async args => ({
+      ok: true,
+      value: {
+        id: args.requestId,
+        profile: chromeProfile,
+        expiresAt: Date.now() + 300_000,
+        accounts: [
+          { id: 'y'.repeat(32), platform: 'youtube', state: 'ready', username: 'DBSC 频道', cookieCount: 3, youtubeBoundSession: true },
+        ],
+      },
+    }))
+    vi.mocked(apiClient.loginStatus).mockResolvedValue({
+      ok: true,
+      value: makeStatus({}),
+    })
+
+    render(<BrowserLoginImportProvider><BrowserImportButton platform="youtube" /></BrowserLoginImportProvider>)
+    fireEvent.click(screen.getByRole('button', { name: '从浏览器导入' }))
+    const dialog = await screen.findByRole('dialog', { name: '从浏览器导入 YouTube 账号' })
+    await waitFor(() => expect(within(dialog).getByLabelText('浏览器')).toHaveValue('Google Chrome'))
+
+    fireEvent.click(within(dialog).getByRole('button', { name: '识别账号' }))
+    expect(await within(dialog).findByText(/硬件设备绑定（DBSC）.*约 10 分钟即失效/)).toBeInTheDocument()
+
+    const youtubeBox = within(dialog).getByRole('checkbox', { name: '导入YouTube' })
+    expect(youtubeBox).not.toBeChecked()
+    fireEvent.click(youtubeBox)
+    const confirmBox = within(dialog).getByRole('alertdialog', { name: '确认勾选 YouTube 浏览器导入' })
+    expect(confirmBox).toHaveTextContent('硬件设备绑定（DBSC）')
+    expect(confirmBox).toHaveTextContent('约 10 分钟')
+  })
 })

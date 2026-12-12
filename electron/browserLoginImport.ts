@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { cookieDomainAllowed, douyinBrowserCookieFingerprint, douyinBrowserSigningServerProofs,
+import { cookieDomainAllowed, detectYoutubeBoundSession, douyinBrowserCookieFingerprint, douyinBrowserSigningServerProofs,
   hasAuthenticationCookies, type BrowserCookie, type CookieScopeProvenance, type LoginPlatform } from './cookies'
 import type { BrowserCookieReadFunction } from './browserCookieReader'
 import { eraseBrowserWebStorage } from './browserWebStorage'
@@ -11,7 +11,7 @@ import { eraseDouyinSigningSnapshot, matchDouyinSigningStorage } from './douyinS
 import { douyinBrowserUserAgent } from '../server/douyin/httpContext'
 import type { DouyinSigningSnapshot } from '../server/douyin/signingMaterial'
 import { IMPORT_PLATFORMS, IMPORT_PLATFORM_NAMES, type BrowserImportCloseResult, type BrowserImportPreview,
-  type BrowserImportOutcome, type BrowserImportSources, type DouyuImportTarget,
+  type BrowserImportOutcome, type BrowserImportSources, type DouyuImportTarget, type ImportBrowser,
   type ManualCookieImportPreview } from './browserImportContracts'
 import { parseManualCookies } from './manualCookieParser'
 
@@ -22,6 +22,7 @@ interface Candidate {
   identity: ImportedIdentity
   cookieScope: CookieScopeProvenance
   douyinSigning?: DouyinSigningSnapshot | null
+  youtubeBoundSession?: boolean
 }
 interface Preview {
   id: string
@@ -34,12 +35,14 @@ interface Preview {
 export interface BrowserImportWriteOptions {
   douyinSigning?: DouyinSigningSnapshot | null
   cookieScope?: CookieScopeProvenance
+  youtubeKeepalive?: boolean
 }
 export interface BrowserLoginImportOptions {
   supported?: boolean
   /** Packaged offline fail-closed guard: rejects scan & manual preview before touching real readers or network. */
   offlineDisabled?: boolean
   discover?: () => Promise<DiscoveredBrowserProfile[]>
+  detectDefaultBrowser?: () => Promise<ImportBrowser | undefined>
   closeBrowser?: BrowserCloseFunction
   read: BrowserCookieReadFunction
   verify: BrowserIdentityVerifier
@@ -90,7 +93,16 @@ export class BrowserLoginImport {
     this.ensureNotDisposed()
     if (this.options.offlineDisabled) return { supported: false, profiles: [] }
     const supported = this.options.supported ?? process.platform === 'win32'
-    return { supported, profiles: supported ? (await this.profiles()).map(publicBrowserProfile) : [] }
+    if (!supported) return { supported: false, profiles: [] }
+    const [profiles, defaultBrowser] = await Promise.all([
+      this.profiles(),
+      this.options.detectDefaultBrowser ? this.options.detectDefaultBrowser().catch(() => undefined) : Promise.resolve(undefined),
+    ])
+    return {
+      supported: true,
+      profiles: profiles.map(publicBrowserProfile),
+      ...(defaultBrowser ? { defaultBrowser } : {}),
+    }
   }
   async scan(value: unknown): Promise<BrowserImportPreview> {
     this.available()
@@ -140,9 +152,19 @@ export class BrowserLoginImport {
               }, douyinBrowserSigningServerProofs(cookies, nowSeconds))
             } catch { douyinSigning = null }
           }
-          candidates.push({ id, platform, cookies, identity, cookieScope: 'verified', ...(douyinSigning ? { douyinSigning } : {}) })
+          const youtubeBoundSession = platform === 'youtube' && detectYoutubeBoundSession(cookies, this.now() / 1000)
+          candidates.push({
+            id,
+            platform,
+            cookies,
+            identity,
+            cookieScope: 'verified',
+            ...(douyinSigning ? { douyinSigning } : {}),
+            ...(youtubeBoundSession ? { youtubeBoundSession: true } : {}),
+          })
           return { id, platform, state: 'ready' as const, cookieCount: cookies.length,
-            username: identity.username, ...(identity.avatar ? { avatar: identity.avatar } : {}) }
+            username: identity.username, ...(identity.avatar ? { avatar: identity.avatar } : {}),
+            ...(youtubeBoundSession ? { youtubeBoundSession: true } : {}) }
         } catch (error) {
           for (const cookie of cookies) cookie.value = ''
           importAbort(controller.signal)
@@ -186,7 +208,15 @@ export class BrowserLoginImport {
       importAbort(controller.signal)
       if (!identity) throw new BrowserImportError('manual-cookie-expired')
       const candidateId = randomUUID()
-      const candidate: Candidate = { id: candidateId, platform, cookies, identity, cookieScope: parsed.cookieScope }
+      const youtubeBoundSession = platform === 'youtube' && detectYoutubeBoundSession(cookies, this.now() / 1000)
+      const candidate: Candidate = {
+        id: candidateId,
+        platform,
+        cookies,
+        identity,
+        cookieScope: parsed.cookieScope,
+        ...(youtubeBoundSession ? { youtubeBoundSession: true } : {}),
+      }
       const expiresAt = this.now() + 5 * 60 * 1000
       const result: ManualCookieImportPreview = {
         id: operation.id,
@@ -200,6 +230,7 @@ export class BrowserLoginImport {
           cookieCount: cookies.length,
           username: identity.username,
           ...(identity.avatar ? { avatar: identity.avatar } : {}),
+          ...(youtubeBoundSession ? { youtubeBoundSession: true } : {}),
         },
         skippedCount: parsed.skipped,
       }
@@ -219,19 +250,29 @@ export class BrowserLoginImport {
   }
   async apply(value: unknown): Promise<{ outcomes: BrowserImportOutcome[] }> {
     this.ensureNotDisposed()
-    if (!exact(value, ['previewId', 'accountIds'], ['douyuTarget']) || !validId(value.previewId)
+    if (!exact(value, ['previewId', 'accountIds'], ['douyuTarget', 'youtubeKeepalive']) || !validId(value.previewId)
       || !Array.isArray(value.accountIds) || !value.accountIds.length || value.accountIds.length > IMPORT_PLATFORMS.length
-      || value.accountIds.some(id => !validId(id)) || new Set(value.accountIds).size !== value.accountIds.length) throw invalid()
+      || value.accountIds.some(id => !validId(id)) || new Set(value.accountIds).size !== value.accountIds.length
+      || (value.youtubeKeepalive !== undefined && typeof value.youtubeKeepalive !== 'boolean')) throw invalid()
     const douyuTarget = target(value.douyuTarget)
+    const requestedYoutubeKeepalive = value.youtubeKeepalive === true
     if (this.operation) throw new BrowserImportError('browser-import-busy')
     const preview = this.preview
     if (!preview || preview.id !== value.previewId || preview.expiresAt <= this.now()) {
       if (preview?.id === value.previewId) this.cancel(preview.id)
       throw new BrowserImportError('browser-import-preview-expired')
     }
+    if (requestedYoutubeKeepalive && preview.kind !== 'manual') throw invalid()
     if (preview.kind === 'browser') this.available()
     const candidates = value.accountIds.map(id => preview.candidates.find(candidate => candidate.id === id))
     if (candidates.some(candidate => !candidate)) throw invalid()
+    if (requestedYoutubeKeepalive && candidates.some(candidate => (
+      candidate!.platform !== 'youtube'
+      || candidate!.youtubeBoundSession
+      || detectYoutubeBoundSession(candidate!.cookies, this.now() / 1000)
+    ))) {
+      throw invalid()
+    }
     clearTimeout(preview.timer)
     const operation = { id: preview.id, controller: preview.controller }
     this.operation = operation
@@ -248,9 +289,14 @@ export class BrowserLoginImport {
               !identity && preview.kind === 'manual' ? 'manual-cookie-expired' : 'browser-import-verification-failed',
             )
           }
+          const enableYoutubeKeepalive = preview.kind === 'manual' && candidate.platform === 'youtube' && requestedYoutubeKeepalive
+          if (enableYoutubeKeepalive && (candidate.youtubeBoundSession || detectYoutubeBoundSession(candidate.cookies, this.now() / 1000))) {
+            throw invalid()
+          }
           const writeOptions: BrowserImportWriteOptions = {
             ...(candidate.douyinSigning ? { douyinSigning: candidate.douyinSigning } : {}),
             cookieScope: candidate.cookieScope,
+            ...(enableYoutubeKeepalive ? { youtubeKeepalive: true } : {}),
           }
           const saved = await this.options.write(candidate.platform, candidate.cookies, identity, douyuTarget, operation.controller.signal, writeOptions)
           const douyinMessage = preview.kind === 'manual'
@@ -262,7 +308,9 @@ export class BrowserLoginImport {
               ? douyinMessage
               : candidate.platform === 'huya' && candidate.cookieScope === 'unverified'
                 ? huyaScopeMessage
-                : '已导入账号' })
+                : enableYoutubeKeepalive
+                  ? '已导入账号（已开启后台自动续期，请勿在原无痕或独立窗口外继续使用该会话）'
+                  : '已导入账号' })
         } catch (error) {
           outcomes.push({ platform: candidate.platform, imported: false, username: candidate.identity.username,
             message: operation.controller.signal.aborted ? '已取消，未导入'

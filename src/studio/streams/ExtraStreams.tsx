@@ -2097,6 +2097,9 @@ function AddStreamForm({
         </div>
       )}
       {full && <p className="muted">同屏已满，关闭一路后可继续添加</p>}
+      {loggingInYoutube && (
+        <p className="muted" role="status">请在弹出的浏览器窗口中登录 YouTube，完成后关闭该窗口（独立窗口不加载浏览器代理插件，如页面无内容请确认系统代理或 YouTube 专用代理已开启）</p>
+      )}
       {problem && (
         <div className="form-error" role="alert">
           <p><ErrorText error={problemDetail ?? problem} message={problem} /></p>

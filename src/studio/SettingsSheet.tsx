@@ -391,7 +391,8 @@ function YouTubeAccount(): React.ReactNode {
           {youtube?.nickname && <><AccountAvatar username={youtube.nickname} avatar={youtube.avatar} /><b>{youtube.nickname}</b></>}
           {loadError ? '登录状态读取失败' : status === null ? '正在检查登录状态' : youtube?.loggedIn ? '已登录' : '未登录'}
           {youtubeSource === 'official' ? <span className="muted">（独立窗口登录）</span>
-            : youtubeSource === 'browser-import' ? <span className="note-warn">（浏览器导入，易失效）</span> : null}
+            : youtubeSource === 'browser-import' && youtube?.youtubeKeepalive ? <span className="muted">（手动导入 · 自动续期）</span>
+              : youtubeSource === 'browser-import' ? <span className="note-warn">（浏览器导入，易失效）</span> : null}
           {youtube?.loggedIn && youtube.expiresAt ? <span className="muted">，{new Date(youtube.expiresAt * 1000).toLocaleDateString('zh-CN')} 到期</span> : null}
         </span>
         <span className="row-end account-row-actions">
@@ -401,12 +402,17 @@ function YouTubeAccount(): React.ReactNode {
           <button type="button" className="btn-solid small" disabled={busy || checking || status === null} onClick={() => void act(false)}>{youtube?.loggedIn ? '重新登录' : '登录'}</button>
         </span>
       </div>
-      {youtubeSource === 'browser-import' && (
+      {youtubeSource === 'browser-import' && !youtube?.youtubeKeepalive && (
         <p className="note-warn">
           当前登录态来自浏览器导入，日常浏览器后台会自动轮换 Google 凭据，容易频繁掉线。建议点击「重新登录」改用独立窗口登录以持久保持登录态。
         </p>
       )}
-      <p className="muted">观看会员直播或提示需要验证时，请点击「{youtube?.loggedIn ? '重新登录' : '登录'}」通过独立窗口登录 YouTube（支持系统 Chrome、Edge 或 Firefox，比浏览器导入更稳定）</p>
+      {youtubeSource === 'browser-import' && youtube?.youtubeKeepalive && (
+        <p className="muted">
+          当前手动导入的登录态已开启后台自动续期；请勿在原浏览器窗口中继续打开 YouTube，以免触发会话轮换失效。
+        </p>
+      )}
+      <p className="muted">观看会员直播或提示需要验证时，请点击「{youtube?.loggedIn ? '重新登录' : '登录'}」通过独立窗口登录 YouTube（优先使用系统默认浏览器，支持 Chrome、Edge 或 Firefox，比浏览器导入更稳定；独立窗口不加载浏览器代理插件，如页面无内容请先开启系统代理或在「通用 → 网络」配置 YouTube 专用代理；若 Google 提示通行密钥，点击页面「尝试其他方式」即可改用密码登录）</p>
       {message && <p className="muted" role="status">{message}</p>}
       {loadError && <ReadError error={loadError} detail={loadErrorDetail} onRetry={() => void refresh()} />}
       {error && <p className="form-error" role="alert"><ErrorText error={errorDetail ?? error} message={error} /></p>}
@@ -986,6 +992,7 @@ function Network(): React.ReactNode {
   const [fieldErrors, setFieldErrorsState] = useState<Partial<Record<ProxyUrlKey, string>>>({})
   const [pendingCustomRouting, setPendingCustomRoutingState] = useState(false)
   const [statusMessage, setStatusMessage] = useState('')
+  const [refreshingProxy, setRefreshingProxy] = useState(false)
   const [error, setError, errorDetail] = useErrorState()
   const [loadError, setLoadError, loadErrorDetail] = useErrorState()
 
@@ -994,6 +1001,7 @@ function Network(): React.ReactNode {
   const fieldErrorsRef = useRef<Partial<Record<ProxyUrlKey, string>>>({})
   const pendingCustomRoutingRef = useRef(false)
   const readVersionRef = useRef(0)
+  const refreshRequestRef = useRef(0)
   const refreshAfterSaveRef = useRef(false)
 
   const setSaved = (next: NetworkPreferenceState): void => {
@@ -1026,8 +1034,10 @@ function Network(): React.ReactNode {
 
   const refresh = async (): Promise<void> => {
     const version = ++readVersionRef.current
+    const refreshId = ++refreshRequestRef.current
     const current = () => mounted.current && version === readVersionRef.current
     setLoadError('')
+    setRefreshingProxy(true)
     try {
       const result = await apiClient.getNetworkPreferences()
       if (!current()) return
@@ -1045,6 +1055,8 @@ function Network(): React.ReactNode {
       }
     } catch (caught) {
       if (current()) setLoadError(displayError(caught, '网络设置读取失败，请重试'))
+    } finally {
+      if (mounted.current && refreshId === refreshRequestRef.current) setRefreshingProxy(false)
     }
   }
 
@@ -1058,6 +1070,8 @@ function Network(): React.ReactNode {
       }
       if (event.kind === 'saved') {
         readVersionRef.current++
+        refreshRequestRef.current++
+        setRefreshingProxy(false)
         setSaved(event.value)
         if (event.patch.media?.routing === 'custom' && !networkSaveQueue.queued?.media?.routing) {
           setPendingCustomRouting(false)
@@ -1094,7 +1108,7 @@ function Network(): React.ReactNode {
       else void refresh()
     })
     void refresh()
-    return () => { readVersionRef.current++; releaseQueue(); unsubscribe() }
+    return () => { readVersionRef.current++; refreshRequestRef.current++; releaseQueue(); unsubscribe() }
   }, [])
 
   const enqueuePatch = (patch: NetworkPreferencePatch): void => {
@@ -1251,15 +1265,27 @@ function Network(): React.ReactNode {
     <Group title="网络">
       <div className="row-split">
         <span>系统代理</span>
-        <span className="muted">{loadError ? '读取失败' : proxy ? PROXY_NAME[proxy.type] : '正在读取'}</span>
+        <span className="row-end">
+          <span className="muted">{loadError ? '读取失败' : proxy ? PROXY_NAME[proxy.type] : '正在读取'}</span>
+          <button
+            className="btn-quiet small"
+            type="button"
+            disabled={refreshingProxy || networkSaveQueue.saving}
+            onClick={() => void refresh()}
+          >
+            {refreshingProxy ? '检测中…' : '重新检测'}
+          </button>
+        </span>
       </div>
       {proxy?.fallbackReason === 'socks4-unsupported' && (
-        <p className="note-warn">不支持 SOCKS4，请改用 HTTP 或 SOCKS5 代理</p>
+        <p className="note-warn">系统代理被识别为 SOCKS4（Windows 系统代理中的纯 SOCKS 配置通常会按 SOCKS4 返回），暂不支持；请在代理软件改用 HTTP／混合端口，或在下方将「取流连接方式」改为「自定义代理」（支持 socks5://）或「全部直接连接」。</p>
       )}
       {proxy?.fallbackReason === 'proxy-type-unsupported' && (
-        <p className="note-warn">不支持当前系统代理，请改用 HTTP 或 SOCKS5 代理</p>
+        <p className="note-warn">当前系统代理类型不受支持或地址无效；如已关闭代理软件仍提示此问题，请检查系统代理是否残留失效配置，或在下方将「取流连接方式」改为「全部直接连接」或「自定义代理」。</p>
       )}
-      {proxy?.fallbackReason === 'proxy-resolution-failed' && <p className="note-warn">无法读取系统代理，请检查系统代理设置</p>}
+      {proxy?.fallbackReason === 'proxy-resolution-failed' && (
+        <p className="note-warn">无法读取系统代理，请检查系统代理或 PAC 设置，也可在下方直接切换为「全部直接连接」或「自定义代理」。</p>
+      )}
       {credentialsUnavailable && (
         <div className="field-stack">
           <p className="note-warn">
@@ -1279,7 +1305,7 @@ function Network(): React.ReactNode {
           </div>
         </div>
       )}
-      <p className="muted">修改后自动保存，下次载入直播间或片源生效。选择「按平台连接」时，YouTube 和 Twitch 默认使用系统代理，也可分别指定专用代理。</p>
+      <p className="muted">修改后自动保存，下次载入直播间或片源生效。选择「按平台连接」时，YouTube 和 Twitch 默认使用系统代理，也可分别指定专用代理；如关闭代理软件后仍提示无法连接代理，可点击「重新检测」确认系统未残留代理，或改选「全部直接连接」。</p>
       {saved && (
         <div className="field-stack">
           <Switch
