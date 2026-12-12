@@ -58,7 +58,7 @@ import { createOfficialToolTransport, ManagedYtdlp } from './toolUpdater'
 import { ytdlpReleaseAsset } from './toolPlatform'
 import { DesktopTools } from './toolsService'
 import toolsLock from '../packaging/tools-lock.json'
-import { containedPath, ensurePrivateDirectory, migrateLegacyCookieDirectory, privateDirectory } from './privateStorage'
+import { containedPath, migrateLegacyCookieDirectory, privateDirectory } from './privateStorage'
 import { createHash } from 'node:crypto'
 import { DouyuAccountError, DouyuAccountManager, type AccountStorage as DouyuAccountStorage } from './douyuAccounts'
 import { DouyuTaskManager } from './douyuTasks'
@@ -402,9 +402,26 @@ async function start(): Promise<void> {
   // All routes retain domain, protocol and port validation.
   const proxy = { ...config.proxy, allowNonStandardPorts: false }
   const userDataDir = app.getPath('userData')
-  const preferences = await NetworkPreferences.open(userDataDir)
-  if (preferences.storageError) crashLogger.error('network-preferences-untrusted', preferences.storageError)
-  const network = new NetworkPolicy(url => session.defaultSession.resolveProxy(url), preferences.domesticRouting, Date.now, 15_000, systemProxyMode, preferences.mediaOptions)
+  const preferences = await NetworkPreferences.open(userDataDir, {
+    protection: safeStorage,
+    onStorageIssue: issue => {
+      crashLogger.warn('network-preferences-storage', undefined, {
+        stage: issue.stage,
+        reason: issue.reason,
+        ...(issue.code ? { code: issue.code } : {}),
+        ...(issue.errno !== undefined ? { errno: issue.errno } : {}),
+      })
+    },
+  })
+  const network = new NetworkPolicy(
+    url => session.defaultSession.resolveProxy(url),
+    preferences.domesticRouting,
+    Date.now,
+    15_000,
+    systemProxyMode,
+    preferences.mediaOptions,
+    preferences.unavailableCredentials,
+  )
   preferences.attach(network)
   installNetworkPolicy(network)
   const media = new MediaRegistry({ config: proxy })
@@ -542,7 +559,16 @@ async function start(): Promise<void> {
   let renewalFixture: { stock: number; outcome: 'receipt-received' | 'unknown' } | null = null
   const renewalDonationsFixture: Array<Omit<DouyuBackpackDonation, 'expectedUid'>> = []
   const browserLogin = new ChromeLoginDriver({
-    resolveProxy: platform => platform === 'youtube' ? resolveLoginBrowserProxy(preferences.mediaOptions(), platform) : undefined,
+    resolveProxy: platform => {
+      if (platform !== 'youtube') return undefined
+      const media = preferences.mediaOptions()
+      const unavailable = preferences.unavailableCredentials()
+      if ((media.routing === 'custom' && (unavailable.all || unavailable.proxyKeys.includes('proxyUrl')))
+        || (media.routing === 'platform' && (unavailable.all || unavailable.proxyKeys.includes('youtubeProxyUrl')))) {
+        return { kind: 'unsupported' }
+      }
+      return resolveLoginBrowserProxy(media, platform)
+    },
   })
   const youtubeRotator = new YouTubeCookieRotator({
     enabled: !offlineE2e,
@@ -858,22 +884,17 @@ async function start(): Promise<void> {
   let providerCacheHome: string | undefined
   try { providerCacheHome = privateDirectory(userDataDir, join(userDataDir, 'provider-cache')) }
   catch (error) { crashLogger.warn('provider-cache-dir-unavailable', error) }
-  let ytdlpConfigDir: string | null = null
   try {
-    const candidate = containedPath(userDataDir, join(userDataDir, 'ytdlp-config'))
-    await ensurePrivateDirectory(candidate)
-    await cleanupStaleYtDlpConfigs(candidate)
-    ytdlpConfigDir = candidate
+    const legacyYtdlpConfigDir = containedPath(userDataDir, join(userDataDir, 'ytdlp-config'))
+    await cleanupStaleYtDlpConfigs(legacyYtdlpConfigDir)
   } catch (error) {
-    ytdlpConfigDir = null
-    crashLogger.warn('ytdlp-config-dir-unavailable', error)
+    crashLogger.warn('ytdlp-legacy-config-cleanup-failed', error)
   }
   const toolContext = {
     ...(app.isPackaged ? { bundledDir: join(process.resourcesPath, 'tools') }
       : { providerDir: resolve(__dirname, '../../.packaging/tools/provider') }),
     managedYtdlp: () => managedYtdlp.activePath(),
     providerCacheHome,
-    ytdlpConfigDir,
   }
   const tools = new DesktopTools(toolSettings, toolContext, managedYtdlp, process.env, !app.isPackaged)
   const diagnostics = new AcquisitionDiagnostics({

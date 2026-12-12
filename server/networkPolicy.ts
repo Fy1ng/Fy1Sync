@@ -1,6 +1,6 @@
 import { StreamFailureError } from './networkFailure'
 import type { PlatformKind } from './platforms/types'
-import { DEFAULT_MEDIA_NETWORK, validMediaProxyUrl, type MediaNetworkOptions } from './mediaNetworkOptions'
+import { DEFAULT_MEDIA_NETWORK, validMediaProxyUrl, type MediaNetworkOptions, type UnavailableMediaCredentials } from './mediaNetworkOptions'
 import { SCHEDULE_RELAY_HOST, SYNC_RELAY_HOST } from './config'
 import type { HlsResourceKind } from './hlsRewrite'
 
@@ -101,7 +101,8 @@ export class NetworkPolicy {
   private readonly cache = new Map<string, { expires: number; value: Promise<NetworkRoute> }>()
   constructor(private readonly resolveProxy: (url: string) => Promise<string>, private readonly mode: () => DomesticRouting,
     private readonly now = Date.now, private readonly ttlMs = 15_000, private readonly proxyMode?: () => Promise<'PAC' | undefined>,
-    private readonly mediaOptions: () => Readonly<MediaNetworkOptions> = () => DEFAULT_MEDIA_NETWORK) {}
+    private readonly mediaOptions: () => Readonly<MediaNetworkOptions> = () => DEFAULT_MEDIA_NETWORK,
+    private readonly unavailableCredentials?: () => Readonly<UnavailableMediaCredentials>) {}
   invalidate(): void { this.cache.clear() }
   private system(url: string): Promise<NetworkRoute> {
     const old = this.cache.get(url)
@@ -156,6 +157,49 @@ export class NetworkPolicy {
         : new StreamFailureError({ stage: 'proxy', code: 'proxy-type-unsupported', message: '网络配置文件安全校验失败，已阻止网络连接' })
       return { media: STRICT_FAIL_CLOSED_MEDIA, route: async () => { throw failure } }
     }
+    let unavailable: Readonly<UnavailableMediaCredentials> | undefined
+    try { unavailable = this.unavailableCredentials?.() }
+    catch {
+      unavailable = { all: true, proxyKeys: ['proxyUrl', 'youtubeProxyUrl', 'twitchProxyUrl'], headerOrigins: [] }
+    }
+    const credentialFailureFor = (url: string): StreamFailureError | null => {
+      if (!unavailable || (!unavailable.all && unavailable.proxyKeys.length === 0 && unavailable.headerOrigins.length === 0)) return null
+      if (media.routing === 'custom' && (unavailable.all || unavailable.proxyKeys.includes('proxyUrl'))) {
+        return new StreamFailureError({
+          stage: 'proxy',
+          code: 'network-credentials-unavailable',
+          message: '自定义代理凭据当前无法解密，请在网络设置中重新填写或清除',
+          nonRetryable: true,
+        })
+      }
+      if (media.routing === 'platform' && platform === 'youtube' && (unavailable.all || unavailable.proxyKeys.includes('youtubeProxyUrl'))) {
+        return new StreamFailureError({
+          stage: 'proxy',
+          code: 'network-credentials-unavailable',
+          message: 'YouTube 专用代理凭据当前无法解密，请在网络设置中重新填写或清除',
+          nonRetryable: true,
+        })
+      }
+      if (media.routing === 'platform' && platform === 'twitch' && (unavailable.all || unavailable.proxyKeys.includes('twitchProxyUrl'))) {
+        return new StreamFailureError({
+          stage: 'proxy',
+          code: 'network-credentials-unavailable',
+          message: 'Twitch 专用代理凭据当前无法解密，请在网络设置中重新填写或清除',
+          nonRetryable: true,
+        })
+      }
+      const targetOrigin = URL.parse(url)?.origin
+      if (targetOrigin && (unavailable.headerOrigins.includes(targetOrigin)
+        || (unavailable.all && media.sourceRules?.some(rule => rule.origin === targetOrigin)))) {
+        return new StreamFailureError({
+          stage: 'proxy',
+          code: 'network-credentials-unavailable',
+          message: '该来源的自定义请求头凭据当前无法解密，请在网络设置中重新填写或清除',
+          nonRetryable: true,
+        })
+      }
+      return null
+    }
     const platformNetwork = this.context(platform)
     const memo = new Map<string, Promise<NetworkRoute>>()
     const directCooldown = new Map<string, number>()
@@ -182,6 +226,8 @@ export class NetworkPolicy {
       return route
     }
     return { media, route: (url, options) => {
+      const credentialFailure = credentialFailureFor(url)
+      if (credentialFailure) return Promise.reject(credentialFailure)
       const base = baseRouteFor(url)
       if (platform !== 'twitch' || !media.twitchDirectSegments || options?.resourceKind !== 'segment' || !twitchDirectSegmentTarget(url)) return base
       const hostname = new URL(url).hostname.toLowerCase()

@@ -90,7 +90,17 @@ describe('network preference service validation', () => {
   it('patches, masks, round-trips and clears per-platform proxy URLs through IPC while rejecting forged sentinels', async () => {
     const directory = mkdtempSync(path.join(os.tmpdir(), 'network-ipc-platform-'))
     cleanups.push(() => rmSync(directory, { recursive: true, force: true }))
-    const store = await NetworkPreferences.open(directory)
+    const protection = {
+      isEncryptionAvailable: () => true,
+      encryptString: (value: string) => Buffer.from(`enc:${value}`, 'utf8'),
+      decryptString: (value: Buffer) => {
+        const text = value.toString('utf8')
+        if (!text.startsWith('enc:')) throw new Error('bad ciphertext')
+        return text.slice(4)
+      },
+      getSelectedStorageBackend: () => 'gnome_libsecret',
+    }
+    const store = await NetworkPreferences.open(directory, { protection })
     const f = ipcFixture({}, store)
 
     const saved = await f.invoke(f.main, 'setNetworkPreferences', {
@@ -183,8 +193,18 @@ describe('network and account IPC authority', () => {
   it('persists concurrent Start and Player patches and notifies only the other primary window after each save', async () => {
     const directory = mkdtempSync(path.join(os.tmpdir(), 'network-ipc-'))
     cleanups.push(() => rmSync(directory, { recursive: true, force: true }))
+    const protection = {
+      isEncryptionAvailable: () => true,
+      encryptString: (value: string) => Buffer.from(`enc:${value}`, 'utf8'),
+      decryptString: (value: Buffer) => {
+        const text = value.toString('utf8')
+        if (!text.startsWith('enc:')) throw new Error('bad ciphertext')
+        return text.slice(4)
+      },
+      getSelectedStorageBackend: () => 'gnome_libsecret',
+    }
     const restricted = contents(3)
-    const f = ipcFixture({ extraContents: [restricted], allowEvent: () => true }, new NetworkPreferences(directory))
+    const f = ipcFixture({ extraContents: [restricted], allowEvent: () => true }, new NetworkPreferences(directory, { protection }))
     const start = contents(2)
     f.installed.registerWindow(start, { role: 'start' })
     const before = await f.invoke(start, 'getNetworkPreferences', undefined)
@@ -197,7 +217,7 @@ describe('network and account IPC authority', () => {
     expect(startSave).toMatchObject({ ok: true })
     const combined = { domesticRouting: 'system', media: { ...DEFAULT_MEDIA_NETWORK, routing: 'direct', sourceRules: [rule] } }
     expect(playerSave).toMatchObject({ ok: true, value: combined })
-    expect(await new NetworkPreferences(directory).get()).toMatchObject(combined)
+    expect(await new NetworkPreferences(directory, { protection }).get()).toMatchObject(combined)
     const event = { topic: 'network-preferences-changed', data: null }
     expect(start.send).toHaveBeenCalledExactlyOnceWith('stream-syncer:features', event)
     expect(f.main.send).toHaveBeenCalledExactlyOnceWith('stream-syncer:features', event)
@@ -206,7 +226,7 @@ describe('network and account IPC authority', () => {
     await expect(f.invoke(start, 'setNetworkPreferences', { patch: { media: { routing: 'custom' } } }))
       .resolves.toMatchObject({ code: 'invalid-arguments' })
     expect(f.main.send).toHaveBeenCalledOnce()
-    expect(await new NetworkPreferences(directory).get()).toMatchObject(combined)
+    expect(await new NetworkPreferences(directory, { protection }).get()).toMatchObject(combined)
   })
 
   it('relays account revision snapshots from the service and releases them on disposal', async () => {

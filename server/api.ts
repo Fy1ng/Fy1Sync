@@ -132,9 +132,11 @@ function fields(args: unknown, required: string[], optional: string[] = []): arg
 }
 
 function isNetworkPreferencePatch(value: unknown): value is NetworkPreferencePatch {
-  if (!fields(value, [], ['domesticRouting', 'media', 'sourceRules']) || !Object.values(value).some(field => field !== undefined)) return false
-  const { domesticRouting, media, sourceRules } = value
+  if (!fields(value, [], ['domesticRouting', 'media', 'sourceRules', 'resetUnavailableCredentials'])
+    || !Object.values(value).some(field => field !== undefined)) return false
+  const { domesticRouting, media, sourceRules, resetUnavailableCredentials } = value
   if (domesticRouting !== undefined && !isDomesticRouting(domesticRouting)) return false
+  if (resetUnavailableCredentials !== undefined && typeof resetUnavailableCredentials !== 'boolean') return false
   if (media !== undefined && (!record(media) || Object.entries(media).some(([key, field]) =>
     key === 'sourceRules'
     || (!Object.hasOwn(DEFAULT_MEDIA_NETWORK, key) && !isOptionalMediaOptionKey(key))

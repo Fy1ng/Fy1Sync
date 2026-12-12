@@ -956,6 +956,35 @@ describe('network settings simplified auto-save', () => {
       if (!customSettled && resolveNewCustom) resolveNewCustom({ ok: true, value: networkPreferences })
     }
   })
+
+  it('surfaces unreadable encrypted credentials warning and lets the user reset them in one click', async () => {
+    vi.spyOn(apiClient, 'getNetworkPreferences').mockResolvedValue({
+      ok: true,
+      value: {
+        ...networkPreferences,
+        credentialsUnavailable: {
+          all: false,
+          proxyKeys: ['youtubeProxyUrl'],
+          headerOrigins: ['https://private.invalid'],
+        },
+      },
+    })
+    const save = vi.spyOn(apiClient, 'setNetworkPreferences').mockResolvedValue({
+      ok: true,
+      value: networkPreferences,
+    })
+
+    mount()
+    generalPage('网络')
+    expect(await screen.findByText(/YouTube 专用代理、自定义来源请求头/)).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: '清除无法读取的凭据' }))
+
+    await waitFor(() => expect(save).toHaveBeenCalledWith({
+      patch: { resetUnavailableCredentials: true },
+    }))
+    expect(await screen.findByText('已自动保存')).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: '清除无法读取的凭据' })).not.toBeInTheDocument()
+  })
 })
 
 describe('settings account navigation', () => {

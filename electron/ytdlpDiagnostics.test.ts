@@ -28,8 +28,10 @@ function output(info: Record<string, unknown>) {
 }
 function harness(diagnostic?: (event: YtDlpDiagnostic) => void, overrides: Partial<ConstructorParameters<typeof YtDlpRunner>[0]> = {}) {
   const launches: { args: string[]; child: ChildProcess }[] = []
-  const launch = vi.fn((_file: string, args: string[]) => {
-    const child = Object.assign(new EventEmitter(), { stdout: new EventEmitter(), stderr: new EventEmitter() }) as unknown as ChildProcess
+  const launch = vi.fn((_file: string, args: string[], options?: { stdio?: unknown }) => {
+    const pipeStdin = Array.isArray(options?.stdio) && options.stdio[0] === 'pipe'
+    const stdin = pipeStdin ? Object.assign(new EventEmitter(), { end: vi.fn(), destroy: vi.fn() }) : null
+    const child = Object.assign(new EventEmitter(), { stdin, stdout: new EventEmitter(), stderr: new EventEmitter() }) as unknown as ChildProcess
     launches.push({ args, child }); return child
   }) as unknown as typeof spawn
   const runner = new YtDlpRunner({ electronPath: '/private/electron.exe', networkRuntimePath: '/private/network-runtime.cjs', diagnostic,

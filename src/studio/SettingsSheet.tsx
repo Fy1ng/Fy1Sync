@@ -688,12 +688,14 @@ function mergeNetworkPatch(
     return {
       ...(incoming.domesticRouting !== undefined ? { domesticRouting: incoming.domesticRouting } : {}),
       ...(incoming.media ? { media: { ...incoming.media } } : {}),
+      ...(incoming.resetUnavailableCredentials ? { resetUnavailableCredentials: true } : {}),
     }
   }
   return {
     ...(base.domesticRouting !== undefined ? { domesticRouting: base.domesticRouting } : {}),
     ...(incoming.domesticRouting !== undefined ? { domesticRouting: incoming.domesticRouting } : {}),
     ...(base.media || incoming.media ? { media: { ...base.media, ...incoming.media } } : {}),
+    ...(base.resetUnavailableCredentials || incoming.resetUnavailableCredentials ? { resetUnavailableCredentials: true } : {}),
   }
 }
 
@@ -730,10 +732,11 @@ class NetworkSaveCoordinator {
     delete restMedia.routing
     if (restMedia.proxyUrl === '') delete restMedia.proxyUrl
     const hasMedia = Object.keys(restMedia).length > 0
-    if (this.queued.domesticRouting !== undefined || hasMedia) {
+    if (this.queued.domesticRouting !== undefined || hasMedia || this.queued.resetUnavailableCredentials) {
       this.queued = {
         ...(this.queued.domesticRouting !== undefined ? { domesticRouting: this.queued.domesticRouting } : {}),
         ...(hasMedia ? { media: restMedia } : {}),
+        ...(this.queued.resetUnavailableCredentials ? { resetUnavailableCredentials: true } : {}),
       }
     } else {
       this.queued = null
@@ -1135,7 +1138,25 @@ function Network(): React.ReactNode {
     }
   }
 
+  const resetUnavailableCredentials = () => {
+    setFieldErrorsState({})
+    fieldErrorsRef.current = {}
+    setProxyDraftsState({})
+    proxyDraftsRef.current = {}
+    setPendingCustomRouting(false)
+    enqueuePatch({ resetUnavailableCredentials: true })
+  }
+
   const proxy = saved?.systemProxy
+  const credentialsUnavailable = saved?.credentialsUnavailable
+  const unavailableCredentialLabels = credentialsUnavailable
+    ? [
+        ...(credentialsUnavailable.proxyKeys.includes('proxyUrl') ? ['自定义代理'] : []),
+        ...(credentialsUnavailable.proxyKeys.includes('youtubeProxyUrl') ? ['YouTube 专用代理'] : []),
+        ...(credentialsUnavailable.proxyKeys.includes('twitchProxyUrl') ? ['Twitch 专用代理'] : []),
+        ...(credentialsUnavailable.headerOrigins.length > 0 ? ['自定义来源请求头'] : []),
+      ]
+    : []
   const customWaitingForAddress = pendingCustomRouting && !savedMedia.proxyUrl
   const showClearCustomProxyAction = effectiveMedia.routing === 'custom'
     && savedMedia.proxyUrl !== ''
@@ -1153,6 +1174,25 @@ function Network(): React.ReactNode {
         <p className="note-warn">不支持当前系统代理，请改用 HTTP 或 SOCKS5 代理</p>
       )}
       {proxy?.fallbackReason === 'proxy-resolution-failed' && <p className="note-warn">无法读取系统代理，请检查系统代理设置</p>}
+      {credentialsUnavailable && (
+        <div className="field-stack">
+          <p className="note-warn">
+            {credentialsUnavailable.corrupt
+              ? '已保存的网络加密凭据已损坏，受影响的连接已被阻止；清除后可重新配置。'
+              : `已保存的加密凭据当前无法解密（${unavailableCredentialLabels.join('、') || '网络凭据'}），受影响的连接已被阻止；清除后可重新填写。`}
+          </p>
+          <div>
+            <button
+              className="btn-quiet small"
+              type="button"
+              disabled={networkSaveQueue.saving}
+              onClick={resetUnavailableCredentials}
+            >
+              清除无法读取的凭据
+            </button>
+          </div>
+        </div>
+      )}
       <p className="muted">修改后自动保存，下次载入直播间或片源生效。选择「按平台连接」时，YouTube 和 Twitch 默认使用系统代理，也可分别指定专用代理。</p>
       {saved && (
         <div className="field-stack">

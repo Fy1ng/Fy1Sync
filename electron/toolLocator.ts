@@ -14,7 +14,6 @@ export interface ToolContext {
   providerDir?: string
   managedYtdlp?: () => Promise<string | undefined>
   providerCacheHome?: string
-  ytdlpConfigDir?: string | null
 }
 export interface YouTubePotProvider { pluginDir: string; serverHome: string }
 export type ToolErrorCode = 'tool-missing' | 'tool-invalid-path' | 'tool-not-executable'
