@@ -837,7 +837,7 @@ export function DanmakuStage({ onReply }: { onReply: () => void }): React.ReactN
       }
     }
     layer.sweep(nowMs)
-  })
+  }, true, () => (!settingsRef.current.enabled || documentHiddenRef.current ? 33 : 16))
 
   const itemAt = (target: EventTarget | null): ActiveItem | undefined => {
     const node = target instanceof Element ? target.closest('.danmaku-item') : null

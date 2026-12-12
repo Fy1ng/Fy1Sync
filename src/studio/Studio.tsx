@@ -182,8 +182,8 @@ export function shouldKeepParkedVideoLive(input: {
 }): boolean {
   if (input.secondaryPopoutOpen) return true
   if (input.showPreview || input.secondaryInSplit || input.otherEmpty) return false
-  if (input.otherRole === 'commentary' && input.framing) return true
   if (input.windows) return false
+  if (input.otherRole === 'commentary' && input.framing) return true
   return (!input.pipPresentationReduced && !input.mainEmpty)
     || (input.otherRole === 'commentary' && input.cameraOverlayActive)
 }

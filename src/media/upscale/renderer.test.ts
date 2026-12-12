@@ -1382,4 +1382,97 @@ describe('camera renderer scheduling, original comparison, seeking, and readback
       parkedHost.remove()
     }
   })
+
+  it('deduplicates 720Hz rAF fallback sub-ticks when audio-clock currentTime advances without a new decoded video frame', async () => {
+    const rafCallbacks: FrameRequestCallback[] = []
+    vi.stubGlobal('requestAnimationFrame', vi.fn((cb: FrameRequestCallback) => {
+      rafCallbacks.push(cb)
+      return rafCallbacks.length
+    }))
+    vi.stubGlobal('cancelAnimationFrame', vi.fn())
+
+    const video = document.createElement('video')
+    let currentTime = 1.0
+    let totalFrames = 100
+    Object.defineProperties(video, {
+      readyState: { configurable: true, value: 4 },
+      videoWidth: { configurable: true, value: 1920 },
+      videoHeight: { configurable: true, value: 1080 },
+      seeking: { configurable: true, value: false },
+      paused: { configurable: true, value: false },
+      playbackRate: { configurable: true, value: 1 },
+      currentTime: { configurable: true, get: () => currentTime },
+      requestVideoFrameCallback: { configurable: true, value: undefined },
+      getVideoPlaybackQuality: {
+        configurable: true,
+        value: () => ({ creationTime: 0, totalVideoFrames: totalFrames, droppedVideoFrames: 0, corruptedVideoFrames: 0 }),
+      },
+    })
+
+    const canvas = document.createElement('canvas')
+    const harness = makeDeviceHarness()
+    vi.spyOn(canvas, 'getContext').mockReturnValue(harness.context as unknown as RenderingContext)
+    installGpu(harness)
+
+    const renderer = await CameraUpscaler.create({
+      canvas,
+      video,
+      options: { crop: { x: 0, y: 0, width: 320, height: 180 }, cssWidth: 320, cssHeight: 180, dpr: 1, tier: 'performance' },
+    })
+    const submitSpy = vi.mocked(harness.device.queue.submit)
+    submitSpy.mockClear()
+
+    // Initial decoded frame (totalFrames = 101) submits once.
+    totalFrames = 101
+    currentTime = 1.0167
+    rafCallbacks.pop()!(1000)
+    expect(submitSpy).toHaveBeenCalledTimes(1)
+
+    // Ten consecutive 720Hz VSync ticks (1.39ms apart) interpolate audio-clock currentTime while totalFrames stays 101:
+    // ZERO redundant GPU submissions may occur!
+    for (let i = 1; i <= 10; i += 1) {
+      currentTime = 1.0167 + i * (1 / 720)
+      rafCallbacks.pop()!(1000 + i * (1000 / 720))
+    }
+    expect(submitSpy).toHaveBeenCalledTimes(1)
+
+    // Next decoded video frame (totalFrames = 102) submits immediately.
+    totalFrames = 102
+    currentTime = 1.0333
+    rafCallbacks.pop()!(1000 + 1000 / 60)
+    expect(submitSpy).toHaveBeenCalledTimes(2)
+
+    renderer.dispose()
+
+    // 30fps video (33.3ms decoded interval) on a 720Hz display with 15ms GPU time must NOT
+    // falsely classify normal 33.3ms intervals as dropped frames or auto-downgrade.
+    rafCallbacks.length = 0
+    const ts15 = new BigUint64Array([0n, 15_000_000n]).buffer
+    const harness30 = makeDeviceHarness({ features: ['timestamp-query'], mapReadPixels: new Uint8Array(ts15) })
+    vi.spyOn(canvas, 'getContext').mockReturnValue(harness30.context as unknown as RenderingContext)
+    installGpu(harness30)
+    const onDowngrade30 = vi.fn()
+    const renderer30 = await CameraUpscaler.create({
+      canvas,
+      video,
+      options: { crop: { x: 0, y: 0, width: 320, height: 180 }, cssWidth: 320, cssHeight: 180, dpr: 1, tier: 'performance' },
+      onDowngrade: onDowngrade30,
+    })
+    let clockMs = 2000
+    totalFrames = 200
+    for (let f = 1; f <= 65; f += 1) {
+      // 24 VSync ticks at 720Hz per 30fps video frame (1.389ms each = 33.33ms total).
+      for (let sub = 0; sub < 24; sub += 1) {
+        clockMs += 1000 / 720
+        currentTime = 2.0 + (f * 24 + sub) / 720
+        if (sub === 0) totalFrames = 200 + f
+        rafCallbacks.pop()!(clockMs)
+        await Promise.resolve()
+      }
+      await Promise.resolve()
+    }
+    expect(onDowngrade30).not.toHaveBeenCalled()
+    renderer30.dispose()
+    vi.unstubAllGlobals()
+  })
 })
