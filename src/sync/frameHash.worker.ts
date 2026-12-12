@@ -6,6 +6,8 @@ interface Frame extends HashFrame { wall: number; capturedAt: number; seq: numbe
 const buffers = { official: [] as Frame[], commentary: [] as Frame[] }
 const history = { official: [] as Frame[], commentary: [] as Frame[] }
 const historyGen: Record<SourceRole, number> = { official: 0, commentary: 0 }
+const historyVersion: Record<SourceRole, number> = { official: 0, commentary: 0 }
+let lastCoarseScan: { key: string; match: ReturnType<typeof matchFrames> } | null = null
 const epochs = { official: '', commentary: '' }
 let since = -Infinity
 function send(message: HashResponse): void { postMessage(message) }
@@ -15,6 +17,8 @@ function reset(role: SourceRole, preserveHistory = false): void {
   if (!preserveHistory) {
     history[role] = []
     historyGen[role] += 1
+    historyVersion[role] += 1
+    lastCoarseScan = null
   }
 }
 
@@ -25,21 +29,31 @@ function addHistoryFrame(role: SourceRole, frame: Frame): void {
   const list = history[role]
   const { pts } = frame
   const last = list.at(-1)
+  let changed = false
   if (last && pts < last.pts - HISTORY_SECONDS) {
     list.length = 0
     historyGen[role] += 1
+    changed = true
   }
   // Rewinding on the same timeline can fill gaps without duplicating samples or discarding newer frames.
   if (!list.length || pts > list.at(-1)!.pts) {
-    if (!list.length || pts - list.at(-1)!.pts >= HISTORY_FRAME_INTERVAL) list.push(frame)
+    if (!list.length || pts - list.at(-1)!.pts >= HISTORY_FRAME_INTERVAL) {
+      list.push(frame)
+      changed = true
+    }
   } else {
     const index = list.findIndex(existing => existing.pts >= pts)
     const prev = list[index - 1]
     if ((!prev || pts - prev.pts >= HISTORY_FRAME_INTERVAL) && list[index]!.pts - pts >= HISTORY_FRAME_INTERVAL) {
       list.splice(index, 0, frame)
+      changed = true
     }
   }
-  while (list.length > 400 || list.at(-1)!.pts - list[0]!.pts > HISTORY_SECONDS) list.shift()
+  while (list.length > 400 || list.at(-1)!.pts - list[0]!.pts > HISTORY_SECONDS) {
+    list.shift()
+    changed = true
+  }
+  if (changed) historyVersion[role] += 1
 }
 function spanOf(frames: readonly HashFrame[]): number {
   return frames.length >= 2 ? Math.max(0, frames.at(-1)!.pts - frames[0]!.pts) : 0
@@ -182,17 +196,39 @@ self.onmessage = (event: MessageEvent<HashRequest>) => {
       const b = buffers.commentary.filter(f => !request.fresh || f.wall >= since)
       // Readback can skip different frames per role. A wider temporal baseline
       // compares sustained motion without requiring identical adjacent gaps.
-      let result = matchFrames(a, b, { temporalStep: 3 })
+      // During fresh post-seek verification, skip matching until enough frames and reference
+      // span exist to satisfy the acceptance gate, matching `matchFrames`'s `a`-span contract.
+      const freshTooShort = request.fresh
+        && (a.length < MIN_ACCEPTED_PAIRS || b.length < MIN_ACCEPTED_PAIRS
+          || spanOf(a) < MIN_ACCEPTED_SPAN)
+      let result: ReturnType<typeof matchFrames> = freshTooShort
+        ? { status: 'rejected', reason: 'short-window' }
+        : matchFrames(a, b, { temporalStep: 3 })
       let coarse = false
       // Fall back to the 75 s coarse history whenever the 12 s fine buffer does not meet
       // the full acceptance gate (e.g. ~11 s live offset edge overlap or 25/30 fps jitter).
       if (!request.fresh && !isAcceptedMatch(result, false)) {
-        const found = matchFrames(history.official, history.commentary,
-          { stepTolerance: 0.25, maxDetail: 0.075, minSpan: 1.5, temporalStep: 3, maxGap: 0.9 })
+        const fineConverging = result.status === 'ok'
+          && result.offset !== undefined
+          && (result.residual ?? Infinity) <= FINE_MAX_RESIDUAL
+          && (result.pairs?.length ?? 0) >= 10
+          && Math.abs(result.offset) < 9.0
+          && Math.min(spanOf(a), spanOf(b)) < 4.0
+        const coarseKey = `${historyGen.official}:${historyGen.commentary}:${historyVersion.official}:${historyVersion.commentary}`
+        const found = lastCoarseScan?.key === coarseKey
+          ? lastCoarseScan.match
+          : matchFrames(history.official, history.commentary,
+              { stepTolerance: 0.25, maxDetail: 0.075, minSpan: 1.5, temporalStep: 3, maxGap: 0.9 })
+        lastCoarseScan = { key: coarseKey, match: found }
         if (isAcceptedMatch(found, true)) {
-          result = found
-          coarse = true
-        } else if (found.status === 'rejected' && isDiagnosticRejection(found.reason) && !isDiagnosticRejection(result.reason)) {
+          // If the fine buffer is actively converging on an in-window match (< 9 s), avoid
+          // preempting it with a noisy low-pair coarse estimate that can force an extra verify pass.
+          const coarseTight = (found.residual ?? Infinity) <= 0.04 && (found.pairs?.length ?? 0) >= 35
+          if (!fineConverging || coarseTight) {
+            result = found
+            coarse = true
+          }
+        } else if (found.status === 'rejected' && isDiagnosticRejection(found.reason) && !isDiagnosticRejection(result.reason) && !fineConverging) {
           result = found
           coarse = true
         }

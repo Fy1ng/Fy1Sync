@@ -18,6 +18,7 @@ import { SOURCE_ROLES, type PlatformId, type SourceRole } from '../core/types'
 import type { MediaEngine, RoleState, RoleStatus } from './mediaEngine'
 import {
   classifyPlaybackSmoothness,
+  isNonPaintedParkedVideo,
   playbackBufferAt,
   type BufferPhase,
   type PlaybackDiagnosticCategory,
@@ -493,9 +494,7 @@ export function formatTelemetrySummaryText(telemetry: PlaybackTelemetrySnapshot)
     lines.push(`呈现帧率 / P95：${fpsText} / ${p95Text}`)
     const dropPct = item.recentDropRate !== null
       ? `${(item.recentDropRate * 100).toFixed(1)}%`
-      : (item.droppedFrames !== null && item.totalFrames !== null && item.totalFrames > 0
-          ? `${((item.droppedFrames / item.totalFrames) * 100).toFixed(1)}%`
-          : '—')
+      : '—'
     const dropTotal = item.droppedFrames !== null && item.totalFrames !== null
       ? `${item.droppedFrames} / ${item.totalFrames}（近期丢帧率 ${dropPct}）`
       : '—'
@@ -834,9 +833,13 @@ export class PlaybackTelemetryCollector {
             ? 'active'
             : null
 
+    const suppressDrops = isNonPaintedParkedVideo(video)
     const quality = typeof video.getVideoPlaybackQuality === 'function' ? video.getVideoPlaybackQuality() : null
     const totalFrames = finiteNonNegative(quality?.totalVideoFrames)
-    const droppedFrames = finiteNonNegative(quality?.droppedVideoFrames)
+    const droppedFrames = suppressDrops ? null : finiteNonNegative(quality?.droppedVideoFrames)
+    if (suppressDrops && meter.qualitySamples.length > 0) {
+      meter.qualitySamples.length = 0
+    }
 
     const activePlayback = roleState.status === 'ready' && !paused && !seeking && !ended
     if (totalFrames !== null && droppedFrames !== null && activePlayback) {

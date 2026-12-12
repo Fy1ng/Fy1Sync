@@ -150,6 +150,15 @@ const WORKER_STABILITY_MS = 30_000
 const SOFT_ERROR_COOLDOWN_MS = 500
 const ASYNC_GRAB_FALLBACK_THRESHOLD = 3
 const SYNC_GRAB_FALLBACK_MS = 10_000
+const ACTIVE_CAPTURE_INTERVAL_SECONDS = 0.031
+const ACTIVE_PHASE_FALLBACK_DELAY_MS = 1_250
+const ACTIVE_PHASE_FALLBACK_MIN_SAMPLES = 20
+const ACTIVE_PHASE_FALLBACK_PREBUFFERED_SAMPLES = 40
+const ACTIVE_FULL_RATE_BURST_MS = 3_000
+const ACTIVE_PEER_FULL_RATE_DELAY_MS = 1_500
+const SYNC_FALLBACK_ACTIVE_INTERVAL_SECONDS = 1 / 15
+const MEASURE_POLL_INTERVAL_MS = 250
+const ANCHOR_FRESHNESS_MS = 350
 const FINE_MAX_RESIDUAL_SECONDS = 0.045
 const COARSE_MAX_RESIDUAL_SECONDS = 0.1
 const BOUNDARY_CORRELATION_WINDOW_MS = 5_000
@@ -184,6 +193,7 @@ export class FrameHashSampler {
   private verifiedMapping: VerifiedMappingRecord | null = null
   private sceneRequestInFlightId: number | null = null
   private readonly lastCapture = { official: -Infinity, commentary: -Infinity }
+  private readonly activeFullRateUntil = { official: -Infinity, commentary: -Infinity }
   private readonly consecutiveGrabFailures = { official: 0, commentary: 0 }
   private readonly syncFallbackUntil = { official: -Infinity, commentary: -Infinity }
   private readonly anchors: Partial<Record<SourceRole, Anchor>> = {}
@@ -208,11 +218,20 @@ export class FrameHashSampler {
         const presented = timing ? wall + timing.expectedDisplayTime - timing.callbackTime : wall
         const observation = this.observe(role, media, presented)
         this.anchors[role] = observation
+        if (this.syncFallbackUntil[role] > -Infinity && wall >= this.syncFallbackUntil[role]) {
+          this.syncFallbackUntil[role] = -Infinity
+          this.consecutiveGrabFailures[role] = 0
+        }
         const inSyncFallback = wall < this.syncFallbackUntil[role] && typeof this.grabbers[role].grabScaled === 'function'
-        // Solo capture only needs the history cadence. A backward seek must resume at the new PTS.
+        // Solo capture only needs the history cadence. Active matching defaults to ~30 fps so 60/120 fps
+        // streams do not bloat the 12 s fine buffer, temporarily lifting to full rate on unmatched polls
+        // to break odd-frame 60 fps phase aliasing without ever dropping in-phase frames.
+        const fullRateActive = this.active && wall < this.activeFullRateUntil[role]
         const interval = inSyncFallback
-          ? (this.active ? 0.1 : 0.19)
-          : (this.active ? 0 : allowed.length === 1 ? 0.19 : 1 / 15)
+          ? (this.active ? SYNC_FALLBACK_ACTIVE_INTERVAL_SECONDS : 0.19)
+          : (this.active
+              ? (fullRateActive ? 0 : ACTIVE_CAPTURE_INTERVAL_SECONDS)
+              : allowed.length === 1 ? 0.19 : 1 / 15)
         if (media < this.lastCapture[role] - 0.05) this.lastCapture[role] = -Infinity
         if (media - this.lastCapture[role] < interval || this.inFlight[role] !== null || this.grabbers[role].busy) return
         this.lastCapture[role] = media
@@ -971,6 +990,8 @@ export class FrameHashSampler {
 
   async measure(request: FrameMeasureRequest): Promise<FrameMeasurement> {
     this.active = true
+    this.activeFullRateUntil.official = -Infinity
+    this.activeFullRateUntil.commentary = -Infinity
     const started = performance.now()
     for (const role of SOURCE_ROLES) {
       const video = this.options.video(role)
@@ -984,15 +1005,30 @@ export class FrameHashSampler {
     const samples = { official: 0, commentary: 0 }
     let message = '尚未取得足够的共同画面，请继续播放后重试'
     let failureReason: FrameMatchFailureReason = 'no-match'
+    let commentaryBurstAt = -Infinity
+    let officialBurstTriggered = false
     if (request.fresh) this.post({ type: 'fresh', since: started })
     try {
       const duration = Math.max(request.windowMs, request.fresh ? 6000 : 9000)
+      let firstPoll = true
       while (performance.now() - started < duration) {
         if (request.signal.aborted || this.disposed) return { samples, reason: 'cancelled', message: '画面匹配已取消' }
         if (!this.playable()) return { samples, reason: 'not-playable', message: '两路画面需要保持播放，请等待缓冲完成后重试' }
         if (this.fatalError) return { samples, reason: 'worker-error', message: this.fatalError }
         if (this.softError) message = this.softError
-        await new Promise(resolve => setTimeout(resolve, 500))
+        const nowBeforePoll = performance.now()
+        const aReady = this.anchors.official
+        const bReady = this.anchors.commentary
+        const canQueryImmediately = firstPoll
+          && !request.fresh
+          && this.worker !== null
+          && Boolean(aReady && bReady
+            && nowBeforePoll - aReady.wall <= ANCHOR_FRESHNESS_MS
+            && nowBeforePoll - bReady.wall <= ANCHOR_FRESHNESS_MS)
+        firstPoll = false
+        if (!canQueryImmediately) {
+          await new Promise(resolve => setTimeout(resolve, MEASURE_POLL_INTERVAL_MS))
+        }
         if (request.signal.aborted || this.disposed) return { samples, reason: 'cancelled', message: '画面匹配已取消' }
         if (this.fatalError) return { samples, reason: 'worker-error', message: this.fatalError }
         if (SOURCE_ROLES.some((role, i) => measureEpoch(role) !== epochs[i])) {
@@ -1021,6 +1057,24 @@ export class FrameHashSampler {
         const match = response.match
         if (match.status !== 'ok' || match.offset === undefined || (match.pairs?.length ?? 0) < 20
           || (match.span ?? 0) < 1.25 || (match.residual ?? Infinity) > (response.coarse ? COARSE_MAX_RESIDUAL_SECONDS : FINE_MAX_RESIDUAL_SECONDS)) {
+          const minSamples = Math.min(samples.official, samples.commentary)
+          const isPhaseMiss = (match.status === 'rejected'
+            && (match.reason === 'no-candidates' || match.reason === 'insufficient-sequence'))
+            || match.status === 'ok'
+          const nowAfterMiss = performance.now()
+          if (
+            isPhaseMiss
+            && minSamples >= ACTIVE_PHASE_FALLBACK_MIN_SAMPLES
+            && (minSamples >= ACTIVE_PHASE_FALLBACK_PREBUFFERED_SAMPLES || nowAfterMiss - started >= ACTIVE_PHASE_FALLBACK_DELAY_MS)
+          ) {
+            if (commentaryBurstAt === -Infinity) {
+              commentaryBurstAt = nowAfterMiss
+              this.activeFullRateUntil.commentary = nowAfterMiss + ACTIVE_FULL_RATE_BURST_MS
+            } else if (!officialBurstTriggered && nowAfterMiss - commentaryBurstAt >= ACTIVE_PEER_FULL_RATE_DELAY_MS) {
+              officialBurstTriggered = true
+              this.activeFullRateUntil.official = nowAfterMiss + ACTIVE_FULL_RATE_BURST_MS
+            }
+          }
           failureReason = match.reason === 'ambiguous-sequence' || match.reason === 'static-sequence'
             || match.reason === 'inconsistent-motion' ? match.reason : 'no-match'
           message = describeRejection(match.reason, response.historySpan ?? { official: 0, commentary: 0 })
@@ -1029,7 +1083,7 @@ export class FrameHashSampler {
         }
         const a = this.anchors.official, b = this.anchors.commentary
         const wall = performance.now()
-        if (!a || !b || wall - a.wall > 350 || wall - b.wall > 350 || !this.playable()
+        if (!a || !b || wall - a.wall > ANCHOR_FRESHNESS_MS || wall - b.wall > ANCHOR_FRESHNESS_MS || !this.playable()
           || SOURCE_ROLES.some((role, i) => measureEpoch(role) !== epochs[i])) continue
         const currentA = a.media + (wall - a.wall) / 1000 * a.rate
         const currentB = b.media + (wall - b.wall) / 1000 * b.rate
@@ -1089,7 +1143,11 @@ export class FrameHashSampler {
         } }
       }
       return { samples, reason: failureReason, message }
-    } finally { this.active = false }
+    } finally {
+      this.active = false
+      this.activeFullRateUntil.official = -Infinity
+      this.activeFullRateUntil.commentary = -Infinity
+    }
   }
 
   dispose(): void {

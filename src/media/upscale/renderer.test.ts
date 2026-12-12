@@ -1349,5 +1349,37 @@ describe('camera renderer scheduling, original comparison, seeking, and readback
     releaseOldTimer()
     await Promise.resolve(); await Promise.resolve()
     expect(renderer.diagnostics().samples).toHaveLength(0)
+    renderer.dispose()
+
+    // 5. Hidden non-live `.pip-parked` video ignores Chromium's compositor-skip droppedVideoFrames counter.
+    const parkedHost = document.createElement('span')
+    parkedHost.className = 'pip-parked'
+    parkedHost.appendChild(videoCtl.video)
+    document.body.appendChild(parkedHost)
+    try {
+      const ts5 = new BigUint64Array([0n, 5_000_000n]).buffer
+      harness = makeDeviceHarness({ features: ['timestamp-query'], mapReadPixels: new Uint8Array(ts5) })
+      vi.spyOn(canvas, 'getContext').mockReturnValue(harness.context as unknown as RenderingContext)
+      installGpu(harness)
+      droppedFramesCount = 0
+      const onDowngradeParked = vi.fn()
+      renderer = await CameraUpscaler.create({
+        canvas, video: videoCtl.video, options: { ...options, tier: 'performance' }, onDowngrade: onDowngradeParked,
+      })
+      now = 0; media = 0; presented = 0
+      for (let i = 0; i < 65; i++) {
+        now += 1000 / 60
+        media += 1 / 60
+        presented += 1
+        // Simulate Chromium incrementing droppedVideoFrames on every unsubmitted opacity:0 frame.
+        droppedFramesCount += 3
+        videoCtl.getCallback()!(now, { mediaTime: media, presentedFrames: presented } as VideoFrameCallbackMetadata)
+        await Promise.resolve(); await Promise.resolve()
+      }
+      expect(onDowngradeParked).not.toHaveBeenCalled()
+      renderer.dispose()
+    } finally {
+      parkedHost.remove()
+    }
   })
 })

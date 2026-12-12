@@ -231,4 +231,96 @@ describe('frameHash.worker peer-match isolation and fallback acceptance', () => 
       vi.stubGlobal('postMessage', origPostMessage)
     }
   })
+
+  it('short-circuits fresh verification queries until minimum pairs and span exist, and matches masked frames accurately', async () => {
+    // 1. Masked frames match accurately through packed coarse/detail fast paths.
+    const masks = [{ x: 0.75, y: 0.65, width: 0.25, height: 0.35 }]
+    const a: HashFrame[] = []
+    const b: HashFrame[] = []
+    for (let i = 0; i < 30; i += 1) {
+      const t = 20 + i * 0.1
+      a.push({ pts: t, fp: fingerprint(renderDynamicGray(t, 1.0), masks) })
+      b.push({ pts: t + 2.5, fp: fingerprint(renderDynamicGray(t, 1.0), masks) })
+    }
+    const maskedMatch = matchFrames(a, b, { temporalStep: 3 })
+    expect(maskedMatch.status).toBe('ok')
+    expect(maskedMatch.offset).toBeCloseTo(-2.5, 2)
+    expect(maskedMatch.pairs?.length ?? 0).toBeGreaterThanOrEqual(25)
+
+    // 2. Worker short-circuits fresh verification queries while < 20 frames or < 1.25 s span.
+    const posted: HashResponse[] = []
+    const origPostMessage = globalThis.postMessage
+    vi.stubGlobal('postMessage', (msg: HashResponse) => { posted.push(msg) })
+    try {
+      await import('./frameHash.worker')
+      const handler = self.onmessage as ((event: MessageEvent<HashRequest>) => void) | null
+      expect(handler).toBeTypeOf('function')
+      const send = (data: HashRequest) => handler!(new MessageEvent('message', { data }))
+      let id = 1
+      send({ type: 'fresh', since: 5000 })
+      for (let i = 0; i < 12; i += 1) {
+        const t = 5 + i * 0.08
+        for (const role of ['official', 'commentary'] as const) {
+          send({
+            type: 'frame',
+            id: id++,
+            role,
+            pts: t,
+            wall: 5000 + i * 80,
+            epoch: '1:0:0',
+            width: WIDTH,
+            height: HEIGHT,
+            pixels: renderDynamicRgba(t),
+            masks: [],
+          })
+        }
+      }
+      posted.length = 0
+      send({ type: 'match', id: id++, fresh: true })
+      const shortRes = posted.find((m): m is Extract<HashResponse, { type: 'result' }> => m.type === 'result')
+      expect(shortRes?.match).toEqual({ status: 'rejected', reason: 'short-window' })
+      expect(shortRes?.coarse).toBe(false)
+
+      // 3. When `a` reaches >= 20 frames and >= 1.25 s span while `b` has slight drift (< 1.25 s),
+      // fresh verification must NOT over-reject because `matchFrames` defines span on stream `a`.
+      send({ type: 'reset', preserveHistory: false })
+      send({ type: 'fresh', since: 9000 })
+      for (let i = 0; i < 20; i += 1) {
+        const tA = 10 + i * (1.2667 / 19)
+        const tB = 10 + i * (1.235 / 19)
+        send({
+          type: 'frame',
+          id: id++,
+          role: 'official',
+          pts: tA,
+          wall: 9000 + i * 67,
+          epoch: '2:0:0',
+          width: WIDTH,
+          height: HEIGHT,
+          pixels: renderDynamicRgba(tA),
+          masks: [],
+        })
+        send({
+          type: 'frame',
+          id: id++,
+          role: 'commentary',
+          pts: tB,
+          wall: 9000 + i * 67,
+          epoch: '2:0:0',
+          width: WIDTH,
+          height: HEIGHT,
+          pixels: renderDynamicRgba(tA),
+          masks: [],
+        })
+      }
+      posted.length = 0
+      send({ type: 'match', id: id++, fresh: true })
+      const edgeRes = posted.find((m): m is Extract<HashResponse, { type: 'result' }> => m.type === 'result')
+      expect(edgeRes?.match.status).toBe('ok')
+      expect(edgeRes?.match.pairs?.length ?? 0).toBeGreaterThanOrEqual(20)
+      expect(edgeRes?.match.span ?? 0).toBeGreaterThanOrEqual(1.25)
+    } finally {
+      vi.stubGlobal('postMessage', origPostMessage)
+    }
+  })
 })

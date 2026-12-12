@@ -561,6 +561,7 @@ export class AutoSyncController {
         || !this.deps.setPlaybackRate
       )
       const impreciseLiveRoles = new Set<SourceRole>()
+      const stageAInterruptedLiveRoles = new Set<SourceRole>()
       if (!aligned && !needsSeek) {
         const nudge = await this.applyRateNudge(residual, snapshots, applied, token, publishRewind)
         const ratePlan = actualPlan(plan, { seeks: [], limited: false, limitReason: undefined }) ?? plan
@@ -655,11 +656,18 @@ export class AutoSyncController {
             && hasTimelineJump(beforeSeekStates[peer], afterSeekStates[peer])
           const isLiveRole = beforeSeek[role]?.timebase.kind === 'live'
           if (targetInterrupted || peerInterrupted) {
-            // Even if a live seek settled with an internal hole-skip or ambiguous flag, remember
-            // that this live role already attempted a coarse seek so verification can converge
-            // sub-GOP residuals via smooth rate nudging instead of repeating coarse seeks forever.
             if (isLiveRole && outcome.settled) {
-              impreciseLiveRoles.add(role)
+              if (!targetInterrupted && !outcome.ok) {
+                // Target itself settled cleanly yet missed its landing target (e.g. keyframe snap);
+                // preserve that confirmed imprecision even though the peer also jumped.
+                impreciseLiveRoles.add(role)
+              } else if (targetInterrupted) {
+                // Only mark the role whose own seek was interrupted; a peer hiccup never implies
+                // this role's decoder cannot seek accurately. Track Stage-A-only interruptions
+                // separately so large audible residuals (>= 1 s) can still try one fast in-buffer
+                // verification seek instead of crawling at +-5% for 20-38 s.
+                stageAInterruptedLiveRoles.add(role)
+              }
             }
             // Unconfirmed/interrupted landing: discard stale target seeks and fall into fresh verification.
             stageASeekInterrupted = true
@@ -748,7 +756,7 @@ export class AutoSyncController {
 
       this.setPhase('verifying')
       const verification = await this.verifyAndCorrect(
-        token, appliedValue, publishRewind, samples, jumps, mode, impreciseLiveRoles,
+        token, appliedValue, publishRewind, samples, jumps, mode, impreciseLiveRoles, stageAInterruptedLiveRoles,
       )
       const divergence = verification.divergence
       const finalPlan = actualPlan(verification.plan ?? plan) ?? plan
@@ -1049,10 +1057,12 @@ export class AutoSyncController {
     allJumps: Record<SourceRole, ClockJumpEvent[]>,
     mode: AutoSyncMode,
     initialImpreciseLiveRoles: ReadonlySet<SourceRole> = new Set(),
+    initialStageAInterruptedLiveRoles: ReadonlySet<SourceRole> = new Set(),
   ): Promise<{ divergence: number | null; failure: AutoSyncFailure | null; plan?: OffsetPlan }> {
     let carried = initialApplied
     let divergence: number | null = null
     const impreciseLiveRoles = new Set<SourceRole>(initialImpreciseLiveRoles)
+    const stageAInterruptedLiveRoles = new Set<SourceRole>(initialStageAInterruptedLiveRoles)
     const verifiedLiveSeekRoles = new Set<SourceRole>()
     let alreadySettled = false
     const update = (rewind: AppliedRewind): void => { carried = rewind; publish(rewind) }
@@ -1167,10 +1177,19 @@ export class AutoSyncController {
       const targetHadLiveImprecision = plannedTargetRoles.some(
         role => impreciseLiveRoles.has(role) || verifiedLiveSeekRoles.has(role),
       )
+      const targetHadStageAInterruptOnly = !targetHadLiveImprecision
+        && plannedTargetRoles.some(role => stageAInterruptedLiveRoles.has(role))
+      const targetsAllSilent = plannedTargetRoles.length > 0
+        && plannedTargetRoles.every(role => this.deps.isRoleSilent?.(role) === true)
+      const plannedSeekReachable = plannedCorrection.seeks.length > 0
+        && !plannedCorrection.limited
+        && plannedCorrection.seeks.every(entry => !entry.clamped)
+      const stageAInterruptCanRateNudge = targetHadStageAInterruptOnly
+        && (divergence < 1.0 || targetsAllSilent || !plannedSeekReachable)
       const isSilentBelowThreshold = mode === 'silent'
         && !exceedsRateNudgeSeekThreshold(divergence, this.options.seekThresholdSeconds)
       const isPostSeekLiveFallback = targetsLiveRole
-        && targetHadLiveImprecision
+        && (targetHadLiveImprecision || stageAInterruptCanRateNudge)
         && divergence < RATE_NUDGE_SEEK_BOUNDARY_SECONDS
       const useRateNudge = Boolean(this.deps.setPlaybackRate) && (isSilentBelowThreshold || isPostSeekLiveFallback)
       let targetOffset = measured.totalOffsetSeconds
@@ -1235,6 +1254,36 @@ export class AutoSyncController {
         // Only abort for buffer-limit when THIS role's own seek is clamped, so a non-clamped
         // forward live-lag absorption seek runs first before replanning the peer's rewind.
         if (seek.clamped) {
+          const remainingResidual = round(targetOffset - offsetFromRewind(carried))
+          const canFallbackToRateNudge = !useRateNudge
+            && Boolean(this.deps.setPlaybackRate)
+            && before[seek.role]?.timebase.kind === 'live'
+            && stageAInterruptedLiveRoles.has(seek.role)
+            && Math.abs(remainingResidual) > tolerance
+            && Math.abs(remainingResidual) < RATE_NUDGE_SEEK_BOUNDARY_SECONDS
+          if (canFallbackToRateNudge) {
+            impreciseLiveRoles.add(seek.role)
+            const correction = await this.applyRateNudge(
+              remainingResidual,
+              before,
+              carried,
+              token,
+              update,
+              nudgeTuning(before, true),
+            )
+            if (this.stale(token)) return { divergence, failure: cancelled() }
+            if (correction.kind === 'failed') {
+              divergence = Math.abs(correction.error)
+              return {
+                divergence,
+                failure: failed(nudgeFailureMessage(correction.error, correction.reason)),
+              }
+            }
+            if (correction.kind !== 'seek') {
+              verificationSeekInterrupted = true
+              break
+            }
+          }
           return {
             divergence,
             plan: currentPlan,
@@ -1263,7 +1312,7 @@ export class AutoSyncController {
           && hasTimelineJump(beforeSeekStates[peer], afterSeekStates[peer])
         const isLiveSeek = before[seek.role]?.timebase.kind === 'live'
         if (targetInterrupted || peerInterrupted) {
-          if (isLiveSeek && outcome.settled) {
+          if (isLiveSeek && outcome.settled && (targetInterrupted || !outcome.ok)) {
             impreciseLiveRoles.add(seek.role)
             verifiedLiveSeekRoles.add(seek.role)
           }

@@ -914,4 +914,31 @@ describe('MediaEngine seek revision split, bidirectional CC, and seekDetailed cl
     expect(resets).toEqual(['official'])
     offReset()
   })
+
+  it('suppresses fake droppedFrames in playbackSample when mounted in a non-live pip-parked container', () => {
+    const engine = new MediaEngine()
+    const video = engine.element('commentary')
+    Object.defineProperty(video, 'getVideoPlaybackQuality', {
+      configurable: true,
+      value: () => ({ totalVideoFrames: 300, droppedVideoFrames: 220, corruptedVideoFrames: 0, creationTime: 0 }),
+    })
+    const parked = document.createElement('span')
+    parked.className = 'pip-parked'
+    document.body.appendChild(parked)
+    engine.mount('commentary', parked)
+    try {
+      const parkedSample = engine.playbackSample('commentary')
+      expect(parkedSample.droppedFrames).toBeNull()
+      expect(parkedSample.droppedFramesSuppressed).toBe(true)
+      expect(parkedSample.totalVideoFrames).toBe(300)
+
+      parked.classList.add('is-live')
+      const liveSample = engine.playbackSample('commentary')
+      expect(liveSample.droppedFrames).toBe(220)
+      expect(liveSample.droppedFramesSuppressed).toBe(false)
+    } finally {
+      engine.dispose()
+      parked.remove()
+    }
+  })
 })

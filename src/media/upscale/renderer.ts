@@ -1,3 +1,4 @@
+import { isNonPaintedParkedVideo } from '../playbackDiagnostics'
 import { DegradeController } from './degrade'
 import { FSR_WGSL } from './fsr'
 import {
@@ -117,6 +118,7 @@ function intervalNear(a: number, b: number, tolerance = 0.15): boolean {
 }
 
 function readDroppedVideoFrames(video: HTMLVideoElement): number | null {
+  if (isNonPaintedParkedVideo(video)) return null
   if (typeof video.getVideoPlaybackQuality !== 'function') return null
   const dropped = video.getVideoPlaybackQuality()?.droppedVideoFrames
   return typeof dropped === 'number' && Number.isFinite(dropped) && dropped >= 0 ? dropped : null
