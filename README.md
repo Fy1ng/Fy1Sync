@@ -4,8 +4,8 @@
 
 ## 当前状态
 
-- 清单 revision：`7`
-- 最新 Windows x64 安装版：`0.9.1`
+- 清单 revision：`8`
+- 最新 Windows x64 安装版：`0.9.2`
 - 已收录下载镜像：`github` / `gitcode`
 - 增量核心更新（`manifest-v2.txt`）：`gitcode` / `github`
 
