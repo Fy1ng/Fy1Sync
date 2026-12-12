@@ -298,6 +298,7 @@ let shutdownComplete = false
 let relaunchAfterQuit = false
 let pendingWillQuitRelaunch = false
 let fatalSessionCrash = false
+let mainBootCompleted = false
 let sandboxInitCrashDetected = false
 const lifecycle = new ApplicationLifecycle({
   window: () => activePrimaryWindow(),
@@ -373,13 +374,16 @@ if (shouldBoot) {
   })
   app.on('activate', showMainWindow)
   app.on('child-process-gone', (_event, details) => {
+    const sandboxCrash = isWindowsSandboxInitCrash({ platform: process.platform, reason: details.reason, exitCode: details.exitCode })
     crashLogger.error('child-process-gone', undefined, {
       type: details.type,
       reason: details.reason,
       exitCode: details.exitCode,
       serviceName: details.serviceName,
       name: details.name,
+      sandboxCrash,
     })
+    if (!mainBootCompleted && sandboxCrash) sandboxInitCrashDetected = true
     if (details.type === 'GPU' && (details.reason === 'crashed' || details.reason === 'launch-failed' || details.reason === 'oom')) {
       bootCrashObserved = true
       cancelHealthyBootTimer?.()
@@ -1450,6 +1454,8 @@ async function start(): Promise<void> {
     } catch { return new Response('资源读取失败', { status: 500 }) }
   })
   let bootCompleted = false
+  mainBootCompleted = false
+  sandboxInitCrashDetected = false
   let healthyBootTimer: ReturnType<typeof setTimeout> | undefined
   let onlineUpdateBootTimer: ReturnType<typeof setTimeout> | undefined
   const windowRecoveries = new Map<number, Promise<void>>()
@@ -1721,7 +1727,7 @@ async function start(): Promise<void> {
       bootCrashObserved = true
       cancelHealthyBootTimer?.()
       if (healthyBootTimer) { clearTimeout(healthyBootTimer); healthyBootTimer = undefined }
-      if (sandboxCrash) sandboxInitCrashDetected = true
+      if (!mainBootCompleted && sandboxCrash) sandboxInitCrashDetected = true
       // Record abnormal renderer crashes even during shutdown so an active probe cannot skip fallback.
       startupGuard?.recordRendererCrash()
       if (quitting) return
@@ -2148,6 +2154,7 @@ async function start(): Promise<void> {
   await workspace.openInitial()
   if (fatalSessionCrash) return
   bootCompleted = true
+  mainBootCompleted = true
   if (!bootCrashObserved) {
     cancelHealthyBootTimer = () => {
       if (healthyBootTimer) {
@@ -2159,6 +2166,7 @@ async function start(): Promise<void> {
       healthyBootTimer = undefined
       cancelHealthyBootTimer = undefined
       if (bootCrashObserved) return
+      sandboxInitCrashDetected = false
       startupGuard?.markHealthy()
       if (coreBoot?.phase === 'verifying') {
         const commitResult = coreBoot.commitHealthy()

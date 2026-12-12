@@ -343,8 +343,44 @@ FunctionEnd
   System::Call 'kernel32::SetEnvironmentVariable(t "FY1SYNC_UNINSTALL_EXE", i 0) i .r0'
 !macroend
 
-; Remove electron-builder's unused ~190 MB cached installer copy under %LOCALAPPDATA%\fy1sync-updater.
+; Grant Chromium/Electron AppContainer sandbox read+execute access on the install directory.
+; Per-user install folders (e.g. %LOCALAPPDATA%\Programs or custom drives) may inherit stray
+; S-1-15-2-* AppContainer package ACEs without ALL APPLICATION PACKAGES (S-1-15-2-1) or
+; ALL RESTRICTED APPLICATION PACKAGES (S-1-15-2-2), causing Electron 44+ and Chromium GPU/network
+; sandboxes to abort immediately with 0x80000003 before any window or log is created.
+; Applying (OI)(CI)(RX) on the root install directory propagates via NTFS inheritance to extracted
+; files and future A/B core slots without traversing reparse points or requiring elevation.
+!macro fy1GrantSandboxReadAccess _rawDir
+  Push $0
+  Push $R7
+  Push $R8
+  Push $R9
+  !insertmacro fy1StripTrailingSlashes "${_rawDir}" $R7
+  StrLen $R8 $R7
+  StrCpy $0 $R7 2 1
+  ${If} $R8 > 3
+  ${AndIf} $0 == ":\"
+    StrCpy $0 $R7
+    System::Call 'kernel32::GetFileAttributesW(w r0) i .r0'
+    IntOp $0 $0 & 0x410 ; FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT
+    ${If} $0 == 16
+      nsExec::Exec '"$SYSDIR\icacls.exe" "$R7" /grant "*S-1-15-2-1:(OI)(CI)(RX)" /Q'
+      Pop $0
+      nsExec::Exec '"$SYSDIR\icacls.exe" "$R7" /grant "*S-1-15-2-2:(OI)(CI)(RX)" /Q'
+      Pop $0
+      ClearErrors
+    ${EndIf}
+  ${EndIf}
+  Pop $R9
+  Pop $R8
+  Pop $R7
+  Pop $0
+!macroend
+
+; Remove electron-builder's unused ~190 MB cached installer copy under %LOCALAPPDATA%\fy1sync-updater,
+; and ensure sandboxed Chromium/Electron child processes can read the install directory.
 !macro customInstall
+  !insertmacro fy1GrantSandboxReadAccess "$INSTDIR"
   Delete "$LOCALAPPDATA\${APP_INSTALLER_STORE_FILE}"
   RMDir "$LOCALAPPDATA\fy1sync-updater"
 !macroend

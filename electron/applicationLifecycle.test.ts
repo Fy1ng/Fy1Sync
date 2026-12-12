@@ -195,12 +195,14 @@ describe('application window lifecycle', () => {
     expect(preReadyExit).toHaveBeenCalledWith(1)
   })
 
-  it('includes security software troubleshooting when startup fails with Windows 0x80000003 sandbox crash', () => {
+  it('includes install directory permission and security software troubleshooting when startup fails with Windows 0x80000003 sandbox crash', () => {
     const byErrorCode = formatStartupFailureDialog(
       new Error('渲染进程异常退出 (crashed, exitCode -2147483645)'),
       { logFilePath: 'C:\\Users\\Alice\\AppData\\Roaming\\Fy1Sync\\logs\\startup.log' },
     )
     expect(byErrorCode.content).toContain('0x80000003')
+    expect(byErrorCode.content).toContain('安装目录缺少沙箱读取权限')
+    expect(byErrorCode.content).toContain('新版安装包覆盖安装')
     expect(byErrorCode.content).toContain('Kaspersky')
     expect(byErrorCode.content).toContain('拦截记录')
     expect(byErrorCode.content).not.toContain('--no-sandbox')
@@ -209,9 +211,11 @@ describe('application window lifecycle', () => {
     const byFlag = formatStartupFailureDialog(new Error('ERR_FAILED (-2) loading app://app/'), {
       sandboxCrashDetected: true,
     })
+    expect(byFlag.content).toContain('安装目录缺少沙箱读取权限')
     expect(byFlag.content).toContain('拦截记录')
 
     const ordinary = formatStartupFailureDialog(new Error('EACCES: permission denied'))
+    expect(ordinary.content).not.toContain('安装目录缺少沙箱读取权限')
     expect(ordinary.content).not.toContain('拦截记录')
 
     const seenDialogs: string[] = []
@@ -226,6 +230,7 @@ describe('application window lifecycle', () => {
       exit,
     })(new Error('loadURL failed'))
     expect(seenDialogs).toHaveLength(1)
+    expect(seenDialogs[0]).toContain('安装目录缺少沙箱读取权限')
     expect(seenDialogs[0]).toContain('拦截记录')
     expect(exit).toHaveBeenCalledWith(1)
   })
