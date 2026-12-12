@@ -229,11 +229,12 @@ function RoleTelemetryCard({ item, isMain }: { item: RoleTelemetrySnapshot; isMa
     ? `${item.presentedFps.toFixed(1)} fps${item.frameIntervalP95Ms !== null ? ` · P95 ${item.frameIntervalP95Ms.toFixed(1)} ms` : ''}`
     : '—'
   const rateDeviation = Math.abs(item.playbackRate - 1) > 0.01
+  const dvrRetainSuffix = item.dvrRetainSeconds !== null ? ` / ${Math.round(item.dvrRetainSeconds)}s` : ''
   const dvrText = item.dvrBufferSeconds !== null
-    ? `${item.dvrBufferSeconds.toFixed(1)}s · ${item.dvrBufferPhase ? BUFFER_PHASE_LABEL[item.dvrBufferPhase] : '未知'}`
+    ? `${item.dvrBufferSeconds.toFixed(1)}s${dvrRetainSuffix} · ${item.dvrBufferPhase ? BUFFER_PHASE_LABEL[item.dvrBufferPhase] : '未知'}`
     : '未启用'
   const llTag = item.dvrBufferSeconds !== null
-    ? formatDvrLowLatencyTag(item.dvrLowLatencyStatus, item.dvrPartTargetSeconds)
+    ? formatDvrLowLatencyTag(item.dvrLowLatencyStatus, item.dvrPartTargetSeconds, item.dvrRetainSeconds)
     : null
   const tone = smoothnessTone(item.smoothness.kind)
   const dropTone = item.recentDropRate !== null && item.recentDropRate >= 0.05 && (item.recentDroppedFrames ?? 0) >= 2

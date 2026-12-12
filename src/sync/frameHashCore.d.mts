@@ -44,6 +44,7 @@ export function median(values: readonly number[]): number
 export function fingerprint(gray: Uint8Array, masks?: MaskBox[]): FrameFingerprint
 export function detailDistance(a: FrameFingerprint, b: FrameFingerprint): number
 export class FramePairDistanceCache {
+  readonly capacity: number
   constructor(capacity?: number)
   clear(): void
   clearRole(side: 'a' | 'b' | 'official' | 'commentary'): void

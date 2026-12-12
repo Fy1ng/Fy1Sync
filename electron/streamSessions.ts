@@ -9,6 +9,7 @@ import { classifyNetworkFailure } from '../server/networkFailure'
 import { hasExplicitDirectHeaders, validateDirectOptions, type DirectStreamOptions } from '../src/core/directStream'
 import { displayMediaInput, MAX_MEDIA_INPUT_LENGTH } from '../src/core/mediaInput'
 import { isRtmpScheme } from '../src/core/rtmpUrl'
+import { isValidBufferRetentionSeconds } from '../src/core/types'
 
 export interface OpenStreamInput {
   input: string
@@ -17,6 +18,7 @@ export interface OpenStreamInput {
   preferAdaptive?: boolean
   preferHighestQuality?: boolean
   compactStream?: boolean
+  retainSeconds?: number
   direct?: DirectStreamOptions
   excludeVideoCodecs?: YouTubeLowBitrateCodec[]
 }
@@ -28,6 +30,8 @@ export interface StreamSessionView {
   switching?: boolean
   /** Monotonic buffer generation; only changes when a new playback buffer is published. */
   bufferGeneration?: number
+  /** Explicit local DVR retention window (seconds) requested on this stream session. */
+  retainSeconds?: number
   stream: ResolvedStream | null
   buffer: BufferState | null
   error: string | null
@@ -97,6 +101,7 @@ export class StreamSessions {
           || meta.videoCodec !== current.videoCodec
           || meta.audioCodec !== current.audioCodec
           || (meta.bufferGeneration !== undefined && meta.bufferGeneration !== current.bufferGeneration)
+          || (meta.bufferRetainSeconds !== undefined && meta.bufferRetainSeconds !== current.bufferRetainSeconds)
           || (meta.qualities !== undefined && JSON.stringify(meta.qualities) !== JSON.stringify(current.qualities))
           || (meta.notes !== undefined && JSON.stringify(meta.notes) !== JSON.stringify(current.notes ?? []))
         ))
@@ -117,6 +122,7 @@ export class StreamSessions {
               audioCodec: meta.audioCodec,
               ...(meta.qualities !== undefined ? { qualities: structuredClone(meta.qualities) } : {}),
               ...(meta.bufferGeneration !== undefined ? { bufferGeneration: meta.bufferGeneration } : {}),
+              ...(meta.bufferRetainSeconds !== undefined ? { bufferRetainSeconds: meta.bufferRetainSeconds } : {}),
               ...(meta.notes !== undefined ? { notes: [...meta.notes] } : {}),
             }
             if (urlChanged || (meta.bufferGeneration !== undefined && meta.bufferGeneration !== session.view.bufferGeneration)) {
@@ -152,36 +158,75 @@ export class StreamSessions {
       revision: 0,
       fallbackBufferGen: 0,
       source: structuredClone(input),
-      view: { id, input: displayMediaInput(input.input), phase: 'opening', stream: null, buffer: null, error: null },
+      view: {
+        id,
+        input: displayMediaInput(input.input),
+        phase: 'opening',
+        ...(input.retainSeconds !== undefined ? { retainSeconds: input.retainSeconds } : {}),
+        stream: null,
+        buffer: null,
+        error: null,
+      },
     }
     this.sessions.set(id, runtime)
     this.publish()
     return this.acquire(runtime, () => this.resolveFromSource(id, runtime.source))
   }
-  async switchQuality(id: StreamId, quality: string): Promise<StreamSessionView> {
+  async switchQuality(id: StreamId, quality: string, retainSeconds?: number): Promise<StreamSessionView> {
     this.alive()
     if (typeof quality !== 'string' || !quality || quality.length > 128) throw new StreamSessionError('invalid-arguments')
+    if (retainSeconds !== undefined && !isValidBufferRetentionSeconds(retainSeconds)) throw new StreamSessionError('invalid-arguments')
     const runtime = this.require(id)
-    const view = await this.acquire(runtime, () => this.acquisition.switchQuality(id, quality), { preserveActive: true })
-    if (view.phase === 'ready' && !view.error) runtime.source = { ...runtime.source, quality }
-    return view
+    const view = await this.acquire(
+      runtime,
+      () => retainSeconds !== undefined
+        ? this.acquisition.switchQuality(id, quality, retainSeconds)
+        : this.acquisition.switchQuality(id, quality),
+      { preserveActive: true },
+    )
+    if (view.phase === 'ready' && !view.error) {
+      runtime.source = {
+        ...runtime.source,
+        quality,
+        ...(retainSeconds !== undefined ? { retainSeconds } : {}),
+      }
+      if (retainSeconds !== undefined) {
+        runtime.view = { ...runtime.view, retainSeconds }
+      }
+    }
+    return runtime.view
   }
-  async restart(id: StreamId, options?: { excludeVideoCodecs?: readonly YouTubeLowBitrateCodec[] }): Promise<StreamSessionView> {
+  async restart(id: StreamId, options?: { excludeVideoCodecs?: readonly YouTubeLowBitrateCodec[]; retainSeconds?: number }): Promise<StreamSessionView> {
     this.alive()
     const runtime = this.require(id)
     const validatedExclusions = options?.excludeVideoCodecs !== undefined
       ? parseExcludeVideoCodecs(options.excludeVideoCodecs)
       : undefined
     if (validatedExclusions === null) throw new StreamSessionError('invalid-arguments')
+    const retainSeconds = options?.retainSeconds
+    if (retainSeconds !== undefined && !isValidBufferRetentionSeconds(retainSeconds)) throw new StreamSessionError('invalid-arguments')
     const mergedExclusions = mergeExcludeVideoCodecs(runtime.source.excludeVideoCodecs, validatedExclusions)
     if (mergedExclusions) {
       runtime.source = { ...runtime.source, excludeVideoCodecs: mergedExclusions }
     }
+    if (retainSeconds !== undefined) {
+      runtime.source = { ...runtime.source, retainSeconds }
+      runtime.view = { ...runtime.view, retainSeconds }
+    }
+    const restartOptions = mergedExclusions || retainSeconds !== undefined
+      ? {
+          ...(mergedExclusions ? { excludeVideoCodecs: mergedExclusions } : {}),
+          ...(retainSeconds !== undefined ? { retainSeconds } : {}),
+        }
+      : undefined
     return this.acquire(runtime, () => runtime.view.stream && this.acquisition.describe(id)
-      ? (mergedExclusions ? this.acquisition.restart(id, { excludeVideoCodecs: mergedExclusions }) : this.acquisition.restart(id))
+      ? (restartOptions ? this.acquisition.restart(id, restartOptions) : this.acquisition.restart(id))
       : this.resolveFromSource(id, runtime.source))
   }
   private resolveFromSource(id: StreamId, input: OpenStreamInput): Promise<ResolveResult> {
+    if (input.retainSeconds !== undefined) {
+      return this.acquisition.resolve(input.input, input.platform, id, input.quality, input.preferAdaptive, input.direct, undefined, input.excludeVideoCodecs, input.preferHighestQuality, input.compactStream, input.retainSeconds)
+    }
     if (input.compactStream !== undefined) {
       return this.acquisition.resolve(input.input, input.platform, id, input.quality, input.preferAdaptive, input.direct, undefined, input.excludeVideoCodecs, input.preferHighestQuality, input.compactStream)
     }
@@ -326,13 +371,14 @@ function mergeExcludeVideoCodecs(
 export function readOpenStream(raw: unknown): OpenStreamInput {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new StreamSessionError('invalid-arguments')
   const value = raw as Record<string, unknown>
-  if (Object.keys(value).some(k => !['input', 'platform', 'quality', 'preferAdaptive', 'preferHighestQuality', 'compactStream', 'direct', 'excludeVideoCodecs'].includes(k))
+  if (Object.keys(value).some(k => !['input', 'platform', 'quality', 'preferAdaptive', 'preferHighestQuality', 'compactStream', 'retainSeconds', 'direct', 'excludeVideoCodecs'].includes(k))
     || typeof value.input !== 'string' || !value.input.trim() || value.input.length > MAX_MEDIA_INPUT_LENGTH
     || (value.platform !== undefined && !['youtube', 'twitch', 'douyu', 'bilibili', 'huya', 'douyin', 'direct'].includes(String(value.platform)))
     || (value.quality !== undefined && (typeof value.quality !== 'string' || !value.quality || value.quality.length > 128))
     || (value.preferAdaptive !== undefined && typeof value.preferAdaptive !== 'boolean')
     || (value.preferHighestQuality !== undefined && typeof value.preferHighestQuality !== 'boolean')
-    || (value.compactStream !== undefined && typeof value.compactStream !== 'boolean')) throw new StreamSessionError('invalid-arguments')
+    || (value.compactStream !== undefined && typeof value.compactStream !== 'boolean')
+    || (value.retainSeconds !== undefined && !isValidBufferRetentionSeconds(value.retainSeconds))) throw new StreamSessionError('invalid-arguments')
   const excludeVideoCodecs = parseExcludeVideoCodecs(value.excludeVideoCodecs)
   if (excludeVideoCodecs === null) throw new StreamSessionError('invalid-arguments')
   const trimmed = value.input.trim()
@@ -348,6 +394,7 @@ export function readOpenStream(raw: unknown): OpenStreamInput {
     ...(value.preferAdaptive !== undefined ? { preferAdaptive: value.preferAdaptive as boolean } : {}),
     ...(value.preferHighestQuality !== undefined ? { preferHighestQuality: value.preferHighestQuality as boolean } : {}),
     ...(value.compactStream !== undefined ? { compactStream: value.compactStream as boolean } : {}),
+    ...(value.retainSeconds !== undefined ? { retainSeconds: value.retainSeconds as number } : {}),
     ...(direct ? { direct } : {}),
     ...(excludeVideoCodecs ? { excludeVideoCodecs } : {}) }
 }

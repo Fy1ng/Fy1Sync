@@ -113,6 +113,7 @@ export class ApiClient {
     direct?: DirectStreamOptions,
     excludeVideoCodecs?: YouTubeLowBitrateCodec[],
     preferHighestQuality?: boolean,
+    retainSeconds?: number,
   ): Promise<ApiResult<{ ok: true; stream: ResolvedStream } | { ok: false; failure: ResolveFailure }>> {
     return this.request('resolve', {
       input, platform, ...(role ? { role } : {}), ...(quality ? { quality } : {}),
@@ -120,11 +121,18 @@ export class ApiClient {
       ...(preferHighestQuality !== undefined ? { preferHighestQuality } : {}),
       ...(direct ? { direct } : {}),
       ...(excludeVideoCodecs?.length ? { excludeVideoCodecs } : {}),
+      ...(retainSeconds !== undefined ? { retainSeconds } : {}),
     })
   }
 
   resolveDouyuRoom(input: string) { return this.request('resolveDouyuRoom', { input }) }
-  switchQuality(role: SourceRole, quality: string) { return this.request('switchQuality', { role, quality }) }
+  switchQuality(role: SourceRole, quality: string, retainSeconds?: number) {
+    return this.request('switchQuality', {
+      role,
+      quality,
+      ...(retainSeconds !== undefined ? { retainSeconds } : {}),
+    })
+  }
   stopBuffer(role: SourceRole, expected?: { expectedProducerId?: number; expectedBufferGeneration?: number; expectedUrl?: string }) {
     return this.request('stopBuffer', {
       role,

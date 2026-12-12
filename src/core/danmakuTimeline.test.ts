@@ -1,8 +1,10 @@
 import { describe, expect, it } from 'vitest'
 import {
   DEFAULT_DANMAKU_TIMELINE_CAPACITY,
+  MAX_DANMAKU_TIMELINE_CAPACITY,
   DanmakuTimeline,
   LiveEdgeClock,
+  danmakuTimelineCapacityForRetention,
   scheduleTimeFor,
   type DanmakuMessage,
 } from './danmakuTimeline'
@@ -340,5 +342,33 @@ describe('estimateTextWidth', () => {
   it('treats CJK as full width and latin as narrower', () => {
     expect(estimateTextWidth('四个汉字', 20)).toBe(80)
     expect(estimateTextWidth('abcd', 20)).toBe(44)
+  })
+})
+
+describe('dynamic DanmakuTimeline capacity scaling', () => {
+  it('scales capacity proportionally with retention and caps at MAX_DANMAKU_TIMELINE_CAPACITY', () => {
+    expect(danmakuTimelineCapacityForRetention(30)).toBe(DEFAULT_DANMAKU_TIMELINE_CAPACITY)
+    expect(danmakuTimelineCapacityForRetention(180)).toBe(12_000)
+    expect(danmakuTimelineCapacityForRetention(300)).toBe(20_000)
+    expect(danmakuTimelineCapacityForRetention(600)).toBe(MAX_DANMAKU_TIMELINE_CAPACITY)
+    expect(danmakuTimelineCapacityForRetention(1200)).toBe(MAX_DANMAKU_TIMELINE_CAPACITY)
+  })
+
+  it('trims excess queued messages when shrinking capacity and accepts more when expanding', () => {
+    const timeline = new DanmakuTimeline({ capacity: 10, maxLagSeconds: 60 })
+    for (let i = 1; i <= 8; i++) timeline.push(message(`m${i}`, i))
+    expect(timeline.stats().pending).toBe(8)
+
+    timeline.setCapacity(3)
+    expect(timeline.stats().pending).toBe(3)
+    expect(timeline.stats().overflowed).toBe(5)
+
+    timeline.setCapacity(6)
+    for (let i = 9; i <= 11; i++) timeline.push(message(`m${i}`, i))
+    expect(timeline.stats().pending).toBe(6)
+    const released = timeline.advance(20).map(m => m.id)
+    expect(released).toHaveLength(6)
+    expect(released[0]).toBe('m1')
+    expect(released.slice(-3)).toEqual(['m9', 'm10', 'm11'])
   })
 })

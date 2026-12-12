@@ -14,11 +14,27 @@
  */
 
 import { compileDanmakuFilter, type CompiledDanmakuFilter } from '../core/danmakuFilter'
-import { DanmakuTimeline, LiveEdgeClock, scheduleTimeFor, type DanmakuMessage } from '../core/danmakuTimeline'
+import {
+  DanmakuTimeline,
+  danmakuTimelineCapacityForRetention,
+  LiveEdgeClock,
+  scheduleTimeFor,
+  type DanmakuMessage,
+} from '../core/danmakuTimeline'
 import { isCommercialBreakActive } from '../core/commercialBreak'
 import type { MediaDescriptor } from '../core/types'
 import { sourceDanmakuRoom } from '../core/sourceDanmaku'
-import { MAX_OFFSET_SECONDS, NO_REWIND, SOURCE_ROLES, type AppliedRewind, type SourceRole } from '../core/types'
+import {
+  autoAlignMaxOffsetForRetention,
+  DEFAULT_BUFFER_RETENTION_SECONDS,
+  NO_REWIND,
+  normalizeBufferRetentionSeconds,
+  offsetLimitForDirection,
+  offsetOvershoot,
+  SOURCE_ROLES,
+  type AppliedRewind,
+  type SourceRole,
+} from '../core/types'
 import {
   clampOffset,
   offsetFromRewind,
@@ -429,6 +445,7 @@ export type PlaybackRecovery =
       reason: 'offset-out-of-range' | 'buffer-limit' | 'no-match' | 'align-failed'
       gapSeconds: number | null
       behindSeconds: number
+      limitSeconds?: number
     }
 
 export type MainRoleOwner = 'default' | 'manual' | 'quick-switch' | 'auto-switch' | 'empty-fallback'
@@ -450,6 +467,10 @@ export interface SessionSnapshot {
   offsetSeconds: number
   /** Offset the slider is showing, which may be ahead of what was achieved. */
   requestedOffsetSeconds: number
+  /** Active per-direction manual alignment offset limits (seconds), following each stream's DVR retention. */
+  offsetLimits: Record<SourceRole, number>
+  /** Active per-direction automatic frame-hash alignment offset limits (seconds, capped at 180 s). */
+  autoAlignLimits: Record<SourceRole, number>
   lastPlan: OffsetPlan | null
   autoSync: {
     /** Playback can start before both sources have enough data for synchronization. */
@@ -558,8 +579,8 @@ export interface SessionOptions {
 
 const MAX_NOTICES = 6
 const FRAME_MATCH_WINDOW_SECONDS = 9
-/** Extended matching window matching the worker's 75 s frame history horizon after live-edge jumps. */
-const POST_LIVE_SYNC_MATCH_WINDOW_SECONDS = 75
+/** Minimum post-live-sync matching window (seconds); actual window scales with active auto-align horizon. */
+const MIN_POST_LIVE_SYNC_MATCH_WINDOW_SECONDS = 45
 const PROXY_INSTABILITY_WINDOW_MS = 120_000
 const PROXY_INSTABILITY_THRESHOLD = 2
 const BUFFER_REVIVAL_COOLDOWN_MS = 2_500
@@ -927,6 +948,7 @@ export class Session {
     this.now = options.now ?? (() => Date.now())
     this.monotonicNow = options.monotonicNow ?? (() => performance.now())
     this.settingsValue = loadSettings(this.storage)
+    this.syncDanmakuTimelineCapacity()
     this.filter = compileDanmakuFilter(this.settingsValue.danmaku.filter)
     this.measureFramesOverride = options.measureFrames
     this.checkSceneOverride = options.checkScene
@@ -960,6 +982,7 @@ export class Session {
         canAbsorbLiveLag: role => !this.isRoleInCommercialBreak(role)
           && !(this.peerSyncActive && role === this.peerReferenceRole()),
         liveLagFloor: role => this.intentionalExtraLag[role],
+        maxOffsetSeconds: () => this.autoAlignLimits(),
         hasProfile: () => true,
         seek: (role, target, meta) => this.seekAutomaticallyDetailed(role, target, false, meta).then(o => o.ok),
         seekManual: (role, target, meta) => this.seekAutomaticallyDetailed(role, target, true, meta).then(o => o.ok),
@@ -1109,6 +1132,7 @@ export class Session {
         this.notice('warn', formatYoutubeFallbackNotice(notice))
       }
       this.bufferStates = { ...this.bufferStates, [state.role]: state }
+      if (state.role === 'commentary') this.syncDanmakuTimelineCapacity()
       const isActiveLocalBuffer = Boolean(currentDescriptor?.url.includes('/buffer/'))
       const sameBufferUrl = !state.url || !state.url.includes('/buffer/') || currentDescriptor?.url === state.url
       const codecMatches = !meta || (meta.videoCodec === currentDescriptor?.videoCodec && meta.audioCodec === currentDescriptor?.audioCodec)
@@ -1349,6 +1373,8 @@ export class Session {
       appliedRewind: { ...this.applied },
       offsetSeconds: offsetFromRewind(this.applied),
       requestedOffsetSeconds: this.requestedOffset,
+      offsetLimits: this.manualOffsetLimits(),
+      autoAlignLimits: this.autoAlignLimits(),
       lastPlan: this.planValue,
       autoSync: {
         ready: SOURCE_ROLES.every(role => this.isSyncReady(role)),
@@ -1600,6 +1626,7 @@ export class Session {
         masks: this.settingsValue.frameHashMasks,
         commentaryCameraCrop: this.settingsValue.autoSwitchCommentary ? this.readActiveCommentaryCameraCrop() : null,
         sceneSensitivity: resolveAutoSwitchSensitivity(this.settingsValue.autoSwitchSensitivity).visual,
+        maxOffsetSeconds: this.autoAlignLimits(),
       }),
       monotonicNow: this.monotonicNow,
       paused: (role, measuring) => {
@@ -1915,6 +1942,7 @@ export class Session {
     const metadataChanged = Boolean(meta && (
       meta.quality !== currentDesc.sourceQuality
       || (meta.bufferGeneration !== undefined && meta.bufferGeneration !== currentDesc.bufferGeneration)
+      || (meta.bufferRetainSeconds !== undefined && meta.bufferRetainSeconds !== currentDesc.bufferRetainSeconds)
       || (meta.producerId !== undefined && meta.producerId !== currentDesc.producerId)
       || (meta.qualities !== undefined && JSON.stringify(meta.qualities) !== JSON.stringify(currentDesc.sourceQualities))
       || (meta.notes !== undefined && JSON.stringify(meta.notes) !== JSON.stringify(currentDesc.sourceNotes ?? []))
@@ -1926,6 +1954,7 @@ export class Session {
         audioCodec: meta.audioCodec,
         ...(meta.qualities !== undefined ? { sourceQualities: structuredClone(meta.qualities) } : {}),
         ...(meta.bufferGeneration !== undefined ? { bufferGeneration: meta.bufferGeneration } : {}),
+        ...(meta.bufferRetainSeconds !== undefined ? { bufferRetainSeconds: meta.bufferRetainSeconds } : {}),
         ...(meta.producerId !== undefined ? { producerId: meta.producerId } : {}),
         ...(meta.lowLatency !== undefined ? { lowLatency: meta.lowLatency } : {}),
         ...(meta.notes !== undefined ? { sourceNotes: [...meta.notes] } : {}),
@@ -2096,6 +2125,7 @@ export class Session {
       !== resolveAutoSwitchSensitivity(previous.autoSwitchSensitivity).visual
     const liveDriftDisabled = previous.liveAutoDriftCatchup && !next.liveAutoDriftCatchup
     this.settingsValue = next
+    this.syncDanmakuTimelineCapacity()
     if (liveDriftDisabled) this.suspendLiveDrift(0, false)
     if (filterChanged) this.filter = compileDanmakuFilter(next.danmaku.filter)
     if (autoSwitchDisabled) {
@@ -2131,8 +2161,80 @@ export class Session {
       this.frameSampler = null
     }
     this.persistSettingsPatch(patch)
+    this.syncDanmakuTimelineCapacity()
     this.refreshFrameCapture()
     this.notify()
+  }
+
+  private bufferMatchesDescriptor(state: BufferState | null, descriptor: MediaDescriptor | null): boolean {
+    if (!state || !descriptor || !descriptor.url.includes('/buffer/')) return false
+    if (state.state === 'stopped') return false
+    const meta = state.stream
+    let matchedIdentity = false
+    if (meta?.producerId !== undefined && descriptor.producerId !== undefined) {
+      if (meta.producerId !== descriptor.producerId) return false
+      matchedIdentity = true
+    }
+    if (meta?.bufferGeneration !== undefined && descriptor.bufferGeneration !== undefined) {
+      if (meta.bufferGeneration !== descriptor.bufferGeneration) return false
+      matchedIdentity = true
+    }
+    if (state.url && state.url.includes('/buffer/')) {
+      if (state.url !== descriptor.url) return false
+      matchedIdentity = true
+    }
+    if (!matchedIdentity && (
+      descriptor.bufferRetainSeconds !== undefined
+      || descriptor.producerId !== undefined
+      || descriptor.bufferGeneration !== undefined
+    )) {
+      return false
+    }
+    return true
+  }
+
+  /** Effective DVR retention (seconds) bound to the mounted stream instance (or configured preference when unbuffered). */
+  effectiveRoleRetentionSeconds(role: SourceRole): number {
+    const descriptor = this.engine.getState()[role].descriptor
+    if (descriptor?.url.includes('/buffer/')) {
+      const buffer = this.bufferStates[role]
+      if (this.bufferMatchesDescriptor(buffer, descriptor)
+        && typeof buffer?.retainSeconds === 'number'
+        && Number.isFinite(buffer.retainSeconds)
+        && buffer.retainSeconds > 0) {
+        return normalizeBufferRetentionSeconds(buffer.retainSeconds)
+      }
+      if (typeof descriptor.bufferRetainSeconds === 'number'
+        && Number.isFinite(descriptor.bufferRetainSeconds)
+        && descriptor.bufferRetainSeconds > 0) {
+        return normalizeBufferRetentionSeconds(descriptor.bufferRetainSeconds)
+      }
+    }
+    return normalizeBufferRetentionSeconds(this.settingsValue.bufferRetentionSeconds)
+  }
+
+  manualOffsetLimits(): Record<SourceRole, number> {
+    return {
+      official: this.effectiveRoleRetentionSeconds('official'),
+      commentary: this.effectiveRoleRetentionSeconds('commentary'),
+    }
+  }
+
+  autoAlignLimits(): Record<SourceRole, number> {
+    const manual = this.manualOffsetLimits()
+    return {
+      official: autoAlignMaxOffsetForRetention(manual.official),
+      commentary: autoAlignMaxOffsetForRetention(manual.commentary),
+    }
+  }
+
+  private postLiveSyncMatchWindowSeconds(): number {
+    const limits = this.autoAlignLimits()
+    return Math.max(MIN_POST_LIVE_SYNC_MATCH_WINDOW_SECONDS, Math.max(limits.official, limits.commentary) + 15)
+  }
+
+  private syncDanmakuTimelineCapacity(): void {
+    this.timeline.setCapacity(danmakuTimelineCapacityForRetention(this.effectiveRoleRetentionSeconds('commentary')))
   }
 
   updateDanmakuSettings(patch: Partial<Omit<DanmakuSettings, 'filter'>> & { filter?: Partial<DanmakuSettings['filter']> }): void {
@@ -2485,6 +2587,7 @@ export class Session {
       }
       await this.engine.load(role, descriptor)
       if (generation !== this.sourceGeneration[role] || this.disposed) return
+      if (role === 'commentary') this.syncDanmakuTimelineCapacity()
       this.reconcileEmptySlotMainRole()
       const state = this.engine.getState()[role]
       const canVerifyYoutubeCodec = !options?.skipYoutubeCodecRecovery
@@ -2672,15 +2775,31 @@ export class Session {
             bufferGeneration: activeDesc.bufferGeneration,
           }
           const target = youtubeFallbackQualityTarget(activeDesc, this.settingsValue)
-          const resolved = await apiClient.resolve(
-            activeDesc.input,
-            'youtube',
-            role,
-            target.quality,
-            target.preferAdaptive,
-            undefined,
-            [...excluded],
-          )
+          const preservedRetain = activeDesc.bufferRetainSeconds !== undefined
+            && activeDesc.bufferRetainSeconds !== DEFAULT_BUFFER_RETENTION_SECONDS
+            ? activeDesc.bufferRetainSeconds
+            : undefined
+          const resolved = preservedRetain !== undefined
+            ? await apiClient.resolve(
+                activeDesc.input,
+                'youtube',
+                role,
+                target.quality,
+                target.preferAdaptive,
+                undefined,
+                [...excluded],
+                undefined,
+                preservedRetain,
+              )
+            : await apiClient.resolve(
+                activeDesc.input,
+                'youtube',
+                role,
+                target.quality,
+                target.preferAdaptive,
+                undefined,
+                [...excluded],
+              )
           if (!stillOwnsRole()) return
           if (!resolved.ok || !resolved.value.ok) {
             if (!stillCurrent()) return
@@ -2715,6 +2834,7 @@ export class Session {
             videoCodec: nextStream.videoCodec,
             audioCodec: nextStream.audioCodec,
             bufferGeneration: nextStream.bufferGeneration,
+            ...(nextStream.bufferRetainSeconds !== undefined ? { bufferRetainSeconds: nextStream.bufferRetainSeconds } : {}),
             producerId: nextStream.producerId,
             ...(nextStream.lowLatency ? { lowLatency: true } : { lowLatency: undefined }),
             sourceRoom: nextStream.sourceRoom ?? activeDesc.sourceRoom,
@@ -2868,6 +2988,7 @@ export class Session {
             videoCodec: nextStream.videoCodec,
             audioCodec: nextStream.audioCodec,
             bufferGeneration: nextStream.bufferGeneration,
+            ...(nextStream.bufferRetainSeconds !== undefined ? { bufferRetainSeconds: nextStream.bufferRetainSeconds } : {}),
             producerId: nextStream.producerId,
             ...(nextStream.lowLatency ? { lowLatency: true } : { lowLatency: undefined }),
             sourceRoom: nextStream.sourceRoom ?? activeDesc.sourceRoom,
@@ -2958,6 +3079,7 @@ export class Session {
     }
     this.reconcileEmptySlotMainRole()
     if (reevaluateDanmaku) this.syncAutoDanmaku()
+    if (role === 'commentary') this.syncDanmakuTimelineCapacity()
     this.applied = { ...this.applied, [role]: 0 }
     this.requestedOffset = offsetFromRewind(this.applied)
     this.notify()
@@ -2993,7 +3115,14 @@ export class Session {
       this.releaseQualityBusy(role, opId, true)
     }
     try {
-      const response = await apiClient.switchQuality(role, quality)
+      const desiredRetain = normalizeBufferRetentionSeconds(this.settingsValue.bufferRetentionSeconds)
+      const currentRetain = descriptor.bufferRetainSeconds
+      const nextSwitchRetain = currentRetain !== undefined
+        ? (desiredRetain !== currentRetain ? desiredRetain : undefined)
+        : (desiredRetain !== DEFAULT_BUFFER_RETENTION_SECONDS ? desiredRetain : undefined)
+      const response = nextSwitchRetain !== undefined
+        ? await apiClient.switchQuality(role, quality, nextSwitchRetain)
+        : await apiClient.switchQuality(role, quality)
       if (initialGeneration !== this.sourceGeneration[role] || this.qualityOp[role] !== opId || this.disposed) return
       if (!response.ok) { this.notice('warn', response.message, response); return }
       if (!response.value.ok) {
@@ -3026,6 +3155,7 @@ export class Session {
           videoCodec: stream.videoCodec,
           audioCodec: stream.audioCodec,
           bufferGeneration: stream.bufferGeneration,
+          ...(stream.bufferRetainSeconds !== undefined ? { bufferRetainSeconds: stream.bufferRetainSeconds } : {}),
           producerId: stream.producerId,
           lowLatency: stream.lowLatency,
         })
@@ -3055,6 +3185,7 @@ export class Session {
           videoCodec: source.videoCodec,
           audioCodec: source.audioCodec,
           bufferGeneration: source.bufferGeneration,
+          ...(source.bufferRetainSeconds !== undefined ? { bufferRetainSeconds: source.bufferRetainSeconds } : {}),
           producerId: source.producerId,
           lowLatency: source.lowLatency,
           sourceRoom: source.sourceRoom ?? descriptor.sourceRoom,
@@ -3221,15 +3352,31 @@ export class Session {
           }
           const currentDesc = this.engine.getState()[role].descriptor ?? descriptor
           const target = youtubeFallbackQualityTarget(currentDesc, this.settingsValue)
-          const recovered = await apiClient.resolve(
-            descriptor.input,
-            'youtube',
-            role,
-            target.quality,
-            target.preferAdaptive,
-            undefined,
-            [...excludedYoutube],
-          )
+          const preservedRetain = (activeStream.bufferRetainSeconds ?? currentDesc.bufferRetainSeconds) !== undefined
+            && (activeStream.bufferRetainSeconds ?? currentDesc.bufferRetainSeconds) !== DEFAULT_BUFFER_RETENTION_SECONDS
+            ? (activeStream.bufferRetainSeconds ?? currentDesc.bufferRetainSeconds)
+            : undefined
+          const recovered = preservedRetain !== undefined
+            ? await apiClient.resolve(
+                descriptor.input,
+                'youtube',
+                role,
+                target.quality,
+                target.preferAdaptive,
+                undefined,
+                [...excludedYoutube],
+                undefined,
+                preservedRetain,
+              )
+            : await apiClient.resolve(
+                descriptor.input,
+                'youtube',
+                role,
+                target.quality,
+                target.preferAdaptive,
+                undefined,
+                [...excludedYoutube],
+              )
           if (!current()) return
           if (!recovered.ok || !recovered.value.ok) {
             this.markAutoSwitchRecoveryExhausted(role, false)
@@ -4545,7 +4692,7 @@ export class Session {
       const finalC = resumedSnapped ? postResumeC : afterC
       const drift = (finalC - beforeC) - (finalO - beforeO)
       if (Math.abs(drift) >= 0.05) {
-        const nextOffset = clampOffset(priorOffset + drift)
+        const nextOffset = clampOffset(priorOffset + drift, this.manualOffsetLimits())
         this.applied = rewindForOffset(nextOffset)
       }
       return { committed: true, clean: cachedClean }
@@ -5120,7 +5267,7 @@ export class Session {
   get offsetBusy(): boolean { return this.offsetDrain !== null }
 
   applyOffset(nextOffset: number, options: { fromAuto?: boolean; reset?: boolean } = {}): Promise<OffsetPlan> {
-    nextOffset = clampOffset(nextOffset)
+    nextOffset = clampOffset(nextOffset, this.manualOffsetLimits())
     const isReset = Boolean(options.reset)
     ++this.manualOffsetRevision
     this.suspendLiveDrift(LIVE_DRIFT_COMPLETE_COOLDOWN_MS, false)
@@ -5226,6 +5373,7 @@ export class Session {
     return planOffsetChange({
       nextOffset: target,
       applied: this.applied,
+      maxOffsetSeconds: this.manualOffsetLimits(),
       snapshots: this.disposed ? {} : {
         official: this.engine.snapshot('official') ?? undefined,
         commentary: this.engine.snapshot('commentary') ?? undefined,
@@ -7193,8 +7341,8 @@ export class Session {
       this.syncingLiveForAlign = false
       this.notify()
       // Jumping to live resets post-seek frame history; allow the detection window to cover the full
-      // worker history horizon (FrameHashSampler exits immediately as soon as common frames overlap).
-      const syncPromise = this.executeSync(true, synced ? { detectWindowSeconds: POST_LIVE_SYNC_MATCH_WINDOW_SECONDS } : undefined)
+      // active worker history horizon (FrameHashSampler exits immediately as soon as common frames overlap).
+      const syncPromise = this.executeSync(true, synced ? { detectWindowSeconds: this.postLiveSyncMatchWindowSeconds() } : undefined)
       const alignRevision = this.autoRequestRevision
       const result = await syncPromise
       const postAlignValid = !this.disposed
@@ -7227,7 +7375,20 @@ export class Session {
               ? (matchFailure?.measuredOffsetSeconds !== undefined && Number.isFinite(matchFailure.measuredOffsetSeconds)
                   ? Math.abs(matchFailure.measuredOffsetSeconds) : null)
               : null
-          this.playbackRecovery = { kind: 'align-live-lag', reason, gapSeconds, behindSeconds: 0 }
+          const autoLimits = this.autoAlignLimits()
+          const limitSeconds = reason === 'offset-out-of-range'
+            ? (matchFailure?.limitSeconds
+              ?? (matchFailure?.measuredOffsetSeconds !== undefined && Number.isFinite(matchFailure.measuredOffsetSeconds)
+                ? offsetLimitForDirection(matchFailure.measuredOffsetSeconds, autoLimits)
+                : Math.max(autoLimits.official, autoLimits.commentary)))
+            : undefined
+          this.playbackRecovery = {
+            kind: 'align-live-lag',
+            reason,
+            gapSeconds,
+            behindSeconds: 0,
+            ...(limitSeconds !== undefined ? { limitSeconds } : {}),
+          }
         } else {
           this.playbackRecovery = previousRecovery
         }
@@ -7295,6 +7456,7 @@ export class Session {
     // A live role resets applied rewind to 0 after syncing to live; a VOD role keeps its applied rewind.
     const retainedAppliedOffset = (behindO === null ? applied.official : 0) - (behindC === null ? applied.commentary : 0)
 
+    const autoLimits = this.autoAlignLimits()
     if (
       failure.kind === 'frame-match'
       || (failure.kind === 'verify-failed' && (failure.reason === 'offset-out-of-range' || failure.reason === 'no-match'))
@@ -7302,14 +7464,22 @@ export class Session {
       if (failure.reason === 'offset-out-of-range') {
         const residual = failure.measuredResidualSeconds
         const total = failure.measuredOffsetSeconds
+        const limitSeconds = failure.limitSeconds
+          ?? (total !== undefined && Number.isFinite(total)
+            ? offsetLimitForDirection(total, autoLimits)
+            : Math.max(autoLimits.official, autoLimits.commentary))
         if (residual !== undefined && total !== undefined && Number.isFinite(residual) && Number.isFinite(total)) {
           const afterSyncResidual = residual + rawO - rawC
           const afterSyncTotal = retainedAppliedOffset + afterSyncResidual
           const gapReduction = Math.abs(total) - Math.abs(afterSyncTotal)
+          const beforeOvershoot = offsetOvershoot(total, autoLimits)
+          const afterTotalOvershoot = offsetOvershoot(afterSyncTotal, autoLimits)
+          const afterResidualOvershoot = offsetOvershoot(afterSyncResidual, autoLimits)
+          const resolvesDirectionalOvershoot = beforeOvershoot > 0 && afterTotalOvershoot === 0 && afterResidualOvershoot === 0
           if (
-            Math.abs(afterSyncTotal) > MAX_OFFSET_SECONDS
-            || Math.abs(afterSyncResidual) > MAX_OFFSET_SECONDS
-            || gapReduction < LIVE_EDGE_TOLERANCE_SECONDS
+            afterTotalOvershoot > 0
+            || afterResidualOvershoot > 0
+            || (gapReduction < LIVE_EDGE_TOLERANCE_SECONDS && !resolvesDirectionalOvershoot)
             || maxUnapplied < LIVE_EDGE_TOLERANCE_SECONDS
           ) return null
           const trailingLag = total > 0 ? unappliedC : unappliedO
@@ -7318,6 +7488,7 @@ export class Session {
             reason: 'offset-out-of-range',
             gapSeconds: Math.abs(total),
             behindSeconds: Math.max(trailingLag, LIVE_EDGE_TOLERANCE_SECONDS),
+            limitSeconds,
           }
         }
         if (maxUnapplied < LIVE_EDGE_TOLERANCE_SECONDS) return null
@@ -7326,6 +7497,7 @@ export class Session {
           reason: 'offset-out-of-range',
           gapSeconds: total !== undefined && Number.isFinite(total) ? Math.abs(total) : null,
           behindSeconds: maxUnapplied,
+          limitSeconds,
         }
       }
       if (failure.reason === 'no-match') {
@@ -7355,8 +7527,8 @@ export class Session {
       const afterSyncResidual = remaining !== null ? remaining + rawO - rawC : null
       const afterSyncTotal = afterSyncResidual !== null ? retainedAppliedOffset + afterSyncResidual : null
       if (
-        (afterSyncTotal !== null && Math.abs(afterSyncTotal) > MAX_OFFSET_SECONDS)
-        || (afterSyncResidual !== null && Math.abs(afterSyncResidual) > MAX_OFFSET_SECONDS)
+        (afterSyncTotal !== null && offsetOvershoot(afterSyncTotal, autoLimits) > 0)
+        || (afterSyncResidual !== null && offsetOvershoot(afterSyncResidual, autoLimits) > 0)
       ) return null
       const rewindingClamp = clampedSeek
         ? clampedSeek.requested < clampedSeek.from
@@ -11441,6 +11613,7 @@ function mergeBufferStreamMeta(base: MediaDescriptor, meta?: BufferStreamMetadat
     audioCodec: meta.audioCodec,
     ...(meta.qualities !== undefined ? { sourceQualities: structuredClone(meta.qualities) } : {}),
     ...(meta.bufferGeneration !== undefined ? { bufferGeneration: meta.bufferGeneration } : {}),
+    ...(meta.bufferRetainSeconds !== undefined ? { bufferRetainSeconds: meta.bufferRetainSeconds } : {}),
     ...(meta.producerId !== undefined ? { producerId: meta.producerId } : {}),
     lowLatency: meta.lowLatency,
     ...(meta.notes !== undefined ? { sourceNotes: [...meta.notes] } : {}),

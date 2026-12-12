@@ -105,4 +105,29 @@ describe('manual offset result feedback', () => {
     expect(screen.getByText('微调对齐中…')).toBeInTheDocument()
     expect(screen.getByRole('button', { name: '微调中…' })).toHaveAttribute('title', '正在微调播放速度对齐，点击停止')
   })
+
+  it('enforces dynamic directional offsetLimits in OffsetEditor instead of hardcoded 60 s', () => {
+    snapshot.requestedOffsetSeconds = snapshot.offsetSeconds = 0
+    snapshot.offsetLimits = { official: 30, commentary: 300 }
+    const apply = vi.spyOn(session, 'applyOffset').mockResolvedValue(snapshot.lastPlan!)
+    render(<SyncCapsule />)
+
+    fireEvent.click(screen.getByRole('button', { name: '未调整 0.0 秒，点击输入' }))
+    const dialog = within(screen.getByRole('dialog', { name: '输入画面偏移' }))
+
+    // Under 画面延后 (official cap = 30 s), 45 s is rejected.
+    fireEvent.change(dialog.getByRole('textbox', { name: '秒数' }), { target: { value: '45' } })
+    expect(dialog.getByText('请输入 0 到 30 之间的数值')).toBeVisible()
+    expect(dialog.getByRole('button', { name: '应用' })).toBeDisabled()
+
+    // Switching to 解说延后 (commentary cap = 300 s) accepts 240 s and applies -240.
+    const direction = within(dialog.getByRole('radiogroup', { name: '画面偏移方向' }))
+    fireEvent.click(direction.getByRole('radio', { name: '解说延后' }))
+    fireEvent.change(dialog.getByRole('textbox', { name: '秒数' }), { target: { value: '240' } })
+    expect(dialog.queryByText(/请输入 0 到/)).toBeNull()
+    expect(dialog.getByRole('button', { name: '应用' })).toBeEnabled()
+    fireEvent.click(dialog.getByRole('button', { name: '应用' }))
+
+    expect(apply).toHaveBeenCalledExactlyOnceWith(-240)
+  })
 })

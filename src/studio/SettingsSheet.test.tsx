@@ -1614,4 +1614,68 @@ describe('decoding hardware acceleration safe-mode status and recovery', () => {
     expect(session.settings.showManualAdjustControls).toBe(false)
     expect(loadSettings().showManualAdjustControls).toBe(false)
   })
+
+  it('configures 本地回看缓存 under 对齐 settings with presets, custom validation, dynamic alignment hints, and pending-reload notice', async () => {
+    const { session } = mount()
+    // Mount an active local buffered stream at default 180 s before opening settings adjustments.
+    await act(async () => {
+      await session.loadSource('official', {
+        kind: 'hls',
+        url: 'app://app/buffer/s1/official/g1/index.m3u8',
+        input: 'https://live.bilibili.com/6',
+        label: 'B站 6',
+        loop: false,
+        viaProxy: false,
+        platform: 'bilibili',
+        bufferRetainSeconds: 180,
+      })
+    })
+
+    generalPage('对齐')
+    const group = screen.getByRole('radiogroup', { name: '本地回看缓存' })
+    for (const label of ['1 分钟', '3 分钟', '5 分钟', '10 分钟', '自定义']) {
+      expect(within(group).getByRole('radio', { name: label })).toBeInTheDocument()
+    }
+    expect(within(group).getByRole('radio', { name: '3 分钟' })).toBeChecked()
+    expect(session.settings.bufferRetentionSeconds).toBe(180)
+    expect(screen.getByText(/同时决定最大对齐与回退范围（当前 ±180 秒）；修改后下次载入直播生效/)).toBeInTheDocument()
+    expect(screen.queryByRole('status')).toBeNull()
+
+    // Select 5 分钟 (300 s): updates saved setting, displays >180 s split-cap hint AND active-stream pending-reload notice.
+    await act(async () => { fireEvent.click(within(group).getByRole('radio', { name: '5 分钟' })) })
+    expect(session.settings.bufferRetentionSeconds).toBe(300)
+    expect(loadSettings().bufferRetentionSeconds).toBe(300)
+    expect(screen.getByText(/手动回退上限随缓存放宽至 ±300 秒，自动画面匹配最高支持 180 秒/)).toBeInTheDocument()
+    expect(screen.getByRole('status')).toHaveTextContent('当前播放中的直播仍沿用 180 秒缓存，重新载入后将使用新的 300 秒设置')
+
+    // Active buffered stream keeps its mounted 180 s limit ("下次生效").
+    expect(session.flush().offsetLimits.official).toBe(180)
+
+    // Switch to 自定义: reveals slider, exact numeric input, validation, blur recovery, and reset button.
+    await act(async () => { fireEvent.click(within(group).getByRole('radio', { name: '自定义' })) })
+    const input = screen.getByRole('spinbutton', { name: '自定义本地回看缓存秒数' })
+    expect(input).toHaveValue(300)
+
+    // Enter invalid value (< 30) -> shows error and does NOT overwrite saved setting; blur restores valid value.
+    await act(async () => { fireEvent.change(input, { target: { value: '15' } }) })
+    expect(input).toHaveAttribute('aria-invalid', 'true')
+    expect(screen.getByText('请输入 30 到 600 之间的整数秒')).toBeInTheDocument()
+    expect(session.settings.bufferRetentionSeconds).toBe(300)
+
+    await act(async () => { fireEvent.blur(input) })
+    expect(input).toHaveValue(300)
+    expect(input).toHaveAttribute('aria-invalid', 'false')
+
+    // Enter valid custom value (90 s) -> persists immediately and updates hint.
+    await act(async () => { fireEvent.change(input, { target: { value: '90' } }) })
+    expect(session.settings.bufferRetentionSeconds).toBe(90)
+    expect(loadSettings().bufferRetentionSeconds).toBe(90)
+    expect(screen.getByText(/当前 ±90 秒/)).toBeInTheDocument()
+
+    // Click 恢复默认（3 分钟）-> resets to 180 s and clears pending-reload notice since mounted stream is 180 s.
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: '恢复默认（3 分钟）' })) })
+    expect(session.settings.bufferRetentionSeconds).toBe(180)
+    expect(loadSettings().bufferRetentionSeconds).toBe(180)
+    expect(screen.queryByRole('status')).toBeNull()
+  })
 })

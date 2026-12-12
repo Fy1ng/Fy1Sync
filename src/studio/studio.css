@@ -583,6 +583,24 @@ button {
   gap: 12px;
 }
 
+.studio .buffer-retention-input-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.studio .buffer-retention-input {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.studio .buffer-retention-input .text-input {
+  width: 96px;
+}
+
 /* ---------- popovers ---------- */
 
 /* Native popovers in the top layer, placed against their trigger (anchor positioning) and

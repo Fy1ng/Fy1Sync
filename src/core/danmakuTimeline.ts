@@ -13,7 +13,12 @@
  * timeline with the current media time on every frame.
  */
 
-import type { DouyuGiftMetadata, DouyuSenderMetadata } from './types'
+import {
+  DEFAULT_BUFFER_RETENTION_SECONDS,
+  normalizeBufferRetentionSeconds,
+  type DouyuGiftMetadata,
+  type DouyuSenderMetadata,
+} from './types'
 import type { BilibiliMetadata } from './bilibiliMetadata'
 import type { DouyinMessageMetadata } from '../../server/danmaku/douyinProtocol'
 import type { HuyaChatMetadata } from '../../server/danmaku/huyaMessage'
@@ -74,7 +79,16 @@ export interface DanmakuTimelineStats {
 const DEFAULT_MAX_LAG_SECONDS = 8
 /** Enough for ~180 s of delayed replay at busy-match density (65-80 msg/s) without overflowing. */
 export const DEFAULT_DANMAKU_TIMELINE_CAPACITY = 12_000
+/** Upper bound on parked danmaku capacity for extended local DVR windows (up to 600 s). */
+export const MAX_DANMAKU_TIMELINE_CAPACITY = 40_000
 const IMMINENT_PROTECT_SECONDS = 5
+
+/** Scale parked danmaku capacity proportionally with local DVR retention above the 180 s baseline. */
+export function danmakuTimelineCapacityForRetention(retentionSeconds: number): number {
+  const normalized = normalizeBufferRetentionSeconds(retentionSeconds)
+  const scaled = Math.ceil((normalized / DEFAULT_BUFFER_RETENTION_SECONDS) * DEFAULT_DANMAKU_TIMELINE_CAPACITY)
+  return Math.min(MAX_DANMAKU_TIMELINE_CAPACITY, Math.max(DEFAULT_DANMAKU_TIMELINE_CAPACITY, scaled))
+}
 
 function isPriorityMessage(message: DanmakuMessage): boolean {
   return Boolean(message.system || message.gift || message.huyaGift || message.bilibiliGift || message.superChat)
@@ -82,7 +96,7 @@ function isPriorityMessage(message: DanmakuMessage): boolean {
 
 export class DanmakuTimeline {
   private readonly maxLagSeconds: number
-  private readonly capacity: number
+  private capacity: number
   private pending: DanmakuMessage[] = []
   private cursor = 0
   private hasCursor = false
@@ -94,6 +108,15 @@ export class DanmakuTimeline {
   constructor(options: DanmakuTimelineOptions = {}) {
     this.maxLagSeconds = options.maxLagSeconds ?? DEFAULT_MAX_LAG_SECONDS
     this.capacity = Math.max(1, Math.floor(options.capacity ?? DEFAULT_DANMAKU_TIMELINE_CAPACITY))
+  }
+
+  /** Adjust parked message capacity at runtime; shrinks trim excess via the normal overflow policy. */
+  setCapacity(capacity: number): void {
+    if (!Number.isFinite(capacity)) return
+    const next = Math.max(1, Math.floor(capacity))
+    if (next === this.capacity) return
+    this.capacity = next
+    if (this.pending.length > this.capacity) this.trimOverflow()
   }
 
   /** Park a message. Insertion keeps `pending` sorted by `scheduleTime`. */

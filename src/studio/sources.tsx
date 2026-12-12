@@ -17,7 +17,14 @@ import { parseDouyinInput } from '../core/douyinInput'
 import { isRtmpScheme } from '../core/rtmpUrl'
 import { douyinDanmakuRoom, parseRoomInput, roomFromInput, type RoomPlatform } from '../core/sourceDanmaku'
 import { formatPlatformDisplayName, sanitizeDisplayRoom, sanitizeStreamerName } from '../core/streamerName'
-import { SOURCE_ROLES, type MediaDescriptor, type PlatformId, type SourceRole } from '../core/types'
+import {
+  DEFAULT_BUFFER_RETENTION_SECONDS,
+  normalizeBufferRetentionSeconds,
+  SOURCE_ROLES,
+  type MediaDescriptor,
+  type PlatformId,
+  type SourceRole,
+} from '../core/types'
 import { LAST_SOURCES_STORAGE_KEY, lastSource, loadLastSources, saveLastSources, type LastSources } from '../app/lastSources'
 import type { BufferState } from '../../electron/bufferManager'
 import type { LoginPlatform, LoginStatus } from '../../electron/login'
@@ -533,22 +540,33 @@ export function SourceLoaderProvider({ children, onOpenSettings, onSourceAttachi
       }
       const youtubeQuality = parsed.platform === 'youtube' ? youtubeResolveQuality(session.settings) : null
       const preferHighestQuality = session.settings.autoHighestQuality
+      const configuredRetain = normalizeBufferRetentionSeconds(session.settings.bufferRetentionSeconds)
+      const retainSeconds = configuredRetain !== DEFAULT_BUFFER_RETENTION_SECONDS ? configuredRetain : undefined
       const excludeVideoCodecs = parsed.platform === 'youtube' ? detectUnsupportedYoutubeCodecs() : []
-      const result = excludeVideoCodecs.length > 0
+      const result = retainSeconds !== undefined
         ? await apiClient.resolve(
             parsed.url, parsed.platform, role, youtubeQuality?.quality,
             youtubeQuality ? youtubeQuality.preferAdaptive : (session.settings.preferAdaptive || undefined),
             hasDirectOptions(direct) ? direct : undefined,
-            excludeVideoCodecs,
+            excludeVideoCodecs.length > 0 ? excludeVideoCodecs : undefined,
             preferHighestQuality,
+            retainSeconds,
           )
-        : await apiClient.resolve(
-            parsed.url, parsed.platform, role, youtubeQuality?.quality,
-            youtubeQuality ? youtubeQuality.preferAdaptive : (session.settings.preferAdaptive || undefined),
-            hasDirectOptions(direct) ? direct : undefined,
-            undefined,
-            preferHighestQuality,
-          )
+        : excludeVideoCodecs.length > 0
+          ? await apiClient.resolve(
+              parsed.url, parsed.platform, role, youtubeQuality?.quality,
+              youtubeQuality ? youtubeQuality.preferAdaptive : (session.settings.preferAdaptive || undefined),
+              hasDirectOptions(direct) ? direct : undefined,
+              excludeVideoCodecs,
+              preferHighestQuality,
+            )
+          : await apiClient.resolve(
+              parsed.url, parsed.platform, role, youtubeQuality?.quality,
+              youtubeQuality ? youtubeQuality.preferAdaptive : (session.settings.preferAdaptive || undefined),
+              hasDirectOptions(direct) ? direct : undefined,
+              undefined,
+              preferHighestQuality,
+            )
       if (generation !== session.sourceRevision(role)) {
         if (result.ok && result.value.ok) {
           const orphan = result.value.stream
@@ -629,6 +647,7 @@ export function SourceLoaderProvider({ children, onOpenSettings, onSourceAttachi
         videoCodec: stream.videoCodec,
         audioCodec: stream.audioCodec,
         bufferGeneration: stream.bufferGeneration,
+        ...(stream.bufferRetainSeconds !== undefined ? { bufferRetainSeconds: stream.bufferRetainSeconds } : {}),
         producerId: stream.producerId,
         ...(stream.lowLatency ? { lowLatency: true } : {}),
         sourceRoom: stream.sourceRoom ?? stream.danmakuRoom,

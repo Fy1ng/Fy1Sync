@@ -1,4 +1,12 @@
-import { MAX_OFFSET_SECONDS, MIN_SYNC_CONFIDENCE, OFFSET_DEADBAND_SECONDS, type ClockJumpEvent } from './types'
+import {
+  MAX_OFFSET_SECONDS,
+  MIN_SYNC_CONFIDENCE,
+  OFFSET_DEADBAND_SECONDS,
+  offsetLimitForDirection,
+  resolveOffsetLimits,
+  type ClockJumpEvent,
+  type OffsetLimit,
+} from './types'
 
 /**
  * Converts countdown jumps from both sources into a signed delay estimate.
@@ -47,7 +55,7 @@ export type EstimateOptions = {
   /** Maximum accepted anchor spread within one source, in seconds. */
   maxAnchorSpreadSeconds?: number
   minConfidence?: number
-  maxOffsetSeconds?: number
+  maxOffsetSeconds?: OffsetLimit
   deadbandSeconds?: number
 }
 
@@ -121,7 +129,8 @@ export function estimateOffset(
 
   const residual = (median(commentaryAnchors) - median(officialAnchors)) / 1000
   const total = applied + residual
-  if (!Number.isFinite(residual) || !Number.isFinite(total) || !(Math.abs(total) <= maxOffset)) {
+  const directionalMax = offsetLimitForDirection(total, maxOffset)
+  if (!Number.isFinite(residual) || !Number.isFinite(total) || !(Math.abs(total) <= directionalMax)) {
     return { status: 'rejected', reason: 'out-of-range' }
   }
 
@@ -147,6 +156,17 @@ export const OFFSET_REJECTION_TEXT: Record<OffsetRejection, string> = {
   'unstable-commentary': '解说倒计时不稳定',
   'low-confidence': '没能确认倒计时，请检查选框',
   'out-of-range': '两路相差超过 60 秒，请确认是同一局或先追新',
+}
+
+export function offsetRejectionText(reason: OffsetRejection, maxOffset: OffsetLimit = MAX_OFFSET_SECONDS): string {
+  if (reason !== 'out-of-range') return OFFSET_REJECTION_TEXT[reason]
+  const bounds = resolveOffsetLimits(maxOffset)
+  const official = Math.round(bounds.official)
+  const commentary = Math.round(bounds.commentary)
+  if (official !== commentary) {
+    return `两路相差超过支持范围（画面最多 ${official} 秒，解说最多 ${commentary} 秒），请确认是同一局或先追新`
+  }
+  return `两路相差超过 ${official} 秒，请确认是同一局或先追新`
 }
 
 function round(value: number): number {

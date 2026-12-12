@@ -13,6 +13,7 @@ import { adaptiveTransport, type AdaptiveTransport } from './adaptiveTransport'
 import { pullRtmp, type RtmpMediaHint, type RtmpMediaInfo, type RtmpSource } from './rtmpClient'
 import { isStreamId } from './streamIdentity'
 import { parseRtmpUrl } from '../src/core/rtmpUrl'
+import { DEFAULT_BUFFER_RETENTION_SECONDS, MAX_BUFFER_RETENTION_SECONDS } from '../src/core/types'
 import { classifyFfmpegStderr, classifyNetworkFailure, isNonRetryableStreamFailure, streamFailureForCode, StreamFailureError, type StreamFailure } from '../server/networkFailure'
 import { cleanProxyEnvironment, type NetworkContext } from '../server/networkPolicy'
 import type { MediaNetworkOptions } from '../server/mediaNetworkOptions'
@@ -33,6 +34,7 @@ export interface BufferStreamMetadata {
   audioCodec?: 'eac3'
   qualities?: QualityOption[]
   bufferGeneration?: number
+  bufferRetainSeconds?: number
   producerId?: number
   notes?: string[]
   /** True when this stream is served via experimental sub-second CMAF / LL-HLS local DVR. */
@@ -111,6 +113,8 @@ export interface BufferState {
   role: Role
   state: BufferPhase
   seconds: number
+  /** Active local DVR retention window (seconds) for this buffer session. */
+  retainSeconds?: number
   attempt?: number
   retryInMs?: number
   reason?: string
@@ -145,7 +149,7 @@ export interface StagedBuffer {
 export interface BufferStartOptions {
   /** Optional pre-allocated generation token so callers own the handle before async mkdir completes. */
   generation?: string
-  /** Optional tighter local DVR retention window (seconds) for compact multi-stream tiles. */
+  /** Optional local DVR retention window (seconds) for this buffer session (bounded by `maxRetainSeconds`). */
   retainSeconds?: number
 }
 export interface BufferChild {
@@ -166,6 +170,8 @@ export interface BufferManagerOptions {
   killTree?: (child: BufferChild) => Promise<void>
   clock?: BufferClock
   retainSeconds?: number
+  /** Upper ceiling on per-session `retainSeconds` overrides (defaults to `max(retainSeconds, 600)`). */
+  maxRetainSeconds?: number
   readySeconds?: number
   pollIntervalMs?: number
   stallTimeoutMs?: number
@@ -317,6 +323,7 @@ export class BufferManager {
   private readonly transitions = new Map<Role, Promise<unknown>>()
   private readonly clock: BufferClock
   private readonly retention: number
+  private readonly maxRetention: number
   private readonly ready: number
   private readonly pollMs: number
   private readonly stallMs: number
@@ -333,7 +340,8 @@ export class BufferManager {
     this.sessionRoot = path.resolve(options.userDataDir, 'buffer', this.sessionId)
     this.route = new BufferRoute(this.sessionId, this.sessionRoot, undefined, path.resolve(options.userDataDir))
     this.clock = options.clock ?? defaultClock
-    this.retention = positive(options.retainSeconds ?? 180)
+    this.retention = positive(options.retainSeconds ?? DEFAULT_BUFFER_RETENTION_SECONDS)
+    this.maxRetention = positive(options.maxRetainSeconds ?? Math.max(this.retention, MAX_BUFFER_RETENTION_SECONDS))
     this.ready = positive(options.readySeconds ?? 4)
     this.pollMs = positive(options.pollIntervalMs ?? 250)
     this.stallMs = positive(options.stallTimeoutMs ?? 25_000)
@@ -362,7 +370,7 @@ export class BufferManager {
     const previous = this.roles.get(role)
     if (previous) this.cancel(previous)
     const retention = options?.retainSeconds !== undefined
-      ? Math.min(this.retention, Math.max(20, positive(options.retainSeconds)))
+      ? Math.min(this.maxRetention, Math.max(20, positive(options.retainSeconds)))
       : this.retention
     const session: RoleSession = {
       role, sessionToken: generation, generation, directory: path.join(this.sessionRoot, role, generation), retention, resolve, cancelled: false, staged: false,
@@ -410,7 +418,7 @@ export class BufferManager {
     if (this.disposed) throw new Error('缓冲管理器已关闭')
     const generation = allocateGeneration(options?.generation)
     const retention = options?.retainSeconds !== undefined
-      ? Math.min(this.retention, Math.max(20, positive(options.retainSeconds)))
+      ? Math.min(this.maxRetention, Math.max(20, positive(options.retainSeconds)))
       : this.retention
     const session: RoleSession = {
       role, sessionToken: generation, generation, directory: path.join(this.sessionRoot, role, generation), retention, resolve, cancelled: false, staged: true, onState,
@@ -644,6 +652,7 @@ export class BufferManager {
               : undefined)
     const payload: BufferState = {
       role: session.role, state, seconds: totalSeconds,
+      retainSeconds: session.retention,
       hasVideo: session.run?.hasVideo ?? false,
       ...(session.run?.audioOnly && !session.run.expectVideo ? { audioOnly: true } : {}),
       completeSegments: session.segments.length,

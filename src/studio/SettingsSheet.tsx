@@ -38,6 +38,14 @@ import { refreshLoginStatus } from './login/status'
 import { AccountAvatar, BrowserImportButton, BrowserLoginImportProvider, ManualCookieImportButton } from './login/BrowserLoginImport'
 import { ReadError } from './ReadError'
 import { InlineConfirm } from './InlineConfirm'
+import {
+  autoAlignMaxOffsetForRetention,
+  BUFFER_RETENTION_PRESETS,
+  DEFAULT_BUFFER_RETENTION_SECONDS,
+  MAX_BUFFER_RETENTION_SECONDS,
+  MIN_BUFFER_RETENTION_SECONDS,
+  SOURCE_ROLES,
+} from '../core/types'
 import { ShortcutSettings } from './ShortcutSettings'
 import {
   AUTO_SWITCH_DIVERGE_MAX_SECONDS,
@@ -634,17 +642,150 @@ function QualityPrefs(): React.ReactNode {
   )
 }
 
+type BufferRetentionMode = `${(typeof BUFFER_RETENTION_PRESETS)[number]}` | 'custom'
+
+const BUFFER_RETENTION_OPTIONS: { value: BufferRetentionMode; label: string }[] = [
+  ...BUFFER_RETENTION_PRESETS.map((seconds) => ({
+    value: `${seconds}` as BufferRetentionMode,
+    label: seconds < 60 ? `${seconds} 秒` : `${seconds / 60} 分钟`,
+  })),
+  { value: 'custom', label: '自定义' },
+]
+
+function formatBufferRetentionLabel(seconds: number): string {
+  const rounded = Math.round(seconds)
+  if (rounded >= 60 && rounded % 60 === 0) return `${rounded} 秒（${rounded / 60} 分钟）`
+  return `${rounded} 秒`
+}
+
+function isBufferRetentionPreset(seconds: number): boolean {
+  return (BUFFER_RETENTION_PRESETS as readonly number[]).includes(seconds)
+}
+
 function AlignPrefs(): React.ReactNode {
   const session = useSession()
-  const { settings } = useSessionSnapshot()
+  const { settings, media, offsetLimits } = useSessionSnapshot()
   const sensitivity = settings.autoSwitchSensitivity
   const autoSwitchOn = settings.autoSwitchCommentary
   const balancedDefaults = AUTO_SWITCH_SENSITIVITY_PRESETS.balanced
   const customAtDefault = sensitivity.visual === balancedDefaults.visual
     && sensitivity.divergeSeconds === balancedDefaults.divergeSeconds
     && sensitivity.recoverSeconds === balancedDefaults.recoverSeconds
+  const retentionSeconds = settings.bufferRetentionSeconds
+  const [customRetentionOpen, setCustomRetentionOpen] = useState(() => !isBufferRetentionPreset(retentionSeconds))
+  const [retentionDraft, setRetentionDraft] = useState(() => String(retentionSeconds))
+  useEffect(() => {
+    setRetentionDraft(String(retentionSeconds))
+    if (!isBufferRetentionPreset(retentionSeconds)) setCustomRetentionOpen(true)
+  }, [retentionSeconds])
+  const retentionMode: BufferRetentionMode = customRetentionOpen || !isBufferRetentionPreset(retentionSeconds)
+    ? 'custom'
+    : (`${retentionSeconds}` as BufferRetentionMode)
+  const trimmedRetention = retentionDraft.trim()
+  const parsedRetention = /^\d+$/.test(trimmedRetention) ? Number(trimmedRetention) : Number.NaN
+  const retentionDraftValid = Number.isSafeInteger(parsedRetention)
+    && parsedRetention >= MIN_BUFFER_RETENTION_SECONDS
+    && parsedRetention <= MAX_BUFFER_RETENTION_SECONDS
+  const autoAlignCap = autoAlignMaxOffsetForRetention(retentionSeconds)
+  const activeLocalRetentions = SOURCE_ROLES
+    .filter((role) => Boolean(media[role].descriptor?.url.includes('/buffer/')))
+    .map((role) => offsetLimits[role])
+  const pendingReloadRetentions = [...new Set(activeLocalRetentions.filter((active) => active !== retentionSeconds))]
+  const handleRetentionMode = (mode: BufferRetentionMode): void => {
+    if (mode === 'custom') {
+      setCustomRetentionOpen(true)
+      setRetentionDraft(String(retentionSeconds))
+      return
+    }
+    const next = Number(mode)
+    setCustomRetentionOpen(false)
+    setRetentionDraft(String(next))
+    session.updateSettings({ bufferRetentionSeconds: next })
+  }
+  const handleRetentionInput = (raw: string): void => {
+    setRetentionDraft(raw)
+    const trimmed = raw.trim()
+    if (!/^\d+$/.test(trimmed)) return
+    const next = Number(trimmed)
+    if (next >= MIN_BUFFER_RETENTION_SECONDS && next <= MAX_BUFFER_RETENTION_SECONDS) {
+      session.updateSettings({ bufferRetentionSeconds: next })
+    }
+  }
+  const handleRetentionBlur = (): void => {
+    if (!retentionDraftValid) {
+      setRetentionDraft(String(retentionSeconds))
+    }
+  }
   return (
     <Group title="对齐">
+      <div className="field-stack">
+        <span className="field-label">本地回看缓存</span>
+        <Segmented
+          label="本地回看缓存"
+          value={retentionMode}
+          onChange={handleRetentionMode}
+          options={BUFFER_RETENTION_OPTIONS}
+        />
+        {retentionMode === 'custom' && (
+          <div className="auto-switch-custom">
+            <Range
+              label="缓存时长"
+              value={retentionSeconds}
+              min={MIN_BUFFER_RETENTION_SECONDS}
+              max={MAX_BUFFER_RETENTION_SECONDS}
+              step={10}
+              format={formatBufferRetentionLabel}
+              onChange={(value) => {
+                setRetentionDraft(String(value))
+                session.updateSettings({ bufferRetentionSeconds: value })
+              }}
+            />
+            <div className="buffer-retention-input-row">
+              <label className="buffer-retention-input">
+                <span className="muted">精确秒数</span>
+                <input
+                  type="number"
+                  className="text-input"
+                  inputMode="numeric"
+                  aria-label="自定义本地回看缓存秒数"
+                  aria-invalid={!retentionDraftValid}
+                  min={MIN_BUFFER_RETENTION_SECONDS}
+                  max={MAX_BUFFER_RETENTION_SECONDS}
+                  step={1}
+                  value={retentionDraft}
+                  onChange={(event) => handleRetentionInput(event.target.value)}
+                  onBlur={handleRetentionBlur}
+                />
+                <span className="muted">秒</span>
+              </label>
+              <button
+                type="button"
+                className="btn-quiet small"
+                disabled={retentionSeconds === DEFAULT_BUFFER_RETENTION_SECONDS}
+                onClick={() => {
+                  setRetentionDraft(String(DEFAULT_BUFFER_RETENTION_SECONDS))
+                  session.updateSettings({ bufferRetentionSeconds: DEFAULT_BUFFER_RETENTION_SECONDS })
+                }}
+              >
+                恢复默认（3 分钟）
+              </button>
+            </div>
+            {!retentionDraftValid && (
+              <p className="form-error">请输入 {MIN_BUFFER_RETENTION_SECONDS} 到 {MAX_BUFFER_RETENTION_SECONDS} 之间的整数秒</p>
+            )}
+          </div>
+        )}
+        <p className="muted">
+          {retentionSeconds > autoAlignCap
+            ? `手动回退上限随缓存放宽至 ±${retentionSeconds} 秒，自动画面匹配最高支持 ${autoAlignCap} 秒；修改后下次载入直播生效（高码率长缓存会占用更多临时磁盘空间）`
+            : `同时决定最大对齐与回退范围（当前 ±${retentionSeconds} 秒）；修改后下次载入直播生效`}
+        </p>
+        {pendingReloadRetentions.length > 0 && (
+          <p className="muted" role="status">
+            当前播放中的直播仍沿用 {pendingReloadRetentions.map((value) => `${value} 秒`).join(' / ')}缓存，重新载入后将使用新的 {retentionSeconds} 秒设置
+          </p>
+        )}
+      </div>
       <Switch label="画面不一致时自动切解说" detail="对齐后若两路画面持续不一致，自动切换到解说画面"
         checked={autoSwitchOn}
         onChange={(checked) => session.setAutoSwitchCommentary(checked)} />

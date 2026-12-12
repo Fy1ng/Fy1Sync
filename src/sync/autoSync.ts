@@ -14,7 +14,7 @@
 import { ClockJumpDetector, parseCountdown, type ClockJumpOptions } from '../core/clockJump'
 import {
   estimateOffset,
-  OFFSET_REJECTION_TEXT,
+  offsetRejectionText,
   type EstimateOptions,
   type OffsetEstimate,
   type OffsetRejection,
@@ -30,10 +30,11 @@ import type {
   AppliedRewind,
   ClockJumpEvent,
   MediaSnapshot,
+  OffsetLimit,
   RecognitionOutcome,
   SourceRole,
 } from '../core/types'
-import { MIN_SYNC_CONFIDENCE, SOURCE_ROLES } from '../core/types'
+import { MAX_OFFSET_SECONDS, MIN_SYNC_CONFIDENCE, SOURCE_ROLES } from '../core/types'
 import type { MediaSeekOutcome } from '../media/mediaEngine'
 import { SEEK_TOLERANCE_SECONDS } from '../media/timebase'
 import {
@@ -71,6 +72,7 @@ export type AutoSyncFailure =
       reason?: FrameMatchFailureReason
       measuredResidualSeconds?: number
       measuredOffsetSeconds?: number
+      limitSeconds?: number
     }
   | { kind: 'rejected'; reason: OffsetRejection; message: string }
   | { kind: 'no-samples'; message: string }
@@ -83,6 +85,7 @@ export type AutoSyncFailure =
       reason?: FrameMatchFailureReason
       measuredResidualSeconds?: number
       measuredOffsetSeconds?: number
+      limitSeconds?: number
     }
   | { kind: 'buffer-limit'; message: string; clampedRole?: SourceRole; targetOffsetSeconds?: number }
   | { kind: 'rate-unavailable'; message: string }
@@ -137,6 +140,8 @@ export interface AutoSyncDeps {
   canAbsorbLiveLag?: (role: SourceRole) => boolean
   /** Optional intentional extra live lag floor (seconds) per role (e.g. user pause or linked rewind). */
   liveLagFloor?: (role: SourceRole) => number
+  /** Dynamic symmetric or per-direction maximum offset magnitude in seconds (defaults to 60 s). */
+  maxOffsetSeconds?: () => OffsetLimit
   /**
    * Whether any role has a recognition profile.
    *
@@ -442,8 +447,10 @@ export class AutoSyncController {
       this.setPhase('sampling')
       const windowMs =
         (runOptions?.detectWindowSeconds ?? this.options.detectWindowSeconds ?? DEFAULTS.detectWindowSeconds) * 1000
+      const activeMaxOffset = this.activeMaxOffset()
       const evidence = await this.sampleClockEvidence(token, windowMs, samples, jumps, {
         ...this.deps.estimateOptions,
+        maxOffsetSeconds: activeMaxOffset,
         appliedOffsetSeconds: offsetFromRewind(applied),
       })
       if (this.stale(token)) {
@@ -459,6 +466,7 @@ export class AutoSyncController {
         ...(evidence.frameFailureReason ? { reason: evidence.frameFailureReason } : {}),
         ...(evidence.measuredResidualSeconds !== undefined ? { measuredResidualSeconds: evidence.measuredResidualSeconds } : {}),
         ...(evidence.measuredOffsetSeconds !== undefined ? { measuredOffsetSeconds: evidence.measuredOffsetSeconds } : {}),
+        ...(evidence.limitSeconds !== undefined ? { limitSeconds: evidence.limitSeconds } : {}),
       }, { samples, jumps })
       if (samples.official === 0 || samples.commentary === 0) {
         return this.fail(
@@ -478,6 +486,7 @@ export class AutoSyncController {
       this.setPhase('estimating')
       const estimate = evidence.frameEstimate ?? estimateOffset(evidence.fresh.official, evidence.fresh.commentary, {
         ...this.deps.estimateOptions,
+        maxOffsetSeconds: activeMaxOffset,
         appliedOffsetSeconds: offsetFromRewind(applied),
       })
       if (estimate.status === 'rejected') {
@@ -487,7 +496,7 @@ export class AutoSyncController {
           {
             kind: 'rejected',
             reason: estimate.reason,
-            message: OFFSET_REJECTION_TEXT[estimate.reason],
+            message: offsetRejectionText(estimate.reason, activeMaxOffset),
           },
           { samples, jumps },
         )
@@ -944,7 +953,7 @@ export class AutoSyncController {
   ): Promise<{
     fresh: Record<SourceRole, ClockJumpEvent[]>; interrupted: boolean; ready: boolean; endedEarly: boolean; readingsFresh: boolean
     frameEstimate?: OffsetEstimate; frameFailure?: string; frameFailureReason?: FrameMatchFailureReason
-    measuredResidualSeconds?: number; measuredOffsetSeconds?: number
+    measuredResidualSeconds?: number; measuredOffsetSeconds?: number; limitSeconds?: number
   }> {
     const beforeStates = this.capturePlaybackStates()
     const selfForFrames = this
@@ -980,7 +989,8 @@ export class AutoSyncController {
         frameFailure: result.estimate ? undefined : result.message ?? '未找到可靠的共同画面',
         frameFailureReason: result.estimate ? undefined : result.reason,
         measuredResidualSeconds: result.estimate ? undefined : result.measuredResidualSeconds,
-        measuredOffsetSeconds: result.estimate ? undefined : result.measuredOffsetSeconds }
+        measuredOffsetSeconds: result.estimate ? undefined : result.measuredOffsetSeconds,
+        limitSeconds: result.estimate ? undefined : result.limitSeconds }
     }
     const detectors = { official: new ClockJumpDetector('official', this.options.jumpOptions),
       commentary: new ClockJumpDetector('commentary', this.options.jumpOptions) }
@@ -1161,8 +1171,10 @@ export class AutoSyncController {
 
       const beforeSample = this.collectSnapshots()
       const beforeSampleState = this.capturePlaybackStates()
+      const verifyMaxOffset = this.activeMaxOffset()
       const estimateOptions = {
         ...this.deps.estimateOptions,
+        maxOffsetSeconds: verifyMaxOffset,
         appliedOffsetSeconds: offsetFromRewind(carried),
         maxAnchorSpreadSeconds: Math.min(0.2, this.deps.estimateOptions?.maxAnchorSpreadSeconds ?? 0.2),
       }
@@ -1189,6 +1201,7 @@ export class AutoSyncController {
             ...(evidence.frameFailureReason ? { reason: evidence.frameFailureReason } : {}),
             ...(evidence.measuredResidualSeconds !== undefined ? { measuredResidualSeconds: evidence.measuredResidualSeconds } : {}),
             ...(evidence.measuredOffsetSeconds !== undefined ? { measuredOffsetSeconds: evidence.measuredOffsetSeconds } : {}),
+            ...(evidence.limitSeconds !== undefined ? { limitSeconds: evidence.limitSeconds } : {}),
           },
         }
       }
@@ -1202,7 +1215,7 @@ export class AutoSyncController {
       })
       if (measured.status === 'rejected' || (!evidence.frameEstimate && (fresh.official.length < 2 || fresh.commentary.length < 2))) {
         if (pass < passes) continue
-        const reason = evidence.frameFailure ?? (measured.status === 'rejected' ? OFFSET_REJECTION_TEXT[measured.reason] : '连续跳秒证据不足')
+        const reason = evidence.frameFailure ?? (measured.status === 'rejected' ? offsetRejectionText(measured.reason, verifyMaxOffset) : '连续跳秒证据不足')
         return { divergence, failure: failed(`复核未通过：${reason}`) }
       }
       divergence = Math.abs(measured.residualSeconds)
@@ -1736,12 +1749,17 @@ export class AutoSyncController {
     })[role]
   }
 
+  private activeMaxOffset(): OffsetLimit {
+    return this.deps.maxOffsetSeconds?.() ?? this.deps.estimateOptions?.maxOffsetSeconds ?? MAX_OFFSET_SECONDS
+  }
+
   private planOffset(
     nextOffset: number,
     currentApplied: AppliedRewind,
     snapshots: Partial<Record<SourceRole, MediaSnapshot>>,
   ): OffsetPlan {
-    const clampedNext = clampOffset(nextOffset)
+    const maxOffsetSeconds = this.activeMaxOffset()
+    const clampedNext = clampOffset(nextOffset, maxOffsetSeconds)
     const delta = clampedNext - (currentApplied.official - currentApplied.commentary)
     const laggingRole: SourceRole | null = Math.abs(delta) < 0.001 ? null : delta > 0 ? 'commentary' : 'official'
     const absorbLiveLag = Boolean(
@@ -1753,6 +1771,7 @@ export class AutoSyncController {
       nextOffset,
       applied: currentApplied,
       snapshots,
+      maxOffsetSeconds,
       liveCeilings: this.liveCeilings(),
       ...(absorbLiveLag
         ? {

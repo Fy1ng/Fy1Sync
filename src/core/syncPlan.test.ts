@@ -443,4 +443,50 @@ describe('helpers', () => {
     expect(describeOffset(-1.18)).toBe('让国内解说后退 1.18 秒')
     expect(describeOffset(0.05)).toBe('两路已对齐')
   })
+
+  it('supports directional OffsetLimit bounds in clampOffset, snapOffset, and planOffsetChange', () => {
+    const asymmetric = { official: 30, commentary: 300 }
+    expect(clampOffset(120, asymmetric)).toBe(30)
+    expect(clampOffset(120, null as unknown as number)).toBe(60)
+    expect(clampOffset(-240, asymmetric)).toBe(-240)
+    expect(clampOffset(-450, asymmetric)).toBe(-300)
+    expect(snapOffset(45, 0.5, asymmetric)).toBe(30)
+    expect(snapOffset(-299.8, 0.5, asymmetric)).toBe(-300)
+
+    const planPos = planOffsetChange({
+      nextOffset: 100,
+      applied: NO_REWIND,
+      snapshots: { official: vod('official', 400), commentary: vod('commentary', 400) },
+      maxOffsetSeconds: asymmetric,
+    })
+    expect(planPos.requestedOffset).toBe(30)
+    expect(planPos.rewindAfter).toEqual({ official: 30, commentary: 0 })
+
+    const planNeg = planOffsetChange({
+      nextOffset: -240,
+      applied: NO_REWIND,
+      snapshots: { official: vod('official', 400), commentary: vod('commentary', 400) },
+      maxOffsetSeconds: asymmetric,
+    })
+    expect(planNeg.requestedOffset).toBe(-240)
+    expect(planNeg.rewindAfter).toEqual({ official: 0, commentary: 240 })
+
+    // Live lag absorption respects directional limits above legacy 60 s:
+    // nextOffset=-200 (within commentary 300 s cap), official lagging 30 s -> absorbs 30 s -> requestedOffset=-170.
+    const absorbed = planOffsetChange({
+      nextOffset: -200,
+      applied: NO_REWIND,
+      snapshots: {
+        official: live('official', 367, 100, 400),
+        commentary: live('commentary', 397, 100, 400),
+      },
+      liveCeilings: { official: 397, commentary: 397 },
+      maxOffsetSeconds: asymmetric,
+      absorbLiveLag: true,
+      absorbLiveLagMinSeconds: 1,
+    })
+    expect(absorbed.requestedOffset).toBe(-170)
+    expect(absorbed.rewindAfter).toEqual({ official: 0, commentary: 170 })
+    expect(absorbed.seeks.find(s => s.role === 'official')).toMatchObject({ to: 397, absorbedLiveLag: 30 })
+  })
 })

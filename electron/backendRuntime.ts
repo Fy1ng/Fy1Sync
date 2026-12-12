@@ -52,6 +52,7 @@ import type { CastBufferSource } from './cast/castMuxer'
 import type { CastRoleAnchor } from './cast/castAnchor'
 import { allowCastFirewall, getCastFirewallStatus, removeCastFirewall } from './cast/windowsFirewall'
 import { parseExcludeVideoCodecs } from '../server/platforms/types'
+import { isValidBufferRetentionSeconds } from '../src/core/types'
 import { types as utilTypes } from 'node:util'
 
 export interface BackendRuntimeOptions {
@@ -465,12 +466,25 @@ export function createBackendRuntime(options: BackendRuntimeOptions) {
       if (pip.state().streamId === id) pip.close()
       return streams.close(id)
     },
-    switchStreamSessionQuality: args => { const v = fields(args, ['id', 'quality']); return streams.switchQuality(streamId(v.id), string(v.quality, 128)) },
+    switchStreamSessionQuality: args => {
+      const v = fields(args, ['id', 'quality'], ['retainSeconds'])
+      if (v.retainSeconds !== undefined && !isValidBufferRetentionSeconds(v.retainSeconds)) throw new FeatureApiError('invalid-arguments')
+      return v.retainSeconds !== undefined
+        ? streams.switchQuality(streamId(v.id), string(v.quality, 128), v.retainSeconds)
+        : streams.switchQuality(streamId(v.id), string(v.quality, 128))
+    },
     restartStreamSession: args => {
-      const value = fields(args, ['id'], ['excludeVideoCodecs'])
+      const value = fields(args, ['id'], ['excludeVideoCodecs', 'retainSeconds'])
       const excludeVideoCodecs = parseExcludeVideoCodecs(value.excludeVideoCodecs)
       if (excludeVideoCodecs === null) throw new FeatureApiError('invalid-arguments')
-      return streams.restart(streamId(value.id), excludeVideoCodecs ? { excludeVideoCodecs } : undefined)
+      if (value.retainSeconds !== undefined && !isValidBufferRetentionSeconds(value.retainSeconds)) throw new FeatureApiError('invalid-arguments')
+      const restartOptions = excludeVideoCodecs || value.retainSeconds !== undefined
+        ? {
+            ...(excludeVideoCodecs ? { excludeVideoCodecs } : {}),
+            ...(value.retainSeconds !== undefined ? { retainSeconds: value.retainSeconds } : {}),
+          }
+        : undefined
+      return streams.restart(streamId(value.id), restartOptions)
     },
     getStreamPlayback: args => streams.describe(streamId(fields(args, ['id']).id)),
     getEnhancedPip: args => { noArgs(args); return pip.state() },
