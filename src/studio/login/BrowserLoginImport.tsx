@@ -96,22 +96,6 @@ function BrowserLoginImportProviderHost({ children, onOpenChange }: {
     } catch { /* Ignore caller cleanup errors. */ }
   }
 
-  const switchToManual = (current: Extract<ImportRequest, { mode: 'browser' }>): void => {
-    if (!current.platform) return
-    setRequest(active => {
-      if (!active || active.id !== current.id) return active
-      return {
-        mode: 'manual',
-        id: crypto.randomUUID(),
-        sessionId: current.sessionId,
-        platform: current.platform!,
-        accountId: current.accountId,
-        onImported: current.onImported,
-        onClose: current.onClose,
-      }
-    })
-  }
-
   return <ImportContext.Provider value={{
     open: (platform, accountId, options) => {
       const sessionId = crypto.randomUUID()
@@ -129,7 +113,6 @@ function BrowserLoginImportProviderHost({ children, onOpenChange }: {
       <BrowserImportDialog
         key={request.id}
         request={request}
-        onSwitchToManual={() => switchToManual(request)}
         onImported={(platform) => notifyImported(request.sessionId, platform, request.onImported)}
         onClose={() => closeRequest(request)}
       />
@@ -218,13 +201,11 @@ export async function refreshAccounts(outcomes?: readonly BrowserImportOutcome[]
   return douyuAccounts ? douyuAccounts.accounts : null
 }
 
-function BrowserImportDialog({ request, onSwitchToManual, onImported, onClose }: {
+function BrowserImportDialog({ request, onImported, onClose }: {
   request: Extract<ImportRequest, { mode: 'browser' }>
-  onSwitchToManual: () => void
   onImported: (platform: LoginPlatform) => void
   onClose: () => void
 }): React.ReactNode {
-  const imports = useContext(ImportContext)
   const [profiles, setProfiles] = useState<BrowserImportProfile[]>([])
   const [browserName, setBrowserName] = useState('')
   const [profileId, setProfileId] = useState('')
@@ -486,23 +467,11 @@ function BrowserImportDialog({ request, onSwitchToManual, onImported, onClose }:
           {choices.map(profile => <option key={profile.id} value={profile.id}>{profile.name}{profile.isDefault ? '（默认）' : ''}</option>)}
         </select></label>
       </div>
-      {!supported && <div className="row-split account-row-split">
-        <p role="status">仅支持在 Windows 导入浏览器账号</p>
-        {request.platform && imports && (
-          <button type="button" className="btn-quiet small" disabled={busy} onClick={onSwitchToManual}>
-            改用手动导入 Cookie
-          </button>
-        )}
-      </div>}
+      {!supported && <p role="status">仅支持在 Windows 导入浏览器账号</p>}
       {supported && !profiles.length && phase !== 'loading' && <p role="status">未找到浏览器用户。打开 Edge、Chrome、Brave 等 Chromium 内核浏览器或 Firefox 后，请刷新浏览器列表。</p>}
       <div className="browser-import-toolbar">
         <div className="browser-import-toolbar-actions">
           <button type="button" className="btn-quiet small" disabled={busy} onClick={() => void load()}>刷新浏览器列表</button>
-          {supported && request.platform && imports && (
-            <button type="button" className="btn-quiet small" disabled={busy} onClick={onSwitchToManual}>
-              手动导入 Cookie
-            </button>
-          )}
         </div>
         <div className="browser-import-toolbar-actions">
           <button type="button" ref={closeTriggerRef}

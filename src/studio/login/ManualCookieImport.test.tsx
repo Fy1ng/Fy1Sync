@@ -256,7 +256,7 @@ describe('manual cookie import dialog', () => {
     expect(importButton).toBeEnabled()
   })
 
-  it('cancels unconsumed preview on close and lets non-Windows browser import hand off to manual cookie import', async () => {
+  it('cancels unconsumed manual preview on close and omits manual-import switch button from browser import dialog', async () => {
     let previewId = ''
     vi.mocked(apiClient.previewManualCookies).mockImplementation(async (args) => {
       previewId = args.requestId
@@ -276,14 +276,20 @@ describe('manual cookie import dialog', () => {
     render(
       <BrowserLoginImportProvider>
         <BrowserImportButton platform="bilibili" />
+        <ManualCookieImportButton platform="bilibili" />
       </BrowserLoginImportProvider>,
     )
 
+    // Non-Windows browser import dialog does not render a manual switch button.
     fireEvent.click(screen.getByRole('button', { name: '从浏览器导入' }))
     const browserDialog = await screen.findByRole('dialog', { name: '从浏览器导入 哔哩哔哩 账号' })
-    const handoffButton = await within(browserDialog).findByRole('button', { name: '改用手动导入 Cookie' })
-    fireEvent.click(handoffButton)
+    await within(browserDialog).findByText('仅支持在 Windows 导入浏览器账号')
+    expect(within(browserDialog).queryByRole('button', { name: '改用手动导入 Cookie' })).toBeNull()
+    expect(within(browserDialog).queryByRole('button', { name: '手动导入 Cookie' })).toBeNull()
+    fireEvent.click(within(browserDialog).getByRole('button', { name: '取消' }))
 
+    // Manual cookie import opens directly and cancels unconsumed preview on close.
+    fireEvent.click(screen.getByRole('button', { name: '导入 Cookie' }))
     const manualDialog = await screen.findByRole('dialog', { name: '导入 哔哩哔哩 Cookie' })
     fireEvent.change(within(manualDialog).getByLabelText('Cookie 内容'), { target: { value: 'DedeUserID=42; SESSDATA=abc' } })
     fireEvent.click(within(manualDialog).getByRole('button', { name: '验证 Cookie' }))
@@ -459,6 +465,10 @@ describe('manual cookie import dialog', () => {
     const note = within(dialog).getByRole('note')
     expect(note).toHaveTextContent('独立窗口登录')
     expect(note).toHaveTextContent('https://www.youtube.com/robots.txt')
+    const robotsLink = within(note).getByRole('link', { name: 'https://www.youtube.com/robots.txt' })
+    expect(robotsLink).toHaveAttribute('href', 'https://www.youtube.com/robots.txt')
+    expect(robotsLink).toHaveAttribute('target', '_blank')
+    expect(robotsLink).toHaveAttribute('rel', 'noopener noreferrer')
     expect(note).toHaveTextContent('无痕/隐私窗口')
     expect(note).toHaveTextContent('代理出口')
 

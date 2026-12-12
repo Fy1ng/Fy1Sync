@@ -331,7 +331,16 @@ export function ManualCookieImportDialog({ request, onImported, onClose }: {
         <p className="note-warn" role="note">
           {youtubeOfficialLogin
             ? '检测到已有 YouTube 独立窗口登录态，不建议使用手动导入 Cookie 覆盖。手动导出的 Cookie 默认不会自动续期，且易受原浏览器后台轮换影响而失效。'
-            : '直接从日常浏览器导出的 YouTube Cookie 会因后台轮换凭据而快速失效。建议优先在账号设置中点击 YouTube「登录」使用独立窗口登录；若需手动导入，请在无痕/隐私窗口登录 YouTube 后访问 https://www.youtube.com/robots.txt 导出 Cookie 并立即关闭无痕窗口（验证通过后可勾选开启后台自动续期），且保持与取流相同的代理出口。'}
+            : <>直接从日常浏览器导出的 YouTube Cookie 会因后台轮换凭据而快速失效。建议优先在账号设置中点击 YouTube「登录」使用独立窗口登录；若需手动导入，请在无痕/隐私窗口登录 YouTube 后访问{' '}
+              <a
+                className="browser-import-inline-link"
+                href="https://www.youtube.com/robots.txt"
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                https://www.youtube.com/robots.txt
+              </a>
+              {' '}导出 Cookie 并立即关闭无痕窗口（验证通过后可勾选开启后台自动续期），且保持与取流相同的代理出口。</>}
         </p>
       )}
       {showInputArea && <>

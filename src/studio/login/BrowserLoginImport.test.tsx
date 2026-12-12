@@ -384,16 +384,13 @@ describe('YouTube browser import protection', () => {
     fireEvent.click(screen.getByRole('button', { name: '从浏览器导入' }))
     const dialogs = await screen.findAllByRole('dialog', { name: '从浏览器导入 斗鱼 账号' })
     expect(dialogs).toHaveLength(1)
-    const manualSwitch = within(dialogs[0]!).getByRole('button', { name: '手动导入 Cookie' })
-    await waitFor(() => expect(manualSwitch).toBeEnabled())
+    await waitFor(() => expect(within(dialogs[0]!).getByRole('button', { name: '识别账号' })).toBeEnabled())
+    // Browser import dialog does not expose redundant manual-import switch buttons.
+    expect(within(dialogs[0]!).queryByRole('button', { name: '手动导入 Cookie' })).toBeNull()
+    expect(within(dialogs[0]!).queryByRole('button', { name: '改用手动导入 Cookie' })).toBeNull()
 
-    // Switching from browser import to manual import must NOT fire onClose early.
-    fireEvent.click(manualSwitch)
-    const manualDialog = await screen.findByRole('dialog', { name: '导入 斗鱼 Cookie' })
-    expect(onClose).not.toHaveBeenCalled()
-
-    // Closing the switched manual dialog fires onClose exactly once with imported=false.
-    fireEvent.click(within(manualDialog).getByRole('button', { name: '取消' }))
+    // Closing the browser dialog without importing fires onClose exactly once with imported=false.
+    fireEvent.click(within(dialogs[0]!).getByRole('button', { name: '取消' }))
     expect(onClose).toHaveBeenCalledExactlyOnceWith(false)
 
     // Decoupled refreshAccounts still broadcasts import event when listDouyuAccounts rejects,
