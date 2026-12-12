@@ -27,7 +27,7 @@ import { DouyuDesk } from './douyu/DouyuDesk'
 import { RoomInsights } from './insights/RoomInsights'
 import { PlatformRoomInsights } from './insights/PlatformRoomInsights'
 import { DanmakuRecords, type RecordsTab } from './records/DanmakuRecords'
-import { Segmented, Sheet, SideTabs, Switch, useSlidingIndicator } from './kit'
+import { Range, Segmented, Sheet, SideTabs, Switch, useSlidingIndicator } from './kit'
 import { canAnimateElement, EASE_OUT } from './motion'
 import { PipSettings } from './pip/PipSettings'
 import { remember, useRemembered } from '../app/remembered'
@@ -39,6 +39,23 @@ import { AccountAvatar, BrowserImportButton, BrowserLoginImportProvider, ManualC
 import { ReadError } from './ReadError'
 import { InlineConfirm } from './InlineConfirm'
 import { ShortcutSettings } from './ShortcutSettings'
+import {
+  AUTO_SWITCH_DIVERGE_MAX_SECONDS,
+  AUTO_SWITCH_DIVERGE_MIN_SECONDS,
+  AUTO_SWITCH_RECOVER_MAX_SECONDS,
+  AUTO_SWITCH_RECOVER_MIN_SECONDS,
+  AUTO_SWITCH_SECONDS_STEP,
+  AUTO_SWITCH_SENSITIVITY_PRESETS,
+  AUTO_SWITCH_VISUAL_MAX,
+  AUTO_SWITCH_VISUAL_MIN,
+  AUTO_SWITCH_VISUAL_STEP,
+} from '../sync/autoSwitchCommentary'
+import {
+  AUTO_SWITCH_SENSITIVITY_OPTIONS,
+  describeSensitivityPreset,
+  describeVisualSensitivity,
+  formatSensitivitySeconds,
+} from './autoSwitchSensitivityUi'
 
 export type SettingsSection = 'accounts' | 'records' | 'insights' | 'frame-matching' | 'general'
 export type GeneralPage = 'align' | 'quality' | 'shortcuts' | 'network' | 'decoding' | 'pip' | 'capture' | 'tools' | 'about'
@@ -620,15 +637,84 @@ function QualityPrefs(): React.ReactNode {
 function AlignPrefs(): React.ReactNode {
   const session = useSession()
   const { settings } = useSessionSnapshot()
+  const sensitivity = settings.autoSwitchSensitivity
+  const autoSwitchOn = settings.autoSwitchCommentary
+  const balancedDefaults = AUTO_SWITCH_SENSITIVITY_PRESETS.balanced
+  const customAtDefault = sensitivity.visual === balancedDefaults.visual
+    && sensitivity.divergeSeconds === balancedDefaults.divergeSeconds
+    && sensitivity.recoverSeconds === balancedDefaults.recoverSeconds
   return (
     <Group title="对齐">
       <Switch label="画面不一致时自动切解说" detail="对齐后若两路画面持续不一致，自动切换到解说画面"
-        checked={settings.autoSwitchCommentary}
+        checked={autoSwitchOn}
         onChange={(checked) => session.setAutoSwitchCommentary(checked)} />
       <Switch label="画面恢复后自动切回主画面" detail="两路重新回到同一比赛画面时，自动切回主画面"
-        disabled={!settings.autoSwitchCommentary}
+        disabled={!autoSwitchOn}
         checked={settings.autoSwitchBackToOfficial}
         onChange={(checked) => session.updateSettings({ autoSwitchBackToOfficial: checked })} />
+      <div className="field-stack">
+        <span className="field-label">切换灵敏度</span>
+        <Segmented
+          label="切换灵敏度"
+          disabled={!autoSwitchOn}
+          value={sensitivity.preset}
+          onChange={(preset) => session.updateSettings({ autoSwitchSensitivity: { preset } })}
+          options={AUTO_SWITCH_SENSITIVITY_OPTIONS}
+        />
+        <p className="muted">{describeSensitivityPreset(sensitivity)}</p>
+        {sensitivity.preset === 'custom' && (
+          <div className={`auto-switch-custom ${!autoSwitchOn ? 'is-disabled' : ''}`.trim()}>
+            <Range
+              label="画面差异灵敏度"
+              value={sensitivity.visual}
+              min={AUTO_SWITCH_VISUAL_MIN}
+              max={AUTO_SWITCH_VISUAL_MAX}
+              step={AUTO_SWITCH_VISUAL_STEP}
+              disabled={!autoSwitchOn}
+              format={(value) => `${value}%（${describeVisualSensitivity(value)}）`}
+              onChange={(visual) => session.updateSettings({ autoSwitchSensitivity: { preset: 'custom', visual } })}
+            />
+            <Range
+              label="切至解说等待"
+              value={sensitivity.divergeSeconds}
+              min={AUTO_SWITCH_DIVERGE_MIN_SECONDS}
+              max={AUTO_SWITCH_DIVERGE_MAX_SECONDS}
+              step={AUTO_SWITCH_SECONDS_STEP}
+              disabled={!autoSwitchOn}
+              format={(value) => `${formatSensitivitySeconds(value)} 秒`}
+              onChange={(divergeSeconds) => session.updateSettings({ autoSwitchSensitivity: { preset: 'custom', divergeSeconds } })}
+            />
+            <Range
+              label="切回主画面等待"
+              value={sensitivity.recoverSeconds}
+              min={AUTO_SWITCH_RECOVER_MIN_SECONDS}
+              max={AUTO_SWITCH_RECOVER_MAX_SECONDS}
+              step={AUTO_SWITCH_SECONDS_STEP}
+              disabled={!autoSwitchOn || !settings.autoSwitchBackToOfficial}
+              format={(value) => `${formatSensitivitySeconds(value)} 秒`}
+              onChange={(recoverSeconds) => session.updateSettings({ autoSwitchSensitivity: { preset: 'custom', recoverSeconds } })}
+            />
+            <div className="auto-switch-custom-foot">
+              <p className="muted">灵敏度越高越容易触发切换；等待秒数越短响应越快</p>
+              <button
+                type="button"
+                className="btn-quiet small"
+                disabled={!autoSwitchOn || customAtDefault}
+                onClick={() => session.updateSettings({
+                  autoSwitchSensitivity: {
+                    preset: 'custom',
+                    visual: balancedDefaults.visual,
+                    divergeSeconds: balancedDefaults.divergeSeconds,
+                    recoverSeconds: balancedDefaults.recoverSeconds,
+                  },
+                })}
+              >
+                恢复标准值
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
       <Switch label="直播自动防漂移" detail="直播略微落后时后台静默微调速度追平，不影响双路对齐与手动回看"
         checked={settings.liveAutoDriftCatchup}
         onChange={(checked) => session.updateSettings({ liveAutoDriftCatchup: checked })} />

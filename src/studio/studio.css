@@ -545,6 +545,44 @@ button {
   outline-offset: 1px;
 }
 
+.studio .seg.is-disabled {
+  opacity: 0.45;
+}
+
+.studio .seg.is-disabled label {
+  cursor: default;
+}
+
+.studio .seg.is-disabled label:hover {
+  color: var(--ash);
+}
+
+.studio .seg.is-disabled label.is-on:hover {
+  color: var(--chalk);
+}
+
+.studio .auto-switch-custom {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin-top: 4px;
+  padding: 12px 14px;
+  border-radius: var(--r-sm);
+  background: rgb(255 255 255 / 3%);
+  border: 1px solid var(--line-2);
+}
+
+.studio .auto-switch-custom.is-disabled {
+  opacity: 0.6;
+}
+
+.studio .auto-switch-custom-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
 /* ---------- popovers ---------- */
 
 /* Native popovers in the top layer, placed against their trigger (anchor positioning) and
@@ -2797,6 +2835,21 @@ button {
   width: 300px;
 }
 
+.studio .align-sensitivity {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.studio .align-sensitivity-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--ash);
+}
+
 /* Peer synchronization dock pill & popover */
 .studio .peer-sync {
   position: relative;
@@ -4113,6 +4166,14 @@ html[data-titlebar='custom']:not(:has(:fullscreen)) .notice-center {
   border-radius: 50%;
   background: var(--chalk);
   box-shadow: 0 1px 4px rgb(0 0 0 / 50%);
+}
+
+.studio .range.is-disabled {
+  opacity: 0.45;
+}
+
+.studio .range.is-disabled input {
+  cursor: default;
 }
 
 .studio .chips {

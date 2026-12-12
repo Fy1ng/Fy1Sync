@@ -1468,6 +1468,83 @@ describe('decoding hardware acceleration safe-mode status and recovery', () => {
     expect(back).toBeDisabled()
   })
 
+  it('exposes auto-switch sensitivity presets and custom sliders under 对齐 settings', async () => {
+    const { session } = mount()
+    generalPage('对齐')
+    const master = screen.getByRole('switch', { name: /画面不一致时自动切解说/ })
+    const back = screen.getByRole('switch', { name: /画面恢复后自动切回主画面/ })
+    const group = screen.getByRole('radiogroup', { name: '切换灵敏度' })
+
+    expect(within(group).getByRole('radio', { name: '标准' })).toBeChecked()
+    for (const radio of within(group).getAllByRole('radio')) {
+      expect(radio).toBeDisabled()
+    }
+
+    await act(async () => { fireEvent.click(master) })
+    for (const radio of within(group).getAllByRole('radio')) {
+      expect(radio).toBeEnabled()
+    }
+
+    // Switching presets updates settings and persists.
+    await act(async () => { fireEvent.click(within(group).getByRole('radio', { name: '灵敏' })) })
+    expect(session.settings.autoSwitchSensitivity.preset).toBe('sensitive')
+    expect(loadSettings().autoSwitchSensitivity.preset).toBe('sensitive')
+    expect(screen.queryByRole('slider', { name: '画面差异灵敏度' })).toBeNull()
+
+    // Selecting 自定义 reveals all three custom sliders and reset button.
+    await act(async () => { fireEvent.click(within(group).getByRole('radio', { name: '自定义' })) })
+    const visualSlider = screen.getByRole('slider', { name: '画面差异灵敏度' })
+    const divergeSlider = screen.getByRole('slider', { name: '切至解说等待' })
+    const recoverSlider = screen.getByRole('slider', { name: '切回主画面等待' })
+    const resetBtn = screen.getByRole('button', { name: '恢复标准值' })
+    expect(resetBtn).toBeDisabled()
+
+    await act(async () => {
+      fireEvent.change(visualSlider, { target: { value: '80' } })
+      fireEvent.change(divergeSlider, { target: { value: '3.5' } })
+      fireEvent.change(recoverSlider, { target: { value: '2' } })
+    })
+    expect(session.settings.autoSwitchSensitivity).toEqual({
+      preset: 'custom',
+      visual: 80,
+      divergeSeconds: 3.5,
+      recoverSeconds: 2,
+    })
+    expect(loadSettings().autoSwitchSensitivity).toEqual({
+      preset: 'custom',
+      visual: 80,
+      divergeSeconds: 3.5,
+      recoverSeconds: 2,
+    })
+    expect(resetBtn).toBeEnabled()
+
+    // Disabling return-to-official disables only the recover wait slider.
+    await act(async () => { fireEvent.click(back) })
+    expect(recoverSlider).toBeDisabled()
+    expect(divergeSlider).toBeEnabled()
+    await act(async () => { fireEvent.click(back) })
+    expect(recoverSlider).toBeEnabled()
+
+    // Switching away to 保守 and back to 自定义 preserves custom fine-tuning values.
+    await act(async () => { fireEvent.click(within(group).getByRole('radio', { name: '保守' })) })
+    await act(async () => { fireEvent.click(within(group).getByRole('radio', { name: '自定义' })) })
+    expect(session.settings.autoSwitchSensitivity).toEqual({
+      preset: 'custom',
+      visual: 80,
+      divergeSeconds: 3.5,
+      recoverSeconds: 2,
+    })
+
+    // Clicking 恢复标准值 resets custom values to standard defaults while staying on 自定义.
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: '恢复标准值' })) })
+    expect(session.settings.autoSwitchSensitivity).toEqual({
+      preset: 'custom',
+      visual: 50,
+      divergeSeconds: 6,
+      recoverSeconds: 3,
+    })
+  })
+
   it('offers 0.5 s through 2 s seekThresholdSeconds options under 对齐 settings with 0.5 s default', async () => {
     const { session } = mount()
     generalPage('对齐')

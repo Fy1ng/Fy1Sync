@@ -10,8 +10,48 @@ const OVERLAP_WINDOW_HALF_WIDTH_SEC = 0.35
 const COVERAGE_PAIR_HALF_WIDTH_SEC = 0.25
 const DEFAULT_MAX_SCENE_WORK_MS = 40
 const DEFAULT_MAX_COMPARE_CALLS = 12_000
+export const DEFAULT_SCENE_SENSITIVITY = 50
 const COS = Array.from({ length: 4 }, (_, k) =>
   Array.from({ length: 8 }, (_, x) => Math.cos(Math.PI * (2 * x + 1) * k / 16)))
+
+function lerpThreshold(low, mid, high, sensitivity) {
+  if (sensitivity <= 50) {
+    const t = sensitivity / 50
+    return low + (mid - low) * t
+  }
+  const t = (sensitivity - 50) / 50
+  return mid + (high - mid) * t
+}
+
+/**
+ * Map a 0..100 visual sensitivity score (0 = most conservative, 50 = standard, 100 = most sensitive)
+ * to monotonic scene comparison thresholds while preserving strict deadbands (`shifted < same < diverged`)
+ * and exact zero-false-negative pruning invariants across the entire range.
+ */
+export function resolveSceneThresholds(sensitivity = DEFAULT_SCENE_SENSITIVITY) {
+  const s = typeof sensitivity === 'number' && Number.isFinite(sensitivity)
+    ? Math.min(100, Math.max(0, sensitivity))
+    : DEFAULT_SCENE_SENSITIVITY
+  return {
+    sensitivity: s,
+    sameCoarse: lerpThreshold(0.32, 0.26, 0.20, s),
+    sameDetail: lerpThreshold(0.078, 0.058, 0.038, s),
+    sameLuma: lerpThreshold(0.26, 0.20, 0.14, s),
+    sameTightDetail: lerpThreshold(0.044, 0.032, 0.020, s),
+    sameTightLuma: lerpThreshold(0.13, 0.09, 0.06, s),
+    shiftedCoarse: lerpThreshold(0.28, 0.24, 0.19, s),
+    shiftedDetail: lerpThreshold(0.068, 0.052, 0.036, s),
+    shiftedLuma: lerpThreshold(0.23, 0.18, 0.13, s),
+    shiftedTightDetail: lerpThreshold(0.038, 0.028, 0.018, s),
+    shiftedTightLuma: lerpThreshold(0.10, 0.07, 0.05, s),
+    divergeCoarse: lerpThreshold(0.42, 0.33, 0.24, s),
+    divergeDetail: lerpThreshold(0.096, 0.068, 0.044, s),
+    divergeStrongDetail: lerpThreshold(0.135, 0.095, 0.061, s),
+    divergeLuma: lerpThreshold(0.36, 0.26, 0.17, s),
+  }
+}
+
+const DEFAULT_SCENE_THRESHOLDS = resolveSceneThresholds(DEFAULT_SCENE_SENSITIVITY)
 
 function maskWidth(r) { return Math.max(0, r.width ?? r.w ?? 0) }
 function maskHeight(r) { return Math.max(0, r.height ?? r.h ?? 0) }
@@ -322,14 +362,14 @@ function trimmedMeanFromScratch(buf, len) {
     }
     buf[j + 1] = v
   }
-  const trim = len > 4 ? Math.floor(len * 0.2) : 0
+  const drop = Math.min(3, Math.floor(len * 0.25))
+  const keep = Math.max(1, len - drop)
   let sum = 0
-  const end = len - trim
-  for (let i = trim; i < end; i++) sum += buf[i]
-  return sum / (end - trim)
+  for (let i = 0; i < keep; i++) sum += buf[i]
+  return sum / keep
 }
 
-function createSceneCompareContext(bitmap) {
+function createSceneCompareContext(bitmap, thresholds = DEFAULT_SCENE_THRESHOLDS) {
   const blockExtraCounts = new Int32Array(BLOCK_COUNT)
   if (bitmap) {
     for (let by = 0; by < GRID_Y; by++) {
@@ -352,6 +392,7 @@ function createSceneCompareContext(bitmap) {
   }
   return {
     bitmap,
+    thresholds,
     blockExtraCounts,
     validGroups: [],
     frameStats: new Map(),
@@ -740,6 +781,7 @@ function canFastRejectPair(a, b, statsA, statsB, ctx) {
   const k = validBlocks.length
   if (group.commonCount < 96 * 4 || k < 4) return cacheFalse()
 
+  const t = ctx.thresholds
   const avgA = statsA.blockAvgGray
   const avgB = statsB.blockAvgGray
   const scratchLuma = ctx.scratchLuma
@@ -748,7 +790,7 @@ function canFastRejectPair(a, b, statsA, statsB, ctx) {
     scratchLuma[i] = Math.abs(avgA[bi] - avgB[bi]) / 255
   }
   const luma = trimmedMeanFromScratch(scratchLuma, k)
-  if (luma > 0.18 + 1e-12) return cacheFalse()
+  if (luma > t.shiftedLuma + 1e-12) return cacheFalse()
 
   const sharedCoarseMask = statsA.usableCoarseMask & statsB.usableCoarseMask
   let hasCoarse = false
@@ -767,11 +809,11 @@ function canFastRejectPair(a, b, statsA, statsB, ctx) {
     if (coarseCount > 0) {
       hasCoarse = true
       coarse = trimmedMeanFromScratch(scratchCoarse, coarseCount)
-      if (luma > 0.07 + 1e-12 && coarse > 0.24 + 1e-12) return cacheFalse()
+      if (luma > t.shiftedTightLuma + 1e-12 && coarse > t.shiftedCoarse + 1e-12) return cacheFalse()
     }
   }
 
-  const detailLimit = hasCoarse && coarse > 0.24 + 1e-12 ? 0.028 : 0.052
+  const detailLimit = hasCoarse && coarse > t.shiftedCoarse + 1e-12 ? t.shiftedTightDetail : t.shiftedDetail
   const subCenteredA = getSubCellCentered(a, statsA)
   const subCenteredB = getSubCellCentered(b, statsB)
   const blockLb = ctx.scratchDetail
@@ -837,6 +879,7 @@ function isStrictShiftedPair(a, b, ctx) {
       const validBlocks = group.validBlocks
       const k = validBlocks.length
       if (group.commonCount >= 96 * 4 && k >= 4) {
+        const t = ctx.thresholds
         const avgA = statsA.blockAvgGray
         const avgB = statsB.blockAvgGray
         const scratchLuma = ctx.scratchLuma
@@ -845,7 +888,7 @@ function isStrictShiftedPair(a, b, ctx) {
           scratchLuma[i] = Math.abs(avgA[bi] - avgB[bi]) / 255
         }
         const luma = trimmedMeanFromScratch(scratchLuma, k)
-        if (luma <= 0.18) {
+        if (luma <= t.shiftedLuma) {
           const sharedCoarseMask = statsA.usableCoarseMask & statsB.usableCoarseMask
           let hasCoarse = false
           let coarse = 0
@@ -865,8 +908,8 @@ function isStrictShiftedPair(a, b, ctx) {
               coarse = trimmedMeanFromScratch(scratchCoarse, coarseCount)
             }
           }
-          if (!(luma > 0.07 && hasCoarse && coarse > 0.24)) {
-            const detailLimit = luma <= 0.07 && hasCoarse && coarse > 0.24 ? 0.028 : 0.052
+          if (!(luma > t.shiftedTightLuma && hasCoarse && coarse > t.shiftedCoarse)) {
+            const detailLimit = luma <= t.shiftedTightLuma && hasCoarse && coarse > t.shiftedCoarse ? t.shiftedTightDetail : t.shiftedDetail
             const deltaMean = (statsA.totalDetailSum - statsB.totalDetailSum) / group.commonCount
             // Exact triangle-inequality lower bound over zero-centered 4x4 sub-cells: sum(|sum_cell|) <= sum(|pixel|).
             const subCenteredA = getSubCellCentered(a, statsA)
@@ -884,9 +927,9 @@ function isStrictShiftedPair(a, b, ctx) {
             if (trimmedMeanFromScratch(scratchDetail, k) <= detailLimit + 1e-12) {
               const detailA = a.detail
               const detailB = b.detail
-              const trim = k > 4 ? Math.floor(k * 0.2) : 0
-              const midLen = k - 2 * trim
-              const thresholdSum = detailLimit * midLen + 1e-12
+              const drop = Math.min(3, Math.floor(k * 0.25))
+              const keep = Math.max(1, k - drop)
+              const thresholdSum = detailLimit * keep + 1e-12
               const sorted = ctx.scratchSorted
               let aborted = false
               for (let m = 0; m < k; m++) {
@@ -906,12 +949,10 @@ function isStrictShiftedPair(a, b, ctx) {
                 }
                 sorted[ins] = bd
                 const done = m + 1
-                const endC = done - trim - 1
+                const endC = done - drop - 1
                 if (endC >= 0) {
-                  const rem = k - done
-                  const startC = trim > rem ? trim - rem : 0
                   let minSum = 0
-                  for (let s = startC; s <= endC; s++) minSum += sorted[s]
+                  for (let s = 0; s <= endC; s++) minSum += sorted[s]
                   if (minSum > thresholdSum) {
                     aborted = true
                     break
@@ -919,11 +960,11 @@ function isStrictShiftedPair(a, b, ctx) {
                 }
               }
               if (!aborted) {
-                let midSum = 0
-                for (let s = trim; s < k - trim; s++) midSum += sorted[s]
-                const detail = midSum / midLen
+                let keepSum = 0
+                for (let s = 0; s < keep; s++) keepSum += sorted[s]
+                const detail = keepSum / keep
                 const finalCoarse = hasCoarse ? coarse : Math.min(0.5, detail * 4.5)
-                matched = isStrictShiftedMetric({ coarse: finalCoarse, detail, luma })
+                matched = isStrictShiftedMetric({ coarse: finalCoarse, detail, luma }, t)
               }
             }
           }
@@ -931,7 +972,7 @@ function isStrictShiftedPair(a, b, ctx) {
       }
     } else {
       const comp = comparePairWithBitmap(a, b, ctx.bitmap)
-      matched = Boolean(comp && isStrictShiftedMetric(comp))
+      matched = Boolean(comp && isStrictShiftedMetric(comp, ctx.thresholds))
     }
   }
   if (!row) {
@@ -948,14 +989,14 @@ export function comparePair(a, b, extraMasks = []) {
   return comparePairWithBitmap(a, b, bitmap)
 }
 
-function isSameSceneMetric(comp) {
-  return (comp.coarse <= 0.26 && comp.detail <= 0.058 && comp.luma <= 0.20)
-    || (comp.detail <= 0.032 && comp.luma <= 0.09)
+function isSameSceneMetric(comp, t = DEFAULT_SCENE_THRESHOLDS) {
+  return (comp.coarse <= t.sameCoarse && comp.detail <= t.sameDetail && comp.luma <= t.sameLuma)
+    || (comp.detail <= t.sameTightDetail && comp.luma <= t.sameTightLuma)
 }
 
-function isStrictShiftedMetric(comp) {
-  return (comp.coarse <= 0.24 && comp.detail <= 0.052 && comp.luma <= 0.18)
-    || (comp.detail <= 0.028 && comp.luma <= 0.07)
+function isStrictShiftedMetric(comp, t = DEFAULT_SCENE_THRESHOLDS) {
+  return (comp.coarse <= t.shiftedCoarse && comp.detail <= t.shiftedDetail && comp.luma <= t.shiftedLuma)
+    || (comp.detail <= t.shiftedTightDetail && comp.luma <= t.shiftedTightLuma)
 }
 
 function selectTail(frames, nowWall, windowMs, maxCount) {
@@ -1314,7 +1355,7 @@ function buildPoolChunks(pool, liveSet, ctx, budget) {
     let radiusCoarse = null
     if (canChunk) {
       const k = group.validBlocks.length
-      const trim = k > 4 ? Math.floor(k * 0.2) : 0
+      const drop = Math.min(3, Math.floor(k * 0.25))
       const scratchJoin = ctx.scratchDetail
       while (end < pool.length && end - pi < SHIFTED_CHUNK_MAX_FRAMES) {
         const next = pool[end]
@@ -1324,7 +1365,7 @@ function buildPoolChunks(pool, liveSet, ctx, budget) {
         const nextStats = getFrameStats(next.fp, ctx)
         if (!nextStats.hasMean || nextStats.group !== group || nextStats.usableCoarseMask !== firstStats.usableCoarseMask) break
         measureBlockMetricsSameGroup(firstStats, nextStats, first.fp, next.fp, ctx, tmpLuma, tmpDetail, tmpCoarse)
-        // Allow up to `trim` flickering/HUD blocks to exceed the join threshold as long as the
+        // Allow up to `drop` flickering/HUD blocks to exceed the join threshold as long as the
         // trimmed block-radius mean stays tight; per-block exact radii preserve 0% false negatives.
         let exceedCount = 0
         for (let b = 0; b < k; b++) {
@@ -1332,7 +1373,7 @@ function buildPoolChunks(pool, liveSet, ctx, budget) {
           scratchJoin[b] = r
           if (r > SHIFTED_CHUNK_MAX_JOIN_DETAIL) exceedCount++
         }
-        if (exceedCount > trim || trimmedMeanFromScratch(scratchJoin, k) > SHIFTED_CHUNK_MAX_JOIN_DETAIL) break
+        if (exceedCount > drop || trimmedMeanFromScratch(scratchJoin, k) > SHIFTED_CHUNK_MAX_JOIN_DETAIL) break
         if (!radiusLuma) {
           radiusLuma = new Float64Array(k)
           radiusDetail = new Float64Array(k)
@@ -1408,8 +1449,9 @@ function canPruneChunkByPivot(ft, statsT, chunk, pool, tailIsOfficial, ctx) {
     const d = Math.abs(avgA[bi] - avgB[bi]) / 255 - radLuma[i]
     scratchLuma[i] = d > 0 ? d : 0
   }
+  const t = ctx.thresholds
   const minLuma = trimmedMeanFromScratch(scratchLuma, k)
-  if (minLuma > 0.18 + 1e-9) {
+  if (minLuma > t.shiftedLuma + 1e-9) {
     let row = ctx.strictCache.get(fpA)
     if (!row) { row = new Map(); ctx.strictCache.set(fpA, row) }
     row.set(fpB, false)
@@ -1435,7 +1477,7 @@ function canPruneChunkByPivot(ft, statsT, chunk, pool, tailIsOfficial, ctx) {
     if (coarseCount > 0) {
       hasCoarse = true
       minCoarse = trimmedMeanFromScratch(scratchCoarse, coarseCount)
-      if (minLuma > 0.07 + 1e-9 && minCoarse > 0.24 + 1e-9) {
+      if (minLuma > t.shiftedTightLuma + 1e-9 && minCoarse > t.shiftedCoarse + 1e-9) {
         let row = ctx.strictCache.get(fpA)
         if (!row) { row = new Map(); ctx.strictCache.set(fpA, row) }
         row.set(fpB, false)
@@ -1444,14 +1486,14 @@ function canPruneChunkByPivot(ft, statsT, chunk, pool, tailIsOfficial, ctx) {
     }
   }
 
-  const detailLimit = hasCoarse && minCoarse > 0.24 + 1e-9 ? 0.028 : 0.052
+  const detailLimit = hasCoarse && minCoarse > t.shiftedCoarse + 1e-9 ? t.shiftedTightDetail : t.shiftedDetail
   const deltaMean = (stA.totalDetailSum - stB.totalDetailSum) / group.commonCount
   const detailA = fpA.detail
   const detailB = fpB.detail
   const radDetail = chunk.radiusDetail
-  const trim = k > 4 ? Math.floor(k * 0.2) : 0
-  const midLen = k - 2 * trim
-  const thresholdSum = detailLimit * midLen + 1e-9
+  const drop = Math.min(3, Math.floor(k * 0.25))
+  const keep = Math.max(1, k - drop)
+  const thresholdSum = detailLimit * keep + 1e-9
   const sorted = ctx.scratchSorted
   for (let m = 0; m < k; m++) {
     const bi = validBlocks[m]
@@ -1471,12 +1513,10 @@ function canPruneChunkByPivot(ft, statsT, chunk, pool, tailIsOfficial, ctx) {
     }
     sorted[ins] = val
     const done = m + 1
-    const endC = done - trim - 1
+    const endC = done - drop - 1
     if (endC >= 0) {
-      const rem = k - done
-      const startC = trim > rem ? trim - rem : 0
       let minSum = 0
-      for (let s = startC; s <= endC; s++) minSum += sorted[s]
+      for (let s = 0; s <= endC; s++) minSum += sorted[s]
       if (minSum > thresholdSum) {
         let row = ctx.strictCache.get(fpA)
         if (!row) { row = new Map(); ctx.strictCache.set(fpA, row) }
@@ -1791,9 +1831,12 @@ export function evaluateSceneRelation(a, b, options = {}) {
   const recentB = selectTail(liveB, refWall, 850, 10)
   if (recentA.length < 3 || recentB.length < 3) return { status: 'insufficient' }
 
+  const thresholds = options.sensitivity !== undefined
+    ? resolveSceneThresholds(options.sensitivity)
+    : DEFAULT_SCENE_THRESHOLDS
   const activeMasks = normalizeSceneMasks(options.commentaryMasks ?? [])
   const bitmap = buildExtraMaskBitmap(activeMasks)
-  const ctx = createSceneCompareContext(bitmap)
+  const ctx = createSceneCompareContext(bitmap, thresholds)
   const monotonicNow = options.monotonicNow ?? (() => (typeof performance !== 'undefined' ? performance.now() : Date.now()))
   const maxCalls = options.maxCompareCalls ?? DEFAULT_MAX_COMPARE_CALLS
   const budget = {
@@ -1817,7 +1860,7 @@ export function evaluateSceneRelation(a, b, options = {}) {
   const detail = median(alignedPairs.map(p => p.comp.detail))
   const luma = median(alignedPairs.map(p => p.comp.luma))
 
-  if (isSameSceneMetric({ coarse, detail, luma })) {
+  if (isSameSceneMetric({ coarse, detail, luma }, thresholds)) {
     const verifiedMapping = extractVerifiedMappingFromMatched(alignedPairs, bitmap)
     return {
       status: 'matched',
@@ -1916,7 +1959,11 @@ export function evaluateSceneRelation(a, b, options = {}) {
     return { status: 'insufficient', coarse, detail, luma, ...(liveEvidence ? { liveEvidence } : {}) }
   }
 
-  if ((coarse >= 0.33 && detail >= 0.068) || detail >= 0.095 || luma >= 0.26) {
+  if (
+    (coarse >= thresholds.divergeCoarse && detail >= thresholds.divergeDetail)
+    || detail >= thresholds.divergeStrongDetail
+    || luma >= thresholds.divergeLuma
+  ) {
     return { status: 'diverged', coarse, detail, luma, ...(liveEvidence ? { liveEvidence } : {}) }
   }
   return { status: 'uncertain', coarse, detail, luma, ...(liveEvidence ? { liveEvidence } : {}) }

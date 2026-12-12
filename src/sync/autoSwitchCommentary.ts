@@ -1,6 +1,6 @@
 import type { RoiRect } from '../core/profileSchema'
 import type { SourceRole } from '../core/types'
-import type { SceneRelationStatus } from './frameHashCore.mjs'
+import { DEFAULT_SCENE_SENSITIVITY, type SceneRelationStatus } from './frameHashCore.mjs'
 
 export const BASELINE_MATCH_MS = 1500
 /** Long enough to ignore ~4 s instant replays and brief cutaways without ping-ponging. */
@@ -19,6 +19,151 @@ export const REALIGN_RETRY_COOLDOWN_MS = 15_000
 export const MAX_AUTO_REALIGN_ATTEMPTS = 2
 /** Unified area ceiling for dynamic scene masks across projection and worker comparison. */
 export const MAX_SCENE_EXTRA_MASK_AREA = 0.45
+
+export type AutoSwitchSensitivityPreset = 'conservative' | 'balanced' | 'sensitive' | 'custom'
+export type AutoSwitchFixedPreset = Exclude<AutoSwitchSensitivityPreset, 'custom'>
+
+export interface AutoSwitchSensitivitySettings {
+  preset: AutoSwitchSensitivityPreset
+  /** Custom visual divergence sensitivity (0 = most conservative, 50 = standard, 100 = most sensitive). */
+  visual: number
+  /** Custom continuous divergence duration before switching to commentary, seconds. */
+  divergeSeconds: number
+  /** Custom continuous recovery duration before returning to official / realigning, seconds. */
+  recoverSeconds: number
+}
+
+export interface AutoSwitchTimingConfig {
+  divergeSwitchMs: number
+  recoverSwitchMs: number
+  minDwellMs: number
+  reswitchHysteresisMs: number
+}
+
+export interface ResolvedAutoSwitchSensitivity extends AutoSwitchTimingConfig {
+  preset: AutoSwitchSensitivityPreset
+  visual: number
+  divergeSeconds: number
+  recoverSeconds: number
+}
+
+export const AUTO_SWITCH_VISUAL_MIN = 0
+export const AUTO_SWITCH_VISUAL_MAX = 100
+export const AUTO_SWITCH_VISUAL_STEP = 5
+export const AUTO_SWITCH_DIVERGE_MIN_SECONDS = 2
+export const AUTO_SWITCH_DIVERGE_MAX_SECONDS = 15
+export const AUTO_SWITCH_RECOVER_MIN_SECONDS = 1
+export const AUTO_SWITCH_RECOVER_MAX_SECONDS = 10
+export const AUTO_SWITCH_SECONDS_STEP = 0.5
+
+export const AUTO_SWITCH_SENSITIVITY_PRESETS: Record<
+  AutoSwitchFixedPreset,
+  { visual: number; divergeSeconds: number; recoverSeconds: number }
+> = {
+  conservative: { visual: 25, divergeSeconds: 9, recoverSeconds: 4 },
+  balanced: { visual: DEFAULT_SCENE_SENSITIVITY, divergeSeconds: DIVERGE_SWITCH_MS / 1000, recoverSeconds: RECOVER_SWITCH_MS / 1000 },
+  sensitive: { visual: 75, divergeSeconds: 3.5, recoverSeconds: 2 },
+}
+
+export const DEFAULT_AUTO_SWITCH_SENSITIVITY: AutoSwitchSensitivitySettings = {
+  preset: 'balanced',
+  ...AUTO_SWITCH_SENSITIVITY_PRESETS.balanced,
+}
+
+function clampSteppedNumber(value: unknown, min: number, max: number, step: number, fallback: number): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return fallback
+  const clamped = Math.min(max, Math.max(min, value))
+  const snapped = Math.round(clamped / step) * step
+  return Math.min(max, Math.max(min, Math.round(snapped * 100) / 100))
+}
+
+export function normalizeAutoSwitchSensitivity(raw: unknown): AutoSwitchSensitivitySettings {
+  const stored = (raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {}) as Partial<AutoSwitchSensitivitySettings>
+  const preset: AutoSwitchSensitivityPreset =
+    stored.preset === 'conservative'
+    || stored.preset === 'balanced'
+    || stored.preset === 'sensitive'
+    || stored.preset === 'custom'
+      ? stored.preset
+      : DEFAULT_AUTO_SWITCH_SENSITIVITY.preset
+  const visual = typeof stored.visual === 'number' && Number.isFinite(stored.visual)
+    ? Math.min(AUTO_SWITCH_VISUAL_MAX, Math.max(AUTO_SWITCH_VISUAL_MIN, Math.round(stored.visual)))
+    : DEFAULT_AUTO_SWITCH_SENSITIVITY.visual
+  return {
+    preset,
+    visual,
+    divergeSeconds: clampSteppedNumber(
+      stored.divergeSeconds,
+      AUTO_SWITCH_DIVERGE_MIN_SECONDS,
+      AUTO_SWITCH_DIVERGE_MAX_SECONDS,
+      AUTO_SWITCH_SECONDS_STEP,
+      DEFAULT_AUTO_SWITCH_SENSITIVITY.divergeSeconds,
+    ),
+    recoverSeconds: clampSteppedNumber(
+      stored.recoverSeconds,
+      AUTO_SWITCH_RECOVER_MIN_SECONDS,
+      AUTO_SWITCH_RECOVER_MAX_SECONDS,
+      AUTO_SWITCH_SECONDS_STEP,
+      DEFAULT_AUTO_SWITCH_SENSITIVITY.recoverSeconds,
+    ),
+  }
+}
+
+export function resolveAutoSwitchSensitivity(
+  settings?: Partial<AutoSwitchSensitivitySettings> | null,
+): ResolvedAutoSwitchSensitivity {
+  const normalized = normalizeAutoSwitchSensitivity(settings)
+  const effective = normalized.preset === 'custom'
+    ? {
+        visual: normalized.visual,
+        divergeSeconds: normalized.divergeSeconds,
+        recoverSeconds: normalized.recoverSeconds,
+      }
+    : AUTO_SWITCH_SENSITIVITY_PRESETS[normalized.preset]
+  const divergeSwitchMs = Math.round(effective.divergeSeconds * 1000)
+  const recoverSwitchMs = Math.round(effective.recoverSeconds * 1000)
+  const minDwellMs = Math.max(1500, Math.min(MIN_DWELL_MS, Math.round((divergeSwitchMs * 5) / 6)))
+  const reswitchHysteresisMs = Math.max(1000, Math.min(5000, Math.round(divergeSwitchMs * 0.5)))
+  return {
+    preset: normalized.preset,
+    visual: effective.visual,
+    divergeSeconds: effective.divergeSeconds,
+    recoverSeconds: effective.recoverSeconds,
+    divergeSwitchMs,
+    recoverSwitchMs,
+    minDwellMs,
+    reswitchHysteresisMs,
+  }
+}
+
+const DEFAULT_TIMING: AutoSwitchTimingConfig = {
+  divergeSwitchMs: DIVERGE_SWITCH_MS,
+  recoverSwitchMs: RECOVER_SWITCH_MS,
+  minDwellMs: MIN_DWELL_MS,
+  reswitchHysteresisMs: RESWITCH_HYSTERESIS_MS,
+}
+
+function normalizeTiming(timing?: Partial<AutoSwitchTimingConfig>): AutoSwitchTimingConfig {
+  if (!timing) return DEFAULT_TIMING
+  const positiveOr = (value: number | undefined, fallback: number, min: number, max: number): number =>
+    typeof value === 'number' && Number.isFinite(value) ? Math.min(max, Math.max(min, value)) : fallback
+  return {
+    divergeSwitchMs: positiveOr(
+      timing.divergeSwitchMs,
+      DIVERGE_SWITCH_MS,
+      AUTO_SWITCH_DIVERGE_MIN_SECONDS * 1000,
+      AUTO_SWITCH_DIVERGE_MAX_SECONDS * 1000,
+    ),
+    recoverSwitchMs: positiveOr(
+      timing.recoverSwitchMs,
+      RECOVER_SWITCH_MS,
+      AUTO_SWITCH_RECOVER_MIN_SECONDS * 1000,
+      AUTO_SWITCH_RECOVER_MAX_SECONDS * 1000,
+    ),
+    minDwellMs: positiveOr(timing.minDwellMs, MIN_DWELL_MS, 1000, 15_000),
+    reswitchHysteresisMs: positiveOr(timing.reswitchHysteresisMs, RESWITCH_HYSTERESIS_MS, 0, 10_000),
+  }
+}
 
 export const DRIFT_REMINDER_TOAST = '比赛画面已恢复但两路已错开，请点击「自动对齐」后再切回主画面'
 
@@ -44,6 +189,8 @@ export interface AutoSwitchStepInput {
   canAutoRealign?: boolean
   /** Suppresses automatic main/secondary swaps (e.g. while S5 quick-switch or enhanced PiP is active). */
   suppressed?: boolean
+  /** Optional custom confirmation/hysteresis durations derived from sensitivity settings. */
+  timing?: Partial<AutoSwitchTimingConfig>
 }
 
 interface RealignState {
@@ -271,6 +418,7 @@ export class AutoSwitchCommentaryController {
     }
     const prevEvidenceAt = this.lastEvidenceAt
     this.lastEvidenceAt = evidenceAt
+    const timing = normalizeTiming(input.timing)
 
     switch (input.relation) {
       case 'matched': {
@@ -289,7 +437,7 @@ export class AutoSwitchCommentaryController {
           this.baselineSince = null
         }
 
-        return this.advanceMatchedRecovery(input.at, evidenceAt, input.mainRole, input.backToOfficial)
+        return this.advanceMatchedRecovery(input.at, evidenceAt, input.mainRole, input.backToOfficial, timing)
       }
       case 'drifted': {
         // Streams carry the same broadcast at a shifted playhead: never switch to commentary,
@@ -309,7 +457,7 @@ export class AutoSwitchCommentaryController {
             this.driftedRecoverSince = evidenceAt
             return { type: 'none' }
           }
-          if (evidenceAt - this.driftedRecoverSince < RECOVER_SWITCH_MS) {
+          if (evidenceAt - this.driftedRecoverSince < timing.recoverSwitchMs) {
             return { type: 'none' }
           }
           this.driftedRecoverSince = null
@@ -375,8 +523,8 @@ export class AutoSwitchCommentaryController {
           this.divergedMs += dt
 
           const recentSwitch = this.lastAutoSwitchAt !== null && input.at - this.lastAutoSwitchAt < PINGPONG_WINDOW_MS
-          const requiredMs = recentSwitch ? DIVERGE_SWITCH_MS + RESWITCH_HYSTERESIS_MS : DIVERGE_SWITCH_MS
-          const dwellSatisfied = this.lastAutoSwitchAt === null || input.at - this.lastAutoSwitchAt >= MIN_DWELL_MS
+          const requiredMs = recentSwitch ? timing.divergeSwitchMs + timing.reswitchHysteresisMs : timing.divergeSwitchMs
+          const dwellSatisfied = this.lastAutoSwitchAt === null || input.at - this.lastAutoSwitchAt >= timing.minDwellMs
           if (this.divergedMs >= requiredMs && dwellSatisfied) {
             this.divergedMs = 0
             this.divergedLastAt = null
@@ -417,6 +565,7 @@ export class AutoSwitchCommentaryController {
     evidenceAt: number,
     mainRole: SourceRole,
     backToOfficial: boolean,
+    timing: AutoSwitchTimingConfig,
   ): AutoSwitchAction {
     if (this.manualOverride) {
       this.matchedRecoverSince = null
@@ -424,7 +573,7 @@ export class AutoSwitchCommentaryController {
         this.overrideClearSince = evidenceAt
         return { type: 'none' }
       }
-      if (evidenceAt - this.overrideClearSince >= RECOVER_SWITCH_MS) {
+      if (evidenceAt - this.overrideClearSince >= timing.recoverSwitchMs) {
         this.manualOverride = false
         this.overrideClearSince = null
       }
@@ -439,15 +588,15 @@ export class AutoSwitchCommentaryController {
       }
       const elapsed = evidenceAt - this.matchedRecoverSince
       if (!backToOfficial) {
-        if (elapsed >= RECOVER_SWITCH_MS) {
+        if (elapsed >= timing.recoverSwitchMs) {
           this.autoSwitchedValue = false
           this.matchedRecoverSince = null
           this.realignState = null
         }
         return { type: 'none' }
       }
-      const dwellSatisfied = this.lastAutoSwitchAt === null || actionAt - this.lastAutoSwitchAt >= MIN_DWELL_MS
-      if (elapsed >= RECOVER_SWITCH_MS && dwellSatisfied) {
+      const dwellSatisfied = this.lastAutoSwitchAt === null || actionAt - this.lastAutoSwitchAt >= timing.minDwellMs
+      if (elapsed >= timing.recoverSwitchMs && dwellSatisfied) {
         this.autoSwitchedValue = false
         this.matchedRecoverSince = null
         this.realignState = null

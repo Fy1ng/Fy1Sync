@@ -235,6 +235,56 @@ describe('mergeSettings', () => {
     })
   })
 
+  it('defaults autoSwitchSensitivity to balanced, clamps/snaps custom values, and repairs malformed blobs', () => {
+    expect(DEFAULT_SETTINGS.autoSwitchSensitivity).toEqual({
+      preset: 'balanced',
+      visual: 50,
+      divergeSeconds: 6,
+      recoverSeconds: 3,
+    })
+    expect(mergeSettings({}).autoSwitchSensitivity).toEqual(DEFAULT_SETTINGS.autoSwitchSensitivity)
+    expect(mergeSettings({
+      autoSwitchSensitivity: { preset: 'sensitive', visual: 80, divergeSeconds: 4.5, recoverSeconds: 2.5 },
+    }).autoSwitchSensitivity).toEqual({
+      preset: 'sensitive',
+      visual: 80,
+      divergeSeconds: 4.5,
+      recoverSeconds: 2.5,
+    })
+    // Clamping & 0.5 s step snapping for custom bounds
+    expect(mergeSettings({
+      autoSwitchSensitivity: { preset: 'custom', visual: 140, divergeSeconds: 1.2, recoverSeconds: 12.8 },
+    }).autoSwitchSensitivity).toEqual({
+      preset: 'custom',
+      visual: 100,
+      divergeSeconds: 2,
+      recoverSeconds: 10,
+    })
+    expect(mergeSettings({
+      autoSwitchSensitivity: { preset: 'custom', visual: -15, divergeSeconds: 4.74, recoverSeconds: 2.26 },
+    }).autoSwitchSensitivity).toEqual({
+      preset: 'custom',
+      visual: 0,
+      divergeSeconds: 4.5,
+      recoverSeconds: 2.5,
+    })
+    for (const bad of [null, 'sensitive', 42, [], { preset: 'invalid', visual: Number.NaN, divergeSeconds: 'x', recoverSeconds: null }]) {
+      expect(mergeSettings({ autoSwitchSensitivity: bad } as unknown).autoSwitchSensitivity)
+        .toEqual(DEFAULT_SETTINGS.autoSwitchSensitivity)
+    }
+    const storage = fakeStorage()
+    saveSettings({
+      ...DEFAULT_SETTINGS,
+      autoSwitchSensitivity: { preset: 'custom', visual: 75, divergeSeconds: 4, recoverSeconds: 1.5 },
+    }, storage)
+    expect(loadSettings(storage).autoSwitchSensitivity).toEqual({
+      preset: 'custom',
+      visual: 75,
+      divergeSeconds: 4,
+      recoverSeconds: 1.5,
+    })
+  })
+
   it('enables liveAutoDriftCatchup by default, persists explicit toggles, and repairs malformed values', () => {
     expect(DEFAULT_SETTINGS.liveAutoDriftCatchup).toBe(true)
     expect(mergeSettings({}).liveAutoDriftCatchup).toBe(true)

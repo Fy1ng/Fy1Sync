@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import {
+  AUTO_SWITCH_SENSITIVITY_PRESETS,
   AutoSwitchCommentaryController,
   BASELINE_MATCH_MS,
   DIVERGE_SWITCH_MS,
@@ -8,19 +9,23 @@ import {
   MAX_SCENE_EXTRA_MASK_AREA,
   MAX_STEP_MS,
   MIN_DWELL_MS,
+  normalizeAutoSwitchSensitivity,
   PINGPONG_WINDOW_MS,
   projectCropToRegion,
   REALIGN_RETRY_COOLDOWN_MS,
   RECOVER_SWITCH_MS,
   RESET_COOLDOWN_MS,
+  resolveAutoSwitchSensitivity,
   RESWITCH_HYSTERESIS_MS,
   type AutoSwitchStepInput,
 } from './autoSwitchCommentary'
 import {
   comparePair,
+  DEFAULT_SCENE_SENSITIVITY,
   evaluateSceneRelation,
   fingerprint,
   HEIGHT,
+  resolveSceneThresholds,
   WIDTH,
   type TimedHashFrame,
 } from './frameHashCore.mjs'
@@ -313,6 +318,64 @@ describe('AutoSwitchCommentaryController', () => {
       }))).toEqual({ type: 'none' })
     }
     expect(ctrl.autoSwitched).toBe(false)
+  })
+
+  it('resolves presets and custom timing cleanly and honors custom diverge/recover/dwell durations in step()', () => {
+    const balanced = resolveAutoSwitchSensitivity({ preset: 'balanced' })
+    expect(balanced).toMatchObject({
+      preset: 'balanced',
+      visual: DEFAULT_SCENE_SENSITIVITY,
+      divergeSeconds: 6,
+      recoverSeconds: 3,
+      divergeSwitchMs: DIVERGE_SWITCH_MS,
+      recoverSwitchMs: RECOVER_SWITCH_MS,
+      minDwellMs: MIN_DWELL_MS,
+      reswitchHysteresisMs: RESWITCH_HYSTERESIS_MS,
+    })
+
+    const sensitive = resolveAutoSwitchSensitivity({ preset: 'sensitive' })
+    expect(sensitive.visual).toBe(AUTO_SWITCH_SENSITIVITY_PRESETS.sensitive.visual)
+    expect(sensitive.divergeSwitchMs).toBe(3500)
+    expect(sensitive.recoverSwitchMs).toBe(2000)
+    expect(sensitive.minDwellMs).toBeLessThan(MIN_DWELL_MS)
+
+    const conservative = resolveAutoSwitchSensitivity({ preset: 'conservative' })
+    expect(conservative.visual).toBe(AUTO_SWITCH_SENSITIVITY_PRESETS.conservative.visual)
+    expect(conservative.divergeSwitchMs).toBe(9000)
+    expect(conservative.recoverSwitchMs).toBe(4000)
+
+    const customFast = resolveAutoSwitchSensitivity(normalizeAutoSwitchSensitivity({
+      preset: 'custom',
+      visual: 85,
+      divergeSeconds: 2.5,
+      recoverSeconds: 1.5,
+    }))
+    expect(customFast.divergeSwitchMs).toBe(2500)
+    expect(customFast.recoverSwitchMs).toBe(1500)
+
+    const ctrl = new AutoSwitchCommentaryController()
+    ctrl.markAligned()
+    const timing = {
+      divergeSwitchMs: customFast.divergeSwitchMs,
+      recoverSwitchMs: customFast.recoverSwitchMs,
+      minDwellMs: customFast.minDwellMs,
+      reswitchHysteresisMs: customFast.reswitchHysteresisMs,
+    }
+    for (let t = 0; t < 2500; t += 500) {
+      expect(ctrl.step(baseInput({ at: t, relation: 'diverged', timing }))).toEqual({ type: 'none' })
+    }
+    const switched = ctrl.step(baseInput({ at: 2500, relation: 'diverged', timing }))
+    expect(switched.type).toBe('switch')
+    if (switched.type === 'switch') expect(switched.role).toBe('commentary')
+
+    // Return after dwell + 1.5 s continuous matched (faster than default 5 s dwell / 3 s recovery).
+    const recoverStart = 2500 + customFast.minDwellMs
+    for (let dt = 0; dt < 1500; dt += 500) {
+      expect(ctrl.step(baseInput({ at: recoverStart + dt, mainRole: 'commentary', relation: 'matched', timing }))).toEqual({ type: 'none' })
+    }
+    const returned = ctrl.step(baseInput({ at: recoverStart + 1500, mainRole: 'commentary', relation: 'matched', timing }))
+    expect(returned.type).toBe('switch')
+    if (returned.type === 'switch') expect(returned.role).toBe('official')
   })
 })
 
@@ -775,5 +838,163 @@ describe('evaluateSceneRelation & comparePair invariants', () => {
     expect(rel.status).toBe('drifted')
     expect(rel.budgeted).not.toBe(true)
     expect(Math.abs((rel.shiftedEvidence?.offsetSeconds ?? 0) - 8)).toBeLessThan(0.25)
+  })
+
+  it('maintains exact standard thresholds at 50, monotonic deadbands across 0..100, and sensitivity-driven scene classification', () => {
+    const std = resolveSceneThresholds(50)
+    expect(std).toMatchObject({
+      sameCoarse: 0.26,
+      sameDetail: 0.058,
+      sameLuma: 0.20,
+      sameTightDetail: 0.032,
+      sameTightLuma: 0.09,
+      shiftedCoarse: 0.24,
+      shiftedDetail: 0.052,
+      shiftedLuma: 0.18,
+      shiftedTightDetail: 0.028,
+      shiftedTightLuma: 0.07,
+      divergeCoarse: 0.33,
+      divergeDetail: 0.068,
+      divergeStrongDetail: 0.095,
+      divergeLuma: 0.26,
+    })
+
+    let prev = resolveSceneThresholds(0)
+    for (let s = 0; s <= 100; s += 5) {
+      const t = resolveSceneThresholds(s)
+      expect(t.shiftedCoarse).toBeLessThan(t.sameCoarse)
+      expect(t.sameCoarse).toBeLessThan(t.divergeCoarse)
+      expect(t.shiftedDetail).toBeLessThan(t.sameDetail)
+      expect(t.sameDetail).toBeLessThan(t.divergeDetail)
+      expect(t.divergeDetail).toBeLessThan(t.divergeStrongDetail)
+      expect(t.shiftedLuma).toBeLessThan(t.sameLuma)
+      expect(t.sameLuma).toBeLessThan(t.divergeLuma)
+      expect(t.shiftedTightDetail).toBeLessThan(t.shiftedDetail)
+      expect(t.shiftedTightLuma).toBeLessThan(t.shiftedLuma)
+      expect(t.sameTightDetail).toBeLessThan(t.sameDetail)
+      expect(t.sameTightLuma).toBeLessThan(t.sameLuma)
+      if (s > 0) {
+        expect(t.sameCoarse).toBeLessThanOrEqual(prev.sameCoarse)
+        expect(t.sameDetail).toBeLessThanOrEqual(prev.sameDetail)
+        expect(t.divergeDetail).toBeLessThanOrEqual(prev.divergeDetail)
+        expect(t.divergeStrongDetail).toBeLessThanOrEqual(prev.divergeStrongDetail)
+        expect(t.divergeLuma).toBeLessThanOrEqual(prev.divergeLuma)
+      }
+      prev = t
+    }
+
+    // 1. Moderate luminance shift (+56 / 255 ≈ 0.22): conservative (0) -> matched, standard (50) -> uncertain, sensitive (100) -> diverged.
+    const official: TimedHashFrame[] = []
+    const lumaDiff: TimedHashFrame[] = []
+    const detailDiff: TimedHashFrame[] = []
+    for (let i = 0; i < 10; i++) {
+      const t = 10 + i * 0.2
+      const wall = Math.round(t * 1000)
+      const baseGray = makePatternGray((x, y) => {
+        const nx = x / WIDTH
+        const ny = y / HEIGHT
+        return 95 + 45 * Math.sin((nx * 6 + t * 0.65) * Math.PI) + 35 * Math.cos((ny * 4.5 - t * 0.45) * Math.PI)
+      })
+      const brightGray = makePatternGray((x, y) => {
+        const nx = x / WIDTH
+        const ny = y / HEIGHT
+        return 95 + 56 + 45 * Math.sin((nx * 6 + t * 0.65) * Math.PI) + 35 * Math.cos((ny * 4.5 - t * 0.45) * Math.PI)
+      })
+      const texturedGray = makePatternGray((x, y) => {
+        const nx = x / WIDTH
+        const ny = y / HEIGHT
+        const base = 95 + 45 * Math.sin((nx * 6 + t * 0.65) * Math.PI) + 35 * Math.cos((ny * 4.5 - t * 0.45) * Math.PI)
+        // High-frequency overlay perturbation (~0.07 detail, low coarse/luma shift).
+        const ripple = ((x ^ y) & 2) ? 18 : -18
+        return base + ripple
+      })
+      official.push({ pts: t, wall, capturedAt: wall, seq: i + 1, fp: fingerprint(baseGray) })
+      lumaDiff.push({ pts: t, wall, capturedAt: wall, seq: i + 1, fp: fingerprint(brightGray) })
+      detailDiff.push({ pts: t, wall, capturedAt: wall, seq: i + 1, fp: fingerprint(texturedGray) })
+    }
+    const commonLuma = {
+      historyA: official,
+      historyB: lumaDiff,
+      verifiedMapping: { delta: 0, uncertainty: 0.15 },
+      nowWall: official.at(-1)!.wall,
+      monotonicNow: () => 0,
+    }
+    expect(evaluateSceneRelation(official, lumaDiff, { ...commonLuma, sensitivity: 0 }).status).toBe('matched')
+    expect(evaluateSceneRelation(official, lumaDiff, { ...commonLuma, sensitivity: 50 }).status).toBe('uncertain')
+    expect(evaluateSceneRelation(official, lumaDiff, { ...commonLuma, sensitivity: 100 }).status).toBe('diverged')
+
+    // 2. Moderate detail perturbation (~0.07): conservative (0) -> matched, standard (50) -> uncertain, sensitive (100) -> diverged.
+    const commonDetail = {
+      historyA: official,
+      historyB: detailDiff,
+      verifiedMapping: { delta: 0, uncertainty: 0.15 },
+      nowWall: official.at(-1)!.wall,
+      monotonicNow: () => 0,
+    }
+    expect(evaluateSceneRelation(official, detailDiff, { ...commonDetail, sensitivity: 0 }).status).toBe('matched')
+    expect(evaluateSceneRelation(official, detailDiff, { ...commonDetail, sensitivity: 50 }).status).toBe('uncertain')
+    expect(evaluateSceneRelation(official, detailDiff, { ...commonDetail, sensitivity: 100 }).status).toBe('diverged')
+
+    // Zero-false-negative pruning budget also holds at sensitivity extremes (0 and 100).
+    const histA: TimedHashFrame[] = []
+    const histB: TimedHashFrame[] = []
+    for (let i = 0; i < 376; i++) {
+      const pts = i * 0.2
+      const wall = 100_000 + i * 200
+      const grayA = makePatternGray((x, y) =>
+        128 + 80 * Math.sin((x + i * 5.7) * 0.19) * Math.cos((y + i * 3.1) * 0.17),
+      )
+      const grayB = makePatternGray((x, y) =>
+        128 + 80 * Math.sign(Math.sin((x - y + i * 7.3) * 0.23)) * Math.cos((x + y - i * 4.1) * 0.13),
+      )
+      histA.push({ pts, wall, capturedAt: wall, seq: i + 1, fp: fingerprint(grayA) })
+      histB.push({ pts, wall, capturedAt: wall, seq: i + 1, fp: fingerprint(grayB) })
+    }
+    for (const sensitivity of [0, 100] as const) {
+      const rel = evaluateSceneRelation(histA.slice(-60), histB.slice(-60), {
+        historyA: histA,
+        historyB: histB,
+        verifiedMapping: { delta: 0, uncertainty: 0.15 },
+        sensitivity,
+        nowWall: histA.at(-1)!.wall,
+        monotonicNow: () => 0,
+      })
+      expect(rel.status).toBe('diverged')
+      expect(rel.budgeted).toBeUndefined()
+    }
+
+    // Non-number inputs to resolveSceneThresholds fall back strictly to standard (50), never coercing null/false/'' to 0.
+    for (const bad of [null, false, true, '', '100', Number.NaN, Number.POSITIVE_INFINITY, {}]) {
+      expect(resolveSceneThresholds(bad as unknown as number)).toEqual(std)
+    }
+
+    // Regression (High-1): fast same-group pruning and public comparePair use the exact same upper-trimmed mean,
+    // so a 3 s drifted stream with split +27/+41 luma shift stays 'drifted' (never false 'diverged') at sensitivity=100.
+    const driftA: TimedHashFrame[] = []
+    const driftB: TimedHashFrame[] = []
+    const makeDriftedGray = (phase: number, splitLift: boolean) => makePatternGray((x, y) => {
+      const nx = x / WIDTH
+      const ny = y / HEIGHT
+      const base = 90
+        + 40 * Math.sin((nx * 6 + phase * 0.85) * Math.PI)
+        + 30 * Math.cos((ny * 4.5 - phase * 0.55) * Math.PI)
+      return splitLift ? base + (x < WIDTH / 2 ? 27 : 41) : base
+    })
+    for (let i = 0; i < 40; i++) {
+      const t = 10 + i * 0.2
+      const wall = Math.round(t * 1000)
+      driftA.push({ pts: t, wall, capturedAt: wall, seq: i + 1, fp: fingerprint(makeDriftedGray(t, false)) })
+      driftB.push({ pts: t, wall, capturedAt: wall, seq: i + 1, fp: fingerprint(makeDriftedGray(t - 3.0, true)) })
+    }
+    const driftedAtMax = evaluateSceneRelation(driftA.slice(-15), driftB.slice(-15), {
+      historyA: driftA,
+      historyB: driftB,
+      verifiedMapping: { delta: 0, uncertainty: 0.15 },
+      sensitivity: 100,
+      nowWall: driftA.at(-1)!.wall,
+      monotonicNow: () => 0,
+    })
+    expect(driftedAtMax.status).toBe('drifted')
+    expect(driftedAtMax.budgeted).toBeUndefined()
   })
 })

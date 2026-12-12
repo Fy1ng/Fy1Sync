@@ -177,7 +177,21 @@ describe('formatFeedbackReport', () => {
     expect(withLog).toContain('防全屏闪烁兼容 开')
     expect(withLog).toContain('tool-not-executable')
     expect(withLog).toContain('最近卡顿 2.5s (fetch)')
+    expect(withLog).toContain('灵敏度 标准')
     expect(withLog).toContain('## 最近日志')
+
+    const customReport = formatFeedbackReport({
+      context: ctx,
+      playback,
+      settings: pickSafeRendererSettings({
+        ...settings,
+        autoSwitchCommentary: true,
+        autoSwitchSensitivity: { preset: 'custom', visual: 80, divergeSeconds: 4, recoverSeconds: 2.5 },
+      }),
+      includeLog: false,
+      locale: 'zh-CN',
+    })
+    expect(customReport).toContain('灵敏度 自定义(差异80%/切出4s/切回2.5s)')
     expect(withLog).not.toContain('PRIVATE_KEYWORD')
     expect(withLog).not.toContain('PRIVATE_REGEX')
     expect(withLog).not.toContain('PRIVATE_UID')
