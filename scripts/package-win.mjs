@@ -25,7 +25,7 @@ function run(file, args = []) {
 await run(path.join(root, 'scripts', 'prepare-tools.mjs'))
 await run(path.join(root, 'scripts', 'prepare-team-logos.mjs'))
 const npmCli = npmCliPath()
-await run(npmCli, ['run', 'build'])
+await run(npmCli, ['run', process.env.STREAM_SYNC_SKIP_TYPECHECK === '1' ? 'build:artifacts' : 'build'])
 await run(path.join(root, 'scripts', 'prepare-package.mjs'))
 await run(path.join(root, 'scripts', 'package-builder.cjs'), ['--config', 'electron-builder.win.config.cjs', '--win', '--x64', '--publish', 'never'])
 await run(path.join(root, 'scripts', 'build-core-update.mjs'))

@@ -50,9 +50,11 @@ function expectedText(mediaTime: number, delaySeconds: number): string {
   return `0:${String(remaining).padStart(2, '0')}`
 }
 
+const ffmpegExecutable = process.env.STREAM_SYNC_FFMPEG || 'ffmpeg'
+
 function ffmpegAvailable(): boolean {
   try {
-    execFileSync('ffmpeg', ['-version'], { stdio: 'ignore' })
+    execFileSync(ffmpegExecutable, ['-version'], { stdio: 'ignore' })
     return true
   } catch {
     return false
@@ -76,7 +78,7 @@ interface Frame {
  */
 function decodeFrame(file: string, atSeconds: number): Frame {
   const stdout = execFileSync(
-    'ffmpeg',
+    ffmpegExecutable,
     [
       '-loglevel', 'error',
       '-i', file,
