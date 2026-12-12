@@ -164,8 +164,10 @@ export function macPackagingEnvironment(base = process.env, root) {
     .some(value => typeof value === 'string' && value.trim().length > 0)
   env.CSC_IDENTITY_AUTO_DISCOVERY = hasSigningCertificate ? 'true' : (env.CSC_IDENTITY_AUTO_DISCOVERY ?? 'false')
   if (root) {
+    const electronCache = path.join(root, '.packaging', 'electron-cache')
     env.ELECTRON_BUILDER_CACHE = path.join(root, '.packaging', 'builder-cache')
-    env.ELECTRON_CACHE = path.join(root, '.packaging', 'electron-cache')
+    env.ELECTRON_CACHE = electronCache
+    env.electron_config_cache = electronCache
     env.npm_config_cache = path.join(root, '.packaging', 'npm-cache')
   }
   return env

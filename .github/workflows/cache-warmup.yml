@@ -133,7 +133,7 @@ jobs:
         run: node scripts/prepare-tools.mjs
       - name: Warm verified Electron binary cache
         if: steps.electron-cache.outputs.cache-hit != 'true'
-        run: node scripts/prepare-electron.mjs
+        run: node scripts/prepare-electron.mjs --require-cache
       - name: Warm verified WASM toolchain and Cargo crates
         if: steps.wasm-cache.outputs.cache-hit != 'true'
         run: |

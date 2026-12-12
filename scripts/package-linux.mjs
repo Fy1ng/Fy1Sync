@@ -11,7 +11,9 @@ if (target.platform !== 'linux' || process.argv.length !== 2) throw new Error('L
 await prepareElectron()
 if (elfArchitecture(await readFile(path.join(root, 'node_modules', 'electron', 'dist', 'electron'))) !== target.arch) throw new Error('Electron 与当前 Node 架构不一致, 请重新运行 npm ci')
 const env = { ...process.env, ELECTRON_BUILDER_CACHE: path.join(root, '.packaging', 'builder-cache'),
-  ELECTRON_CACHE: path.join(root, '.packaging', 'electron-cache'), npm_config_cache: path.join(root, '.packaging', 'npm-cache') }
+  ELECTRON_CACHE: path.join(root, '.packaging', 'electron-cache'),
+  electron_config_cache: path.join(root, '.packaging', 'electron-cache'),
+  npm_config_cache: path.join(root, '.packaging', 'npm-cache') }
 await mkdir(path.join(root, '.packaging'), { recursive: true })
 await prepareBuilderCache(env.ELECTRON_BUILDER_CACHE)
 function run(file, args = []) {

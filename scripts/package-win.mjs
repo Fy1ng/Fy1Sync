@@ -10,6 +10,7 @@ await prepareElectron()
 const env = { ...process.env,
   ELECTRON_BUILDER_CACHE: path.join(root, '.packaging', 'builder-cache'),
   ELECTRON_CACHE: path.join(root, '.packaging', 'electron-cache'),
+  electron_config_cache: path.join(root, '.packaging', 'electron-cache'),
   npm_config_cache: path.join(root, '.packaging', 'npm-cache'),
   CSC_IDENTITY_AUTO_DISCOVERY: 'false',
 }
