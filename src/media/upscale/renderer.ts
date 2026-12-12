@@ -1,3 +1,4 @@
+import { isNonPaintedParkedVideo } from '../playbackDiagnostics'
 import { DegradeController } from './degrade'
 import { FSR_WGSL } from './fsr'
 import {
@@ -117,9 +118,16 @@ function intervalNear(a: number, b: number, tolerance = 0.15): boolean {
 }
 
 function readDroppedVideoFrames(video: HTMLVideoElement): number | null {
+  if (isNonPaintedParkedVideo(video)) return null
   if (typeof video.getVideoPlaybackQuality !== 'function') return null
   const dropped = video.getVideoPlaybackQuality()?.droppedVideoFrames
   return typeof dropped === 'number' && Number.isFinite(dropped) && dropped >= 0 ? dropped : null
+}
+
+function readTotalVideoFrames(video: HTMLVideoElement): number | null {
+  if (typeof video.getVideoPlaybackQuality !== 'function') return null
+  const total = video.getVideoPlaybackQuality()?.totalVideoFrames
+  return typeof total === 'number' && Number.isFinite(total) && total >= 0 ? total : null
 }
 
 /**
@@ -562,6 +570,9 @@ export class CameraUpscaler {
   private previousPresented = 0
   private previousDroppedQualityFrames: number | null = null
   private previousCallbackNow: number | null = null
+  private lastFallbackVideoFrames: number | null = null
+  private lastFallbackFrameAdvanceNow = -Infinity
+  private lastFallbackProcessNow = -Infinity
   private inFlightQueueSubmissions = 0
   private readbackInFlight = false
   private activeReadbackBuffer: GpuBuffer | null = null
@@ -585,6 +596,9 @@ export class CameraUpscaler {
     this.snapshotEpoch++
     this.lastProcessedTime = null
     this.previousCallbackNow = null
+    this.lastFallbackVideoFrames = null
+    this.lastFallbackFrameAdvanceNow = -Infinity
+    this.lastFallbackProcessNow = -Infinity
     this.nextInference = -Infinity
   }
   private readonly onSeeking = (): void => {
@@ -1307,9 +1321,33 @@ export class CameraUpscaler {
     })
     else this.callback = requestAnimationFrame(now => {
       this.callback = 0
+      // Track rAF delivery cadence on every callback (baseline semantics) so 30fps video intervals
+      // (33.3ms) are never misclassified as dropped frames against the default 16.67ms * 1.5 floor.
       const droppedFrame = this.previousCallbackNow !== null && now - this.previousCallbackNow > this.effectiveFrameInterval() * 1.5
       this.previousCallbackNow = now
-      this.frame(now, video.currentTime, droppedFrame)
+      const mediaTime = video.currentTime
+      const needsImmediate = this.dirty || !this.hasOutput || !this.presented
+      const totalFrames = readTotalVideoFrames(video)
+      const frameCountChanged = totalFrames !== null && totalFrames !== this.lastFallbackVideoFrames
+      const frameCounterActive = totalFrames !== null && totalFrames > 0
+        && this.lastFallbackFrameAdvanceNow > -Infinity
+        && now - this.lastFallbackFrameAdvanceNow < 150
+      const minFallbackIntervalMs = Math.max(12, this.effectiveFrameInterval() * 0.8)
+      // On 360Hz/540Hz/720Hz displays, audio-clock interpolation nudges `video.currentTime` on
+      // every VSync even when no new video frame was decoded. Skip redundant sub-ticks when the
+      // decoded frame counter is advancing or within the bounded fallback cadence.
+      const skipRedundantSubTick = !needsImmediate && (
+        (!frameCountChanged && frameCounterActive)
+        || (!frameCountChanged && this.lastFallbackProcessNow > -Infinity && now - this.lastFallbackProcessNow < minFallbackIntervalMs)
+      )
+      if (!skipRedundantSubTick) {
+        this.lastFallbackProcessNow = now
+        if (frameCountChanged && totalFrames !== null && totalFrames > 0) {
+          this.lastFallbackFrameAdvanceNow = now
+        }
+        this.lastFallbackVideoFrames = totalFrames
+        this.frame(now, mediaTime, droppedFrame)
+      }
       this.schedule()
     })
   }

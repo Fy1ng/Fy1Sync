@@ -1,5 +1,9 @@
 export interface FrameFingerprint { hashes: (number | null)[]; detail: Float32Array; valid: Uint8Array; mean?: number; luma?: Float32Array }
-export interface HashFrame { pts: number; fp: FrameFingerprint }
+/**
+ * `frameId` (when supplied to `FramePairDistanceCache`) MUST be a strictly unique, monotonic
+ * positive integer per role whose associated `pts` and `fp` are immutable for that ID's lifetime.
+ */
+export interface HashFrame { pts: number; fp: FrameFingerprint; frameId?: number }
 export interface TimedHashFrame extends HashFrame { wall: number; capturedAt?: number; seq?: number }
 export interface HashMatch {
   status: 'ok' | 'rejected'; reason?: string; offset?: number; residual?: number; span?: number;
@@ -39,8 +43,13 @@ export interface MaskBox { x: number; y: number; width: number; height: number }
 export function median(values: readonly number[]): number
 export function fingerprint(gray: Uint8Array, masks?: MaskBox[]): FrameFingerprint
 export function detailDistance(a: FrameFingerprint, b: FrameFingerprint): number
+export class FramePairDistanceCache {
+  constructor(capacity?: number)
+  clear(): void
+  clearRole(side: 'a' | 'b' | 'official' | 'commentary'): void
+}
 export function matchFrames(a: HashFrame[], b: HashFrame[], options?: {
-  minSpan?: number; stepTolerance?: number; maxCoarse?: number; maxDetail?: number; maxGap?: number; minTemporalCorrelation?: number; temporalStep?: number;
+  minSpan?: number; stepTolerance?: number; maxCoarse?: number; maxDetail?: number; maxGap?: number; minTemporalCorrelation?: number; temporalStep?: number; pairCache?: FramePairDistanceCache;
 }): HashMatch
 export function comparePair(a: FrameFingerprint, b: FrameFingerprint, extraMasks?: MaskBox[]): {
   coarse: number; detail: number; luma: number; cost: number; blocks: number

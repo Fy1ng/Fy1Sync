@@ -935,6 +935,13 @@ export class Session {
             samples: { official: 0, commentary: 0 }, message: '画面匹配尚未就绪，请保持两路视频播放',
           })
         },
+        beginFreshPreCapture: () => {
+          if (this.measureFramesOverride) return null
+          return this.frameSampler?.beginFreshPreCapture() ?? null
+        },
+        endFreshPreCapture: () => {
+          this.frameSampler?.endFreshPreCapture()
+        },
         sample: async () => {},
         snapshot: (role) => this.engine.snapshot(role),
         canStart: () => !this.manualNudge && !this.reconnectCatchupActive

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { fingerprint, matchFrames, WIDTH, HEIGHT, type HashFrame } from './frameHashCore.mjs'
+import { fingerprint, FramePairDistanceCache, matchFrames, WIDTH, HEIGHT, type HashFrame } from './frameHashCore.mjs'
 import type { HashRequest, HashResponse } from './frameHashProtocol'
 
 function renderDynamicRgba(phase: number, brightnessShift = 0): Uint8ClampedArray<ArrayBuffer> {
@@ -230,5 +230,122 @@ describe('frameHash.worker peer-match isolation and fallback acceptance', () => 
     } finally {
       vi.stubGlobal('postMessage', origPostMessage)
     }
+  })
+
+  it('short-circuits fresh verification queries until minimum pairs and span exist, and matches masked frames accurately', async () => {
+    // 1. Masked frames match accurately through packed coarse/detail fast paths.
+    const masks = [{ x: 0.75, y: 0.65, width: 0.25, height: 0.35 }]
+    const a: HashFrame[] = []
+    const b: HashFrame[] = []
+    for (let i = 0; i < 30; i += 1) {
+      const t = 20 + i * 0.1
+      a.push({ pts: t, fp: fingerprint(renderDynamicGray(t, 1.0), masks) })
+      b.push({ pts: t + 2.5, fp: fingerprint(renderDynamicGray(t, 1.0), masks) })
+    }
+    const maskedMatch = matchFrames(a, b, { temporalStep: 3 })
+    expect(maskedMatch.status).toBe('ok')
+    expect(maskedMatch.offset).toBeCloseTo(-2.5, 2)
+    expect(maskedMatch.pairs?.length ?? 0).toBeGreaterThanOrEqual(25)
+
+    // 2. Worker short-circuits fresh verification queries while < 20 frames or < 1.25 s span.
+    const posted: HashResponse[] = []
+    const origPostMessage = globalThis.postMessage
+    vi.stubGlobal('postMessage', (msg: HashResponse) => { posted.push(msg) })
+    try {
+      await import('./frameHash.worker')
+      const handler = self.onmessage as ((event: MessageEvent<HashRequest>) => void) | null
+      expect(handler).toBeTypeOf('function')
+      const send = (data: HashRequest) => handler!(new MessageEvent('message', { data }))
+      let id = 1
+      send({ type: 'fresh', since: 5000 })
+      for (let i = 0; i < 12; i += 1) {
+        const t = 5 + i * 0.08
+        for (const role of ['official', 'commentary'] as const) {
+          send({
+            type: 'frame',
+            id: id++,
+            role,
+            pts: t,
+            wall: 5000 + i * 80,
+            epoch: '1:0:0',
+            width: WIDTH,
+            height: HEIGHT,
+            pixels: renderDynamicRgba(t),
+            masks: [],
+          })
+        }
+      }
+      posted.length = 0
+      send({ type: 'match', id: id++, fresh: true })
+      const shortRes = posted.find((m): m is Extract<HashResponse, { type: 'result' }> => m.type === 'result')
+      expect(shortRes?.match).toEqual({ status: 'rejected', reason: 'short-window' })
+      expect(shortRes?.coarse).toBe(false)
+
+      // 3. When `a` reaches >= 20 frames and >= 1.25 s span while `b` has slight drift (< 1.25 s),
+      // fresh verification must NOT over-reject because `matchFrames` defines span on stream `a`.
+      send({ type: 'reset', preserveHistory: false })
+      send({ type: 'fresh', since: 9000 })
+      for (let i = 0; i < 20; i += 1) {
+        const tA = 10 + i * (1.2667 / 19)
+        const tB = 10 + i * (1.235 / 19)
+        send({
+          type: 'frame',
+          id: id++,
+          role: 'official',
+          pts: tA,
+          wall: 9000 + i * 67,
+          epoch: '2:0:0',
+          width: WIDTH,
+          height: HEIGHT,
+          pixels: renderDynamicRgba(tA),
+          masks: [],
+        })
+        send({
+          type: 'frame',
+          id: id++,
+          role: 'commentary',
+          pts: tB,
+          wall: 9000 + i * 67,
+          epoch: '2:0:0',
+          width: WIDTH,
+          height: HEIGHT,
+          pixels: renderDynamicRgba(tA),
+          masks: [],
+        })
+      }
+      posted.length = 0
+      send({ type: 'match', id: id++, fresh: true })
+      const edgeRes = posted.find((m): m is Extract<HashResponse, { type: 'result' }> => m.type === 'result')
+      expect(edgeRes?.match.status).toBe('ok')
+      expect(edgeRes?.match.pairs?.length ?? 0).toBeGreaterThanOrEqual(20)
+      expect(edgeRes?.match.span ?? 0).toBeGreaterThanOrEqual(1.25)
+    } finally {
+      vi.stubGlobal('postMessage', origPostMessage)
+    }
+  })
+
+  it('produces bit-identical results with FramePairDistanceCache across incremental growth, eviction, masks, and role resets', () => {
+    const cache = new FramePairDistanceCache(48)
+    const masks = [{ x: 0.72, y: 0.68, width: 0.28, height: 0.32 }]
+    const a: HashFrame[] = []
+    const b: HashFrame[] = []
+    for (let i = 1; i <= 60; i += 1) {
+      const t = 10 + i * 0.05
+      a.push({ frameId: i, pts: t, fp: fingerprint(renderDynamicGray(t, 1.0), masks) })
+      b.push({ frameId: i, pts: t + 0.35, fp: fingerprint(renderDynamicGray(t, 1.0), masks) })
+      // Maintain rolling 40-frame windows that wrap modulo capacity (48) on i > 48.
+      if (a.length > 40) a.shift()
+      if (b.length > 40) b.shift()
+      if (i === 28 || i === 40 || i === 55 || i === 60) {
+        const expected = matchFrames(a, b, { temporalStep: 3 })
+        const actual = matchFrames(a, b, { temporalStep: 3, pairCache: cache })
+        expect(actual).toEqual(expected)
+      }
+    }
+    // Role reset clears cached rows and still matches stateless baseline after fresh IDs arrive.
+    cache.clearRole('official')
+    const aAfter = a.map((frame, idx) => ({ ...frame, frameId: 100 + idx }))
+    expect(matchFrames(aAfter, b, { temporalStep: 3, pairCache: cache }))
+      .toEqual(matchFrames(aAfter, b, { temporalStep: 3 }))
   })
 })

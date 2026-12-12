@@ -407,17 +407,52 @@ export function useFullscreen(target: React.RefObject<HTMLElement | null>): {
   return { active, toggle, error: error || null, errorDetail, clearError }
 }
 
-/** A requestAnimationFrame loop that keeps a stable callback identity. */
-export function useAnimationFrame(callback: (nowMs: number) => void, active = true): void {
+/**
+ * A requestAnimationFrame loop that keeps a stable callback identity.
+ *
+ * When `minIntervalMs` (or a dynamic getter) is > 0, spaces consecutive VSync callbacks through
+ * a bounded timer so 360Hz/540Hz/720Hz displays do not spin JS work on every refresh while
+ * keeping DOM mutations VSync-aligned and compositor animations at native display Hz.
+ */
+export function useAnimationFrame(
+  callback: (nowMs: number) => void,
+  active = true,
+  minIntervalMs: number | (() => number) = 0,
+): void {
   const latest = useRef(callback)
   latest.current = callback
+  const latestInterval = useRef(minIntervalMs)
+  latestInterval.current = minIntervalMs
 
   useEffect(() => {
     if (!active || typeof requestAnimationFrame === 'undefined') return
-    let frame = requestAnimationFrame(function tick(now: number) {
+    let stopped = false
+    let frame = 0
+    let timer: ReturnType<typeof setTimeout> | null = null
+    const scheduleNext = (): void => {
+      if (stopped) return
+      const raw = typeof latestInterval.current === 'function' ? latestInterval.current() : latestInterval.current
+      const delay = Number.isFinite(raw) && raw > 0 ? Math.round(raw) : 0
+      if (delay <= 0) {
+        frame = requestAnimationFrame(tick)
+        return
+      }
+      timer = setTimeout(() => {
+        timer = null
+        if (!stopped && !frame) frame = requestAnimationFrame(tick)
+      }, delay)
+    }
+    function tick(now: number): void {
+      frame = 0
+      if (stopped) return
       latest.current(now)
-      frame = requestAnimationFrame(tick)
-    })
-    return () => cancelAnimationFrame(frame)
+      scheduleNext()
+    }
+    frame = requestAnimationFrame(tick)
+    return () => {
+      stopped = true
+      if (timer !== null) clearTimeout(timer)
+      if (frame) cancelAnimationFrame(frame)
+    }
   }, [active])
 }

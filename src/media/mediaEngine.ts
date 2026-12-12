@@ -17,7 +17,7 @@ import { SOURCE_ROLES } from '../core/types'
 import { attachMedia, type AttachMode, type MediaAttachment, type MediaError, type PlayingFragment } from './hlsController'
 import { AUTO_QUALITY, type QualityOption } from './quality'
 import { clampSeek, readTimebase, SEEK_TOLERANCE_SECONDS } from './timebase'
-import type { PlaybackDiagnosticInput } from './playbackDiagnostics'
+import { isNonPaintedParkedVideo, type PlaybackDiagnosticInput } from './playbackDiagnostics'
 import { errorDetails } from '../core/errorDetails'
 
 export type RoleStatus = 'empty' | 'loading' | 'ready' | 'error'
@@ -994,6 +994,7 @@ export class MediaEngine {
     const ranges = video.buffered
     const seekable = video.seekable
     const quality = video.getVideoPlaybackQuality?.()
+    const droppedFramesSuppressed = isNonPaintedParkedVideo(video)
     return {
       currentTime: video.currentTime, paused: video.paused, seeking: video.seeking, ended: video.ended,
       readyState: video.readyState,
@@ -1004,7 +1005,8 @@ export class MediaEngine {
       fragment: runtime.fragment ? { ...runtime.fragment, elapsedMs: runtime.fragment.elapsedMs
         + (runtime.fragment.phase === 'buffered' ? 0 : Math.max(0, performance.now() - runtime.fragmentAt)) } : null,
       error: runtime.diagnosticError ? { ...runtime.diagnosticError, ageMs: Math.max(0, performance.now() - runtime.diagnosticErrorAt) } : null,
-      droppedFrames: quality?.droppedVideoFrames ?? null,
+      droppedFrames: droppedFramesSuppressed ? null : (quality?.droppedVideoFrames ?? null),
+      droppedFramesSuppressed,
       totalVideoFrames: quality?.totalVideoFrames ?? null,
       generation: runtime.generation,
       discontinuities: runtime.discontinuities,

@@ -51,6 +51,7 @@ export function PipDanmaku({ video, room, preferences, drawing, resetKey, onProb
   const size = useRef({ width: 0, height: 0 })
   const sequence = useRef(0)
   const pausedClock = useRef<{ media: number; wall: number } | null>(null)
+  const wakeLoopRef = useRef<(() => void) | null>(null)
   const gap = useRef(preferences.verticalGapPx)
   gap.current = preferences.verticalGapPx
   const drawingRef = useRef(drawing)
@@ -146,6 +147,7 @@ export function PipDanmaku({ video, room, preferences, drawing, resetKey, onProb
         scheduleTime,
         receivedAt: Number.isSafeInteger(payload.receivedAt) ? payload.receivedAt! : Date.now(),
       })
+      wakeLoopRef.current?.()
     }
     return () => {
       off()
@@ -155,9 +157,11 @@ export function PipDanmaku({ video, room, preferences, drawing, resetKey, onProb
   }, [room, video])
 
   useEffect(() => {
-    if (!drawing || !video || typeof requestAnimationFrame === 'undefined') return
-    const onSeeking = (): void => { if (video.currentTime < timeline.current.playhead) timeline.current.handleSeek(video.currentTime) }
-    video.addEventListener('seeking', onSeeking)
+    if (!drawing || !video || !room || typeof requestAnimationFrame === 'undefined') return
+    const activeVideo = video
+    const activeRoom = room
+    const onSeeking = (): void => { if (activeVideo.currentTime < timeline.current.playhead) timeline.current.handleSeek(activeVideo.currentTime) }
+    activeVideo.addEventListener('seeking', onSeeking)
 
     const entryFor = (message: DanmakuMessage, groupId: string | null): LayerEntry<Shown> => ({
       data: { groupId, text: message.text }, text: message.text, fontSize: FONT_SIZE,
@@ -171,24 +175,44 @@ export function PipDanmaku({ video, room, preferences, drawing, resetKey, onProb
       },
     })
 
-    let frame = requestAnimationFrame(function tick(nowMs: number) {
+    let stopped = false
+    let frame = 0
+    let timer: ReturnType<typeof setTimeout> | null = null
+    const scheduleNext = (): void => {
+      if (stopped || frame || timer !== null) return
+      timer = setTimeout(() => {
+        timer = null
+        if (!stopped && !frame) frame = requestAnimationFrame(tick)
+      }, 16)
+    }
+    const wakeImmediate = (): void => {
+      if (stopped || frame) return
+      if (timer !== null) {
+        clearTimeout(timer)
+        timer = null
+      }
+      frame = requestAnimationFrame(tick)
+    }
+    function tick(nowMs: number): void {
+      frame = 0
+      if (stopped) return
       // A paused picture does not hold chat back; the duplicate window keeps time on the wall clock.
-      let mediaTime = video.currentTime
-      if (video.paused) {
+      let mediaTime = activeVideo.currentTime
+      if (activeVideo.paused) {
         pausedClock.current ??= { media: mediaTime, wall: Date.now() }
         mediaTime = pausedClock.current.media + (Date.now() - pausedClock.current.wall) / 1000
       } else pausedClock.current = null
-      const released = video.paused ? timeline.current.releaseAll() : timeline.current.advance(mediaTime)
+      const released = activeVideo.paused ? timeline.current.releaseAll() : timeline.current.advance(mediaTime)
       const fresh: LayerEntry<Shown>[] = []
       for (const message of released) {
-        if (message.superChat && room?.startsWith('bilibili:')) {
+        if (message.superChat && activeRoom.startsWith('bilibili:')) {
           setSuperChats(current => updateBilibiliSuperChats(current, {
             ...copyBilibiliMetadata(message), id: message.id, text: message.text, username: message.user,
-            platform: 'bilibili', room: room as `bilibili:${string}`, color: 0, level: 0, system: false, receivedAt: message.receivedAt,
+            platform: 'bilibili', room: activeRoom as `bilibili:${string}`, color: 0, level: 0, system: false, receivedAt: message.receivedAt,
           }, Date.now()))
           continue
         }
-        const result = processor.current.process({ text: message.text, room: room ?? undefined, platform: message.platform, ...(message.dms !== undefined ? { dms: message.dms } : {}) }, mediaTime)
+        const result = processor.current.process({ text: message.text, room: activeRoom, platform: message.platform, ...(message.dms !== undefined ? { dms: message.dms } : {}) }, mediaTime)
         if (result.kind === 'hide') continue
         if (result.kind === 'merge') {
           for (const item of layer.current?.items ?? []) {
@@ -201,12 +225,17 @@ export function PipDanmaku({ video, room, preferences, drawing, resetKey, onProb
         fresh.push(entryFor(message, result.groupId))
       }
       layer.current?.spawn(fresh, nowMs)
-      layer.current?.sweep()
-      frame = requestAnimationFrame(tick)
-    })
+      layer.current?.sweep(nowMs)
+      scheduleNext()
+    }
+    wakeLoopRef.current = wakeImmediate
+    frame = requestAnimationFrame(tick)
     return () => {
-      cancelAnimationFrame(frame)
-      video.removeEventListener('seeking', onSeeking)
+      stopped = true
+      wakeLoopRef.current = null
+      if (timer !== null) clearTimeout(timer)
+      if (frame) cancelAnimationFrame(frame)
+      activeVideo.removeEventListener('seeking', onSeeking)
     }
   }, [drawing, video, room])
 

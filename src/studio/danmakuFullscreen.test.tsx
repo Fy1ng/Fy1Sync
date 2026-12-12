@@ -425,6 +425,75 @@ describe('DanmakuStage fullscreen measurement recovery', () => {
     expect(screen.getByText('恢复前台后的弹幕')).toBeInTheDocument()
     hiddenSpy.mockRestore()
   })
+
+  it('spaces main-stage danmaku rAF scheduling (~60Hz active / ~30Hz disabled) instead of spinning at 360-720Hz while keeping chat drained', async () => {
+    vi.useFakeTimers()
+    try {
+      const rafCallbacks: FrameRequestCallback[] = []
+      const rafSpy = vi.fn((cb: FrameRequestCallback) => {
+        rafCallbacks.push(cb)
+        return rafCallbacks.length
+      })
+      vi.stubGlobal('requestAnimationFrame', rafSpy)
+      vi.stubGlobal('cancelAnimationFrame', vi.fn())
+      vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(1280)
+      vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(720)
+
+      const session = new Session({
+        createSampler: () => null,
+        storage: { getItem: () => null, setItem() {} },
+      })
+      sessions.push(session)
+      session.connectDanmaku('huya:660000')
+      session.flush()
+
+      render(
+        <SessionProvider session={session}>
+          <SourceLoaderProvider>
+            <ComposerProvider>
+              <DanmakuActionsProvider onOpenRecords={() => {}}>
+                <DanmakuStage onReply={() => {}} />
+              </DanmakuActionsProvider>
+            </ComposerProvider>
+          </SourceLoaderProvider>
+        </SessionProvider>,
+      )
+      await act(async () => { await Promise.resolve() })
+
+      // Mount schedules 1 initial rAF; invoking it does NOT synchronously re-queue another rAF (zero 720Hz spin).
+      const beforeCount = rafSpy.mock.calls.length
+      const firstCb = rafCallbacks.at(-1)!
+      act(() => { firstCb(100) })
+      expect(rafSpy.mock.calls.length).toBe(beforeCount)
+
+      // Active scrolling danmaku re-arms rAF after ~16ms.
+      act(() => { vi.advanceTimersByTime(10) })
+      expect(rafSpy.mock.calls.length).toBe(beforeCount)
+      act(() => { vi.advanceTimersByTime(8) })
+      expect(rafSpy.mock.calls.length).toBe(beforeCount + 1)
+
+      // With scrolling danmaku disabled, scheduling drops to ~33ms yet still drains chat history cleanly.
+      act(() => {
+        session.updateSettings({ danmaku: { enabled: false } })
+        session.flush()
+      })
+      const afterDisableCount = rafSpy.mock.calls.length
+      const disableCb = rafCallbacks.at(-1)!
+      act(() => { disableCb(200) })
+      act(() => { vi.advanceTimersByTime(20) })
+      expect(rafSpy.mock.calls.length).toBe(afterDisableCount)
+      act(() => { vi.advanceTimersByTime(15) })
+      expect(rafSpy.mock.calls.length).toBe(afterDisableCount + 1)
+      act(() => {
+        session.pushDanmaku({ text: '关弹幕仍进聊天栏', user: '观众', color: '#fff', platform: 'huya' })
+        rafCallbacks.at(-1)!(300)
+        session.flush()
+      })
+      expect(session.chatHistory().some(m => m.text === '关弹幕仍进聊天栏')).toBe(true)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
 })
 
 describe('fullscreen danmaku compositing stylesheet invariants', () => {

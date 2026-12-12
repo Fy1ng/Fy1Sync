@@ -1477,4 +1477,72 @@ describe('secondary preview popout window', () => {
 
     unmount()
   })
+
+  it('stops childWindow rAF idle spin while rVFC is healthy and re-arms fallback + rVFC when rVFC stalls', async () => {
+    vi.useFakeTimers()
+    try {
+      const fakePopout = createFakePopoutWindow()
+      vi.spyOn(window, 'open').mockReturnValue(fakePopout.window)
+
+      const { session, unmount } = await mountDualSources()
+      const commentaryVideo = session.engine.element('commentary')
+      Object.defineProperty(commentaryVideo, 'videoWidth', { configurable: true, value: 1920 })
+      Object.defineProperty(commentaryVideo, 'videoHeight', { configurable: true, value: 1080 })
+      Object.defineProperty(commentaryVideo, 'paused', { configurable: true, value: false })
+      let rvfcCb: ((now: number, metadata: VideoFrameCallbackMetadata) => void) | null = null
+      let nextRvfcId = 1
+      const rvfcSpy = vi.fn((cb: (now: number, metadata: VideoFrameCallbackMetadata) => void) => {
+        rvfcCb = cb
+        return nextRvfcId++
+      })
+      const cancelRvfcSpy = vi.fn()
+      Object.defineProperty(commentaryVideo, 'requestVideoFrameCallback', { configurable: true, value: rvfcSpy })
+      Object.defineProperty(commentaryVideo, 'cancelVideoFrameCallback', { configurable: true, value: cancelRvfcSpy })
+
+      await act(async () => { await vi.advanceTimersByTimeAsync(10) })
+      fireEvent.click(screen.getByRole('button', { name: '弹出到独立窗口' }))
+
+      // Healthy rVFC fires -> initial mount tick observes fresh rVFC and stops re-scheduling rAF (0Hz idle spin).
+      const rafSpy = fakePopout.window.requestAnimationFrame as unknown as ReturnType<typeof vi.fn>
+      act(() => {
+        rvfcCb?.(performance.now(), { mediaTime: 1, presentedFrames: 1 } as VideoFrameCallbackMetadata)
+        fakePopout.flushRaf()
+      })
+      const rafCountWhileHealthy = rafSpy.mock.calls.length
+      for (let i = 2; i <= 5; i += 1) {
+        await act(async () => { await vi.advanceTimersByTimeAsync(16) })
+        act(() => {
+          rvfcCb?.(performance.now(), { mediaTime: 1 + i / 60, presentedFrames: i } as VideoFrameCallbackMetadata)
+        })
+      }
+      expect(rafSpy.mock.calls.length).toBe(rafCountWhileHealthy)
+
+      // Once rVFC stops for >= 120ms, the stale deadline timer re-registers rVFC and re-arms fallback rAF.
+      const rvfcCountBeforeStall = rvfcSpy.mock.calls.length
+      await act(async () => { await vi.advanceTimersByTimeAsync(130) })
+      expect(rvfcSpy.mock.calls.length).toBeGreaterThan(rvfcCountBeforeStall)
+      expect(rafSpy.mock.calls.length).toBeGreaterThan(rafCountWhileHealthy)
+
+      // Path A: Even while fallback rAF keeps running and updating lastTickWallMs, a dropped handle
+      // re-registers via the backup watchdog after >= 1s.
+      const rvfcBeforeFallbackSpin = rvfcSpy.mock.calls.length
+      for (let step = 0; step < 6; step += 1) {
+        await act(async () => { await vi.advanceTimersByTimeAsync(200) })
+        act(() => { fakePopout.flushRaf() })
+      }
+      expect(rvfcSpy.mock.calls.length).toBeGreaterThan(rvfcBeforeFallbackSpin)
+
+      // Path B: Handle dropped during pause re-registers promptly when playback resumes (`playing`).
+      Object.defineProperty(commentaryVideo, 'paused', { configurable: true, value: true })
+      await act(async () => { await vi.advanceTimersByTimeAsync(300) })
+      const rvfcBeforeResume = rvfcSpy.mock.calls.length
+      Object.defineProperty(commentaryVideo, 'paused', { configurable: true, value: false })
+      act(() => { commentaryVideo.dispatchEvent(new Event('playing')) })
+      expect(rvfcSpy.mock.calls.length).toBeGreaterThan(rvfcBeforeResume)
+
+      unmount()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
 })

@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import {
   classifyPlaybackSmoothness,
+  isNonPaintedParkedVideo,
   PlaybackDiagnostics,
   playbackBufferAt,
   type PlaybackDiagnosticInput,
@@ -414,5 +415,35 @@ describe('playback smoothness discrimination', () => {
     expect(recovered.totalVideoFramesDelta).toBe(75)
     expect(recovered.sampleWindowMs).toBe(2500)
     expect(recovered.smoothness).toBe('source-low-fps')
+  })
+
+  it('suppresses fake compositor-skip dropped frames on non-painted parked videos without causing a post-unhide spike', () => {
+    const parked = document.createElement('span')
+    parked.className = 'pip-parked'
+    const video = document.createElement('video')
+    parked.appendChild(video)
+    expect(isNonPaintedParkedVideo(video)).toBe(true)
+    parked.classList.add('is-live')
+    expect(isNonPaintedParkedVideo(video)).toBe(false)
+
+    const diagnostics = new PlaybackDiagnostics()
+    diagnostics.record('commentary', sample(0, { currentTime: 10, totalVideoFrames: 0, droppedFrames: 0 }))
+    diagnostics.record('commentary', sample(1000, { currentTime: 11, totalVideoFrames: 60, droppedFrames: 0 }))
+    // Parked non-painted: Chromium counts ~75% of frames as dropped; diagnostics must stay smooth and clear baseline.
+    diagnostics.record('commentary', sample(2000, {
+      currentTime: 12, totalVideoFrames: 120, droppedFrames: null, droppedFramesSuppressed: true, presentedFps: 60,
+    }))
+    expect(diagnostics.smoothness('commentary')?.kind).toBe('smooth')
+    // Returning to a visible host with 450 accumulated hidden drops establishes a fresh baseline with zero fake spike.
+    diagnostics.record('commentary', sample(3000, {
+      currentTime: 13, totalVideoFrames: 180, droppedFrames: 450, droppedFramesSuppressed: false, presentedFps: 60,
+    }))
+    expect(diagnostics.smoothness('commentary')?.kind).toBe('smooth')
+    expect(diagnostics.export().commentary.samples.at(-1)?.droppedFramesDelta).toBeNull()
+    diagnostics.record('commentary', sample(4000, {
+      currentTime: 14, totalVideoFrames: 240, droppedFrames: 451, droppedFramesSuppressed: false, presentedFps: 60,
+    }))
+    expect(diagnostics.smoothness('commentary')?.kind).toBe('smooth')
+    expect(diagnostics.export().commentary.samples.at(-1)?.droppedFramesDelta).toBe(1)
   })
 })

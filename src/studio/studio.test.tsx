@@ -1823,8 +1823,10 @@ describe('the studio', () => {
     expect(shouldKeepParkedVideoLive({ ...base, windows: false, cameraOverlayActive: false })).toBe(true)
     expect(shouldKeepParkedVideoLive({ ...base, windows: false, cameraOverlayActive: false, pipPresentationReduced: true })).toBe(false)
     expect(shouldKeepParkedVideoLive({ ...base, windows: false, cameraOverlayActive: true, pipPresentationReduced: true })).toBe(true)
-    // Framing modal and independent secondary popout always keep live paint on every platform.
-    expect(shouldKeepParkedVideoLive({ ...base, windows: true, framing: true })).toBe(true)
+    // Windows keeps framing off the live composited layer too (non-live parked video still feeds 60fps canvas capture);
+    // macOS / Linux retain live paint for framing, and independent secondary popout retains live paint on every platform.
+    expect(shouldKeepParkedVideoLive({ ...base, windows: true, framing: true })).toBe(false)
+    expect(shouldKeepParkedVideoLive({ ...base, windows: false, framing: true })).toBe(true)
     expect(shouldKeepParkedVideoLive({ ...base, windows: true, secondaryPopoutOpen: true })).toBe(true)
     // When secondary video is already mounted in PreviewPip, split-screen, or empty, parked host never paints live.
     expect(shouldKeepParkedVideoLive({ ...base, windows: false, showPreview: true })).toBe(false)
@@ -1866,7 +1868,7 @@ describe('the studio', () => {
     try {
       fireEvent.click(screen.getByRole('button', { name: '框选主播摄像头' }))
       const dialog = await screen.findByRole('dialog', { name: '摄像头小窗' })
-      expect(parkedHost).toHaveClass('is-live')
+      expect(parkedHost?.classList.contains('is-live')).toBe(expectLiveDuringCamera)
 
       fireEvent.click(within(dialog).getByRole('button', { name: '保存' }))
       await waitFor(() => expect(screen.queryByRole('dialog', { name: '摄像头小窗' })).toBeNull())

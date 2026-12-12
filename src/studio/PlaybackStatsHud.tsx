@@ -217,10 +217,9 @@ function statusTextFor(item: RoleTelemetrySnapshot): string {
 
 function formatDropSummary(item: RoleTelemetrySnapshot): string {
   if (item.droppedFrames === null || item.totalFrames === null) return '—'
-  const rate = item.recentDropRate !== null
-    ? item.recentDropRate
-    : (item.totalFrames > 0 ? item.droppedFrames / item.totalFrames : 0)
-  return `${item.droppedFrames} / ${item.totalFrames} (${(rate * 100).toFixed(1)}%)`
+  return item.recentDropRate !== null
+    ? `${item.droppedFrames} / ${item.totalFrames} (${(item.recentDropRate * 100).toFixed(1)}%)`
+    : `${item.droppedFrames} / ${item.totalFrames}`
 }
 
 function RoleTelemetryCard({ item, isMain }: { item: RoleTelemetrySnapshot; isMain: boolean }): React.ReactNode {
