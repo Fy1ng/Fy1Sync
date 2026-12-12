@@ -263,7 +263,16 @@ test('NSIS installer.nsh normalizes trailing Fy1Sync segment, guards uninstaller
   assert.match(installerNsh, /!macro customCheckAppRunning[\s\S]*?SetEnvironmentVariable\(t "FY1SYNC_CHECK_DIR"/)
   assert.equal(/StartsWith\(['"`]\$INSTDIR/.test(installerNsh), false, 'customCheckAppRunning must never interpolate $INSTDIR into PowerShell strings')
   assert.doesNotMatch(installerNsh, /\b(?:IDOK|IDRETRY)\s+\+\d+/, 'installer.nsh must use named labels instead of numeric relative jumps across System::Call')
-  assert.match(installerNsh, /!macro customInstall[\s\S]*?RMDir "\$LOCALAPPDATA\\fy1sync-updater"/)
+  assert.match(installerNsh, /!macro customInstall[\s\S]*?!insertmacro fy1GrantSandboxReadAccess "\$INSTDIR"[\s\S]*?RMDir "\$LOCALAPPDATA\\fy1sync-updater"/)
+  const grantMacro = macroBody('fy1GrantSandboxReadAccess')
+  assert.ok(grantMacro, 'fy1GrantSandboxReadAccess macro must exist')
+  assert.match(grantMacro, /!insertmacro fy1StripTrailingSlashes/)
+  assert.match(grantMacro, /GetFileAttributesW\(w r0\) i \.r0/)
+  assert.match(grantMacro, /IntOp \$0 \$0 & 0x410/)
+  assert.match(grantMacro, /nsExec::Exec '"\$SYSDIR\\icacls\.exe" "\$R7" \/grant "\*S-1-15-2-1:\(OI\)\(CI\)\(RX\)" \/Q'/)
+  assert.match(grantMacro, /nsExec::Exec '"\$SYSDIR\\icacls\.exe" "\$R7" \/grant "\*S-1-15-2-2:\(OI\)\(CI\)\(RX\)" \/Q'/)
+  assert.doesNotMatch(grantMacro, /\bExecWait\b/i, 'fy1GrantSandboxReadAccess must use nsExec::Exec to avoid console flashes')
+  assert.doesNotMatch(grantMacro, /\s\/T\b/i, 'fy1GrantSandboxReadAccess must rely on NTFS inheritance rather than recursive /T traversal')
   assert.match(installerNsh, /!macro customUnInstall[\s\S]*?RMDir "\$LOCALAPPDATA\\fy1sync-updater"/)
 
   const customInitMatch = installerNsh.match(/!macro customInit\r?\n([\s\S]*?)!macroend/)
@@ -290,7 +299,12 @@ test('NSIS installer.nsh normalizes trailing Fy1Sync segment, guards uninstaller
 
   const tempRoot = await mkdtemp(path.join(os.tmpdir(), 'fy1sync-nsis-init-'))
   const existingCustom = path.join(tempRoot, 'custom-dir')
-  const maxDirectoryLength = Math.max(100, existingCustom.length)
+  const sandboxParent = path.join(tempRoot, '测试 (x64) & Apps')
+  const sandboxDir = path.join(sandboxParent, 'Fy1Sync')
+  const sandboxJunctionParent = path.join(tempRoot, 'junction-host')
+  const sandboxJunction = path.join(sandboxJunctionParent, 'Fy1Sync')
+  const sandboxJunctionTarget = path.join(tempRoot, 'junction-target')
+  const maxDirectoryLength = Math.max(100, existingCustom.length, sandboxDir.length + 10, sandboxJunction.length + 10)
   const registryKey = `Software\\Fy1Sync-NSIS-Test-${path.basename(tempRoot)}`
   try {
     await mkdir(path.join(tempRoot, '.packaging'), { recursive: true })
@@ -388,23 +402,31 @@ test('NSIS installer.nsh normalizes trailing Fy1Sync segment, guards uninstaller
       '  FileClose $0',
       'FunctionEnd',
       'Section "noop"',
-      '  ${StdUtils.TestParameter} $0 "simulate-running"',
+      '  ${If} $INSTDIR == "__FY1SYNC_UNREACHABLE__"',
+      '    !insertmacro customInstall',
+      '  ${EndIf}',
+      '  ${StdUtils.TestParameter} $0 "grant-sandbox-acl"',
       '  ${If} $0 == "true"',
-      `    StrCpy $CmdPath "${stubCmdExe}"`,
+      '    !insertmacro fy1GrantSandboxReadAccess "$INSTDIR\\"',
       '  ${Else}',
-      '    StrCpy $CmdPath "$EXEDIR\\missing-cmd.exe"',
-      '  ${EndIf}',
-      '  StrCpy $PowerShellPath "$EXEDIR\\missing-powershell.exe"',
-      '  !insertmacro customCheckAppRunning',
-      '  ${StdUtils.TestParameter} $0 "simulate-running"',
-      '  ${If} $0 == "true"',
-      `    FileOpen $0 "${afterCheckFile}" w`,
-      '    FileWrite $0 "continued"',
-      '    FileClose $0',
-      '  ${EndIf}',
-      '  ${If} ${isUpdated}',
-      '    SetRegView 64',
-      '    WriteRegStr HKCU "${INSTALL_REGISTRY_KEY}" InstallLocation "$INSTDIR"',
+      '    ${StdUtils.TestParameter} $0 "simulate-running"',
+      '    ${If} $0 == "true"',
+      `      StrCpy $CmdPath "${stubCmdExe}"`,
+      '    ${Else}',
+      '      StrCpy $CmdPath "$EXEDIR\\missing-cmd.exe"',
+      '    ${EndIf}',
+      '    StrCpy $PowerShellPath "$EXEDIR\\missing-powershell.exe"',
+      '    !insertmacro customCheckAppRunning',
+      '    ${StdUtils.TestParameter} $0 "simulate-running"',
+      '    ${If} $0 == "true"',
+      `      FileOpen $0 "${afterCheckFile}" w`,
+      '      FileWrite $0 "continued"',
+      '      FileClose $0',
+      '    ${EndIf}',
+      '    ${If} ${isUpdated}',
+      '      SetRegView 64',
+      '      WriteRegStr HKCU "${INSTALL_REGISTRY_KEY}" InstallLocation "$INSTDIR"',
+      '    ${EndIf}',
       '  ${EndIf}',
       'SectionEnd',
       '!else',
@@ -456,6 +478,7 @@ test('NSIS installer.nsh normalizes trailing Fy1Sync segment, guards uninstaller
       '-DAPP_FILENAME=Fy1Sync',
       '-DAPP_DESCRIPTION=Fy1Sync',
       '-DAPP_ID=cn.fy1ng.fy1sync',
+      '-DAPP_INSTALLER_STORE_FILE=__fy1sync-unused-test-store.exe',
       `-DINSTALL_REGISTRY_KEY=${registryKey}`,
     ]
     const compileInstaller = spawnSync(makensis, [...compileArgs, scriptPath], { encoding: 'utf8', windowsHide: true })
@@ -537,6 +560,84 @@ test('NSIS installer.nsh normalizes trailing Fy1Sync segment, guards uninstaller
     assert.equal(runInstaller('/S', `/D=${longDirectory}`), 2)
     assert.equal(runInstaller('--updated', '/S', `/D=${longDirectory}`), 2)
     assert.equal(runInstaller('/S', '/allusers', '/D=C:\\Fy1Sync'), 2)
+
+    // Reproduce Windows 11 AppContainer package-SID inheritance without ALL APPLICATION PACKAGES,
+    // verify compiled 32-bit NSIS grants both S-1-15-2-1 and S-1-15-2-2 (OI)(CI)(RX) across CJK/space/& paths,
+    // propagates inheritance to extracted files, and skips reparse-point targets.
+    const icaclsExe = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'icacls.exe')
+    const powershellExe = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+    const readAclRules = targetPath => {
+      const probe = spawnSync(powershellExe, [
+        '-NoProfile', '-NonInteractive', '-Command',
+        '$acl = Get-Acl -LiteralPath $env:FY1_ACL_TARGET; $acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]) | ForEach-Object { [PSCustomObject]@{ sid = $_.IdentityReference.Value; access = $_.AccessControlType.ToString(); rights = $_.FileSystemRights.ToString(); inherit = $_.InheritanceFlags.ToString(); inherited = $_.IsInherited } } | ConvertTo-Json -Compress',
+      ], { encoding: 'utf8', windowsHide: true, env: { ...process.env, FY1_ACL_TARGET: targetPath } })
+      assert.equal(probe.status, 0, `${probe.stdout}\n${probe.stderr}`)
+      const raw = probe.stdout.trim()
+      if (!raw) return []
+      const parsed = JSON.parse(raw)
+      return Array.isArray(parsed) ? parsed : [parsed]
+    }
+    const hasSandboxRx = (rules, sid, { requirePropagating = false, requireInherited = false, strictReadOnly = false } = {}) => rules.some(rule =>
+      rule.sid === sid
+      && rule.access === 'Allow'
+      && (strictReadOnly
+        ? /\bReadAndExecute\b/i.test(rule.rights) && !/\b(?:Write|Modify|Delete|FullControl|ChangePermissions|TakeOwnership)\b/i.test(rule.rights)
+        : /\b(?:ReadAndExecute|FullControl)\b/i.test(rule.rights))
+      && (!requirePropagating || (/ContainerInherit/i.test(rule.inherit) && /ObjectInherit/i.test(rule.inherit)))
+      && (!requireInherited || rule.inherited === true))
+    const hasElevatedWriteRights = (rules, sid) => rules.some(rule =>
+      rule.sid === sid
+      && rule.access === 'Allow'
+      && /\b(?:Write|Modify|Delete|FullControl|ChangePermissions|TakeOwnership)\b/i.test(rule.rights))
+
+    const straySid = 'S-1-15-2-999-999-999'
+    await mkdir(sandboxParent, { recursive: true })
+    assert.equal(spawnSync(icaclsExe, [sandboxParent, '/inheritance:d', '/Q'], { windowsHide: true }).status, 0)
+    spawnSync(icaclsExe, [sandboxParent, '/remove:g', '*S-1-15-2-1', '/Q'], { windowsHide: true })
+    spawnSync(icaclsExe, [sandboxParent, '/remove:g', '*S-1-15-2-2', '/Q'], { windowsHide: true })
+    assert.equal(spawnSync(icaclsExe, [sandboxParent, '/grant', `*${straySid}:(OI)(CI)(RX)`, '/Q'], { windowsHide: true }).status, 0)
+
+    const nestedCoreDir = path.join(sandboxDir, 'resources', 'core', 'a')
+    const icudtlFile = path.join(sandboxDir, 'icudtl.dat')
+    const coreAsarFile = path.join(nestedCoreDir, 'app.asar')
+    await mkdir(nestedCoreDir, { recursive: true })
+    await writeFile(icudtlFile, 'icu')
+    await writeFile(coreAsarFile, 'asar')
+
+    const beforeDirRules = readAclRules(sandboxDir)
+    assert.equal(hasSandboxRx(beforeDirRules, straySid), true, 'Expected test directory to inherit stray AppContainer SID')
+    assert.equal(hasSandboxRx(beforeDirRules, 'S-1-15-2-1'), false, 'Expected S-1-15-2-1 to be absent before install')
+    assert.equal(hasSandboxRx(beforeDirRules, 'S-1-15-2-2'), false, 'Expected S-1-15-2-2 to be absent before install')
+
+    // Pass trailing backslash to also exercise fy1StripTrailingSlashes before icacls quoting.
+    assert.equal(runInstaller('--grant-sandbox-acl', '/S', `/D=${sandboxDir}\\`), 0)
+
+    const afterDirRules = readAclRules(sandboxDir)
+    assert.equal(hasSandboxRx(afterDirRules, straySid), true, 'Existing ACEs must be preserved')
+    assert.equal(hasSandboxRx(afterDirRules, 'S-1-15-2-1', { requirePropagating: true, strictReadOnly: true }), true, 'Install dir must grant S-1-15-2-1 (OI)(CI)(RX)')
+    assert.equal(hasSandboxRx(afterDirRules, 'S-1-15-2-2', { requirePropagating: true, strictReadOnly: true }), true, 'Install dir must grant S-1-15-2-2 (OI)(CI)(RX)')
+    assert.equal(hasElevatedWriteRights(afterDirRules, 'S-1-15-2-1'), false, 'S-1-15-2-1 must not receive write/delete/full-control rights')
+    assert.equal(hasElevatedWriteRights(afterDirRules, 'S-1-15-2-2'), false, 'S-1-15-2-2 must not receive write/delete/full-control rights')
+
+    for (const extractedFile of [icudtlFile, coreAsarFile]) {
+      const fileRules = readAclRules(extractedFile)
+      assert.equal(hasSandboxRx(fileRules, 'S-1-15-2-1', { requireInherited: true, strictReadOnly: true }), true, `Expected S-1-15-2-1 inheritance on ${extractedFile}`)
+      assert.equal(hasSandboxRx(fileRules, 'S-1-15-2-2', { requireInherited: true, strictReadOnly: true }), true, `Expected S-1-15-2-2 inheritance on ${extractedFile}`)
+      assert.equal(hasElevatedWriteRights(fileRules, 'S-1-15-2-1'), false, `S-1-15-2-1 must remain read/execute-only on ${extractedFile}`)
+      assert.equal(hasElevatedWriteRights(fileRules, 'S-1-15-2-2'), false, `S-1-15-2-2 must remain read/execute-only on ${extractedFile}`)
+    }
+
+    // Reparse-point install targets must be skipped cleanly without modifying the target directory's ACL.
+    await mkdir(sandboxJunctionParent, { recursive: true })
+    await mkdir(sandboxJunctionTarget, { recursive: true })
+    assert.equal(spawnSync(icaclsExe, [sandboxJunctionTarget, '/inheritance:d', '/Q'], { windowsHide: true }).status, 0)
+    spawnSync(icaclsExe, [sandboxJunctionTarget, '/remove:g', '*S-1-15-2-1', '/Q'], { windowsHide: true })
+    spawnSync(icaclsExe, [sandboxJunctionTarget, '/remove:g', '*S-1-15-2-2', '/Q'], { windowsHide: true })
+    await symlink(sandboxJunctionTarget, sandboxJunction, 'junction')
+    assert.equal(runInstaller('--grant-sandbox-acl', '/S', `/D=${sandboxJunction}`), 0)
+    const targetRules = readAclRules(sandboxJunctionTarget)
+    assert.equal(hasSandboxRx(targetRules, 'S-1-15-2-1'), false, 'Junction target must not receive S-1-15-2-1')
+    assert.equal(hasSandboxRx(targetRules, 'S-1-15-2-2'), false, 'Junction target must not receive S-1-15-2-2')
   } finally {
     spawnSync('reg.exe', ['delete', `HKCU\\${registryKey}`, '/f', '/reg:64'], { windowsHide: true })
     await rm(tempRoot, { recursive: true, force: true })

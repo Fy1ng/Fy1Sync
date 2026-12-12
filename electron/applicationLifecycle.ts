@@ -172,7 +172,7 @@ export function formatStartupFailureDialog(error: unknown, options: StartupFailu
   if (reason.length > MAX_STARTUP_REASON_LENGTH) reason = reason.slice(0, MAX_STARTUP_REASON_LENGTH) + '…'
   const logPath = typeof options.logFilePath === 'string' ? redactErrorText(options.logFilePath).trim() : ''
   const sandboxCrashHint = options.sandboxCrashDetected || SANDBOX_BREAKPOINT_RE.test(reason)
-    ? '排查建议：检测到 Windows 渲染进程沙箱初始化异常（0x80000003），可能与安全软件（如卡巴斯基 / Kaspersky 等）向进程注入 Hook DLL 有关。请检查安全软件的拦截记录，确认安装包来源后将 Fy1Sync 加入受信任列表，再重新启动。'
+    ? '排查建议：检测到 Windows 沙箱初始化异常（0x80000003），常见原因包括：1）安装目录缺少沙箱读取权限（例如自定义目录或继承了其他应用的容器权限），请使用新版安装包覆盖安装以自动修复目录权限；2）安全软件（如卡巴斯基 / Kaspersky 等）向进程注入 Hook DLL，请检查安全软件的拦截记录，确认安装包来源后将 Fy1Sync 加入受信任列表，再重新启动。'
     : ''
   let content = reason ? `${summary}\n\n原因：${reason}` : summary
   if (sandboxCrashHint) content += `\n\n${sandboxCrashHint}`
