@@ -1,5 +1,6 @@
 import { systemProxyMode } from './systemProxy'
 import { NetworkPolicy, installNetworkPolicy } from '../server/networkPolicy'
+import { configuredYouTubeCertificate, importYouTubeCertificate, removeYouTubeCertificate, youtubePlaybackTrust } from './youtubePlaybackTrust'
 import { NetworkPreferences } from './networkPreferences'
 import { installExternalNavigation } from './externalNavigation'
 import { createPopoutBoundsStore, createSecondaryPopoutController, parsePopoutWindowControlAction, SECONDARY_POPOUT_PATH, type SecondaryPopoutController } from './secondaryPopout'
@@ -957,8 +958,10 @@ async function start(): Promise<void> {
     }
     return globalThis.fetch(input, init)
   }, offlineE2e ? async () => ['8.8.8.8'] : undefined)
+  const youtubeTrust = youtubePlaybackTrust(userDataDir, ytdlpConfigDir)
   const acquisition = new Acquisition({ buffer, logins: playbackLogins, diagnostics,
-    runYtDlp: (url, adaptive, context, diagnostic) => ytdlp.resolve(url, adaptive, context, diagnostic), network: platform => network.mediaContext(platform),
+    runYtDlp: (url, adaptive, context, diagnostic) => ytdlp.resolve(url, adaptive, context, diagnostic),
+    network: platform => platform === 'youtube' ? { ...network.mediaContext(platform), youtubeTrust } : network.mediaContext(platform),
     mediaInput: (url, headers, context, access) => gateway.register(url, headers, context, access), proxy, resolveDouyuRoom: offlineE2e ? roomResolver.resolve : undefined,
     preferHardwareCodecs: () => {
       const startupDisabled = startupGuard ? !startupGuard.hardwareAccelerationState().enabled : false
@@ -1386,6 +1389,26 @@ async function start(): Promise<void> {
   const service = createDesktopService({
     dataDir: process.env.STREAM_SYNC_DATA_DIR || userDataDir, proxy, relay, resolveDouyuRoom: roomResolver.resolve, resolveHuyaRoom,
     registerMedia: (url, access, headers) => media.register(url, headers, undefined, access), acquisition, decoderPreferences: effectiveDecoderPreferences, hardwareAcceleration, networkPreferences: preferences, tools, diagnostics, douyuAccounts, douyuTasks, douyuRenewal,
+    youtubeCertificate: async action => {
+      const scope = senderContext.getStore()
+      const owner = scope && resolveOwnerWindow(scope)
+      if (!owner) throw new Error('Settings window unavailable')
+      if (action === 'choose') {
+        const choice = await dialog.showOpenDialog(owner, {
+          title: '选择 YouTube CA 公共证书', properties: ['openFile'],
+          filters: [{ name: 'CA 公共证书（PEM 或 DER）', extensions: ['crt', 'cer', 'pem', 'der'] }],
+        })
+        if (resolveOwnerWindow(scope) !== owner) throw new Error('Settings window closed')
+        if (!choice.canceled && choice.filePaths.length === 1) {
+          return { subject: (await importYouTubeCertificate(userDataDir, choice.filePaths[0]!)).subject }
+        }
+      }
+      if (action === 'remove') {
+        await removeYouTubeCertificate(userDataDir)
+        return { subject: null }
+      }
+      return { subject: (await configuredYouTubeCertificate(userDataDir))?.subject ?? null }
+    },
     features, douyinMessages, huyaMessages, bilibiliMessages,
   })
   session.defaultSession.setPermissionRequestHandler((contents, permission, callback, details) => {

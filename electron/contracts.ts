@@ -64,6 +64,7 @@ export interface DesktopMethods extends FeatureMethods, EmbeddedLoginMethods, Br
   health: { args: undefined; result: HealthInfo }
   getHardwareAccelerationState: { args: undefined; result: HardwareAccelerationState }
   recoverHardwareAcceleration: { args: { restart: boolean }; result: HardwareAccelerationRecoveryResult }
+  youtubeCertificate: { args: 'get' | 'choose' | 'remove'; result: { subject: string | null } }
   getNetworkPreferences: { args: undefined; result: NetworkPreferenceState }
   setNetworkPreferences: { args: { domesticRouting: DomesticRouting; media?: MediaNetworkOptions } | { patch: NetworkPreferencePatch }; result: NetworkPreferenceState }
   getDecoderPreferences: { args: undefined; result: DecoderPreferenceState }

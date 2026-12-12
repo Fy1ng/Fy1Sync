@@ -71,6 +71,25 @@ describe('safeFetch optional Twitch direct attempt', () => {
 
   afterEach(clearDohCache)
 
+  it('uses the playback CA on Google video hosts and drops it on cross-origin redirects', async () => {
+    const trust = { ca: 'fixture PEM', file: 'unused', id: 'fixture' }
+    const youtubeTrust = vi.fn(async () => trust)
+    const network = { media, route: async () => ({ kind: 'direct' as const }), youtubeTrust }
+    const pool = new PinnedDispatcherPool()
+    const get = vi.spyOn(pool, 'get')
+    const fetchImpl = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(Response.redirect('https://elsewhere.invalid/segment'))
+      .mockResolvedValueOnce(new Response('segment'))
+    try {
+      const result = await safeFetch('https://cdn.googlevideo.com/segment', policy, {
+        network, resolve: async () => ['8.8.8.8'], fetchImpl, dispatcherPool: pool,
+      })
+      expect(await result.response.text()).toBe('segment')
+      expect(youtubeTrust).toHaveBeenCalledTimes(1)
+      expect(get.mock.calls.map(call => call[5]?.trust)).toEqual([trust, undefined])
+    } finally { await pool.dispose() }
+  })
+
   it('uses the proxied DNS answer for the direct request and skips injected local DNS on success', async () => {
     const { network, onFallback } = fixture()
     const resolve = vi.fn(async () => ['198.18.0.1'])

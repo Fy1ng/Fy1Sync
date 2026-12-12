@@ -39,6 +39,7 @@ import { AccountAvatar, BrowserImportButton, BrowserLoginImportProvider, ManualC
 import { ReadError } from './ReadError'
 import { InlineConfirm } from './InlineConfirm'
 import { ShortcutSettings } from './ShortcutSettings'
+import { YouTubeCertificateSetting } from './YouTubeCertificateSetting'
 
 export type SettingsSection = 'accounts' | 'records' | 'insights' | 'frame-matching' | 'general'
 export type GeneralPage = 'align' | 'quality' | 'shortcuts' | 'network' | 'decoding' | 'pip' | 'capture' | 'tools' | 'about'
@@ -1215,6 +1216,7 @@ function Network(): React.ReactNode {
               onCommit={() => commitProxy('twitchProxyUrl')}
             />
           </>}
+          <YouTubeCertificateSetting />
           <Switch
             label="Twitch 视频分片尝试直连"
             detail="控制面走代理，视频分片优先直连以节省代理流量；直连失败或超时自动回退代理"

@@ -58,6 +58,21 @@ function harness(cookiePath?: string, overrides: { toolContext?: ToolContext; pr
 }
 
 describe('explicit yt-dlp and provider route ownership', () => {
+  it('uses the YouTube CA bundle in the extractor and its JS runtime with certificate checks enabled', async () => {
+    const h = harness()
+    const file = path.join(os.tmpdir(), 'youtube-roots.pem')
+    const pending = h.runner.resolve('https://www.youtube.com/watch?v=abcdefghijk', false, {
+      route: async () => ({ kind: 'direct' }), media: DEFAULT_MEDIA_NETWORK,
+      youtubeTrust: async () => ({ file, ca: 'fixture', id: 'fixture' }),
+    })
+    await vi.waitFor(() => expect(h.launches).toHaveLength(1))
+    const { args, options } = h.launches[0]!
+    expect(args[args.indexOf('--compat-options') + 1]).toBe('no-certifi')
+    expect(args).not.toContain('--no-check-certificates')
+    expect(options.env).toMatchObject({ SSL_CERT_FILE: file, NODE_EXTRA_CA_CERTS: file })
+    h.finish(); await pending
+  })
+
   it('honors explicit source trust for a logged-in extraction', async () => {
     const h = harness('/fixture/private-cookies.txt')
     const pending = h.runner.resolve('https://www.youtube.com/watch?v=abcdefghijk', false, {

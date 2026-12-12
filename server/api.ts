@@ -69,6 +69,7 @@ export type DesktopServiceDeps = {
   acquisition?: AcquisitionService
   decoderPreferences?: DecoderPreferencesService
   hardwareAcceleration?: HardwareAccelerationService
+  youtubeCertificate?: (action: 'get' | 'choose' | 'remove') => Promise<{ subject: string | null }>
   networkPreferences?: NetworkPreferencesService
   tools?: ToolsService
   diagnostics?: AcquisitionDiagnosticsService
@@ -556,6 +557,15 @@ export function createDesktopService(deps: DesktopServiceDeps): DesktopService {
             if (!fields(args, ['target']) || (args.target !== 'previous' && args.target !== 'bundled')) return fail('invalid-arguments', '恢复工具参数无效')
             if (!deps.tools) return fail('not-available', '工具管理不可用')
             return { ok: true, value: await deps.tools.restore(args.target) }
+          }
+          case 'youtubeCertificate': {
+            if (args !== 'get' && args !== 'choose' && args !== 'remove') return fail('invalid-arguments', '无效的证书操作')
+            if (!deps.youtubeCertificate) return fail('not-available', '证书设置不可用')
+            try { return { ok: true, value: await deps.youtubeCertificate(args) } }
+            catch {
+              return fail('certificate-error', args === 'choose' ? '导入失败，请选择单张 PEM 或 DER 格式的 CA 公共证书，并检查文件权限'
+                : args === 'remove' ? '无法移除证书，请检查用户数据目录权限' : '无法读取已配置的 CA 证书，请重新选择或移除')
+            }
           }
           case 'getNetworkPreferences': {
             if (args !== undefined) return fail('invalid-arguments', '此接口不接受参数')
