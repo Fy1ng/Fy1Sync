@@ -1,4 +1,5 @@
 import { contextBridge, ipcRenderer } from 'electron'
+import { DEBUG_BUILD } from '../src/core/buildMode'
 import type { StreamSyncerBridge, DesktopMethod, DesktopMethods, DanmakuEvent, WindowState } from './contracts'
 import type { ApiResult } from '../src/app/apiClient'
 import type { BufferState } from './bufferManager'
@@ -24,6 +25,7 @@ const methods = new Set<DesktopMethod>([
   'getHardwareAccelerationState', 'recoverHardwareAcceleration',
   'getToolsStatus', 'getAcquisitionDiagnostics', 'updateYtdlp', 'cancelYtdlpUpdate', 'restoreYtdlp',
 ])
+if (DEBUG_BUILD) methods.add('openAudioMonitor')
 let nextSubscription = 0
 const featureListeners = new Set<(event: FeatureEvent) => void>()
 let pendingStartupUpdate: FeatureEvent | null = null

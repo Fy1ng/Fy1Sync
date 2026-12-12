@@ -11,7 +11,7 @@
 import type { MediaDescriptor } from '../core/types'
 import { describeLevels, type QualityOption, type RawLevel } from './quality'
 import { errorDetails, type ErrorDetails } from '../core/errorDetails'
-import type { HlsConfig, LevelDetails, Loader, LoaderCallbacks, LoaderConfiguration, Part, PlaylistLoaderContext } from 'hls.js'
+import type { BufferAppendingData, HlsConfig, LevelDetails, Loader, LoaderCallbacks, LoaderConfiguration, Part, PlaylistLoaderContext } from 'hls.js'
 
 export type AttachMode = 'native' | 'hlsjs'
 
@@ -33,6 +33,8 @@ export interface PlayingFragment {
 }
 
 export interface AttachHandlers {
+  onSourceAudioAppend?: (event: BufferAppendingData) => void
+  onSourceAudioUnavailable?: () => void
   onPlayingContinuity?: (cc: number) => void
   onPlayingFragment?: (fragment: PlayingFragment) => void
   onPlaylist?: (start: number | null, end: number | null, segmentDuration?: number | null, partTargetDuration?: number | null) => void
@@ -381,6 +383,18 @@ export async function attachMedia(
     frontBufferFlushThreshold: initialLimits.frontBufferFlushThreshold,
     enableWorker: true,
   })
+  if (handlers.onSourceAudioAppend) {
+    if (Hls.Events.BUFFER_APPENDING) {
+      hls.on(Hls.Events.BUFFER_APPENDING, (_event, data) => {
+        if (owner.current() && data.type !== 'video') handlers.onSourceAudioAppend?.(data)
+      })
+    }
+    if (Hls.Events.BUFFER_CODECS) {
+      hls.on(Hls.Events.BUFFER_CODECS, (_event, tracks) => {
+        if (owner.current() && !tracks.audio && !tracks.audiovideo && !hls.allAudioTracks?.length) handlers.onSourceAudioUnavailable?.()
+      })
+    }
+  }
   owner.cleanups.push(() => hls.destroy())
   const tightenBufferLimits = (height: number, bitrateBps: number): void => {
     const config = hls.config

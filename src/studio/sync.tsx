@@ -13,6 +13,8 @@
 
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { useSession, useSessionSnapshot } from '../app/SessionContext'
+import { apiClient } from '../app/apiClient'
+import { DEBUG_BUILD } from '../core/buildMode'
 import { shortcutTitle } from '../app/shortcuts'
 import type { PlaybackRecovery, Session, SessionSnapshot } from '../app/session'
 import { MAX_OFFSET_SECONDS, type SourceRole } from '../core/types'
@@ -282,6 +284,14 @@ export function startAutoAlign(session: Session): void {
   void session.syncNow()
 }
 
+export function MatchMethodSelect(): React.ReactNode {
+  const session = useSession()
+  const { settings } = useSessionSnapshot()
+  return <Segmented<typeof settings.recognitionMode> label="匹配方式" value={settings.recognitionMode}
+    options={[{ value: 'frame-hash', label: '画面指纹' }, { value: 'audio', label: '音频匹配' }]}
+    onChange={recognitionMode => session.updateSettings({ recognitionMode })} />
+}
+
 export function AutoAlign({
   onOpenFrameSettings,
   onOpenAlignSettings,
@@ -297,7 +307,16 @@ export function AutoAlign({
   const activeRun = running || snapshot.liveSyncingForAlign
   const busy = activeRun || session.offsetBusy
   const bothReady = autoSync.ready
-  const result = autoSync.lastResult
+  const audio = settings.recognitionMode === 'audio'
+  const phase = audio && autoSync.phase === 'sampling' ? '寻找共同声音…' : PHASE[autoSync.phase]
+  const result = running ? null : autoSync.lastResult
+  const tracking = !running && audio && autoSync.tracking
+  const retry = !!result?.failure && !result.dryRun && !tracking
+  const waitSeconds = !busy && bothReady && settings.autoSyncEnabled && autoSync.authorized && (!audio || retry)
+    ? autoSync.nextRunInSeconds : null
+  const nextAction = audio ? '重试音频匹配' : '复查画面'
+  const status = running ? phase : tracking ? '已锁定，持续跟踪' : result?.failure ? '本次匹配未完成'
+    : result?.dryRun ? '仅测量，未调整' : result?.divergence != null ? '上次复核通过' : session.frameSyncStatus
 
   return (
     <div className="align">
@@ -309,7 +328,7 @@ export function AutoAlign({
               ? '追新中…'
               : autoSync.phase === 'applying' && autoSync.nudging
                 ? '微调中…'
-                : PHASE[autoSync.phase]}
+                : phase}
           </span>
           <Icon name="close" />
         </button>
@@ -324,40 +343,54 @@ export function AutoAlign({
         <Icon name="chevron" />
       </button>
       <Popover {...menu.popover} className="align-menu" label="对齐选项">
-        <Switch label="比赛中保持对齐" detail={autoSync.nextRunInSeconds !== null ? `${Math.max(0, Math.round(autoSync.nextRunInSeconds))} 秒后再次对齐` : undefined}
+        <MatchMethodSelect />
+        <Switch label="比赛中保持对齐"
+          detail={waitSeconds !== null
+            ? (waitSeconds > 0 ? `${waitSeconds} 秒后${nextAction}` : `等待${nextAction}`)
+            : audio ? '锁定后自动纠正漂移' : undefined}
           checked={settings.autoSyncEnabled} onChange={(checked) => session.setAutoSyncEnabled(checked)} />
-        {settings.autoSyncEnabled && (
-          <Segmented label="间隔" value={settings.autoSyncIntervalSeconds}
+        {!audio && settings.autoSyncEnabled && (
+          <Segmented label="画面复查间隔" value={settings.autoSyncIntervalSeconds}
             onChange={(seconds) => session.setAutoSyncInterval(seconds)}
             options={[15, 30, 60, 120].map((seconds) => ({ value: seconds, label: seconds < 60 ? `${seconds} 秒` : `${seconds / 60} 分钟` }))} />
         )}
         {settings.autoSyncEnabled && !autoSync.authorized && (
           <p className="note-warn">已手动调整，自动对齐已暂停。点击「自动对齐」恢复。</p>
         )}
-        <Switch label="画面不一致时自动切解说"
-          checked={settings.autoSwitchCommentary}
-          onChange={(checked) => session.setAutoSwitchCommentary(checked)} />
-        {settings.autoSwitchCommentary && (
-          <div className="align-sensitivity">
-            <Segmented
-              label="切换灵敏度"
-              value={settings.autoSwitchSensitivity.preset}
-              onChange={(preset) => session.updateSettings({ autoSwitchSensitivity: { preset } })}
-              options={AUTO_SWITCH_SENSITIVITY_OPTIONS}
-            />
-            <div className="align-sensitivity-meta">
-              <span>{formatCompactSensitivitySummary(settings.autoSwitchSensitivity, settings.autoSwitchBackToOfficial)}</span>
-              {settings.autoSwitchSensitivity.preset === 'custom' && onOpenAlignSettings && (
-                <button
-                  type="button"
-                  className="btn-quiet small"
-                  onClick={() => { menu.close(); onOpenAlignSettings() }}
-                >
-                  微调参数
-                </button>
-              )}
-            </div>
-          </div>
+        {audio ? (
+          <Switch label="画面不一致时自动切解说"
+            detail="音频匹配模式下已暂停，切回「画面指纹」自动恢复"
+            checked={false}
+            disabled
+            onChange={() => {}} />
+        ) : (
+          <>
+            <Switch label="画面不一致时自动切解说"
+              checked={settings.autoSwitchCommentary}
+              onChange={(checked) => session.setAutoSwitchCommentary(checked)} />
+            {settings.autoSwitchCommentary && (
+              <div className="align-sensitivity">
+                <Segmented
+                  label="切换灵敏度"
+                  value={settings.autoSwitchSensitivity.preset}
+                  onChange={(preset) => session.updateSettings({ autoSwitchSensitivity: { preset } })}
+                  options={AUTO_SWITCH_SENSITIVITY_OPTIONS}
+                />
+                <div className="align-sensitivity-meta">
+                  <span>{formatCompactSensitivitySummary(settings.autoSwitchSensitivity, settings.autoSwitchBackToOfficial)}</span>
+                  {settings.autoSwitchSensitivity.preset === 'custom' && onOpenAlignSettings && (
+                    <button
+                      type="button"
+                      className="btn-quiet small"
+                      onClick={() => { menu.close(); onOpenAlignSettings() }}
+                    >
+                      微调参数
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
+          </>
         )}
         <Switch label="显示手动调整按钮"
           detail="关闭后仅隐藏底栏按钮，仍可用快捷键"
@@ -365,20 +398,39 @@ export function AutoAlign({
           onChange={(checked) => session.updateSettings({ showManualAdjustControls: checked })} />
 
         <div className="menu-rule" />
-        <div className="menu-meta" role="status"><p>两路需有相同视角，可在「画面匹配」设置中调整范围</p>
-          <p>{session.frameSyncStatus}</p></div>
-        {settings.recognitionMode === 'frame-hash' && onOpenFrameSettings && (
-          <button type="button" className="btn-quiet" onClick={() => { menu.close(); onOpenFrameSettings() }}>
-            调整匹配区域
-          </button>
-        )}
-
-        {result && (
-          <p className="menu-meta">
-            {result.failure ? <ErrorText error={result.failure} />
-              : result.estimate ? `${result.dryRun ? '仅测量，未调整；' : ''}上次测得偏差 ${result.estimate.totalOffsetSeconds.toFixed(2)} 秒`
-                : '上次未能测得'}
-          </p>
+        <div className="align-status menu-meta" role="status" data-tracking={tracking ? 'true' : undefined}>
+          <strong>{status}</strong>
+          {result?.failure && <p><ErrorText error={result.failure} /></p>}
+          {result?.phase === 'done' && result.divergence != null && (
+            <p>上次复核剩余偏差 {result.divergence.toFixed(2)} 秒</p>
+          )}
+          {result?.dryRun && result.estimate && (
+            <p>测量时两路相差 {Math.abs(result.estimate.residualSeconds).toFixed(2)} 秒</p>
+          )}
+          {!audio && result?.estimate && !result.dryRun && <p>上次测得偏差 {result.estimate.totalOffsetSeconds.toFixed(2)} 秒</p>}
+          {!running && !result && !tracking && <p>{audio
+            ? '两路需有共同的游戏音效、现场声或节目原声' : '两路需有相同视角，可在「画面匹配」设置中调整范围'}</p>}
+        </div>
+        {(DEBUG_BUILD || (!audio && onOpenFrameSettings)) && (
+          <div className="row-split">
+            {DEBUG_BUILD && (
+              <button type="button" className="btn-quiet" disabled={busy || !bothReady} onClick={() => void session.measureOnce()}>
+                仅测量
+              </button>
+            )}
+            {DEBUG_BUILD && audio && (
+              <button type="button" className="btn-quiet" onClick={async () => {
+                menu.close()
+                const opened = await apiClient.openAudioMonitor()
+                if (!opened.ok) session.notice('error', opened.message)
+              }}>音频匹配监视器</button>
+            )}
+            {!audio && onOpenFrameSettings && (
+              <button type="button" className="btn-quiet" onClick={() => { menu.close(); onOpenFrameSettings() }}>
+                调整匹配区域
+              </button>
+            )}
+          </div>
         )}
       </Popover>
     </div>

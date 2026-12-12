@@ -69,7 +69,7 @@ describe('SyncRelayServer', () => {
     const b = await connectClient(`ws://127.0.0.1:${port}${SYNC_WS_PATH}`)
     a.ws.send(JSON.stringify({ type: 'hello', protocolVersion: SYNC_PROTOCOL_VERSION, appVersion: '0.6.1' }))
     b.ws.send(JSON.stringify({ type: 'hello', protocolVersion: SYNC_PROTOCOL_VERSION, appVersion: '0.6.1' }))
-    expect((await a.nextMessage()).type).toBe('welcome')
+    expect(await a.nextMessage()).toMatchObject({ type: 'welcome', audioFingerprint: true })
     expect((await b.nextMessage()).type).toBe('welcome')
 
     a.ws.send(JSON.stringify({ type: 'clock_ping', seq: 7 }))

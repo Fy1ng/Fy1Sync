@@ -51,6 +51,7 @@ import type {
   FrameMeasureRequest,
   FreshCaptureBoundary,
 } from './frameHashSampler'
+import type { MatchSampler } from './matchSampler'
 import { hasTimelineJump, type TimelineStamp } from './timelineRevision'
 
 export type AutoSyncMode = 'manual' | 'silent'
@@ -109,6 +110,8 @@ export interface AutoSyncRunResult {
 
 export interface AutoSyncDeps {
   /** Optional content measurement; null selects the existing countdown path. */
+  measureMatch?: MatchSampler['measure']
+  /** Backward-compatible alias used by frame-matching callers and tests. */
   measureFrames?: (request: FrameMeasureRequest) => Promise<FrameMeasurement> | null
   /** Optional hook to begin active-cadence fresh evidence accumulation once post-seek settle observes clean progress. */
   beginFreshPreCapture?: () => FreshCaptureBoundary | null
@@ -172,6 +175,11 @@ export interface AutoSyncDeps {
   onRateNudgeChange?: (nudging: boolean) => void
   /** Notifies callers whenever a non-busy alignment attempt starts or settles (including fast `not-ready`). */
   onRunLifecycle?: () => void
+  onVerified?: (residual: number) => void
+  onCancel?: () => void
+  trackingLocked?: () => boolean
+  /** When true, silent runs still execute an independent fresh verification pass so continuous tracking can lock. */
+  requireVerification?: () => boolean
   now?: () => number
   /** Monotonic millisecond clock used for settle and rate-nudge deadlines; defaults to `performance.now()`. */
   monotonicNow?: () => number
@@ -301,7 +309,14 @@ export class AutoSyncController {
    * overwrite that choice.
    */
   cancel(revokeAuthorization = true): void {
-    // Detach the capture hook synchronously before invoking it so repeated cancel() calls
+    this.deps.onCancel?.()
+    if (revokeAuthorization) this.authorized = false
+    this.interrupt()
+  }
+
+  /** Stop the pending measurement or correction while retaining its established content mapping. */
+  interrupt(): void {
+    // Detach the capture hook synchronously before invoking it so repeated cancel()/interrupt() calls
     // before an active sleep wakes up can never publish stale progress over newer state.
     const capture = this.captureRateProgress
     this.captureRateProgress = null
@@ -310,7 +325,6 @@ export class AutoSyncController {
     } finally {
       this.aborted = true
       this.runToken += 1
-      if (revokeAuthorization) this.authorized = false
       this.setRateNudging(false)
       this.restorePlaybackRates()
       if (this.running) this.setPhase('idle')
@@ -341,7 +355,7 @@ export class AutoSyncController {
     const intervalMs =
       (this.options.schedulerIntervalSeconds ?? DEFAULTS.schedulerIntervalSeconds) * 1000
     this.schedulerTimer = setInterval(() => {
-      if (this.running || !this.authorized || this.deps.canRunSilent?.() === false) return
+      if (this.running || !this.authorized || this.deps.canRunSilent?.() === false || this.deps.trackingLocked?.()) return
       void this.run(applied(), 'silent')
     }, intervalMs)
   }
@@ -453,10 +467,10 @@ export class AutoSyncController {
         })
       }
 
-      if (evidence.frameFailure) return this.fail(startedAt, dryRun, {
+      if (evidence.matchFailure) return this.fail(startedAt, dryRun, {
         kind: 'frame-match',
-        message: evidence.frameFailure,
-        ...(evidence.frameFailureReason ? { reason: evidence.frameFailureReason } : {}),
+        message: evidence.matchFailure,
+        ...(evidence.matchFailureReason ? { reason: evidence.matchFailureReason } : {}),
         ...(evidence.measuredResidualSeconds !== undefined ? { measuredResidualSeconds: evidence.measuredResidualSeconds } : {}),
         ...(evidence.measuredOffsetSeconds !== undefined ? { measuredOffsetSeconds: evidence.measuredOffsetSeconds } : {}),
       }, { samples, jumps })
@@ -476,7 +490,7 @@ export class AutoSyncController {
       }
 
       this.setPhase('estimating')
-      const estimate = evidence.frameEstimate ?? estimateOffset(evidence.fresh.official, evidence.fresh.commentary, {
+      const estimate = evidence.matchEstimate ?? estimateOffset(evidence.fresh.official, evidence.fresh.commentary, {
         ...this.deps.estimateOptions,
         appliedOffsetSeconds: offsetFromRewind(applied),
       })
@@ -548,7 +562,7 @@ export class AutoSyncController {
         ? this.options.maxDivergenceSeconds ?? DEFAULTS.maxDivergenceSeconds : deadband)
       // A silent check that already measured within deadband changed neither playhead;
       // skip an extra 6-18 s verification pass so static screens never flip done -> failed.
-      if (mode === 'silent' && aligned) {
+      if (mode === 'silent' && aligned && !this.deps.requireVerification?.()) {
         return this.finish({
           phase: 'done',
           dryRun,
@@ -943,20 +957,21 @@ export class AutoSyncController {
     freshBoundary: FreshCaptureBoundary | null = null,
   ): Promise<{
     fresh: Record<SourceRole, ClockJumpEvent[]>; interrupted: boolean; ready: boolean; endedEarly: boolean; readingsFresh: boolean
-    frameEstimate?: OffsetEstimate; frameFailure?: string; frameFailureReason?: FrameMatchFailureReason
+    matchEstimate?: OffsetEstimate; matchFailure?: string; matchFailureReason?: FrameMatchFailureReason
     measuredResidualSeconds?: number; measuredOffsetSeconds?: number
   }> {
     const beforeStates = this.capturePlaybackStates()
-    const selfForFrames = this
-    const frames = this.deps.measureFrames?.({
+    const controller = this
+    const measure = this.deps.measureMatch ?? this.deps.measureFrames
+    const match = measure?.({
       windowMs,
       appliedOffsetSeconds: estimateOptions.appliedOffsetSeconds ?? 0,
       fresh: this.phaseValue === 'verifying',
       ...(freshBoundary ? { freshBoundary } : {}),
-      signal: { get aborted() { return selfForFrames.stale(token) } },
+      signal: { get aborted() { return controller.stale(token) } },
     })
-    if (frames) {
-      const result = await frames
+    if (match) {
+      const result = await match
       for (const role of SOURCE_ROLES) samples[role] += result.samples[role]
       const afterStates = this.capturePlaybackStates()
       const timelineInterrupted = result.reason === 'interrupted'
@@ -969,16 +984,16 @@ export class AutoSyncController {
           ready: false,
           readingsFresh: false,
           endedEarly: false,
-          frameFailure: result.reason === 'interrupted'
-            ? (result.message ?? '画面匹配期间发生换源或跳转，请重试')
-            : '画面匹配期间发生换源或跳转，请重试',
-          frameFailureReason: 'interrupted',
+          matchFailure: result.reason === 'interrupted'
+            ? (result.message ?? '匹配期间发生换源或跳转，请重试')
+            : '匹配期间发生换源或跳转，请重试',
+          matchFailureReason: 'interrupted',
         }
       }
       return { fresh: { official: [], commentary: [] }, interrupted: false, ready: !!result.estimate,
-        readingsFresh: !!result.estimate, endedEarly: false, frameEstimate: result.estimate,
-        frameFailure: result.estimate ? undefined : result.message ?? '未找到可靠的共同画面',
-        frameFailureReason: result.estimate ? undefined : result.reason,
+        readingsFresh: !!result.estimate, endedEarly: false, matchEstimate: result.estimate,
+        matchFailure: result.estimate ? undefined : result.message ?? '未取得可靠的匹配结果',
+        matchFailureReason: result.estimate ? undefined : result.reason,
         measuredResidualSeconds: result.estimate ? undefined : result.measuredResidualSeconds,
         measuredOffsetSeconds: result.estimate ? undefined : result.measuredOffsetSeconds }
     }
@@ -1173,20 +1188,20 @@ export class AutoSyncController {
       if (this.stale(token)) return { divergence, failure: cancelled() }
       const afterSampleState = this.capturePlaybackStates()
       const sampleTimelineInterrupted = evidence.interrupted
-        || evidence.frameFailureReason === 'interrupted'
+        || evidence.matchFailureReason === 'interrupted'
         || this.hasAnyTimelineInterrupt(beforeSampleState, afterSampleState, { checkObservation: true })
       if (!sampleTimelineInterrupted) {
         update(this.progressRewind(carried, beforeSample))
       }
-      if (evidence.frameFailure) {
+      if (evidence.matchFailure) {
         if (pass < passes) continue
         return {
           divergence,
           failure: {
             kind: 'verify-failed',
-            message: `画面复核未通过：${evidence.frameFailure}`,
+            message: `复核未通过：${evidence.matchFailure}`,
             divergence: divergence ?? Infinity,
-            ...(evidence.frameFailureReason ? { reason: evidence.frameFailureReason } : {}),
+            ...(evidence.matchFailureReason ? { reason: evidence.matchFailureReason } : {}),
             ...(evidence.measuredResidualSeconds !== undefined ? { measuredResidualSeconds: evidence.measuredResidualSeconds } : {}),
             ...(evidence.measuredOffsetSeconds !== undefined ? { measuredOffsetSeconds: evidence.measuredOffsetSeconds } : {}),
           },
@@ -1197,16 +1212,19 @@ export class AutoSyncController {
         return { divergence, failure: failed('复核期间播放发生缓冲或跳转，尚未确认对齐') }
       }
       const fresh = evidence.fresh
-      const measured = evidence.frameEstimate ?? estimateOffset(fresh.official, fresh.commentary, {
+      const measured = evidence.matchEstimate ?? estimateOffset(fresh.official, fresh.commentary, {
         ...estimateOptions, appliedOffsetSeconds: offsetFromRewind(carried),
       })
-      if (measured.status === 'rejected' || (!evidence.frameEstimate && (fresh.official.length < 2 || fresh.commentary.length < 2))) {
+      if (measured.status === 'rejected' || (!evidence.matchEstimate && (fresh.official.length < 2 || fresh.commentary.length < 2))) {
         if (pass < passes) continue
-        const reason = evidence.frameFailure ?? (measured.status === 'rejected' ? OFFSET_REJECTION_TEXT[measured.reason] : '连续跳秒证据不足')
+        const reason = evidence.matchFailure ?? (measured.status === 'rejected' ? OFFSET_REJECTION_TEXT[measured.reason] : '连续跳秒证据不足')
         return { divergence, failure: failed(`复核未通过：${reason}`) }
       }
       divergence = Math.abs(measured.residualSeconds)
-      if (divergence <= tolerance) return { divergence, failure: null }
+      if (divergence <= tolerance) {
+        this.deps.onVerified?.(measured.residualSeconds)
+        return { divergence, failure: null }
+      }
       if (pass === passes) return { divergence, failure: failed(`对齐后仍相差约 ${divergence.toFixed(2)} 秒，可手动调整`) }
 
       this.setPhase('applying')

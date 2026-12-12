@@ -10,8 +10,9 @@
   },
   "scripts": {
     "dev": "node scripts/start-dev.mjs",
-    "build": "npm run build:wasm && npm run typecheck && vite build && node scripts/build-electron.mjs",
-    "build:artifacts": "npm run build:wasm && vite build && node scripts/build-electron.mjs",
+    "build": "npm run build:wasm && npm run typecheck && node scripts/build-app.mjs",
+    "build:artifacts": "npm run build:wasm && node scripts/build-app.mjs",
+    "build:debug": "npm run build -- --debug",
     "build:relay": "node scripts/build-relay.mjs",
     "build:sync-relay": "node scripts/build-sync-relay.mjs",
     "start": "node scripts/start-electron.mjs",

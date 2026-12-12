@@ -3,7 +3,13 @@ import { SOURCE_ROLES, type SourceRole } from '../core/types'
 import type { RoiRect } from '../core/profileSchema'
 import type { FrameHashConfig, HashRequest, HashResponse } from './frameHashProtocol'
 import { DEFAULT_SCENE_SENSITIVITY, type HashFrame, type HashMatch, type SceneRelation, type SceneVerifiedMapping } from './frameHashCore.mjs'
-import type { OffsetEstimate } from '../core/offsetEstimator'
+import type {
+  FreshCaptureBoundary,
+  MatchFailureReason as FrameMatchFailureReason,
+  MatchMeasurement,
+  MatchRequest,
+  MatchSampler,
+} from './matchSampler'
 import { isContinuousPlaybackPosition } from './peerSyncModel'
 import { projectCropToRegion } from './autoSwitchCommentary'
 
@@ -21,38 +27,12 @@ export type SceneCheckResult = SceneRelation & {
   commitVerifiedMapping?: () => void
 }
 
-export type FrameMatchFailureReason =
-  | 'offset-out-of-range'
-  | 'no-match'
-  | 'ambiguous-sequence'
-  | 'static-sequence'
-  | 'inconsistent-motion'
-  | 'not-playable'
-  | 'interrupted'
-  | 'cancelled'
-  | 'worker-error'
-
-export interface FrameMeasurement {
-  estimate?: OffsetEstimate
-  message?: string
-  reason?: FrameMatchFailureReason
-  /** Signed playhead gap (official ahead of commentary) when out of range. */
-  measuredResidualSeconds?: number
-  /** Signed total offset when out of range. */
-  measuredOffsetSeconds?: number
-  samples: Record<SourceRole, number>
-}
-/** Opaque token issued by `FrameHashSampler.beginFreshPreCapture()` to reuse clean settle-phase frames. */
-export interface FreshCaptureBoundary {
-  readonly __brand: 'FreshCaptureBoundary'
-}
-export interface FrameMeasureRequest {
-  windowMs: number
-  appliedOffsetSeconds: number
-  fresh: boolean
-  freshBoundary?: FreshCaptureBoundary | null
-  signal: { readonly aborted: boolean }
-}
+export type {
+  FreshCaptureBoundary,
+  MatchFailureReason as FrameMatchFailureReason,
+  MatchMeasurement as FrameMeasurement,
+  MatchRequest as FrameMeasureRequest,
+} from './matchSampler'
 interface Anchor { media: number; wall: number; rate: number }
 interface CaptureRevision {
   sourceGeneration: number
@@ -187,7 +167,7 @@ const SCENE_CHECK_TIMEOUT_MS = 1_500
  * on-demand cross-peer fingerprint export/matching without contending for the
  * per-video `FrameGrabber` readback slot.
  */
-export class FrameHashSampler {
+export class FrameHashSampler implements MatchSampler {
   private worker: Worker | null = null
   private workerGeneration = 0
   private workerStartedAt = 0
@@ -1222,7 +1202,7 @@ export class FrameHashSampler {
     })
   }
 
-  async measure(request: FrameMeasureRequest): Promise<FrameMeasurement> {
+  async measure(request: MatchRequest): Promise<MatchMeasurement> {
     const preCapture = this.activePreCapture
     this.endFreshPreCapture()
     this.active = true

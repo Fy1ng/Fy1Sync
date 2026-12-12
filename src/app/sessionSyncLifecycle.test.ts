@@ -15,7 +15,10 @@ afterEach(() => {
 })
 const source = { kind: 'progressive' as const, url: 'https://example.test/source.mp4', label: '测试', input: '测试', loop: false, viaProxy: false }
 
-async function harness(position = 100) {
+async function harness(
+  position = 100,
+  extra?: Partial<ConstructorParameters<typeof Session>[0]>,
+) {
   const measureFrames = vi.fn(async (request: FrameMeasureRequest): Promise<FrameMeasurement> => {
     if (request.signal.aborted) return { samples: { official: 0, commentary: 0 }, message: '画面匹配已取消' }
     const residual = request.fresh ? 0 : 5 - request.appliedOffsetSeconds
@@ -37,7 +40,7 @@ async function harness(position = 100) {
     }
   })
   let mono = 10_000
-  session = new Session({ measureFrames, monotonicNow: () => mono })
+  session = new Session({ measureFrames, monotonicNow: () => mono, ...extra })
   await session.loadSource('official', source)
   await session.loadSource('commentary', source)
   for (const role of ['official', 'commentary'] as const) {
@@ -54,10 +57,218 @@ async function harness(position = 100) {
       primeMediaElement(video, { currentTime: video.currentTime + ms / 1000 * video.playbackRate })
     }
   })
-  return { measureFrames }
+  return {
+    measureFrames,
+    advance: async (ms: number) => {
+      mono += ms
+      await vi.advanceTimersByTimeAsync(ms)
+    },
+  }
 }
 
 describe('frame-matching synchronization lifecycle', () => {
+  it('keeps a verified audio mapping through a peer group seek and wait, then releases it on source change', async () => {
+    vi.useFakeTimers()
+    const { measureFrames } = await harness()
+    session.updateSettings({ recognitionMode: 'audio' })
+    session.setAutoSyncEnabled(true)
+    expect((await session.syncNow()).phase).toBe('done')
+    const measurements = measureFrames.mock.calls.length
+    expect((await session.shiftPlaybackGroup(-4)).ok).toBe(true)
+    expect(session.flush().autoSync.tracking).toBe(true)
+    const wait = session.beginPeerSyncWait(0.5)
+    await vi.advanceTimersByTimeAsync(800)
+    expect(await wait).toBe(true)
+    expect(session.flush().autoSync.tracking).toBe(true)
+    expect(measureFrames.mock.calls).toHaveLength(measurements)
+    session.beginSourceChange('commentary')
+    expect(session.flush().autoSync.tracking).toBe(false)
+  })
+
+  it('releases audio tracking on a mode switch and keeps verified frame matches on the timer', async () => {
+    vi.useFakeTimers()
+    await harness()
+    session.updateSettings({ recognitionMode: 'audio' })
+    session.setAutoSyncInterval(15)
+    session.setAutoSyncEnabled(true)
+    expect((await session.syncNow()).phase).toBe('done')
+    expect(session.flush().autoSync.tracking).toBe(true)
+
+    const picture = session.engine.element('official')
+    primeMediaElement(picture, { currentTime: picture.currentTime + 0.35 })
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(picture.playbackRate).toBeLessThan(1)
+
+    session.updateSettings({ recognitionMode: 'frame-hash' })
+    expect(picture.playbackRate).toBe(1)
+    expect(session.flush().autoSync.tracking).toBe(false)
+    expect(session.flush().autoSync.lastResult).toBeNull()
+    expect((await session.syncNow()).phase).toBe('done')
+    expect(session.flush().autoSync.tracking).toBe(false)
+
+    const scheduled = vi.spyOn(session.autoSync, 'run')
+    await vi.advanceTimersByTimeAsync(15_000)
+    expect(scheduled).toHaveBeenCalledWith(expect.anything(), 'silent')
+    session.updateSettings({ recognitionMode: 'audio' })
+    expect(session.flush().autoSync.tracking).toBe(false)
+  })
+
+  it('keeps audio tracking locked beyond a 15 s frame scheduler interval', async () => {
+    vi.useFakeTimers()
+    await harness()
+    session.updateSettings({ recognitionMode: 'audio' })
+    session.setAutoSyncInterval(15)
+    session.setAutoSyncEnabled(true)
+    expect((await session.syncNow()).phase).toBe('done')
+    expect(session.flush().autoSync.tracking).toBe(true)
+
+    const scheduled = vi.spyOn(session.autoSync, 'run')
+    await vi.advanceTimersByTimeAsync(20_000)
+    expect(scheduled).not.toHaveBeenCalled()
+    expect(session.flush().autoSync.tracking).toBe(true)
+  })
+
+  it('pauses auto-switch commentary in audio mode without erasing the saved setting and restores on return', async () => {
+    vi.useFakeTimers()
+    const checkScene = vi.fn(async () => ({ status: 'diverged' as const }))
+    const { advance } = await harness(100, { checkScene })
+    session.setAutoSwitchCommentary(true)
+    session.updateSettings({ recognitionMode: 'audio' })
+    expect(session.flush().settings.autoSwitchCommentary).toBe(true)
+    expect((await session.syncNow()).phase).toBe('done')
+    await advance(3_000)
+    expect(checkScene).not.toHaveBeenCalled()
+    expect(session.flush().autoSwitchedToCommentary).toBe(false)
+
+    // Returning to frame-hash preserves the saved toggle and resumes scene checks once aligned.
+    session.updateSettings({ recognitionMode: 'frame-hash' })
+    expect(session.flush().settings.autoSwitchCommentary).toBe(true)
+    expect((await session.syncNow()).phase).toBe('done')
+    await advance(2_000)
+    expect(checkScene).toHaveBeenCalled()
+  })
+
+  it('releases audio drift rate ownership cleanly when manual offset takes over', async () => {
+    vi.useFakeTimers()
+    await harness()
+    session.updateSettings({ recognitionMode: 'audio' })
+    session.setAutoSyncEnabled(true)
+    expect((await session.syncNow()).phase).toBe('done')
+    const picture = session.engine.element('official')
+    primeMediaElement(picture, { currentTime: picture.currentTime + 0.35 })
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(picture.playbackRate).toBeLessThan(1)
+    expect(session.rateArbiter.snapshot().activePriority.official).toBe('local-nudge')
+
+    await session.applyOffset(2)
+    expect(session.flush().autoSync.tracking).toBe(false)
+    expect(picture.playbackRate).toBe(1)
+    expect(session.rateArbiter.snapshot().localNudge.official).toBe(1)
+  })
+
+  it('clears the audio drift lock on disabling autoSyncEnabled and does not block live drift when disabled', async () => {
+    vi.useFakeTimers()
+    const { advance } = await harness(100)
+    session.updateSettings({ recognitionMode: 'audio', liveAutoDriftCatchup: true })
+    session.setAutoSyncEnabled(false)
+
+    // 1. Manual audio align with autoSyncEnabled=false must not leave a dormant lock.
+    expect((await session.syncNow()).phase).toBe('done')
+    expect(session.flush().autoSync.tracking).toBe(false)
+    const driftRef = (session as unknown as { drift: { locked: boolean } }).drift
+    expect(driftRef.locked).toBe(false)
+
+    // 2. Enable autoSyncEnabled, lock audio tracking, then turn it back off -> lock clears cleanly.
+    session.setAutoSyncEnabled(true)
+    expect((await session.syncNow()).phase).toBe('done')
+    expect(session.flush().autoSync.tracking).toBe(true)
+    expect(driftRef.locked).toBe(true)
+
+    session.setAutoSyncEnabled(false)
+    expect(session.flush().autoSync.tracking).toBe(false)
+    expect(driftRef.locked).toBe(false)
+
+    // Live streams behind safe target must be allowed to enter liveDrift catchup once disabled.
+    const official = session.engine.element('official')
+    const commentary = session.engine.element('commentary')
+    let posO = 190
+    let posC = 190
+    let tail = 200
+    for (const [el, pos] of [[official, posO], [commentary, posC]] as const) {
+      primeMediaElement(el, { duration: Infinity, seekableStart: 40, seekableEnd: tail, currentTime: pos })
+    }
+    let sawLiveDrift = false
+    for (let step = 0; step < 30; step++) {
+      tail += 0.5
+      posO += official.playbackRate * 0.5
+      posC += commentary.playbackRate * 0.5
+      primeMediaElement(official, { duration: Infinity, seekableStart: 40, seekableEnd: tail, currentTime: posO })
+      primeMediaElement(commentary, { duration: Infinity, seekableStart: 40, seekableEnd: tail, currentTime: posC })
+      await advance(500)
+      if (official.playbackRate > 1.01 && commentary.playbackRate > 1.01) {
+        sawLiveDrift = true
+        break
+      }
+    }
+    expect(sawLiveDrift).toBe(true)
+  })
+
+  it('keeps carried audio offset within 60 s across a near-limit commentary stall and recovery', async () => {
+    vi.useFakeTimers()
+    const { advance } = await harness(100, {
+      measureFrames: vi.fn(async request => {
+        const residual = request.fresh ? 0 : 59.9 - request.appliedOffsetSeconds
+        const total = request.appliedOffsetSeconds + residual
+        return {
+          samples: { official: 24, commentary: 24 },
+          estimate: {
+            status: 'ok' as const,
+            residualSeconds: residual,
+            totalOffsetSeconds: total,
+            direction: 'official' as const,
+            rewindSeconds: Math.abs(total),
+            confidence: 0.96,
+            officialAnchorSpread: 0.01,
+            commentaryAnchorSpread: 0.01,
+            officialEvents: 24,
+            commentaryEvents: 24,
+          },
+        }
+      }),
+    })
+    session.updateSettings({ recognitionMode: 'audio' })
+    session.setAutoSyncEnabled(true)
+    session.setSeekThreshold(0.5)
+    expect((await session.syncNow()).phase).toBe('done')
+    expect(session.flush().offsetSeconds).toBeCloseTo(59.9, 1)
+
+    const official = session.engine.element('official')
+    const commentary = session.engine.element('commentary')
+    let posO = official.currentTime
+    let posC = commentary.currentTime
+    await advance(500)
+
+    // Commentary stalls 0.35 s, then resumes while ContinuousSync slows official back into alignment.
+    posO += 0.5
+    posC += 0.15
+    primeMediaElement(official, { currentTime: posO })
+    primeMediaElement(commentary, { currentTime: posC })
+    await advance(500)
+    expect(official.playbackRate).toBeLessThan(1)
+
+    for (let step = 0; step < 45; step++) {
+      posO += official.playbackRate * 0.5
+      posC += 0.5
+      primeMediaElement(official, { currentTime: posO })
+      primeMediaElement(commentary, { currentTime: posC })
+      await advance(500)
+    }
+    expect(official.playbackRate).toBe(1)
+    expect(Math.abs(session.flush().offsetSeconds)).toBeLessThanOrEqual(60)
+    expect(Math.abs(session.flush().requestedOffsetSeconds)).toBeLessThanOrEqual(60)
+    expect(session.flush().offsetSeconds).toBeCloseTo(59.9, 1)
+  })
+
   it.each([false, true])('holds both playheads during manual seek and respects a later user pause: %s', async userPauses => {
     await harness()
     const original = session.engine.seek.bind(session.engine)

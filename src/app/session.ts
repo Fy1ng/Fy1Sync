@@ -51,12 +51,18 @@ import {
   type RoleRateLimits,
 } from '../sync/rateNudge'
 import { hasTimelineJump, type TimelineStamp } from '../sync/timelineRevision'
+import { AudioSampler } from '../sync/audioSampler'
+import { AUDIO_RATE } from '../sync/audioMatch'
+import { SourceAudioHistory } from '../sync/sourceAudioHistory'
+import type { PeerAudioJob, PeerAudioResult } from '../sync/peerAudio.worker'
+import { ContinuousSync } from '../sync/continuousSync'
+import type { AudioMonitorSnapshot } from '../sync/audioMonitor'
+import { DEBUG_BUILD } from '../core/buildMode'
 import {
   FrameHashSampler,
-  type FrameMeasureRequest,
-  type FrameMeasurement,
   type SceneCheckResult,
 } from '../sync/frameHashSampler'
+import type { MatchRequest, MatchMeasurement, MatchSampler } from '../sync/matchSampler'
 import type { HashFrame, HashMatch, SceneRelation, SceneRelationStatus } from '../sync/frameHashCore.mjs'
 import {
   AutoSwitchCommentaryController,
@@ -458,6 +464,7 @@ export interface SessionSnapshot {
     /** True while AutoSyncController is actively converging via bounded playback-rate nudge. */
     nudging: boolean
     authorized: boolean
+    tracking: boolean
     lastResult: AutoSyncRunResult | null
     /** Seconds until the scheduler's next run; null when it is off. */
     nextRunInSeconds: number | null
@@ -543,7 +550,7 @@ export interface SessionOptions {
   /** Retained as a no-op option so existing non-recognition test harnesses require no churn. */
   createSampler?: (session: Session) => unknown
   /** Optional deterministic frame-matching seam for unit tests without a Web Worker. */
-  measureFrames?: (request: FrameMeasureRequest) => Promise<FrameMeasurement>
+  measureFrames?: (request: MatchRequest) => Promise<MatchMeasurement>
   /** Optional deterministic scene-comparison seam for unit tests without a Web Worker. */
   checkScene?: (
     appliedOffsetSeconds: number,
@@ -631,8 +638,42 @@ function extractPipAudioOwner(raw: unknown): 'main' | 'pip' | null {
 
 export class Session {
   private frameSampler: FrameHashSampler | null = null
-  private frameStatus = '两路载入后开始积累共同画面'
-  get frameSyncStatus(): string { return this.frameStatus }
+  private audioSampler: AudioSampler | null = null
+  private readonly sourceAudio = { official: new SourceAudioHistory(), commentary: new SourceAudioHistory() }
+  private readonly sourceAudioSubscriptions = new Map<SourceRole, () => void>()
+  private readonly peerAudioWaiters: Record<SourceRole, Set<() => void>> = { official: new Set(), commentary: new Set() }
+  private peerAudioActive = false
+  private readonly peerAudioJobs = new Map<'encode' | 'match', AbortController>()
+
+  private get matchSampler(): MatchSampler | null {
+    return this.settingsValue.recognitionMode === 'audio' ? this.audioSampler : this.frameSampler
+  }
+  private readonly drift = new ContinuousSync(
+    rate => this.setAudioDriftLocalNudge(rate),
+    seconds => {
+      if (this.localNudgeOwner === 'manual' || this.manualNudge !== null) return
+      const common = Math.min(this.applied.official, this.applied.commentary)
+      const clamped = clampOffset(this.applied.official - this.applied.commentary + seconds)
+      this.applied = { official: common + Math.max(0, clamped), commentary: common + Math.max(0, -clamped) }
+      this.requestedOffset = offsetFromRewind(this.applied)
+    },
+    { canProbeAtRate: () => Boolean(this.audioSampler?.usesSourceClock) },
+  )
+  private previousSourceResult: AutoSyncRunResult | null = null
+
+  audioMonitorSnapshot(): AudioMonitorSnapshot | null {
+    if (!DEBUG_BUILD) return null
+    const enabled = this.settingsValue.recognitionMode === 'audio'
+    const result = this.autoSync.result
+    const terminal = this.autoSync.phase === 'done' || this.autoSync.phase === 'failed'
+    const current = enabled && terminal && result !== this.previousSourceResult ? result : null
+    const phase = !enabled || (terminal && !current) ? 'idle' : this.autoSync.phase
+    return { enabled, phase, dryRun: current?.dryRun ?? false, finishedAt: current?.finishedAt ?? null,
+      message: current?.failure?.message ?? (enabled ? this.frameSyncStatus : '在主窗口选择「音频匹配」'),
+      capture: this.audioSampler?.monitorSnapshot() ?? null }
+  }
+  private frameStatus = ''
+  get frameSyncStatus(): string { return this.frameStatus || (this.settingsValue.recognitionMode === 'audio' ? '等待两路音轨' : '两路载入后开始积累共同画面') }
   readonly engine: MediaEngine
   readonly autoSync: AutoSyncController
   readonly rateArbiter: PlaybackRateArbiter
@@ -649,7 +690,7 @@ export class Session {
   } | null = null
 
   private autoRequestRevision = 0
-  private readonly measureFramesOverride?: (request: FrameMeasureRequest) => Promise<FrameMeasurement>
+  private readonly measureFramesOverride?: (request: MatchRequest) => Promise<MatchMeasurement>
   private readonly checkSceneOverride?: SessionOptions['checkScene']
   private readonly autoSwitch = new AutoSwitchCommentaryController()
   private autoSwitchEpoch = 0
@@ -730,7 +771,7 @@ export class Session {
   private sourceGeneration: Record<SourceRole, number> = { official: 0, commentary: 0 }
   private offsetBoundary = 0
   private manualOffsetRevision = 0
-  private localNudgeOwner: 'auto' | 'manual' | null = null
+  private localNudgeOwner: 'auto' | 'manual' | 'audio-drift' | null = null
   private offsetDrain: Promise<boolean> | null = null
   private pendingOffset: {
     target: number
@@ -935,15 +976,15 @@ export class Session {
     })
     this.autoSync = new AutoSyncController(
       {
-        measureFrames: request => {
+        measureMatch: request => {
           if (this.measureFramesOverride) return this.measureFramesOverride(request)
-          this.refreshFrameCapture()
-          return this.frameSampler?.measure(request) ?? Promise.resolve({
-            samples: { official: 0, commentary: 0 }, message: '画面匹配尚未就绪，请保持两路视频播放',
+          this.refreshMatchCapture()
+          return this.matchSampler?.measure(request) ?? Promise.resolve({
+            samples: { official: 0, commentary: 0 }, message: '匹配尚未就绪，请保持两路播放',
           })
         },
         beginFreshPreCapture: () => {
-          if (this.measureFramesOverride) return null
+          if (this.measureFramesOverride || this.settingsValue.recognitionMode !== 'frame-hash') return null
           return this.frameSampler?.beginFreshPreCapture() ?? null
         },
         endFreshPreCapture: () => {
@@ -967,6 +1008,10 @@ export class Session {
         seekManualDetailed: (role, target, meta) => this.seekAutomaticallyDetailed(role, target, true, meta),
         setPlaybackRate: (role, rate) => {
           if (this.localNudgeOwner === 'manual') return
+          if (this.localNudgeOwner === 'audio-drift' && Math.abs(rate - 1) < 1e-4) return
+          if (this.localNudgeOwner === 'audio-drift') {
+            this.drift.hold()
+          }
           if (Math.abs(rate - 1) >= 1e-4) this.localNudgeOwner = 'auto'
           this.syncRateArbiterLocalNudgeBounds(role)
           this.rateArbiter.setLocalNudge(role, rate)
@@ -982,6 +1027,14 @@ export class Session {
           this.syncRateArbiterLocalNudgeBounds(role)
           return this.rateArbiter.projectedNudgeSpeed(role, rate)
         },
+        onVerified: residual => {
+          if (this.settingsValue.recognitionMode === 'audio' && this.settingsValue.autoSyncEnabled) {
+            this.drift.lock(this.clockDifference(), residual, this.now())
+          }
+        },
+        onCancel: () => this.drift.clear(),
+        trackingLocked: () => this.settingsValue.autoSyncEnabled && this.drift.locked,
+        requireVerification: () => this.settingsValue.recognitionMode === 'audio',
         playbackState: role => this.engine.playbackSample(role),
         onAppliedRewind: rewind => {
           if (this.localNudgeOwner === 'manual' || this.manualNudge !== null) return
@@ -1068,7 +1121,7 @@ export class Session {
       this.reconcileEmptySlotMainRole()
       this.reconcileAutoSwitchMute()
       this.syncRateArbiterLocalNudgeBounds()
-      this.refreshFrameCapture()
+      this.refreshMatchCapture()
       this.notify()
     })
     this.releaseBuffer = apiClient.subscribeBuffer((state) => {
@@ -1186,13 +1239,15 @@ export class Session {
       this.notify()
     })
     this.autoSync.onPhaseChange(phase => {
+      if (phase === 'sampling') this.drift.hold()
       const result = this.autoSync.result
+      if (phase === 'failed' && !result?.dryRun && result?.failure?.kind !== 'cancelled') this.drift.clear()
       this.resetPlaybackObservation()
       this.bumpAutoSwitchObservationEpoch()
       if (phase === 'done' && result?.applied && !result.failure && !result.dryRun) {
         this.playbackRecovery = null
         // Background auto-switch realign settles `markAligned` with `expectedCooldownEpoch` in `runAutoSwitchRealign`.
-        if (this.activeAutoSwitchRealign === null) {
+        if (this.activeAutoSwitchRealign === null && this.settingsValue.recognitionMode === 'frame-hash') {
           this.autoSwitch.markAligned({ clearCooldown: true })
         }
       } else if (phase === 'failed' && result && !result.dryRun && result.failure?.kind !== 'cancelled') {
@@ -1355,7 +1410,8 @@ export class Session {
         phase: this.autoSync.phase,
         nudging: this.autoSync.isRateNudging,
         authorized: this.autoSync.autoApplyAuthorized,
-        lastResult: this.autoSync.result,
+        tracking: this.drift.locked && this.settingsValue.autoSyncEnabled && this.autoSync.autoApplyAuthorized,
+        lastResult: this.autoSync.result === this.previousSourceResult ? null : this.autoSync.result,
         nextRunInSeconds:
           this.schedulerDeadline === null
             ? null
@@ -1409,12 +1465,122 @@ export class Session {
     if (active) {
       this.suspendLiveDrift(LIVE_DRIFT_COMPLETE_COOLDOWN_MS, false)
     } else {
+      this.setPeerAudioActive(false)
       this.cancelPeerSyncWait(false)
       this.rateArbiter.clearPeerGroupRate()
       this.syncPeerRateSuppression()
     }
-    this.refreshFrameCapture()
+    this.refreshMatchCapture()
     this.notify()
+  }
+
+  setPeerAudioActive(active: boolean): void {
+    if (this.peerAudioActive === active) return
+    this.peerAudioActive = active
+    if (!active) {
+      for (const job of this.peerAudioJobs.values()) job.abort()
+      for (const role of SOURCE_ROLES) this.wakePeerAudio(role)
+    }
+    this.refreshMatchCapture()
+  }
+
+  private wakePeerAudio(role: SourceRole): void {
+    for (const notify of this.peerAudioWaiters[role]) notify()
+  }
+
+  private waitForPeerAudioRange(
+    role: SourceRole,
+    seconds: number,
+    signal: AbortSignal,
+    version: number,
+    generation: number,
+  ): Promise<{ first: number; end: number } | null> {
+    const readRange = () => this.sourceAudio[role].range(this.engine.element(role).currentTime, Math.min(65, seconds))
+    const initial = readRange()
+    if (initial && initial.end - initial.first >= 4 * AUDIO_RATE) return Promise.resolve(initial)
+    if (signal.aborted || this.engine.sourceAudioStatus(role) === 'unavailable') return Promise.resolve(null)
+    return new Promise(resolve => {
+      const waiters = this.peerAudioWaiters[role]
+      let timer: ReturnType<typeof setTimeout>
+      const finish = (value: { first: number; end: number } | null) => {
+        clearTimeout(timer)
+        signal.removeEventListener('abort', onAbort)
+        waiters.delete(check)
+        resolve(value)
+      }
+      const check = () => {
+        if (signal.aborted || !this.peerSyncActive || !this.peerAudioActive || this.changingSources.has(role)
+          || this.peerReferenceRole() !== role || this.sourceRevision(role) !== generation
+          || this.sourceAudio[role].version !== version || this.engine.sourceAudioStatus(role) === 'unavailable') {
+          finish(null)
+          return
+        }
+        const range = readRange()
+        if (range && range.end - range.first >= 4 * AUDIO_RATE) finish(range)
+      }
+      const onAbort = () => finish(null)
+      timer = setTimeout(() => {
+        const range = !signal.aborted && this.sourceRevision(role) === generation
+          && this.sourceAudio[role].version === version ? readRange() : null
+        finish(range && range.end - range.first >= 4 * AUDIO_RATE ? range : null)
+      }, 2000)
+      waiters.add(check)
+      signal.addEventListener('abort', onAbort, { once: true })
+    })
+  }
+
+  peerAudioUnavailable(): boolean {
+    const role = this.peerReferenceRole()
+    return role !== null && (this.engine.getState()[role].descriptor?.kind !== 'hls'
+      || this.engine.sourceAudioStatus(role) === 'unavailable')
+  }
+
+  async exportPeerAudioFingerprint(maxSeconds: number): Promise<string | null> {
+    const result = await this.runPeerAudioJob(maxSeconds)
+    return typeof result === 'string' ? result : null
+  }
+
+  async matchPeerAudioFingerprint(payload: string): Promise<{ a: number; b: number }[] | null> {
+    const result = await this.runPeerAudioJob(65, payload)
+    return Array.isArray(result) ? result : null
+  }
+
+  private async runPeerAudioJob(seconds: number, payload?: string): Promise<PeerAudioResult> {
+    const role = this.peerReferenceRole()
+    const kind = payload === undefined ? 'encode' : 'match'
+    if (!this.peerSyncActive || !this.peerAudioActive || !role || this.changingSources.has(role)
+      || !this.sourceAudioSubscriptions.has(role) || this.peerAudioJobs.has(kind)) return null
+    const history = this.sourceAudio[role], version = history.version, generation = this.sourceRevision(role)
+    let range = history.range(this.engine.element(role).currentTime, Math.min(65, seconds))
+    const controller = new AbortController()
+    this.peerAudioJobs.set(kind, controller)
+    try {
+      if (!range || range.end - range.first < 4 * AUDIO_RATE) {
+        range = await this.waitForPeerAudioRange(role, seconds, controller.signal, version, generation)
+        if (!range || range.end - range.first < 4 * AUDIO_RATE || controller.signal.aborted) return null
+      }
+      const samples = history.copy(range.first, range.end)
+      const job: PeerAudioJob = { start: range.first / AUDIO_RATE, samples, payload }
+      const result = await new Promise<PeerAudioResult>(resolve => {
+        const worker = new Worker(new URL('../sync/peerAudio.worker.ts', import.meta.url), { type: 'module', name: 'peer-audio-matching' })
+        const timer = setTimeout(() => finish(null), 5000)
+        const finish = (value: PeerAudioResult) => {
+          clearTimeout(timer)
+          worker.terminate()
+          resolve(value)
+        }
+        worker.onmessage = (event: MessageEvent<PeerAudioResult>) => finish(event.data)
+        worker.onerror = () => finish(null)
+        controller.signal.onabort = () => finish(null)
+        try { worker.postMessage(job, [samples.buffer]) } catch { finish(null) }
+      })
+      return !controller.signal.aborted && history.version === version && generation === this.sourceRevision(role)
+        && !this.changingSources.has(role) && this.peerReferenceRole() === role ? result : null
+    } catch {
+      return null
+    } finally {
+      this.peerAudioJobs.delete(kind)
+    }
   }
 
   setPeerFollowRate(rate: number): void {
@@ -1553,17 +1719,76 @@ export class Session {
     return this.frameSampler.matchPeerFrames(refRole, remoteFrames)
   }
 
-  private refreshFrameCapture(): void {
+  private refreshMatchCapture(): void {
     const media = this.engine.getState()
+    const available = !this.disposed && !this.suspended && typeof Worker !== 'undefined'
     const dualReady = SOURCE_ROLES.every(role => media[role].status === 'ready')
+    const audioMode = this.settingsValue.recognitionMode === 'audio'
+    const localHls = audioMode && dualReady && SOURCE_ROLES.every(role => media[role].descriptor?.kind === 'hls')
     const peerRef = this.peerSyncActive ? this.peerReferenceRole() : null
-    if (this.disposed || typeof Worker === 'undefined' || (!dualReady && !this.peerSyncActive)) {
+    for (const role of SOURCE_ROLES) {
+      const needed = available && !this.changingSources.has(role) && media[role].descriptor?.kind === 'hls'
+        && (localHls || (this.peerAudioActive && role === peerRef))
+      const release = this.sourceAudioSubscriptions.get(role)
+      if (needed && !release) {
+        // Subscription can synchronously replay decoder state and notify the engine.
+        this.sourceAudioSubscriptions.set(role, () => {})
+        this.sourceAudioSubscriptions.set(role, this.engine.subscribeSourceAudio(role, block => {
+          if (block) {
+            this.sourceAudio[role].append(block)
+          } else {
+            this.sourceAudio[role].clear()
+            if (this.audioSampler?.usesSourceClock) this.drift.clear()
+          }
+          this.wakePeerAudio(role)
+        }))
+      } else if (!needed && release) {
+        this.sourceAudioSubscriptions.delete(role)
+        release()
+        this.sourceAudio[role].clear()
+      }
+    }
+    if (available && dualReady && !this.changingSources.size && audioMode) {
+      const useSource = localHls && SOURCE_ROLES.every(role => this.engine.sourceAudioStatus(role) !== 'unavailable')
+      if (this.audioSampler && useSource !== this.audioSampler.usesSourceClock) {
+        this.audioSampler.dispose()
+        this.audioSampler = null
+        this.drift.clear()
+      }
+      if (!this.audioSampler) {
+        this.frameStatus = '正在积累两路声音'
+        this.audioSampler = new AudioSampler({
+          source: useSource ? this.sourceAudio : undefined,
+          video: role => this.engine.element(role),
+          revision: role => {
+            const state = this.engine.playbackRevisions(role)
+            return `${this.sourceGeneration[role]}:${state.generation}:${state.mediaResetRevision}:${state.observationRevision}:${state.discontinuities}:${state.continuityRevision}`
+          },
+          paused: () => this.pipPresentationReduced || SOURCE_ROLES.some(role => {
+            if (this.changingSources.has(role) || this.qualityBusy[role] || this.isRoleInCommercialBreak(role)) return true
+            const descriptor = this.engine.getState()[role].descriptor
+            if (!descriptor?.url.includes('/buffer/')) return false
+            const buffer = this.bufferStates[role]
+            return buffer !== null && buffer.state !== 'ready'
+          }),
+          onStatus: status => { this.frameStatus = status; this.notify() },
+        })
+      }
+    } else if (this.audioSampler) {
+      this.audioSampler.dispose()
+      this.audioSampler = null
+      if (audioMode) this.frameStatus = ''
+    }
+
+    const localFrames = !audioMode && dualReady
+    const peerFrames = this.peerSyncActive && !this.peerAudioActive && peerRef !== null
+    if (!available || (!localFrames && !peerFrames)) {
       this.frameSampler?.dispose()
       this.frameSampler = null
       return
     }
-    // Keep the worker through short stalls and while the other role is being loaded.
-    if (this.frameSampler || (!dualReady && !peerRef)) return
+    // A peer room can still need the reference role's video history during local audio matching.
+    if (this.frameSampler || (!localFrames && !this.peerReferenceRole())) return
     this.frameSampler = new FrameHashSampler({
       video: role => this.engine.element(role),
       revision: role => {
@@ -1590,8 +1815,8 @@ export class Session {
       },
       activeRoles: () => {
         const current = this.engine.getState()
-        if (SOURCE_ROLES.every(role => current[role].status === 'ready')) return SOURCE_ROLES
-        if (!this.peerSyncActive) return []
+        if (this.settingsValue.recognitionMode === 'frame-hash' && SOURCE_ROLES.every(role => current[role].status === 'ready')) return SOURCE_ROLES
+        if (!this.peerSyncActive || this.peerAudioActive) return []
         const ref = this.peerReferenceRole()
         return ref ? [ref] : []
       },
@@ -1614,7 +1839,9 @@ export class Session {
         if (this.peerSyncActive && !measuring) return rolePaused(role)
         return SOURCE_ROLES.some(rolePaused)
       },
-      onStatus: status => { this.frameStatus = status; this.notify() },
+      onStatus: status => {
+        if (this.settingsValue.recognitionMode === 'frame-hash') { this.frameStatus = status; this.notify() }
+      },
     })
   }
 
@@ -2039,6 +2266,7 @@ export class Session {
   /** Restore playback observation, preferences and the persisted scheduler toggle. */
   async boot(): Promise<void> {
     this.suspended = false
+    this.refreshMatchCapture()
     this.startPlaybackObservation()
     void apiClient.feature('getDanmakuFeatures', undefined).then(result => {
       if (!this.disposed && result?.ok) this.configureDanmakuProcessing(result.value.preferences)
@@ -2095,14 +2323,16 @@ export class Session {
     const autoSwitchVisualChanged = resolveAutoSwitchSensitivity(next.autoSwitchSensitivity).visual
       !== resolveAutoSwitchSensitivity(previous.autoSwitchSensitivity).visual
     const liveDriftDisabled = previous.liveAutoDriftCatchup && !next.liveAutoDriftCatchup
+    const autoSyncDisabled = previous.autoSyncEnabled && !next.autoSyncEnabled
     this.settingsValue = next
     if (liveDriftDisabled) this.suspendLiveDrift(0, false)
+    if (autoSyncDisabled) this.drift.clear()
     if (filterChanged) this.filter = compileDanmakuFilter(next.danmaku.filter)
     if (autoSwitchDisabled) {
       this.onAutoSwitchDisabled()
-    } else if (autoSwitchEnabled && this.isAutoSwitchBaselineAlignedFromSync()) {
+    } else if (autoSwitchEnabled && next.recognitionMode === 'frame-hash' && this.isAutoSwitchBaselineAlignedFromSync()) {
       this.autoSwitch.markAligned({ clearCooldown: true })
-    } else if (!regionsChanged && autoSwitchVisualChanged && next.autoSwitchCommentary) {
+    } else if (!regionsChanged && autoSwitchVisualChanged && next.autoSwitchCommentary && next.recognitionMode === 'frame-hash') {
       // Visual thresholds changed: discard in-flight scene replies and reset transient timers
       // while preserving alignedBaseline, verifiedMapping, and active auto-switch ownership.
       this.bumpAutoSwitchObservationEpoch()
@@ -2115,23 +2345,27 @@ export class Session {
         seekThresholdSeconds: next.seekThresholdSeconds,
       })
     }
-    if (regionsChanged) {
+    const modeChanged = next.recognitionMode !== previous.recognitionMode
+    if (modeChanged || (regionsChanged && next.recognitionMode === 'frame-hash')) {
+      this.frameStatus = ''
+      this.previousSourceResult = this.autoSync.result
+      ++this.autoRequestRevision
       this.autoSync.cancel(false)
-      this.resetAutoSwitchObservation(this.monotonicNow())
+      if (next.recognitionMode === 'audio') {
+        this.onAutoSwitchDisabled()
+      } else {
+        this.resetAutoSwitchObservation(this.monotonicNow())
+      }
+    }
+    if (regionsChanged) {
       this.frameSampler?.dispose()
       this.frameSampler = null
-      this.refreshFrameCapture()
     }
+    if (modeChanged || regionsChanged) this.refreshMatchCapture()
   }
 
   updateSettings(patch: AppSettingsPatch): void {
-    if (patch.recognitionMode !== undefined || patch.frameHashRegions || patch.frameHashMasks) {
-      this.autoSync.cancel(false)
-      this.frameSampler?.dispose()
-      this.frameSampler = null
-    }
     this.persistSettingsPatch(patch)
-    this.refreshFrameCapture()
     this.notify()
   }
 
@@ -2426,6 +2660,7 @@ export class Session {
   }
   endSourceChange(role: SourceRole, generation: number): void {
     if (generation !== this.sourceGeneration[role] || !this.changingSources.delete(role)) return
+    this.refreshMatchCapture()
     this.syncAutoDanmaku()
     this.resetPlaybackObservation()
     this.reconcileEmptySlotMainRole()
@@ -3462,6 +3697,7 @@ export class Session {
     const now = this.monotonicNow()
     let previousPausedAt: Record<SourceRole, number | null> | null = null
     if (!playing) {
+      this.drift.hold()
       this.abortReconnectCatchupWait()
       this.clearReconnectCatchup()
       if (wasPlaying) {
@@ -3678,6 +3914,12 @@ export class Session {
       || this.autoSync.isRunning
       || this.autoSync.isActive
       || this.autoSync.isRateNudging
+      || this.localNudgeOwner === 'audio-drift'
+      || (this.settingsValue.recognitionMode === 'audio'
+        && this.settingsValue.autoSyncEnabled
+        && this.autoSync.autoApplyAuthorized
+        && this.drift.locked
+        && !this.audioSampler?.usesSourceClock)
       || this.manualNudge !== null
       || this.offsetDrain !== null
       || this.pendingOffset !== null
@@ -4310,7 +4552,8 @@ export class Session {
     if (this.disposed) return false
     this.suspendLiveDrift(LIVE_DRIFT_COMPLETE_COOLDOWN_MS, false)
     this.cancelManualNudge(false)
-    this.autoSync.cancel(false)
+    this.drift.interrupt()
+    this.autoSync.interrupt()
     this.resetAutoSwitchObservation(this.monotonicNow())
     ++this.playbackIntentRevision
     const intent = this.playbackIntentRevision
@@ -4438,7 +4681,8 @@ export class Session {
     this.playbackRecovery = null
     this.resetPlaybackObservation()
     this.resetAutoSwitchObservation(this.monotonicNow())
-    this.autoSync.cancel(false)
+    this.drift.interrupt()
+    this.autoSync.interrupt()
     ++this.autoRequestRevision
     const automatic = this.automaticSeek
     const activeOffset = this.activeOffsetSeek
@@ -5788,7 +6032,22 @@ export class Session {
     return MANUAL_DIRECT_NUDGE_THRESHOLD_SECONDS
   }
 
+  private setAudioDriftLocalNudge(rate: number): void {
+    if (this.localNudgeOwner === 'manual' || this.localNudgeOwner === 'auto') return
+    if (Math.abs(rate - 1) >= 1e-4) {
+      this.localNudgeOwner = 'audio-drift'
+      this.syncRateArbiterLocalNudgeBounds('official')
+      this.rateArbiter.setLocalNudge('official', rate)
+      return
+    }
+    if (this.localNudgeOwner === 'audio-drift') {
+      this.localNudgeOwner = null
+      this.rateArbiter.clearLocalNudge('official')
+    }
+  }
+
   private setManualLocalNudge(role: SourceRole, rate: number): void {
+    if (this.localNudgeOwner === 'audio-drift') this.drift.hold()
     this.localNudgeOwner = 'manual'
     this.syncRateArbiterLocalNudgeBounds(role)
     this.rateArbiter.setLocalNudge(role, rate)
@@ -6999,7 +7258,9 @@ export class Session {
             }
         this.notify()
         // Failure keeps the prompt. Neither this call nor a scheduler tick can re-arm it.
-        if (!anyCommercial && this.settingsValue.autoSyncEnabled && this.autoSync.autoApplyAuthorized && this.canObservePlayback()) {
+        if (!anyCommercial && this.settingsValue.autoSyncEnabled && this.autoSync.autoApplyAuthorized && this.canObservePlayback()
+          && (!this.drift.locked || isReconnect)) {
+          this.drift.clear()
           if (laggingInfo.roles.length > 0) {
             void this.catchupAndRecoverySync(laggingInfo.roles)
           } else {
@@ -7059,6 +7320,7 @@ export class Session {
     if (this.reconcileAutoSwitchMute() || roleChangedOnTick) {
       this.notify()
     }
+    this.trackDrift(at, paired)
     this.evaluateLiveDrift(at, timerLateMs, samples, media, enabled)
     if (this.settingsValue.autoSwitchCommentary) {
       if (!this.canCheckAutoSwitchScene()) {
@@ -7070,6 +7332,77 @@ export class Session {
     if (at - this.diagnosticNotifyAt >= 1000) {
       this.diagnosticNotifyAt = at
       this.notify()
+    }
+  }
+
+  private clockDifference(): number {
+    return this.engine.element('official').currentTime - this.engine.element('commentary').currentTime
+  }
+
+  private trackDrift(at: number, paired: boolean): void {
+    if (!this.drift.locked) return
+    const running = () => this.settingsValue.recognitionMode === 'audio'
+      && this.settingsValue.autoSyncEnabled
+      && this.autoSync.autoApplyAuthorized
+      && this.playingValue
+      && this.canObservePlayback()
+      && !this.suspended
+      && !this.pipPresentationReduced
+      && !this.autoSync.isRunning
+      && !this.autoSync.isActive
+      && !this.autoSync.isRateNudging
+      && this.manualNudge === null
+      && this.offsetDrain === null
+      && this.pendingOffset === null
+      && this.automaticSeek === null
+      && this.activeOffsetSeek === null
+      && this.activePlaybackSeek === null
+      && this.playbackPending === 0
+      && !this.syncingLiveForAlign
+      && !this.reconnectCatchupActive
+      && this.reconnectCatchupInFlight.size === 0
+      && this.changingSources.size === 0
+      && this.revivingBuffer.size === 0
+      && this.peerWaitHold === null
+      && !SOURCE_ROLES.some(role => this.qualityBusy[role] || this.isRoleInCommercialBreak(role))
+      && SOURCE_ROLES.every(role => {
+        const video = this.engine.element(role)
+        return !video.paused && !video.ended && !video.seeking && video.readyState >= 3
+      })
+    if (!paired || !running()) { this.drift.hold(); return }
+    const picture = this.engine.element('official'), commentary = this.engine.element('commentary')
+    const headroom = (currentBufferedEnd(picture) ?? picture.currentTime) - picture.currentTime
+    const driftEvent = this.drift.tick(picture.currentTime, commentary.currentTime, at, headroom, this.settingsValue.seekThresholdSeconds)
+    if (driftEvent) {
+      this.drift.clear()
+      if (driftEvent === 'drift') {
+        // Drop pre-discontinuity history before reacquiring the content match.
+        this.audioSampler?.dispose()
+        this.audioSampler = null
+      }
+      void this.executeSync(false)
+      return
+    }
+    const sampler = this.audioSampler
+    if (sampler) {
+      const probeSeconds = this.drift.unconfirmedMs(at) > 10_000 ? 16 : 6.144
+      void this.drift.probe(
+        at,
+        () => sampler.probeResidual(probeSeconds),
+        () => sampler === this.audioSampler && running() ? this.clockDifference() : null,
+        () => this.now(),
+      ).then(confirmedAligned => {
+        if (
+          confirmedAligned
+          && !this.disposed
+          && this.drift.locked
+          && this.playbackRecovery?.kind === 'stall'
+          && this.playbackRecovery.behindSeconds === undefined
+        ) {
+          this.playbackRecovery = null
+          this.notify()
+        }
+      })
     }
   }
 
@@ -7422,7 +7755,7 @@ export class Session {
     // Re-cancel any residual nudge or post-seek settle watch started while awaiting offsetDrain.
     this.cancelManualNudge(false)
     if (authorize) {
-      this.refreshFrameCapture()
+      this.refreshMatchCapture()
       if (this.frameSampler?.hasFatalError) {
         this.frameSampler.recoverWorker()
       }
@@ -7471,6 +7804,7 @@ export class Session {
       this.autoSync.authorize()
       this.startScheduler()
     } else {
+      this.drift.clear()
       this.stopScheduler()
     }
   }
@@ -7542,6 +7876,10 @@ export class Session {
     role: SourceRole,
     options?: { preserveAutoSwitchOwnership?: boolean; preserveNewerThanGen?: number },
   ): void {
+    this.previousSourceResult = this.autoSync.result
+    this.audioSampler?.dispose()
+    this.audioSampler = null
+    this.wakePeerAudio(role)
     this.cancelPeerSyncWait(false)
     this.emitManualIntervention('source-change')
     const peerRef = this.peerSyncActive ? this.peerReferenceRole() : null
@@ -8036,6 +8374,7 @@ export class Session {
   private canCheckAutoSwitchScene(): boolean {
     return !this.disposed
       && !this.suspended
+      && this.settingsValue.recognitionMode === 'frame-hash'
       && this.settingsValue.autoSwitchCommentary
       && this.playingValue
       && this.canObservePlayback()
@@ -8151,7 +8490,7 @@ export class Session {
           .then(() => this.checkSceneOverride!(appliedOffsetSeconds, options))
           .then((raw): SceneCheckResult => (typeof raw === 'string' ? { status: raw } : raw))
       }
-      this.refreshFrameCapture()
+      this.refreshMatchCapture()
       if (!this.frameSampler) return Promise.resolve({ status: 'insufficient' })
       // Omit `sensitivity` override so FrameHashSampler reads live `config().sceneSensitivity`
       // before and after worker execution to discard replies if sensitivity changes mid-flight.
@@ -8361,6 +8700,7 @@ export class Session {
   }
 
   private stopScheduler(): void {
+    this.drift.hold()
     this.autoSync.stopScheduler()
     this.schedulerDeadline = null
     this.notify()
@@ -11336,6 +11676,7 @@ export class Session {
    */
   suspend(): void {
     this.suspended = true
+    this.refreshMatchCapture()
     this.abortReconnectCatchupWait()
     this.clearReconnectCatchup()
     this.bufferReconnectPending.clear()
@@ -11377,6 +11718,7 @@ export class Session {
     this.pausedAtMs.commentary = null
     this.castActive = false
     this.liveDrift.resetAll()
+    this.drift.clear()
     this.cancelManualNudge(false)
     this.localNudgeOwner = null
     this.rateArbiter.resetAll()
@@ -11416,6 +11758,14 @@ export class Session {
     this.douyinCooldownListeners.clear()
     this.sendPendingListeners.clear()
     this.autoSync.dispose()
+    for (const job of this.peerAudioJobs.values()) job.abort()
+    for (const release of this.sourceAudioSubscriptions.values()) release()
+    this.sourceAudioSubscriptions.clear()
+    for (const role of SOURCE_ROLES) {
+      this.sourceAudio[role].clear()
+      this.wakePeerAudio(role)
+    }
+    this.audioSampler?.dispose()
     this.frameSampler?.dispose()
     this.engine.dispose()
     this.listeners.clear()

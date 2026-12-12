@@ -31,6 +31,7 @@ import { Range, Segmented, Sheet, SideTabs, Switch, useSlidingIndicator } from '
 import { canAnimateElement, EASE_OUT } from './motion'
 import { PipSettings } from './pip/PipSettings'
 import { remember, useRemembered } from '../app/remembered'
+import { MatchMethodSelect } from './sync'
 import { FrameHashSettings } from './FrameHashSettings'
 import { isReadOnlyDanmakuRoom } from '../../server/danmaku/types'
 import { PlatformAccount } from './login/PlatformAccount'
@@ -638,39 +639,44 @@ function AlignPrefs(): React.ReactNode {
   const session = useSession()
   const { settings } = useSessionSnapshot()
   const sensitivity = settings.autoSwitchSensitivity
+  const audioMode = settings.recognitionMode === 'audio'
   const autoSwitchOn = settings.autoSwitchCommentary
+  const autoSwitchActive = autoSwitchOn && !audioMode
   const balancedDefaults = AUTO_SWITCH_SENSITIVITY_PRESETS.balanced
   const customAtDefault = sensitivity.visual === balancedDefaults.visual
     && sensitivity.divergeSeconds === balancedDefaults.divergeSeconds
     && sensitivity.recoverSeconds === balancedDefaults.recoverSeconds
   return (
     <Group title="对齐">
-      <Switch label="画面不一致时自动切解说" detail="对齐后若两路画面持续不一致，自动切换到解说画面"
-        checked={autoSwitchOn}
+      <div className="field-stack"><span className="field-label">匹配方式</span><MatchMethodSelect /></div>
+      <Switch label="画面不一致时自动切解说"
+        detail={audioMode ? '音频匹配模式下已暂停，切回「画面指纹」自动恢复' : '对齐后若两路画面持续不一致，自动切换到解说画面'}
+        disabled={audioMode}
+        checked={autoSwitchActive}
         onChange={(checked) => session.setAutoSwitchCommentary(checked)} />
       <Switch label="画面恢复后自动切回主画面" detail="两路重新回到同一比赛画面时，自动切回主画面"
-        disabled={!autoSwitchOn}
+        disabled={!autoSwitchActive}
         checked={settings.autoSwitchBackToOfficial}
         onChange={(checked) => session.updateSettings({ autoSwitchBackToOfficial: checked })} />
       <div className="field-stack">
         <span className="field-label">切换灵敏度</span>
         <Segmented
           label="切换灵敏度"
-          disabled={!autoSwitchOn}
+          disabled={!autoSwitchActive}
           value={sensitivity.preset}
           onChange={(preset) => session.updateSettings({ autoSwitchSensitivity: { preset } })}
           options={AUTO_SWITCH_SENSITIVITY_OPTIONS}
         />
         <p className="muted">{describeSensitivityPreset(sensitivity)}</p>
         {sensitivity.preset === 'custom' && (
-          <div className={`auto-switch-custom ${!autoSwitchOn ? 'is-disabled' : ''}`.trim()}>
+          <div className={`auto-switch-custom ${!autoSwitchActive ? 'is-disabled' : ''}`.trim()}>
             <Range
               label="画面差异灵敏度"
               value={sensitivity.visual}
               min={AUTO_SWITCH_VISUAL_MIN}
               max={AUTO_SWITCH_VISUAL_MAX}
               step={AUTO_SWITCH_VISUAL_STEP}
-              disabled={!autoSwitchOn}
+              disabled={!autoSwitchActive}
               format={(value) => `${value}%（${describeVisualSensitivity(value)}）`}
               onChange={(visual) => session.updateSettings({ autoSwitchSensitivity: { preset: 'custom', visual } })}
             />
@@ -680,7 +686,7 @@ function AlignPrefs(): React.ReactNode {
               min={AUTO_SWITCH_DIVERGE_MIN_SECONDS}
               max={AUTO_SWITCH_DIVERGE_MAX_SECONDS}
               step={AUTO_SWITCH_SECONDS_STEP}
-              disabled={!autoSwitchOn}
+              disabled={!autoSwitchActive}
               format={(value) => `${formatSensitivitySeconds(value)} 秒`}
               onChange={(divergeSeconds) => session.updateSettings({ autoSwitchSensitivity: { preset: 'custom', divergeSeconds } })}
             />
@@ -690,7 +696,7 @@ function AlignPrefs(): React.ReactNode {
               min={AUTO_SWITCH_RECOVER_MIN_SECONDS}
               max={AUTO_SWITCH_RECOVER_MAX_SECONDS}
               step={AUTO_SWITCH_SECONDS_STEP}
-              disabled={!autoSwitchOn || !settings.autoSwitchBackToOfficial}
+              disabled={!autoSwitchActive || !settings.autoSwitchBackToOfficial}
               format={(value) => `${formatSensitivitySeconds(value)} 秒`}
               onChange={(recoverSeconds) => session.updateSettings({ autoSwitchSensitivity: { preset: 'custom', recoverSeconds } })}
             />
@@ -699,7 +705,7 @@ function AlignPrefs(): React.ReactNode {
               <button
                 type="button"
                 className="btn-quiet small"
-                disabled={!autoSwitchOn || customAtDefault}
+                disabled={!autoSwitchActive || customAtDefault}
                 onClick={() => session.updateSettings({
                   autoSwitchSensitivity: {
                     preset: 'custom',

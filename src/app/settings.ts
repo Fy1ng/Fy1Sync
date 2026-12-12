@@ -29,7 +29,7 @@ export type CameraUpscaleTier = 'off' | 'performance' | 'quality'
 /** Default YouTube live stream target quality. */
 export type YouTubeDefaultQuality = '1080p' | '1440p' | 'highest'
 /** Previous saved mode values are normalized to frame-hash when settings are loaded. */
-export type RecognitionMode = 'frame-hash'
+export type RecognitionMode = 'frame-hash' | 'audio'
 
 export interface DanmakuSettings {
   enabled: boolean
@@ -247,7 +247,7 @@ export function mergeSettings(raw: unknown): AppSettings {
     liveAutoDriftCatchup: boolean(stored.liveAutoDriftCatchup, defaults.liveAutoDriftCatchup),
     showManualAdjustControls: boolean(stored.showManualAdjustControls, defaults.showManualAdjustControls),
     savedRoomSystemNotice: boolean(stored.savedRoomSystemNotice, defaults.savedRoomSystemNotice),
-    recognitionMode: 'frame-hash',
+    recognitionMode: stored.recognitionMode === 'audio' ? 'audio' : 'frame-hash',
     frameHashRegions: {
       official: normalizeBasicClockRoi(stored.frameHashRegions?.official) ?? { x: 0, y: 0, w: 1, h: 1 },
       commentary: normalizeBasicClockRoi(stored.frameHashRegions?.commentary) ?? { x: 0, y: 0, w: 1, h: 1 },

@@ -41,6 +41,18 @@ describe('frame-matching-only alignment menu and Huya official fallback prompt',
     expect(screen.queryByRole('button', { name: '仅测量' })).toBeNull()
     expect(screen.getByRole('button', { name: '调整匹配区域' })).toBeInTheDocument()
     expect(screen.getByText(/两路需有相同视角/)).toBeInTheDocument()
+
+    // Switching to audio mode pauses auto-switch commentary in UI while keeping 仅测量 hidden in non-debug builds.
+    fireEvent.click(screen.getByRole('radio', { name: '音频匹配' }))
+    await waitFor(() => {
+      expect(screen.getByText(/音频匹配模式下已暂停/)).toBeInTheDocument()
+    })
+    expect(screen.queryByRole('button', { name: '仅测量' })).toBeNull()
+    expect(screen.getByRole('switch', { name: /画面不一致时自动切解说/ })).toBeDisabled()
+    fireEvent.click(screen.getByRole('radio', { name: '画面指纹' }))
+    await waitFor(() => {
+      expect(screen.getByRole('switch', { name: /画面不一致时自动切解说/ })).not.toBeDisabled()
+    })
   })
 
   it('prompts to switch to Huya official stream when 1080p YouTube lags and loads Huya on confirm', async () => {

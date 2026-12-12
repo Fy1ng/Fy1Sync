@@ -284,11 +284,14 @@ export async function disconnectDanmaku(page: Page): Promise<void> {
 }
 
 export async function openAlignOptions(page: Page): Promise<Locator> {
+  const trigger = page.getByRole('button', { name: '对齐选项', exact: true })
   const panel = page.getByRole('dialog', { name: '对齐选项', exact: true })
-  if (!(await panel.isVisible())) {
+  if ((await trigger.getAttribute('aria-expanded')) !== 'true') {
+    if (await panel.isVisible()) await expect(panel).toBeHidden()
     await revealOverlay(page)
-    await openPopoverTrigger(page.getByRole('button', { name: '对齐选项', exact: true }))
+    await openPopoverTrigger(trigger)
   }
+  await expect(panel).toHaveAttribute('data-popover-open', 'true')
   await expect(panel).toBeVisible()
   return panel
 }

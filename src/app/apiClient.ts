@@ -14,6 +14,7 @@ import { DOUYIN_LOGIN_CHANGED_EVENT } from '../core/douyinMessage'
 import { notifyLoginStateChanged } from '../core/loginEvents'
 import { clearRememberedDanmakuColorsForAccount } from '../core/danmakuColor'
 import { errorDetails } from '../core/errorDetails'
+import { DEBUG_BUILD } from '../core/buildMode'
 import type { BrowserImportMethods } from '../../electron/browserImportContracts'
 
 export type ApiResult<T> =
@@ -228,6 +229,10 @@ export class ApiClient {
 
   // The page-drawn title bar's window controls; each acts on the window that asks.
   getWindowState() { return this.request('getWindowState', undefined) }
+  openAudioMonitor(): Promise<ApiResult<null>> {
+    if (!DEBUG_BUILD) return Promise.resolve({ ok: false, code: 'unknown-method', message: '当前版本未启用该功能' })
+    return this.request('openAudioMonitor', undefined)
+  }
   windowControl(action: DesktopMethods['windowControl']['args']['action']) { return this.request('windowControl', { action }) }
   subscribeWindowState(listener: (state: WindowState) => void): () => void {
     try { return this.bridge().subscribeWindowState?.(listener) ?? (() => {}) } catch { return () => {} }
