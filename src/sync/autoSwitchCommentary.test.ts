@@ -335,9 +335,10 @@ describe('AutoSwitchCommentaryController', () => {
 
     const sensitive = resolveAutoSwitchSensitivity({ preset: 'sensitive' })
     expect(sensitive.visual).toBe(AUTO_SWITCH_SENSITIVITY_PRESETS.sensitive.visual)
-    expect(sensitive.divergeSwitchMs).toBe(3500)
+    expect(sensitive.divergeSwitchMs).toBe(3000)
     expect(sensitive.recoverSwitchMs).toBe(2000)
-    expect(sensitive.minDwellMs).toBeLessThan(MIN_DWELL_MS)
+    expect(sensitive.minDwellMs).toBe(2500)
+    expect(sensitive.reswitchHysteresisMs).toBe(1500)
 
     const conservative = resolveAutoSwitchSensitivity({ preset: 'conservative' })
     expect(conservative.visual).toBe(AUTO_SWITCH_SENSITIVITY_PRESETS.conservative.visual)

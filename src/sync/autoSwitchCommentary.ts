@@ -62,7 +62,7 @@ export const AUTO_SWITCH_SENSITIVITY_PRESETS: Record<
 > = {
   conservative: { visual: 25, divergeSeconds: 9, recoverSeconds: 4 },
   balanced: { visual: DEFAULT_SCENE_SENSITIVITY, divergeSeconds: DIVERGE_SWITCH_MS / 1000, recoverSeconds: RECOVER_SWITCH_MS / 1000 },
-  sensitive: { visual: 75, divergeSeconds: 3.5, recoverSeconds: 2 },
+  sensitive: { visual: 75, divergeSeconds: 3, recoverSeconds: 2 },
 }
 
 export const DEFAULT_AUTO_SWITCH_SENSITIVITY: AutoSwitchSensitivitySettings = {

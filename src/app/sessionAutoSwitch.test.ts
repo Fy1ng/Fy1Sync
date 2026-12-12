@@ -2364,13 +2364,13 @@ describe('Session auto-switch commentary integration', () => {
       },
     })
     try {
-      // 1. Sensitive preset sends visual = 75 and switches after 3.5 s (8 ticks: anchor at 0 + 7 * 500 ms = 3500 ms).
+      // 1. Sensitive preset sends visual = 75 and switches after 3 s (7 ticks: anchor at 0 + 6 * 500 ms = 3000 ms).
       immediateRelation = 'matched'
       await h.tick(4)
       expect(seenSensitivities.at(-1)).toBe(75)
 
       immediateRelation = 'diverged'
-      await h.tick(7)
+      await h.tick(6)
       expect(h.session.snapshot.mainRole).toBe('official')
       await h.tick(1)
       expect(h.session.snapshot.mainRole).toBe('commentary')
