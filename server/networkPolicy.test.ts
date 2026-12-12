@@ -198,6 +198,35 @@ describe('system proxy route policy', () => {
       .toEqual({ type: 'PAC' })
   })
 
+  it('bypasses the short system route cache in summary() without breaking active contexts or evicting unrelated cache entries', async () => {
+    let now = 0
+    let osProxy = 'PROXY 127.0.0.1:7890'
+    const resolve = vi.fn(async () => osProxy)
+    const policy = new NetworkPolicy(resolve, () => 'direct', () => now, 15_000)
+
+    const activeContext = policy.context('youtube')
+    expect(await activeContext.route('https://www.youtube.com/')).toMatchObject({ kind: 'http' })
+    expect(await policy.summary()).toEqual({ type: 'HTTP' })
+    // Cache now holds the 3 summary URLs; fill to 256 with an unrelated entry right behind them.
+    const unrelatedUrl = 'https://unrelated-first.invalid/live'
+    expect(await policy.context('youtube').route(unrelatedUrl)).toMatchObject({ kind: 'http' })
+    for (let i = 0; i < 252; i++) {
+      await policy.context('youtube').route(`https://fill-${i}.invalid/live`)
+    }
+
+    // Toggle OS proxy off within the 15s cache window without calling invalidate().
+    osProxy = 'DIRECT'
+    now = 1_000
+    expect(await policy.summary()).toEqual({ type: 'direct' })
+    // Active context preserves its memoized route; a new context immediately sees the refreshed direct route.
+    expect(await activeContext.route('https://www.youtube.com/')).toMatchObject({ kind: 'http' })
+    expect(await policy.context('youtube').route('https://www.youtube.com/')).toEqual({ kind: 'direct' })
+    // Overwriting existing summary URLs in a full cache must not evict the unrelated cached entry.
+    const callsBefore = resolve.mock.calls.length
+    expect(await policy.context('youtube').route(unrelatedUrl)).toMatchObject({ kind: 'http' })
+    expect(resolve.mock.calls.length).toBe(callsBefore)
+  })
+
   it('routes YouTube and Twitch media through dedicated platform proxies in platform mode without bleeding into domestic or service contexts', async () => {
     const resolve = vi.fn(async () => 'PROXY 127.0.0.1:9999')
     let media: MediaNetworkOptions = {

@@ -96,22 +96,6 @@ function BrowserLoginImportProviderHost({ children, onOpenChange }: {
     } catch { /* Ignore caller cleanup errors. */ }
   }
 
-  const switchToManual = (current: Extract<ImportRequest, { mode: 'browser' }>): void => {
-    if (!current.platform) return
-    setRequest(active => {
-      if (!active || active.id !== current.id) return active
-      return {
-        mode: 'manual',
-        id: crypto.randomUUID(),
-        sessionId: current.sessionId,
-        platform: current.platform!,
-        accountId: current.accountId,
-        onImported: current.onImported,
-        onClose: current.onClose,
-      }
-    })
-  }
-
   return <ImportContext.Provider value={{
     open: (platform, accountId, options) => {
       const sessionId = crypto.randomUUID()
@@ -129,7 +113,6 @@ function BrowserLoginImportProviderHost({ children, onOpenChange }: {
       <BrowserImportDialog
         key={request.id}
         request={request}
-        onSwitchToManual={() => switchToManual(request)}
         onImported={(platform) => notifyImported(request.sessionId, platform, request.onImported)}
         onClose={() => closeRequest(request)}
       />
@@ -218,13 +201,11 @@ export async function refreshAccounts(outcomes?: readonly BrowserImportOutcome[]
   return douyuAccounts ? douyuAccounts.accounts : null
 }
 
-function BrowserImportDialog({ request, onSwitchToManual, onImported, onClose }: {
+function BrowserImportDialog({ request, onImported, onClose }: {
   request: Extract<ImportRequest, { mode: 'browser' }>
-  onSwitchToManual: () => void
   onImported: (platform: LoginPlatform) => void
   onClose: () => void
 }): React.ReactNode {
-  const imports = useContext(ImportContext)
   const [profiles, setProfiles] = useState<BrowserImportProfile[]>([])
   const [browserName, setBrowserName] = useState('')
   const [profileId, setProfileId] = useState('')
@@ -280,7 +261,13 @@ function BrowserImportDialog({ request, onSwitchToManual, onImported, onClose }:
       if (!live.current) return
       if (!result.ok) { setError(result.message); setErrorCode(result.code); return }
       setProfiles(result.value.profiles); setSupported(result.value.supported)
-      const first = result.value.profiles.find(profile => profile.browserName === 'Microsoft Edge' && profile.isDefault) ?? result.value.profiles[0]
+      const preferredBrowser = result.value.defaultBrowser
+      const first = (preferredBrowser
+        ? result.value.profiles.find(profile => profile.browser === preferredBrowser && profile.isDefault)
+          ?? result.value.profiles.find(profile => profile.browser === preferredBrowser)
+        : undefined)
+        ?? result.value.profiles.find(profile => profile.browserName === 'Microsoft Edge' && profile.isDefault)
+        ?? result.value.profiles[0]
       setBrowserName(first?.browserName ?? ''); setProfileId(first?.id ?? '')
     } finally { pending.current = false; if (live.current) setPhase('choose') }
   }
@@ -458,6 +445,7 @@ function BrowserImportDialog({ request, onSwitchToManual, onImported, onClose }:
   const selectedProfile = profiles.find(profile => profile.id === profileId) ?? null
   const suggestClose = errorCode === 'browser-import-browser-in-use' || errorCode === 'browser-import-timeout'
   const hasDouyu = preview?.accounts.some(account => account.platform === 'douyu' && selected.includes(account.id))
+  const confirmYoutubeAccount = confirmYoutubeId ? preview?.accounts.find(account => account.id === confirmYoutubeId) : undefined
   const title = request.platform ? `从浏览器导入 ${IMPORT_PLATFORM_NAMES[request.platform]} 账号` : '批量导入账号'
 
   return <Sheet title={title} onClose={close}>
@@ -479,23 +467,11 @@ function BrowserImportDialog({ request, onSwitchToManual, onImported, onClose }:
           {choices.map(profile => <option key={profile.id} value={profile.id}>{profile.name}{profile.isDefault ? '（默认）' : ''}</option>)}
         </select></label>
       </div>
-      {!supported && <div className="row-split account-row-split">
-        <p role="status">仅支持在 Windows 导入浏览器账号</p>
-        {request.platform && imports && (
-          <button type="button" className="btn-quiet small" disabled={busy} onClick={onSwitchToManual}>
-            改用手动导入 Cookie
-          </button>
-        )}
-      </div>}
+      {!supported && <p role="status">仅支持在 Windows 导入浏览器账号</p>}
       {supported && !profiles.length && phase !== 'loading' && <p role="status">未找到浏览器用户。打开 Edge、Chrome、Brave 等 Chromium 内核浏览器或 Firefox 后，请刷新浏览器列表。</p>}
       <div className="browser-import-toolbar">
         <div className="browser-import-toolbar-actions">
           <button type="button" className="btn-quiet small" disabled={busy} onClick={() => void load()}>刷新浏览器列表</button>
-          {supported && request.platform && imports && (
-            <button type="button" className="btn-quiet small" disabled={busy} onClick={onSwitchToManual}>
-              手动导入 Cookie
-            </button>
-          )}
         </div>
         <div className="browser-import-toolbar-actions">
           <button type="button" ref={closeTriggerRef}
@@ -538,9 +514,13 @@ function BrowserImportDialog({ request, onSwitchToManual, onImported, onClose }:
         </div>
         {confirmYoutubeId && phase === 'preview' && <div className="writes-confirm browser-import-close-confirm" role="alertdialog" aria-label="确认勾选 YouTube 浏览器导入">
           <p className="note-warn">
-            {youtubeLogin === 'official'
-              ? '检测到已有独立窗口登录态，不建议使用浏览器导入覆盖。日常浏览器在后台会自动轮换 Google 登录凭据，导入后很容易失效并触发真人验证。'
-              : '不建议从日常浏览器导入 YouTube。日常浏览器在后台会自动轮换 Google 登录凭据，导入后很容易频繁失效并触发真人验证；更稳妥的方式是在 YouTube 账号页使用独立窗口登录。'}
+            {confirmYoutubeAccount?.youtubeBoundSession
+              ? (youtubeLogin === 'official'
+                ? '检测到已有独立窗口登录态，且该浏览器开启了硬件设备绑定（DBSC），导入的 YouTube 凭据通常约 10 分钟就会失效并触发真人验证。强烈建议保留独立窗口登录态。'
+                : '检测到该浏览器开启了硬件设备绑定（DBSC），导入的 YouTube 凭据通常约 10 分钟就会失效并触发真人验证。强烈建议在 YouTube 账号页使用「独立窗口登录」以长期稳定保活。')
+              : youtubeLogin === 'official'
+                ? '检测到已有独立窗口登录态，不建议使用浏览器导入覆盖。日常浏览器在后台会自动轮换 Google 登录凭据，导入后很容易失效并触发真人验证。'
+                : '不建议从日常浏览器导入 YouTube。日常浏览器在后台会自动轮换 Google 登录凭据，导入后很容易频繁失效并触发真人验证；更稳妥的方式是在 YouTube 账号页使用独立窗口登录。'}
           </p>
           <span className="row-end">
             <button type="button" ref={cancelYoutubeConfirmRef} className="btn-quiet small" disabled={busy} onClick={cancelYoutubeConfirm}>暂不勾选</button>
@@ -578,7 +558,9 @@ function AccountChoice({ account, checked, disabled, youtubeWarning, onChange }:
   const name = IMPORT_PLATFORM_NAMES[account.platform]
   const username = account.username || name
   const warningNote = !account.message && account.state === 'ready' && youtubeWarning
-    ? (youtubeWarning === 'official' ? '已有独立窗口登录态，不建议使用浏览器导入' : '日常浏览器会轮换凭据，导入后易失效，建议使用独立窗口登录')
+    ? (account.youtubeBoundSession
+      ? '检测到硬件设备绑定（DBSC），导入后约 10 分钟即失效，建议改用独立窗口登录'
+      : youtubeWarning === 'official' ? '已有独立窗口登录态，不建议使用浏览器导入' : '日常浏览器会轮换凭据，导入后易失效，建议使用独立窗口登录')
     : undefined
   const note = account.message ?? warningNote
   return <label className={`browser-import-account ${account.state === 'ready' ? '' : 'is-unavailable'}`}>

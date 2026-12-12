@@ -384,16 +384,13 @@ describe('YouTube browser import protection', () => {
     fireEvent.click(screen.getByRole('button', { name: '从浏览器导入' }))
     const dialogs = await screen.findAllByRole('dialog', { name: '从浏览器导入 斗鱼 账号' })
     expect(dialogs).toHaveLength(1)
-    const manualSwitch = within(dialogs[0]!).getByRole('button', { name: '手动导入 Cookie' })
-    await waitFor(() => expect(manualSwitch).toBeEnabled())
+    await waitFor(() => expect(within(dialogs[0]!).getByRole('button', { name: '识别账号' })).toBeEnabled())
+    // Browser import dialog does not expose redundant manual-import switch buttons.
+    expect(within(dialogs[0]!).queryByRole('button', { name: '手动导入 Cookie' })).toBeNull()
+    expect(within(dialogs[0]!).queryByRole('button', { name: '改用手动导入 Cookie' })).toBeNull()
 
-    // Switching from browser import to manual import must NOT fire onClose early.
-    fireEvent.click(manualSwitch)
-    const manualDialog = await screen.findByRole('dialog', { name: '导入 斗鱼 Cookie' })
-    expect(onClose).not.toHaveBeenCalled()
-
-    // Closing the switched manual dialog fires onClose exactly once with imported=false.
-    fireEvent.click(within(manualDialog).getByRole('button', { name: '取消' }))
+    // Closing the browser dialog without importing fires onClose exactly once with imported=false.
+    fireEvent.click(within(dialogs[0]!).getByRole('button', { name: '取消' }))
     expect(onClose).toHaveBeenCalledExactlyOnceWith(false)
 
     // Decoupled refreshAccounts still broadcasts import event when listDouyuAccounts rejects,
@@ -426,5 +423,42 @@ describe('YouTube browser import protection', () => {
     expect(within(dialog2).queryByRole('button', { name: '导入账号' })).toBeNull()
     fireEvent.click(within(dialog2).getByRole('button', { name: '关闭' }))
     expect(onClose).toHaveBeenLastCalledWith(true)
+  })
+
+  it('preselects the OS defaultBrowser profile when detected and surfaces DBSC 10-minute warning on bound YouTube sessions', async () => {
+    vi.mocked(apiClient.listBrowserImportProfiles).mockResolvedValue({
+      ok: true,
+      value: { supported: true, profiles: [profile, chromeProfile], defaultBrowser: 'chrome' },
+    })
+    vi.mocked(apiClient.previewBrowserLogins).mockImplementation(async args => ({
+      ok: true,
+      value: {
+        id: args.requestId,
+        profile: chromeProfile,
+        expiresAt: Date.now() + 300_000,
+        accounts: [
+          { id: 'y'.repeat(32), platform: 'youtube', state: 'ready', username: 'DBSC 频道', cookieCount: 3, youtubeBoundSession: true },
+        ],
+      },
+    }))
+    vi.mocked(apiClient.loginStatus).mockResolvedValue({
+      ok: true,
+      value: makeStatus({}),
+    })
+
+    render(<BrowserLoginImportProvider><BrowserImportButton platform="youtube" /></BrowserLoginImportProvider>)
+    fireEvent.click(screen.getByRole('button', { name: '从浏览器导入' }))
+    const dialog = await screen.findByRole('dialog', { name: '从浏览器导入 YouTube 账号' })
+    await waitFor(() => expect(within(dialog).getByLabelText('浏览器')).toHaveValue('Google Chrome'))
+
+    fireEvent.click(within(dialog).getByRole('button', { name: '识别账号' }))
+    expect(await within(dialog).findByText(/硬件设备绑定（DBSC）.*约 10 分钟即失效/)).toBeInTheDocument()
+
+    const youtubeBox = within(dialog).getByRole('checkbox', { name: '导入YouTube' })
+    expect(youtubeBox).not.toBeChecked()
+    fireEvent.click(youtubeBox)
+    const confirmBox = within(dialog).getByRole('alertdialog', { name: '确认勾选 YouTube 浏览器导入' })
+    expect(confirmBox).toHaveTextContent('硬件设备绑定（DBSC）')
+    expect(confirmBox).toHaveTextContent('约 10 分钟')
   })
 })
