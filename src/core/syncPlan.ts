@@ -1,9 +1,11 @@
 import {
   MAX_OFFSET_SECONDS,
   OFFSET_DEADBAND_SECONDS,
+  resolveOffsetLimits,
   SOURCE_ROLES,
   type AppliedRewind,
   type MediaSnapshot,
+  type OffsetLimit,
   type SourceRole,
   type Timebase,
 } from './types'
@@ -77,11 +79,14 @@ export type PlanInput = {
    * in `applied`) that unplanned live-lag absorption must preserve for each role.
    */
   liveLagFloors?: Partial<Record<SourceRole, number | null>>
+  /** Symmetric or directional maximum offset magnitude in seconds (defaults to `MAX_OFFSET_SECONDS`). */
+  maxOffsetSeconds?: OffsetLimit
 }
 
-export function clampOffset(offset: number, max = MAX_OFFSET_SECONDS): number {
+export function clampOffset(offset: number, max: OffsetLimit = MAX_OFFSET_SECONDS): number {
   if (!Number.isFinite(offset)) return 0
-  return Math.min(max, Math.max(-max, offset))
+  const bounds = resolveOffsetLimits(max)
+  return Math.min(bounds.official, Math.max(-bounds.commentary, offset))
 }
 
 /** Rewind each source must carry for a given offset. */
@@ -157,7 +162,8 @@ export function differentialUnplannedLiveLag(input: Pick<
 
 export function planOffsetChange(input: PlanInput): OffsetPlan {
   const epsilon = input.epsilon ?? 0.001
-  const rawRequested = clampOffset(input.nextOffset)
+  const maxOffset = input.maxOffsetSeconds ?? MAX_OFFSET_SECONDS
+  const rawRequested = clampOffset(input.nextOffset, maxOffset)
   let requestedOffset = rawRequested
   let absorbRole: SourceRole | null = null
   let absorbAmount = 0
@@ -175,7 +181,7 @@ export function planOffsetChange(input: PlanInput): OffsetPlan {
       if (available >= minAbsorb && available > epsilon) {
         const rawAbsorb = Math.min(Math.abs(delta), available)
         const direction = delta > 0 ? 1 : -1
-        const nextRequested = clampOffset(rawRequested - direction * rawAbsorb)
+        const nextRequested = clampOffset(rawRequested - direction * rawAbsorb, maxOffset)
         const actualShift = Math.abs(rawRequested - nextRequested)
         if (actualShift > epsilon && round(actualShift) > 0) {
           requestedOffset = nextRequested
@@ -281,9 +287,9 @@ export function describeOffset(offset: number, deadband = OFFSET_DEADBAND_SECOND
 }
 
 /** Snap a raw slider value onto the active step grid. */
-export function snapOffset(value: number, step: number): number {
+export function snapOffset(value: number, step: number, max: OffsetLimit = MAX_OFFSET_SECONDS): number {
   if (!Number.isFinite(value) || step <= 0) return 0
-  return round(clampOffset(Math.round(value / step) * step))
+  return round(clampOffset(Math.round(value / step) * step, max))
 }
 
 function round(value: number): number {

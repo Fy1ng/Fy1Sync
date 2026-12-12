@@ -8,9 +8,12 @@ const history = { official: [] as Frame[], commentary: [] as Frame[] }
 const historyGen: Record<SourceRole, number> = { official: 0, commentary: 0 }
 const historyVersion: Record<SourceRole, number> = { official: 0, commentary: 0 }
 const nextFineFrameId: Record<SourceRole, number> = { official: 0, commentary: 0 }
+const nextHistoryFrameId: Record<SourceRole, number> = { official: 0, commentary: 0 }
 const finePairCache = new FramePairDistanceCache(720)
+let coarsePairCache: FramePairDistanceCache | null = null
 let lastCoarseScan: { key: string; match: ReturnType<typeof matchFrames> } | null = null
 const epochs = { official: '', commentary: '' }
+const latestPts: Record<SourceRole, number | null> = { official: null, commentary: null }
 let since = -Infinity
 function send(message: HashResponse): void { postMessage(message) }
 function reset(role: SourceRole, preserveHistory = false): void {
@@ -19,40 +22,102 @@ function reset(role: SourceRole, preserveHistory = false): void {
   finePairCache.clearRole(role)
   if (!preserveHistory) {
     history[role] = []
+    latestPts[role] = null
     historyGen[role] += 1
     historyVersion[role] += 1
+    coarsePairCache?.clearRole(role)
     lastCoarseScan = null
   }
 }
 
-const HISTORY_SECONDS = 75
+const PEER_HISTORY_SECONDS = 75
+const MIN_LOCAL_HISTORY_SECONDS = 45
+const MAX_LOCAL_HISTORY_SECONDS = 195
 const HISTORY_FRAME_INTERVAL = 0.19
+const PEER_LOCAL_MAX_FRAMES = 400
+let localHistorySeconds = PEER_HISTORY_SECONDS
+
+function storageHistorySeconds(): number {
+  return Math.max(PEER_HISTORY_SECONDS, localHistorySeconds)
+}
+
+function maxFramesForSeconds(seconds: number): number {
+  return Math.max(PEER_LOCAL_MAX_FRAMES, Math.ceil(seconds / HISTORY_FRAME_INTERVAL) + 10)
+}
+
+function trimHistoryList(role: SourceRole): boolean {
+  const list = history[role]
+  if (!list.length) return false
+  const limitSeconds = storageHistorySeconds()
+  const limitFrames = maxFramesForSeconds(limitSeconds)
+  let trimmed = false
+  while (list.length > limitFrames || (list.length > 1 && list.at(-1)!.pts - list[0]!.pts > limitSeconds)) {
+    list.shift()
+    trimmed = true
+  }
+  if (trimmed) historyVersion[role] += 1
+  return trimmed
+}
+
+function sliceWindowEndingAt(list: readonly Frame[], endPts: number, maxSeconds: number, maxFrames: number): Frame[] {
+  if (!list.length) return []
+  const upper = Number.isFinite(endPts) ? endPts : list.at(-1)!.pts
+  const cutoff = upper - maxSeconds
+  let endExclusive = list.length
+  while (endExclusive > 0 && list[endExclusive - 1]!.pts > upper) endExclusive -= 1
+  if (endExclusive === 0) return []
+  let start = 0
+  while (start < endExclusive && list[start]!.pts < cutoff) start += 1
+  const minIndex = Math.max(start, endExclusive - maxFrames)
+  return list.slice(minIndex, endExclusive)
+}
+
+function sliceRecentWindow(list: readonly Frame[], maxSeconds: number, maxFrames: number): Frame[] {
+  if (!list.length) return []
+  return sliceWindowEndingAt(list, list.at(-1)!.pts, maxSeconds, maxFrames)
+}
+
+/**
+ * Anchor Peer Sync's trailing window to the current playhead after large rewinds (> half window)
+ * so an expanded 195 s local history never traps Peer Sync on pre-rewind future frames.
+ */
+function peerWindowEndPts(role: SourceRole, list: readonly Frame[], windowSeconds: number): number {
+  const maxPts = list.at(-1)!.pts
+  const current = latestPts[role]
+  if (current !== null && Number.isFinite(current) && maxPts - current > windowSeconds / 2) {
+    return current
+  }
+  return maxPts
+}
 
 function addHistoryFrame(role: SourceRole, frame: Frame): void {
   const list = history[role]
   const { pts } = frame
   const last = list.at(-1)
+  const limitSeconds = storageHistorySeconds()
   let changed = false
-  if (last && pts < last.pts - HISTORY_SECONDS) {
+  if (last && pts < last.pts - limitSeconds) {
     list.length = 0
     historyGen[role] += 1
+    coarsePairCache?.clearRole(role)
     changed = true
   }
   // Rewinding on the same timeline can fill gaps without duplicating samples or discarding newer frames.
   if (!list.length || pts > list.at(-1)!.pts) {
     if (!list.length || pts - list.at(-1)!.pts >= HISTORY_FRAME_INTERVAL) {
-      list.push(frame)
+      list.push({ ...frame, frameId: ++nextHistoryFrameId[role] })
       changed = true
     }
   } else {
     const index = list.findIndex(existing => existing.pts >= pts)
     const prev = list[index - 1]
     if ((!prev || pts - prev.pts >= HISTORY_FRAME_INTERVAL) && list[index]!.pts - pts >= HISTORY_FRAME_INTERVAL) {
-      list.splice(index, 0, frame)
+      list.splice(index, 0, { ...frame, frameId: ++nextHistoryFrameId[role] })
       changed = true
     }
   }
-  while (list.length > 400 || list.at(-1)!.pts - list[0]!.pts > HISTORY_SECONDS) {
+  const limitFrames = maxFramesForSeconds(limitSeconds)
+  while (list.length > limitFrames || (list.length > 1 && list.at(-1)!.pts - list[0]!.pts > limitSeconds)) {
     list.shift()
     changed = true
   }
@@ -103,6 +168,21 @@ self.onmessage = (event: MessageEvent<HashRequest>) => {
   try {
     if (request.type === 'reset') {
       for (const role of request.role ? [request.role] : ['official', 'commentary'] as const) reset(role, request.preserveHistory)
+    } else if (request.type === 'configure') {
+      const requested = Number.isFinite(request.maxHistorySeconds) ? request.maxHistorySeconds : PEER_HISTORY_SECONDS
+      const next = Math.max(MIN_LOCAL_HISTORY_SECONDS, Math.min(MAX_LOCAL_HISTORY_SECONDS, Math.round(requested)))
+      if (next !== localHistorySeconds) {
+        localHistorySeconds = next
+        trimHistoryList('official')
+        trimHistoryList('commentary')
+        lastCoarseScan = null
+        const targetCap = maxFramesForSeconds(localHistorySeconds)
+        if (coarsePairCache && coarsePairCache.capacity !== targetCap) {
+          coarsePairCache = null
+        } else {
+          coarsePairCache?.clear()
+        }
+      }
     } else if (request.type === 'fresh') {
       since = request.since
     } else if (request.type === 'frame') {
@@ -127,6 +207,7 @@ self.onmessage = (event: MessageEvent<HashRequest>) => {
       buffers[role].push(frame)
       while (buffers[role].length > 720 || pts - buffers[role][0]!.pts > 12) buffers[role].shift()
       addHistoryFrame(role, frame)
+      latestPts[role] = pts
       send({ type: 'ack', id: request.id, role, epoch, accepted: true, ...(request.seq !== undefined ? { seq: request.seq } : {}) })
     } else if (request.type === 'scene') {
       try {
@@ -161,12 +242,10 @@ self.onmessage = (event: MessageEvent<HashRequest>) => {
           send({ type: 'peer-window', id: request.id, role: request.role, frames: [] })
           return
         }
-        const latestPts = list.at(-1)!.pts
-        const cutoff = latestPts - Math.max(5, Math.min(75, request.maxSeconds))
+        const windowSeconds = Math.max(5, Math.min(75, Number.isFinite(request.maxSeconds) ? request.maxSeconds : 60))
+        const endPts = peerWindowEndPts(request.role, list, windowSeconds)
         // Keep scene-only fields (`mean`, `luma`, `seq`, `capturedAt`) strictly worker-internal.
-        const slice = list
-          .filter(f => f.pts >= cutoff)
-          .slice(-MAX_REMOTE_PEER_FRAMES)
+        const slice = sliceWindowEndingAt(list, endPts, windowSeconds, MAX_REMOTE_PEER_FRAMES)
           .map(f => ({
             pts: f.pts,
             fp: {
@@ -181,7 +260,10 @@ self.onmessage = (event: MessageEvent<HashRequest>) => {
         send({ type: 'peer-window', id: request.id, role: request.role, frames: [] })
       }
     } else if (request.type === 'match-peer') {
-      const local = history[request.role]
+      const list = history[request.role]
+      const local = list.length
+        ? sliceWindowEndingAt(list, peerWindowEndPts(request.role, list, PEER_HISTORY_SECONDS), PEER_HISTORY_SECONDS, PEER_LOCAL_MAX_FRAMES)
+        : []
       try {
         const remote = request.remoteFrames
         if (!isValidRemoteFrames(remote)) {
@@ -210,7 +292,14 @@ self.onmessage = (event: MessageEvent<HashRequest>) => {
         ? { status: 'rejected', reason: 'short-window' }
         : matchFrames(a, b, { temporalStep: 3, pairCache: finePairCache })
       let coarse = false
-      // Fall back to the 75 s coarse history whenever the 12 s fine buffer does not meet
+      const localMaxFrames = maxFramesForSeconds(localHistorySeconds)
+      const localHistoryA = localHistorySeconds < storageHistorySeconds()
+        ? sliceRecentWindow(history.official, localHistorySeconds, localMaxFrames)
+        : history.official
+      const localHistoryB = localHistorySeconds < storageHistorySeconds()
+        ? sliceRecentWindow(history.commentary, localHistorySeconds, localMaxFrames)
+        : history.commentary
+      // Fall back to the coarse history window whenever the 12 s fine buffer does not meet
       // the full acceptance gate (e.g. ~11 s live offset edge overlap or 25/30 fps jitter).
       if (!request.fresh && !isAcceptedMatch(result, false)) {
         const fineConverging = result.status === 'ok'
@@ -219,12 +308,24 @@ self.onmessage = (event: MessageEvent<HashRequest>) => {
           && (result.pairs?.length ?? 0) >= 10
           && Math.abs(result.offset) < 9.0
           && Math.min(spanOf(a), spanOf(b)) < 4.0
-        const coarseKey = `${historyGen.official}:${historyGen.commentary}:${historyVersion.official}:${historyVersion.commentary}`
-        const found = lastCoarseScan?.key === coarseKey
-          ? lastCoarseScan.match
-          : matchFrames(history.official, history.commentary,
-              { stepTolerance: 0.25, maxDetail: 0.075, minSpan: 1.5, temporalStep: 3, maxGap: 0.9 })
-        lastCoarseScan = { key: coarseKey, match: found }
+        const coarseKey = `${localHistorySeconds}:${historyGen.official}:${historyGen.commentary}:${historyVersion.official}:${historyVersion.commentary}`
+        let found: ReturnType<typeof matchFrames>
+        if (lastCoarseScan?.key === coarseKey) {
+          found = lastCoarseScan.match
+        } else {
+          if (!coarsePairCache || coarsePairCache.capacity !== localMaxFrames) {
+            coarsePairCache = new FramePairDistanceCache(localMaxFrames)
+          }
+          found = matchFrames(localHistoryA, localHistoryB, {
+            stepTolerance: 0.25,
+            maxDetail: 0.075,
+            minSpan: 1.5,
+            temporalStep: 3,
+            maxGap: 0.9,
+            pairCache: coarsePairCache,
+          })
+          lastCoarseScan = { key: coarseKey, match: found }
+        }
         if (isAcceptedMatch(found, true)) {
           // If the fine buffer is actively converging on an in-window match (< 9 s), avoid
           // preempting it with a noisy low-pair coarse estimate that can force an extra verify pass.
@@ -240,7 +341,7 @@ self.onmessage = (event: MessageEvent<HashRequest>) => {
       }
       send({ type: 'result', id: request.id, match: result,
         counts: { official: a.length, commentary: b.length },
-        historySpan: { official: spanOf(history.official), commentary: spanOf(history.commentary) },
+        historySpan: { official: spanOf(localHistoryA), commentary: spanOf(localHistoryB) },
         coarse,
         historyGen: { ...historyGen } })
     }

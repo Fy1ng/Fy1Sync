@@ -462,4 +462,61 @@ describe('independent stream sessions', () => {
     )
     await f.manager.dispose()
   })
+
+  it('validates retainSeconds strictly and forwards it across open, switchQuality, and restart', async () => {
+    expect(readOpenStream({ input: '12345', retainSeconds: 300 })).toEqual({ input: '12345', retainSeconds: 300 })
+    for (const invalid of [29, 601, 120.5, '180', Number.NaN, null]) {
+      expect(() => readOpenStream({ input: '12345', retainSeconds: invalid })).toThrow(StreamSessionError)
+    }
+
+    const f = fixture()
+    const opened = await f.manager.open({ input: '12345', platform: 'douyu', retainSeconds: 300 })
+    expect(opened.phase).toBe('ready')
+    expect(f.port.resolve).toHaveBeenCalledWith(
+      '12345',
+      'douyu',
+      opened.id,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      300,
+    )
+
+    await f.manager.switchQuality(opened.id, 'hd', 60)
+    expect(f.port.switchQuality).toHaveBeenCalledWith(opened.id, 'hd', 60)
+    await expect(f.manager.switchQuality(opened.id, 'hd', 29)).rejects.toMatchObject({ code: 'invalid-arguments' })
+
+    await f.manager.restart(opened.id, { retainSeconds: 600 })
+    expect(f.port.restart).toHaveBeenCalledWith(opened.id, { retainSeconds: 600 })
+    await expect(f.manager.restart(opened.id, { retainSeconds: 601 })).rejects.toMatchObject({ code: 'invalid-arguments' })
+    await f.manager.dispose()
+  })
+
+  it.each([600, 30])('exposes retainSeconds on failed StreamSessionView and updates it to 180 on retry after initial resolve failure (%d -> 180)', async initialRetain => {
+    const f = fixture()
+    f.port.resolve.mockResolvedValueOnce({ ok: false, failure: { stage: 'http', code: 'not-live', message: '直播间未开播' } })
+    const failed = await f.manager.open({ input: '12345', platform: 'douyu', retainSeconds: initialRetain })
+    expect(failed).toMatchObject({ phase: 'failed', stream: null, retainSeconds: initialRetain })
+
+    const retried = await f.manager.restart(failed.id, { retainSeconds: 180 })
+    expect(retried).toMatchObject({ phase: 'ready', retainSeconds: 180 })
+    expect(f.port.resolve).toHaveBeenLastCalledWith(
+      '12345',
+      'douyu',
+      failed.id,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      180,
+    )
+    await f.manager.dispose()
+  })
 })

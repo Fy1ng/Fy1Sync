@@ -348,4 +348,370 @@ describe('frameHash.worker peer-match isolation and fallback acceptance', () => 
     expect(matchFrames(aAfter, b, { temporalStep: 3, pairCache: cache }))
       .toEqual(matchFrames(aAfter, b, { temporalStep: 3 }))
   })
+
+  it('matches a 150 s offset across > 900 configured history frames without throwing and reuses coarsePairCache consistently', async () => {
+    const tileHash = (step: number, bx: number, by: number): number => {
+      let h = (Math.imul(step, 374761393) + Math.imul(bx, 668265263) + Math.imul(by, 2147483647)) | 0
+      h = Math.imul(h ^ (h >>> 13), 1274126177)
+      return ((h ^ (h >>> 16)) >>> 0) / 4294967295
+    }
+    const tileGrid = new Uint8Array(48)
+    const renderFastRgba = (phase: number): Uint8ClampedArray<ArrayBuffer> => {
+      const scaled = phase * 1.25
+      const step0 = Math.floor(scaled)
+      const frac = scaled - step0
+      for (let by = 0; by < 6; by++) {
+        for (let bx = 0; bx < 8; bx++) {
+          const v0 = tileHash(step0, bx, by)
+          const v1 = tileHash(step0 + 1, bx, by)
+          tileGrid[by * 8 + bx] = Math.max(0, Math.min(255, Math.round(20 + (v0 + (v1 - v0) * frac) * 215)))
+        }
+      }
+      const out = new Uint8ClampedArray(new ArrayBuffer(WIDTH * HEIGHT * 4))
+      for (let y = 0; y < HEIGHT; y++) {
+        const rowOff = Math.min(5, (y * 6) >> 6) * 8
+        const py = y * WIDTH
+        for (let x = 0; x < WIDTH; x++) {
+          const v = tileGrid[rowOff + Math.min(7, x >> 4)]!
+          const i = (py + x) * 4
+          out[i] = v
+          out[i + 1] = v
+          out[i + 2] = v
+          out[i + 3] = 255
+        }
+      }
+      return out
+    }
+    const posted: HashResponse[] = []
+    const origPostMessage = globalThis.postMessage
+    vi.stubGlobal('postMessage', (msg: HashResponse) => { posted.push(msg) })
+    try {
+      await import('./frameHash.worker')
+      const handler = self.onmessage as ((event: MessageEvent<HashRequest>) => void) | null
+      expect(handler).toBeTypeOf('function')
+      const send = (data: HashRequest) => handler!(new MessageEvent('message', { data }))
+
+      let id = 1
+      send({ type: 'configure', maxHistorySeconds: 195 })
+
+      // Feed 190 s at 5 fps (951 frames > legacy 900-frame cap) with commentary lagging 150 s behind official.
+      for (let i = 0; i <= 950; i += 1) {
+        const t = 200 + i * 0.2
+        send({
+          type: 'frame',
+          id: id++,
+          role: 'official',
+          pts: t,
+          wall: t * 1000,
+          epoch: '1:0:0',
+          width: WIDTH,
+          height: HEIGHT,
+          pixels: renderFastRgba(t),
+          masks: [],
+        })
+        send({
+          type: 'frame',
+          id: id++,
+          role: 'commentary',
+          pts: t,
+          wall: t * 1000,
+          epoch: '1:0:0',
+          width: WIDTH,
+          height: HEIGHT,
+          pixels: renderFastRgba(t - 150),
+          masks: [],
+        })
+      }
+
+      posted.length = 0
+      send({ type: 'match', id: id++, fresh: false })
+      expect(posted.some(m => m.type === 'error')).toBe(false)
+      const first = posted.find((m): m is Extract<HashResponse, { type: 'result' }> => m.type === 'result')
+      expect(first).toBeDefined()
+      expect(first!.coarse).toBe(true)
+      expect(first!.match.status).toBe('ok')
+      expect(first!.match.offset).toBeCloseTo(-150, 0)
+      expect(first!.historySpan.official).toBeGreaterThanOrEqual(185)
+
+      // Subsequent re-poll with one extra frame exercises incremental coarsePairCache reuse cleanly.
+      const nextT = 200 + 951 * 0.2
+      send({
+        type: 'frame',
+        id: id++,
+        role: 'official',
+        pts: nextT,
+        wall: nextT * 1000,
+        epoch: '1:0:0',
+        width: WIDTH,
+        height: HEIGHT,
+        pixels: renderFastRgba(nextT),
+        masks: [],
+      })
+      send({
+        type: 'frame',
+        id: id++,
+        role: 'commentary',
+        pts: nextT,
+        wall: nextT * 1000,
+        epoch: '1:0:0',
+        width: WIDTH,
+        height: HEIGHT,
+        pixels: renderFastRgba(nextT - 150),
+        masks: [],
+      })
+      posted.length = 0
+      send({ type: 'match', id: id++, fresh: false })
+      const second = posted.find((m): m is Extract<HashResponse, { type: 'result' }> => m.type === 'result')
+      expect(second!.match.status).toBe('ok')
+      expect(second!.match.offset).toBeCloseTo(-150, 0)
+
+      // Shrinking maxHistorySeconds from 195 s down to 75 s trims stored history cleanly and keeps matching accurate.
+      send({ type: 'configure', maxHistorySeconds: 75 })
+      posted.length = 0
+      send({ type: 'match', id: id++, fresh: false })
+      const shrunk = posted.find((m): m is Extract<HashResponse, { type: 'result' }> => m.type === 'result')
+      expect(shrunk!.historySpan.official).toBeLessThanOrEqual(76)
+      expect(shrunk!.match.status).toBe('rejected')
+    } finally {
+      vi.stubGlobal('postMessage', origPostMessage)
+    }
+  }, 15_000)
+
+  it('isolates Peer Sync export/match to 75 s even when local maxHistorySeconds is shorter (45 s) or longer (195 s)', async () => {
+    const tileHash = (step: number, bx: number, by: number): number => {
+      let h = (Math.imul(step, 374761393) + Math.imul(bx, 668265263) + Math.imul(by, 2147483647)) | 0
+      h = Math.imul(h ^ (h >>> 13), 1274126177)
+      return ((h ^ (h >>> 16)) >>> 0) / 4294967295
+    }
+    const renderUniqueGray = (phase: number): Uint8Array => {
+      const gray = new Uint8Array(WIDTH * HEIGHT)
+      const scaled = phase * 1.25
+      const step0 = Math.floor(scaled)
+      const frac = scaled - step0
+      const cols = 8
+      const rows = 6
+      for (let y = 0; y < HEIGHT; y++) {
+        const by = Math.min(rows - 1, Math.floor((y * rows) / HEIGHT))
+        for (let x = 0; x < WIDTH; x++) {
+          const bx = Math.min(cols - 1, Math.floor((x * cols) / WIDTH))
+          const v0 = tileHash(step0, bx, by)
+          const v1 = tileHash(step0 + 1, bx, by)
+          const luma = v0 + (v1 - v0) * frac
+          gray[y * WIDTH + x] = Math.max(0, Math.min(255, Math.round(20 + luma * 215)))
+        }
+      }
+      return gray
+    }
+    const renderUniqueRgba = (phase: number): Uint8ClampedArray<ArrayBuffer> => {
+      const gray = renderUniqueGray(phase)
+      const out = new Uint8ClampedArray(new ArrayBuffer(WIDTH * HEIGHT * 4))
+      for (let idx = 0; idx < gray.length; idx++) {
+        const v = gray[idx]!
+        const i = idx * 4
+        out[i] = v
+        out[i + 1] = v
+        out[i + 2] = v
+        out[i + 3] = 255
+      }
+      return out
+    }
+    const posted: HashResponse[] = []
+    const origPostMessage = globalThis.postMessage
+    vi.stubGlobal('postMessage', (msg: HashResponse) => { posted.push(msg) })
+    try {
+      await import('./frameHash.worker')
+      const handler = self.onmessage as ((event: MessageEvent<HashRequest>) => void) | null
+      expect(handler).toBeTypeOf('function')
+      const send = (data: HashRequest) => handler!(new MessageEvent('message', { data }))
+
+      let id = 1
+      // 1. Short local history (45 s): Peer Sync still keeps 75 s window while local coarse match slices to 45 s.
+      send({ type: 'configure', maxHistorySeconds: 45 })
+      for (let i = 0; i <= 400; i += 1) {
+        const t = 100 + i * 0.2 // 80 s span
+        send({
+          type: 'frame',
+          id: id++,
+          role: 'official',
+          pts: t,
+          wall: t * 1000,
+          epoch: '1:0:0',
+          width: WIDTH,
+          height: HEIGHT,
+          pixels: renderUniqueRgba(t),
+          masks: [],
+        })
+        send({
+          type: 'frame',
+          id: id++,
+          role: 'commentary',
+          pts: t,
+          wall: t * 1000,
+          epoch: '1:0:0',
+          width: WIDTH,
+          height: HEIGHT,
+          pixels: renderUniqueRgba(t - 50), // 50 s apart -> outside 45 s local coarse window!
+          masks: [],
+        })
+      }
+
+      posted.length = 0
+      send({ type: 'match', id: id++, fresh: false })
+      const localShort = posted.find((m): m is Extract<HashResponse, { type: 'result' }> => m.type === 'result')
+      expect(localShort!.match.status).toBe('rejected')
+      expect(localShort!.historySpan.official).toBeLessThanOrEqual(46)
+
+      // Peer export still carries the full 60 s peer export span (unchanged by 45 s local setting).
+      posted.length = 0
+      send({ type: 'export-peer-window', id: id++, role: 'official', maxSeconds: 60 })
+      const exported = posted.find((m): m is Extract<HashResponse, { type: 'peer-window' }> => m.type === 'peer-window')
+      expect(exported!.frames.length).toBeGreaterThan(250)
+      expect(exported!.frames.at(-1)!.pts - exported!.frames[0]!.pts).toBeCloseTo(60, 0)
+
+      // Peer match against remote frames offset by 55 s still succeeds using the 75 s retained history.
+      const remoteAt55s: HashFrame[] = []
+      for (let i = 0; i < 40; i += 1) {
+        const t = 120 + i * 0.2
+        remoteAt55s.push({ pts: t, fp: fingerprint(renderUniqueGray(t)) })
+      }
+      posted.length = 0
+      send({ type: 'match-peer', id: id++, role: 'official', remoteFrames: remoteAt55s })
+      const peerUnderShortLocal = posted.find((m): m is Extract<HashResponse, { type: 'peer-match' }> => m.type === 'peer-match')
+      expect(peerUnderShortLocal!.match.status).toBe('ok')
+      expect(peerUnderShortLocal!.localSpan).toBeGreaterThanOrEqual(70)
+
+      // 2. Long local history (195 s): Peer match local slice stays capped at 75 s / 400 frames.
+      send({ type: 'configure', maxHistorySeconds: 195 })
+      for (let i = 401; i <= 750; i += 1) {
+        const t = 100 + i * 0.2 // reaches t=250 (150 s total)
+        send({
+          type: 'frame',
+          id: id++,
+          role: 'official',
+          pts: t,
+          wall: t * 1000,
+          epoch: '1:0:0',
+          width: WIDTH,
+          height: HEIGHT,
+          pixels: renderUniqueRgba(t),
+          masks: [],
+        })
+      }
+      posted.length = 0
+      send({ type: 'match-peer', id: id++, role: 'official', remoteFrames: remoteAt55s })
+      const peerUnderLongLocal = posted.find((m): m is Extract<HashResponse, { type: 'peer-match' }> => m.type === 'peer-match')
+      expect(peerUnderLongLocal!.localSpan).toBeLessThanOrEqual(76)
+      expect(peerUnderLongLocal!.match.status).toBe('rejected')
+    } finally {
+      vi.stubGlobal('postMessage', origPostMessage)
+    }
+  }, 15_000)
+
+  it('anchors Peer Sync export and match to current playhead after a 100 s rewind inside a 195 s history window', async () => {
+    const tileHash = (step: number, bx: number, by: number): number => {
+      let h = (Math.imul(step, 374761393) + Math.imul(bx, 668265263) + Math.imul(by, 2147483647)) | 0
+      h = Math.imul(h ^ (h >>> 13), 1274126177)
+      return ((h ^ (h >>> 16)) >>> 0) / 4294967295
+    }
+    const renderUniqueGray = (phase: number): Uint8Array => {
+      const gray = new Uint8Array(WIDTH * HEIGHT)
+      const scaled = phase * 1.25
+      const step0 = Math.floor(scaled)
+      const frac = scaled - step0
+      for (let y = 0; y < HEIGHT; y++) {
+        const by = Math.min(5, Math.floor((y * 6) / HEIGHT))
+        for (let x = 0; x < WIDTH; x++) {
+          const bx = Math.min(7, Math.floor((x * 8) / WIDTH))
+          const v0 = tileHash(step0, bx, by)
+          const v1 = tileHash(step0 + 1, bx, by)
+          gray[y * WIDTH + x] = Math.max(0, Math.min(255, Math.round(20 + (v0 + (v1 - v0) * frac) * 215)))
+        }
+      }
+      return gray
+    }
+    const renderUniqueRgba = (phase: number): Uint8ClampedArray<ArrayBuffer> => {
+      const gray = renderUniqueGray(phase)
+      const out = new Uint8ClampedArray(new ArrayBuffer(WIDTH * HEIGHT * 4))
+      for (let idx = 0; idx < gray.length; idx++) {
+        const v = gray[idx]!
+        const i = idx * 4
+        out[i] = v
+        out[i + 1] = v
+        out[i + 2] = v
+        out[i + 3] = 255
+      }
+      return out
+    }
+    const posted: HashResponse[] = []
+    const origPostMessage = globalThis.postMessage
+    vi.stubGlobal('postMessage', (msg: HashResponse) => { posted.push(msg) })
+    try {
+      await import('./frameHash.worker')
+      const handler = self.onmessage as ((event: MessageEvent<HashRequest>) => void) | null
+      expect(handler).toBeTypeOf('function')
+      const send = (data: HashRequest) => handler!(new MessageEvent('message', { data }))
+
+      let id = 1
+      send({ type: 'configure', maxHistorySeconds: 195 })
+
+      // Populate 190 s of history from pts=110 to pts=300 at 5 fps.
+      for (let i = 0; i <= 950; i += 1) {
+        const t = 110 + i * 0.2
+        send({
+          type: 'frame',
+          id: id++,
+          role: 'official',
+          pts: t,
+          wall: t * 1000,
+          epoch: '1:0:0',
+          width: WIDTH,
+          height: HEIGHT,
+          pixels: renderUniqueRgba(t),
+          masks: [],
+        })
+      }
+
+      // Rewind 100 s on the same timeline (pts 300 -> 200) and sample a few frames at 200..201.
+      for (let i = 0; i <= 5; i += 1) {
+        const t = 200 + i * 0.2
+        send({
+          type: 'frame',
+          id: id++,
+          role: 'official',
+          pts: t,
+          wall: (301 + i * 0.2) * 1000,
+          epoch: '1:0:1',
+          width: WIDTH,
+          height: HEIGHT,
+          pixels: renderUniqueRgba(t),
+          masks: [],
+        })
+      }
+
+      // Peer export MUST anchor at current playhead (~201), strictly excluding pre-rewind 240..300 frames.
+      posted.length = 0
+      send({ type: 'export-peer-window', id: id++, role: 'official', maxSeconds: 60 })
+      const exported = posted.find((m): m is Extract<HashResponse, { type: 'peer-window' }> => m.type === 'peer-window')
+      expect(exported!.frames.length).toBeGreaterThan(250)
+      expect(exported!.frames[0]!.pts).toBeGreaterThanOrEqual(140.9)
+      expect(exported!.frames.at(-1)!.pts).toBeLessThanOrEqual(201.01)
+      expect(exported!.frames.at(-1)!.pts).toBeGreaterThanOrEqual(200.5)
+
+      // Peer match against a remote peer playing around t=190..198 MUST succeed!
+      const remoteNearRewind: HashFrame[] = []
+      for (let i = 0; i < 40; i += 1) {
+        const t = 190 + i * 0.2
+        remoteNearRewind.push({ pts: t, fp: fingerprint(renderUniqueGray(t)) })
+      }
+      posted.length = 0
+      send({ type: 'match-peer', id: id++, role: 'official', remoteFrames: remoteNearRewind })
+      const peerMatch = posted.find((m): m is Extract<HashResponse, { type: 'peer-match' }> => m.type === 'peer-match')
+      expect(peerMatch!.match.status).toBe('ok')
+      expect(peerMatch!.match.offset).toBeCloseTo(0, 1)
+      expect(peerMatch!.localSpan).toBeGreaterThanOrEqual(70)
+      expect(peerMatch!.localSpan).toBeLessThanOrEqual(76)
+    } finally {
+      vi.stubGlobal('postMessage', origPostMessage)
+    }
+  }, 15_000)
 })

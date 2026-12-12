@@ -9,7 +9,7 @@
  * then delays the other source. Every move stays inside the reachable media window.
  */
 
-import { MAX_OFFSET_SECONDS } from '../../core/types'
+import { MAX_OFFSET_SECONDS, resolveOffsetLimits, type OffsetLimit } from '../../core/types'
 
 export type NudgeDirection = 'official' | 'commentary'
 
@@ -22,20 +22,27 @@ export function roundOffset(value: number): number {
   return Math.round(value * 1000) / 1000 + 0
 }
 
-export function clampManualOffset(value: number): number {
+export function clampManualOffset(value: number, max: OffsetLimit = MAX_OFFSET_SECONDS): number {
   if (!Number.isFinite(value)) return 0
-  return roundOffset(Math.min(MAX_OFFSET_SECONDS, Math.max(-MAX_OFFSET_SECONDS, value)))
+  const bounds = resolveOffsetLimits(max)
+  return roundOffset(Math.min(bounds.official, Math.max(-bounds.commentary, value)))
 }
 
 /** Offset after one press. */
-export function nudgedOffset(current: number, direction: NudgeDirection, step: number): number {
+export function nudgedOffset(
+  current: number,
+  direction: NudgeDirection,
+  step: number,
+  max: OffsetLimit = MAX_OFFSET_SECONDS,
+): number {
   const delta = direction === 'official' ? step : -step
-  return clampManualOffset(current + delta)
+  return clampManualOffset(current + delta, max)
 }
 
 /** True when another press in this direction would change nothing. */
-export function atLimit(current: number, direction: NudgeDirection): boolean {
-  return direction === 'official' ? current >= MAX_OFFSET_SECONDS : current <= -MAX_OFFSET_SECONDS
+export function atLimit(current: number, direction: NudgeDirection, max: OffsetLimit = MAX_OFFSET_SECONDS): boolean {
+  const bounds = resolveOffsetLimits(max)
+  return direction === 'official' ? current >= bounds.official : current <= -bounds.commentary
 }
 
 export type ParsedOffset = { ok: true; value: number } | { ok: false; message: string }
@@ -45,7 +52,7 @@ export type ParsedOffset = { ok: true; value: number } | { ok: false; message: s
  * typographic minus the readout itself shows), an optional trailing `s`/`秒`, and a comma
  * decimal separator.
  */
-export function parseOffsetInput(text: string): ParsedOffset {
+export function parseOffsetInput(text: string, max: OffsetLimit = MAX_OFFSET_SECONDS): ParsedOffset {
   const normalized = text
     .trim()
     .replace(/[−–]/g, '-')
@@ -55,8 +62,12 @@ export function parseOffsetInput(text: string): ParsedOffset {
   if (!/^[+-]?(\d+(\.\d*)?|\.\d+)$/.test(normalized)) return { ok: false, message: '只能输入数字，例如 -2.5' }
   const value = Number(normalized)
   if (!Number.isFinite(value)) return { ok: false, message: '只能输入数字，例如 -2.5' }
-  if (Math.abs(value) > MAX_OFFSET_SECONDS) {
-    return { ok: false, message: `偏移范围是 ±${MAX_OFFSET_SECONDS} 秒` }
+  const bounds = resolveOffsetLimits(max)
+  if (value > bounds.official || value < -bounds.commentary) {
+    if (bounds.official === bounds.commentary) {
+      return { ok: false, message: `偏移范围是 ±${bounds.official} 秒` }
+    }
+    return { ok: false, message: `画面延后最多 ${bounds.official} 秒，解说延后最多 ${bounds.commentary} 秒` }
   }
   return { ok: true, value: roundOffset(value) }
 }

@@ -2136,4 +2136,42 @@ describe('split layout', () => {
     await act(async () => { finishLogin() })
     await waitFor(() => expect(screen.queryByText(/独立窗口不加载浏览器代理插件/)).toBeNull())
   })
+
+  it.each([600, 30])('sends explicit retainSeconds=180 on manual retry after a failed %d s extra stream when reset to default', async initialRetain => {
+    sessions = [view(ID, { phase: 'failed', stream: null, buffer: null, retainSeconds: initialRetain, error: '直播间未开播' })]
+    renderStreams()
+    await flush()
+    fireEvent.click(screen.getByRole('button', { name: /重试/ }))
+    await flush()
+    expect(invoke).toHaveBeenCalledWith('restartStreamSession', { id: ID, retainSeconds: 180 })
+  })
+
+  it('prefers live getBufferRetentionSeconds over stale localStorage on StreamWindow retry', async () => {
+    const failedView = view(ID, { phase: 'failed', stream: null, buffer: null, retainSeconds: 600, error: '直播间未开播' })
+    const registry = new MediaRegistry()
+    try {
+      render(
+        <div className="studio">
+          <StreamWindow
+            view={failedView}
+            placement={null}
+            selected={false}
+            pip={null}
+            registry={registry}
+            getBufferRetentionSeconds={() => 240}
+            onSelect={() => {}}
+            onRect={() => {}}
+            onView={() => {}}
+            onClosed={() => {}}
+            onPip={() => {}}
+          />
+        </div>,
+      )
+      fireEvent.click(screen.getByRole('button', { name: /重试/ }))
+      await flush()
+      expect(invoke).toHaveBeenCalledWith('restartStreamSession', { id: ID, retainSeconds: 240 })
+    } finally {
+      registry.dispose(ID)
+    }
+  })
 })

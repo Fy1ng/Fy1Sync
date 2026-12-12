@@ -2370,9 +2370,9 @@ pub fn dispatch(op: &str, mut input: Value) -> Result<Value, String> {
             arr(a(1, "commentaryEvents")),
             a(2, "options"),
         ),
-        "clampOffset" => numeric(clamp_offset(
+        "clampOffset" => numeric(clamp_offset_with_limit(
             num(0, "offset", f64::NAN),
-            num(1, "max", 60.0),
+            a(1, "max"),
         )),
         "rewindForOffset" => rewind_for_offset(num(0, "offset", f64::NAN)),
         "offsetFromRewind" => numeric(offset_from_rewind(a(0, "rewind"))),
@@ -2392,9 +2392,10 @@ pub fn dispatch(op: &str, mut input: Value) -> Result<Value, String> {
             num(0, "offset", f64::NAN),
             num(1, "deadband", 0.1)
         )),
-        "snapOffset" => numeric(snap_offset(
+        "snapOffset" => numeric(snap_offset_with_limit(
             num(0, "value", f64::NAN),
             num(1, "step", f64::NAN),
+            a(2, "max"),
         )),
         "createEmptyProfile" => empty_profile(
             text(0, "id", "custom/untitled"),

@@ -40,6 +40,8 @@ export type MediaDescriptor = {
   audioCodec?: 'eac3'
   /** Local buffer generation of the attached stream; unchanged on buffer-preserving no-ops. */
   bufferGeneration?: number
+  /** Local DVR retention window (seconds) active on the attached stream when locally buffered. */
+  bufferRetainSeconds?: number
   /** Immutable Acquisition producer identity; constant across internal reconnects and URL/codec rotations. */
   producerId?: number
   /** True when this local buffer publishes sub-second LL-HLS partial segments. */
@@ -97,8 +99,71 @@ export type AppliedRewind = Record<SourceRole, number>
 
 export const NO_REWIND: AppliedRewind = { official: 0, commentary: 0 }
 
-/** Manual sync limit from the sync design. */
+/** Legacy default manual sync limit for standalone utility callers that omit an explicit limit. */
 export const MAX_OFFSET_SECONDS = 60
+/** Default local DVR buffer retention window, in seconds (3 minutes). */
+export const DEFAULT_BUFFER_RETENTION_SECONDS = 180
+/** Minimum configurable local DVR buffer retention window, in seconds. */
+export const MIN_BUFFER_RETENTION_SECONDS = 30
+/** Maximum configurable local DVR buffer retention window, in seconds (10 minutes). */
+export const MAX_BUFFER_RETENTION_SECONDS = 600
+/** Quick-select presets for local DVR buffer retention, in seconds. */
+export const BUFFER_RETENTION_PRESETS = [60, 180, 300, 600] as const
+/** Upper bound for automatic frame-hash alignment & history search, in seconds. */
+export const MAX_AUTO_ALIGN_OFFSET_SECONDS = 180
+
+/** Symmetric or per-direction offset magnitude limit (`official` = positive offset, `commentary` = negative offset). */
+export type OffsetLimit = number | Readonly<Record<SourceRole, number>>
+
+/** Clamp and round a persisted/UI buffer retention value into [MIN, MAX] integer seconds. */
+export function normalizeBufferRetentionSeconds(
+  value: unknown,
+  fallback = DEFAULT_BUFFER_RETENTION_SECONDS,
+): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return fallback
+  return Math.min(MAX_BUFFER_RETENTION_SECONDS, Math.max(MIN_BUFFER_RETENTION_SECONDS, Math.round(value)))
+}
+
+/** Strict IPC-boundary check for user-supplied buffer retention seconds. */
+export function isValidBufferRetentionSeconds(value: unknown): value is number {
+  return typeof value === 'number'
+    && Number.isSafeInteger(value)
+    && value >= MIN_BUFFER_RETENTION_SECONDS
+    && value <= MAX_BUFFER_RETENTION_SECONDS
+}
+
+/** Derive automatic frame-hash alignment offset ceiling from a buffer retention duration. */
+export function autoAlignMaxOffsetForRetention(retentionSeconds: number): number {
+  return Math.min(MAX_AUTO_ALIGN_OFFSET_SECONDS, normalizeBufferRetentionSeconds(retentionSeconds))
+}
+
+/** Normalize a symmetric or directional offset limit into finite positive per-role bounds. */
+export function resolveOffsetLimits(limit: OffsetLimit | null | undefined = MAX_OFFSET_SECONDS): Record<SourceRole, number> {
+  if (limit == null) {
+    return { official: MAX_OFFSET_SECONDS, commentary: MAX_OFFSET_SECONDS }
+  }
+  if (typeof limit === 'number') {
+    const safe = Number.isFinite(limit) && limit > 0 ? limit : MAX_OFFSET_SECONDS
+    return { official: safe, commentary: safe }
+  }
+  const official = Number.isFinite(limit.official) && limit.official > 0 ? limit.official : MAX_OFFSET_SECONDS
+  const commentary = Number.isFinite(limit.commentary) && limit.commentary > 0 ? limit.commentary : MAX_OFFSET_SECONDS
+  return { official, commentary }
+}
+
+/** Maximum allowed magnitude for a signed offset (`>= 0` delays official, `< 0` delays commentary). */
+export function offsetLimitForDirection(offset: number, limit: OffsetLimit = MAX_OFFSET_SECONDS): number {
+  const bounds = resolveOffsetLimits(limit)
+  return offset >= 0 ? bounds.official : bounds.commentary
+}
+
+/** Non-negative overshoot beyond the directional offset limit (0 when within bounds). */
+export function offsetOvershoot(offset: number, limit: OffsetLimit = MAX_OFFSET_SECONDS): number {
+  if (!Number.isFinite(offset)) return Number.POSITIVE_INFINITY
+  const cap = offsetLimitForDirection(offset, limit)
+  return Math.max(0, Math.abs(offset) - cap)
+}
+
 /** Below this absolute offset the two sources count as aligned. */
 export const OFFSET_DEADBAND_SECONDS = 0.1
 

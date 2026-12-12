@@ -11,6 +11,8 @@ import { displayError } from '../../core/errorDetails'
 
 import { memo, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { apiClient } from '../../app/apiClient'
+import { loadSettings } from '../../app/settings'
+import { DEFAULT_BUFFER_RETENTION_SECONDS, normalizeBufferRetentionSeconds } from '../../core/types'
 import { isCommercialBreakActive, TWITCH_COMMERCIAL_BREAK_NOTICE } from '../../core/commercialBreak'
 import type { PlaybackSeekResult } from '../../media/playbackControls'
 import { readTimebase } from '../../media/timebase'
@@ -107,6 +109,7 @@ export interface StreamWindowProps {
   selected: boolean
   pip: PipState | null
   registry: MediaRegistry
+  getBufferRetentionSeconds?: () => number
   onSelect: (id: string) => void
   onRect: (id: string, rect: Rect) => void
   onView: (view: StreamSessionView) => void
@@ -158,6 +161,7 @@ function areStreamWindowPropsEqual(prev: StreamWindowProps, next: StreamWindowPr
     && prev.selected === next.selected
     && prev.pip === next.pip
     && prev.registry === next.registry
+    && prev.getBufferRetentionSeconds === next.getBufferRetentionSeconds
     && prev.onSelect === next.onSelect
     && prev.onRect === next.onRect
     && prev.onView === next.onView
@@ -167,7 +171,7 @@ function areStreamWindowPropsEqual(prev: StreamWindowProps, next: StreamWindowPr
     && sameWallSlot(prev.wallSlot, next.wallSlot)
 }
 
-function StreamWindowInner({ view, placement, wallSlot, selected, pip, registry, onSelect, onRect, onView, onClosed, onPip }: StreamWindowProps): React.ReactNode {
+function StreamWindowInner({ view, placement, wallSlot, selected, pip, registry, getBufferRetentionSeconds, onSelect, onRect, onView, onClosed, onPip }: StreamWindowProps): React.ReactNode {
   const { id } = view
   const mount = useRef<HTMLDivElement | null>(null)
   const gesture = useRef<Gesture | null>(null)
@@ -792,7 +796,18 @@ function StreamWindowInner({ view, placement, wallSlot, selected, pip, registry,
       ? { failedIds: new Set<string>(), attempts: 0, previousQuality }
       : null
     hevcRecovery.current = nextRecovery
-    void run(() => apiClient.feature('switchStreamSessionQuality', { id, quality }), (updated) => {
+    const desiredRetain = normalizeBufferRetentionSeconds(
+      getBufferRetentionSeconds ? getBufferRetentionSeconds() : loadSettings().bufferRetentionSeconds,
+    )
+    const currentRetain = stream?.bufferRetainSeconds ?? view.buffer?.retainSeconds ?? view.retainSeconds
+    const nextRetain = currentRetain !== undefined
+      ? (desiredRetain !== currentRetain ? desiredRetain : undefined)
+      : (desiredRetain !== DEFAULT_BUFFER_RETENTION_SECONDS ? desiredRetain : undefined)
+    void run(() => apiClient.feature('switchStreamSessionQuality', {
+      id,
+      quality,
+      ...(nextRetain !== undefined ? { retainSeconds: nextRetain } : {}),
+    }), (updated) => {
       if (opId === manualOpId.current) {
         setManualSwitching(false)
         setHevcRecheckNonce(n => n + 1)
@@ -838,7 +853,17 @@ function StreamWindowInner({ view, placement, wallSlot, selected, pip, registry,
     const entry = media()
     if (entry) entry.loadedKey = null
     setHevcRecheckNonce(n => n + 1)
-    void run(() => apiClient.feature('restartStreamSession', { id }), onView)
+    const desiredRetain = normalizeBufferRetentionSeconds(
+      getBufferRetentionSeconds ? getBufferRetentionSeconds() : loadSettings().bufferRetentionSeconds,
+    )
+    const currentRetain = stream?.bufferRetainSeconds ?? view.buffer?.retainSeconds ?? view.retainSeconds
+    const nextRetain = currentRetain !== undefined
+      ? (desiredRetain !== currentRetain ? desiredRetain : undefined)
+      : (desiredRetain !== DEFAULT_BUFFER_RETENTION_SECONDS ? desiredRetain : undefined)
+    void run(() => apiClient.feature('restartStreamSession', {
+      id,
+      ...(nextRetain !== undefined ? { retainSeconds: nextRetain } : {}),
+    }), onView)
   }
   const close = (): void => {
     ++manualOpId.current

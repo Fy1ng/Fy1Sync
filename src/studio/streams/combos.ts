@@ -268,6 +268,7 @@ export function openInputFromComboSource(
   preferHighestQuality?: boolean,
   excludeVideoCodecs?: OpenStreamInput['excludeVideoCodecs'],
   compactStream?: boolean,
+  retainSeconds?: number,
 ): OpenStreamInput {
   return {
     input: source.input,
@@ -275,6 +276,7 @@ export function openInputFromComboSource(
     ...(source.quality ? { quality: source.quality } : {}),
     ...(preferHighestQuality !== undefined ? { preferHighestQuality } : {}),
     ...(compactStream ? { compactStream: true } : {}),
+    ...(retainSeconds !== undefined ? { retainSeconds } : {}),
     ...(source.platform === 'direct' && source.customLabel && source.label
       ? { direct: { label: source.label } }
       : {}),

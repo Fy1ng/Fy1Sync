@@ -780,4 +780,31 @@ describe('PlaybackTelemetryCollector', () => {
       parked.remove()
     }
   })
+
+  it('reports dvrRetainSeconds in snapshots and summary text when BufferState carries retainSeconds', () => {
+    const official = makeMockVideo({ withRvfc: false })
+    const commentary = makeMockVideo({ withRvfc: false })
+    const engine: Pick<MediaEngine, 'element' | 'getState'> = {
+      element: (role) => (role === 'official' ? official.element : commentary.element),
+      getState: (): EngineState => ({ official: makeRoleState('official'), commentary: makeRoleState('commentary') }),
+    }
+    const collector = new PlaybackTelemetryCollector({
+      getEngine: () => engine,
+      getBuffers: () => ({
+        official: {
+          role: 'official', state: 'ready', seconds: 45.0, retainSeconds: 300,
+          completeSegments: 22, lowLatency: true, lowLatencyStatus: 'active',
+        },
+        commentary: { role: 'commentary', state: 'ready', seconds: 20.0, retainSeconds: 90, completeSegments: 10 },
+      }),
+      getDiagnostics: () => ({ official: null, commentary: null }),
+      readDecoderRuntime: async () => ({ mode: 'hardware', label: '硬件加速（自动解码）', detail: null }),
+    })
+    const snap = collector.sampleNow()
+    expect(snap.roles.official.dvrRetainSeconds).toBe(300)
+    expect(snap.roles.commentary.dvrRetainSeconds).toBe(90)
+    const summary = formatTelemetrySummaryText(snap)
+    expect(summary).toContain('本地 DVR 缓冲：45.0s / 300s（就绪） · 低延迟')
+    expect(summary).toContain('本地 DVR 缓冲：20.0s / 90s（就绪）')
+  })
 })

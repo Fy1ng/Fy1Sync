@@ -1,5 +1,12 @@
 import { FrameGrabber, FULL_FRAME_ROI, startFrameLoop } from '../recognition/frameGrabber'
-import { SOURCE_ROLES, type SourceRole } from '../core/types'
+import {
+  MAX_AUTO_ALIGN_OFFSET_SECONDS,
+  MAX_OFFSET_SECONDS,
+  MIN_BUFFER_RETENTION_SECONDS,
+  resolveOffsetLimits,
+  SOURCE_ROLES,
+  type SourceRole,
+} from '../core/types'
 import type { RoiRect } from '../core/profileSchema'
 import type { FrameHashConfig, HashRequest, HashResponse } from './frameHashProtocol'
 import { DEFAULT_SCENE_SENSITIVITY, type HashFrame, type HashMatch, type SceneRelation, type SceneVerifiedMapping } from './frameHashCore.mjs'
@@ -40,6 +47,8 @@ export interface FrameMeasurement {
   measuredResidualSeconds?: number
   /** Signed total offset when out of range. */
   measuredOffsetSeconds?: number
+  /** Active directional offset cap (seconds) that was exceeded when `reason === 'offset-out-of-range'`. */
+  limitSeconds?: number
   samples: Record<SourceRole, number>
 }
 /** Opaque token issued by `FrameHashSampler.beginFreshPreCapture()` to reuse clean settle-phase frames. */
@@ -145,13 +154,31 @@ const REASONS: Record<string, string> = {
   'inconsistent-motion': '两路画面变化不一致，请确认是同一局同视角比赛',
 }
 
-function describeRejection(reason: string | undefined, historySpan: Record<SourceRole, number>): string {
+function resolveAutoLimits(config?: FrameHashConfig): Record<SourceRole, number> {
+  const raw = resolveOffsetLimits(config?.maxOffsetSeconds ?? MAX_OFFSET_SECONDS)
+  return {
+    official: Math.max(MIN_BUFFER_RETENTION_SECONDS, Math.min(MAX_AUTO_ALIGN_OFFSET_SECONDS, Math.round(raw.official))),
+    commentary: Math.max(MIN_BUFFER_RETENTION_SECONDS, Math.min(MAX_AUTO_ALIGN_OFFSET_SECONDS, Math.round(raw.commentary))),
+  }
+}
+
+function desiredHistorySecondsFor(config?: FrameHashConfig): number {
+  const limits = resolveAutoLimits(config)
+  return Math.max(45, Math.min(MAX_AUTO_ALIGN_OFFSET_SECONDS + 15, Math.max(limits.official, limits.commentary) + 15))
+}
+
+function describeRejection(
+  reason: string | undefined,
+  historySpan: Record<SourceRole, number>,
+  maxAutoLimit = MAX_OFFSET_SECONDS,
+): string {
   if (reason === 'ambiguous-sequence' || reason === 'static-sequence' || reason === 'inconsistent-motion') {
     return REASONS[reason]!
   }
   const minSpan = Math.min(historySpan.official, historySpan.commentary)
-  if (minSpan >= 50) {
-    return '未找到相同画面，请确认两路是同一局同视角比赛（差值不超过 60 秒）'
+  const threshold = Math.max(25, maxAutoLimit - 10)
+  if (minSpan >= threshold) {
+    return `未找到相同画面，请确认两路是同一局同视角比赛（差值不超过 ${maxAutoLimit} 秒）`
   }
   return REASONS[reason ?? ''] ?? '暂未对上，若两路差几十秒请多播一会儿再试'
 }
@@ -190,6 +217,7 @@ const SCENE_CHECK_TIMEOUT_MS = 1_500
 export class FrameHashSampler {
   private worker: Worker | null = null
   private workerGeneration = 0
+  private configuredHistorySeconds = 75
   private workerStartedAt = 0
   private restartCount = 0
   private restartTimer: ReturnType<typeof setTimeout> | null = null
@@ -301,6 +329,7 @@ export class FrameHashSampler {
             || this.historyVersion[role] !== historyVersion
             || this.shortWindowVersion[role] !== shortWindowVersion
           ) return
+          this.syncWorkerConfig()
           const id = ++this.id
           const seq = ++this.frameSeq[role]
           this.inFlight[role] = {
@@ -404,7 +433,9 @@ export class FrameHashSampler {
     }
     const generation = ++this.workerGeneration
     this.worker = worker
+    this.configuredHistorySeconds = 75
     this.workerStartedAt = performance.now()
+    this.syncWorkerConfig()
     worker.onmessage = (event: MessageEvent<HashResponse>) => {
       if (this.disposed || this.worker !== worker || generation !== this.workerGeneration) return
       const result = event.data
@@ -567,6 +598,15 @@ export class FrameHashSampler {
     } catch {
       this.handleWorkerCrash()
       return false
+    }
+  }
+
+  private syncWorkerConfig(): void {
+    if (this.disposed || !this.worker) return
+    const next = desiredHistorySecondsFor(this.options.config())
+    if (next === this.configuredHistorySeconds) return
+    if (this.post({ type: 'configure', maxHistorySeconds: next })) {
+      this.configuredHistorySeconds = next
     }
   }
 
@@ -1283,6 +1323,7 @@ export class FrameHashSampler {
     } else {
       this.activeFreshTracker = null
     }
+    this.syncWorkerConfig()
     try {
       const duration = Math.max(request.windowMs, request.fresh ? 6000 : 9000)
       const minQueryIntervalMs = request.fresh ? FRESH_MIN_QUERY_INTERVAL_MS : NORMAL_MIN_QUERY_INTERVAL_MS
@@ -1369,7 +1410,12 @@ export class FrameHashSampler {
           }
           failureReason = match.reason === 'ambiguous-sequence' || match.reason === 'static-sequence'
             || match.reason === 'inconsistent-motion' ? match.reason : 'no-match'
-          message = describeRejection(match.reason, response.historySpan ?? { official: 0, commentary: 0 })
+          const rejectionLimits = resolveAutoLimits(beforeMatchConfig)
+          message = describeRejection(
+            match.reason,
+            response.historySpan ?? { official: 0, commentary: 0 },
+            Math.max(rejectionLimits.official, rejectionLimits.commentary),
+          )
           if (message !== lastMeasureStatus) {
             lastMeasureStatus = message
             this.options.onStatus(message)
@@ -1385,15 +1431,20 @@ export class FrameHashSampler {
         const residual = currentA - currentB - match.offset
         const total = request.appliedOffsetSeconds + residual
         const round = (value: number): number => Math.round(value * 1000) / 1000
-        if (!Number.isFinite(total) || Math.abs(round(total)) > 60) {
+        const activeLimits = resolveAutoLimits(beforeMatchConfig)
+        const directionalLimit = Number.isFinite(total)
+          ? (total >= 0 ? activeLimits.official : activeLimits.commentary)
+          : Math.max(activeLimits.official, activeLimits.commentary)
+        if (!Number.isFinite(total) || Math.abs(round(total)) > directionalLimit) {
           return {
             samples,
             reason: 'offset-out-of-range',
+            limitSeconds: directionalLimit,
             ...(Number.isFinite(residual) ? { measuredResidualSeconds: round(residual) } : {}),
             ...(Number.isFinite(total) ? { measuredOffsetSeconds: round(total) } : {}),
             message: Number.isFinite(total)
-              ? `两路相差约 ${Math.round(Math.abs(total))} 秒（最多支持 60 秒），请确认是同一局或先追新`
-              : '两路偏差超出 60 秒可调整范围，请确认是同一局或先追新',
+              ? `两路相差约 ${Math.round(Math.abs(total))} 秒（最多支持 ${directionalLimit} 秒），请确认是同一局或先追新`
+              : `两路偏差超出 ${directionalLimit} 秒可调整范围，请确认是同一局或先追新`,
           }
         }
         const afterMatchConfig = this.options.config()

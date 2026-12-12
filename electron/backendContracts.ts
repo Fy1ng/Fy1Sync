@@ -15,8 +15,8 @@ export interface BackendMethods {
   getStreamSessions: { args: undefined; result: StreamSessionsSnapshot }
   openStreamSession: { args: OpenStreamInput; result: StreamSessionView }
   closeStreamSession: { args: { id: StreamId }; result: StreamSessionsSnapshot }
-  switchStreamSessionQuality: { args: { id: StreamId; quality: string }; result: StreamSessionView }
-  restartStreamSession: { args: { id: StreamId; excludeVideoCodecs?: YouTubeLowBitrateCodec[] }; result: StreamSessionView }
+  switchStreamSessionQuality: { args: { id: StreamId; quality: string; retainSeconds?: number }; result: StreamSessionView }
+  restartStreamSession: { args: { id: StreamId; excludeVideoCodecs?: YouTubeLowBitrateCodec[]; retainSeconds?: number }; result: StreamSessionView }
   getStreamPlayback: { args: { id: StreamId }; result: ResolvedStream | null }
   getEnhancedPip: { args: undefined; result: PipState }
   openEnhancedPip: { args: { id: StreamId; options?: Partial<PipOptions> }; result: PipState }
