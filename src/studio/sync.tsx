@@ -333,13 +333,19 @@ export function AutoAlign({
     <div className="align">
       {activeRun ? (
         <button type="button" className="align-main is-running" onClick={() => session.cancelAutoSync()}
-          title={autoSync.phase === 'applying' && autoSync.nudging ? '正在微调播放速度对齐，点击停止' : '停止对齐'}>
+          title={autoSync.phase === 'applying' && autoSync.holdingRole
+            ? `正在暂缓${autoSync.holdingRole === 'official' ? '画面' : '解说'}以等待另一路追平，点击停止`
+            : autoSync.phase === 'applying' && autoSync.nudging
+              ? '正在微调播放速度对齐，点击停止'
+              : '停止对齐'}>
           <span className="align-phase">
             {snapshot.liveSyncingForAlign
               ? '追新中…'
-              : autoSync.phase === 'applying' && autoSync.nudging
-                ? '微调中…'
-                : phase}
+              : autoSync.phase === 'applying' && autoSync.holdingRole
+                ? (autoSync.holdingRole === 'official' ? '暂停画面对齐中…' : '暂停解说对齐中…')
+                : autoSync.phase === 'applying' && autoSync.nudging
+                  ? '微调中…'
+                  : phase}
           </span>
           <Icon name="close" />
         </button>

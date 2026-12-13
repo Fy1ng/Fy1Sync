@@ -513,9 +513,10 @@ export function matchFrames(a, b, options = {}) {
   // the *changing* pixels agree across time, rather than just the backgrounds.
   const correlations = []
   const temporalStep = Math.max(1, Math.min(6, options.temporalStep ?? 1))
-  for (let i = temporalStep; i < best.pairs.length; i++) {
-    const previous = best.pairs[i - temporalStep]
-    const current = best.pairs[i]
+  const temporalBaselineSeconds = Number.isFinite(options.temporalBaselineSeconds) && options.temporalBaselineSeconds > 0
+    ? options.temporalBaselineSeconds
+    : 0
+  const pairCorrelation = (previous, current) => {
     const ap = a[previous.i].fp
     const ac = a[current.i].fp
     const bp = b[previous.j].fp
@@ -531,7 +532,32 @@ export function matchFrames(a, b, options = {}) {
       energyA += da * da
       energyB += db * db
     }
-    correlations.push(energyA && energyB ? dot / Math.sqrt(energyA * energyB) : 0)
+    return energyA && energyB ? dot / Math.sqrt(energyA * energyB) : null
+  }
+  if (temporalBaselineSeconds > 0) {
+    // Use a time-based motion baseline so high-fps captures (30/60 fps) do not collapse
+    // into a 50-100 ms diff dominated by compression noise and webcam motion.
+    const minBaseline = temporalBaselineSeconds * 0.7
+    let prevIdx = 0
+    for (let i = temporalStep; i < best.pairs.length; i++) {
+      const current = best.pairs[i]
+      const curPts = a[current.i].pts
+      while (prevIdx + 1 <= i - temporalStep && curPts - a[best.pairs[prevIdx + 1].i].pts >= temporalBaselineSeconds) {
+        prevIdx++
+      }
+      if (curPts - a[best.pairs[prevIdx].i].pts < minBaseline) continue
+      let corr = pairCorrelation(best.pairs[prevIdx], current)
+      if (corr === null && prevIdx !== i - temporalStep) {
+        // Fall back to `temporalStep` if the time baseline landed on an exact periodic-motion alias.
+        corr = pairCorrelation(best.pairs[i - temporalStep], current)
+      }
+      correlations.push(corr ?? 0)
+    }
+  }
+  if (!correlations.length) {
+    for (let i = temporalStep; i < best.pairs.length; i++) {
+      correlations.push(pairCorrelation(best.pairs[i - temporalStep], best.pairs[i]) ?? 0)
+    }
   }
   const temporalCorrelation = median(correlations)
   if (temporalCorrelation < (options.minTemporalCorrelation ?? 0.85)) {

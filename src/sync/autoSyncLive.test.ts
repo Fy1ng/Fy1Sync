@@ -1,5 +1,5 @@
-import { describe, expect, it } from 'vitest'
-import { AutoSyncController, type AutoSyncDeps } from './autoSync'
+import { describe, expect, it, vi } from 'vitest'
+import { AutoSyncController, type AutoSyncDeps, type PauseHoldHandle, type PauseHoldRequest } from './autoSync'
 import type { AppliedRewind, SourceRole } from '../core/types'
 
 function livePair(options: { seekDelay?: number; landingError?: number; falseSeek?: boolean; frozenAfterSeek?: boolean;
@@ -1908,5 +1908,680 @@ describe('unplanned live-lag absorption in AutoSyncController', () => {
     expect(receivedBoundaries[0]).toEqual({ __brand: 'FreshCaptureBoundary', id: 2 })
     // The 0.1 s stall drift during settle was already accounted before fresh verification started (4.0 + 0.1 = 4.1 s).
     expect(appliedOffsetsDuringVerify[0]).toBeCloseTo(4.1, 2)
+  })
+})
+
+describe('small-offset routing, Pause-to-Rewind, and verification retry separation', () => {
+  function asymmetricLivePair(options: {
+    initialGapSeconds: number
+    gopSeconds?: number
+    snapMode?: 'nearest' | 'ceil' | 'floor' | 'stay' | 'exact'
+    silentRole?: SourceRole | 'both' | 'none'
+    officialSeekableStart?: number
+    commentarySeekableStart?: number
+    officialLiveHeadroom?: number
+    commentaryLiveHeadroom?: number
+    officialKind?: 'live' | 'vod'
+    commentaryKind?: 'live' | 'vod'
+    effectiveNudgeSpeed?: (role: SourceRole, rate: number) => number
+    failVerifyCount?: number
+    enablePauseHold?: boolean
+    peerHoldSpeed?: number
+    resumeLatencyMs?: number
+    stallPeerAfterMs?: number
+    windowExpireAfterMs?: number
+    resumeResult?: 'ok' | 'failed' | 'timeout'
+    unexpectedLeadJumpAfterMs?: number
+    pauseHoldUnavailable?: boolean
+    absorbUnplannedLiveLag?: boolean
+  }) {
+    const gop = options.gopSeconds ?? 2
+    const positions = { official: 500, commentary: 500 }
+    const rates = { official: 1, commentary: 1 }
+    const paused = { official: false, commentary: false }
+    const seeks: Array<{ role: SourceRole; from: number; to: number; landed: number; confirmed: boolean }> = []
+    const rateChanges: Array<{ role: SourceRole; rate: number }> = []
+    const pauseHoldCalls: Array<{
+      request: PauseHoldRequest
+      abortedAllowResume: boolean[]
+      finishAllowResume: boolean[]
+      committedClean: boolean[]
+    }> = []
+    const holdingRoleHistory: Array<SourceRole | null> = []
+    const beginPreCaptureCalls: number[] = []
+    const verifyBoundaries: Array<unknown> = []
+    let now = 10_000
+    let verifyCalls = 0
+    let remainingVerifyFails = options.failVerifyCount ?? 0
+    let activeHoldStartedAt: number | null = null
+    let activeHoldRole: SourceRole | null = null
+    let activeHoldPeer: SourceRole | null = null
+    let activeHoldExpired = false
+
+    // Positive initialGapSeconds means official is ahead; negative means commentary is ahead.
+    const officialZeroAt = 500
+    const commentaryZeroAt = 500 + options.initialGapSeconds
+    const currentResidual = () => (positions.official - officialZeroAt) - (positions.commentary - commentaryZeroAt)
+
+    const snap = (current: number, target: number): number => {
+      if (options.snapMode === 'exact') return target
+      if (options.snapMode === 'stay') return current
+      if (options.snapMode === 'ceil') return Math.ceil(target / gop) * gop
+      if (options.snapMode === 'floor') return Math.floor(target / gop) * gop
+      return Math.round(target / gop) * gop
+    }
+
+    const advance = async (ms: number) => {
+      const holdElapsed = activeHoldStartedAt !== null ? now - activeHoldStartedAt : 0
+      for (const role of ['official', 'commentary'] as const) {
+        if (paused[role]) continue
+        let speed = rates[role]
+        if (activeHoldRole !== null && role === activeHoldPeer) {
+          if (options.stallPeerAfterMs !== undefined && holdElapsed >= options.stallPeerAfterMs) {
+            speed = 0
+          } else if (options.peerHoldSpeed !== undefined) {
+            speed = options.peerHoldSpeed
+          }
+        }
+        positions[role] += (ms / 1000) * speed
+      }
+      now += ms
+      if (activeHoldStartedAt !== null && activeHoldRole !== null) {
+        const nextElapsed = now - activeHoldStartedAt
+        if (options.windowExpireAfterMs !== undefined && nextElapsed >= options.windowExpireAfterMs) {
+          activeHoldExpired = true
+        }
+        if (options.unexpectedLeadJumpAfterMs !== undefined && nextElapsed >= options.unexpectedLeadJumpAfterMs) {
+          positions[activeHoldRole] += 0.6
+        }
+      }
+    }
+
+    const beginPauseHold = options.enablePauseHold === false
+      ? undefined
+      : (request: PauseHoldRequest): PauseHoldHandle | null => {
+          if (options.pauseHoldUnavailable) return null
+          const record = {
+            request,
+            abortedAllowResume: [] as boolean[],
+            finishAllowResume: [] as boolean[],
+            committedClean: [] as boolean[],
+          }
+          pauseHoldCalls.push(record)
+          const initLead = positions[request.role]
+          const initPeer = positions[request.peer]
+          paused[request.role] = true
+          activeHoldStartedAt = now
+          activeHoldRole = request.role
+          activeHoldPeer = request.peer
+          activeHoldExpired = false
+          let finished = false
+          const releaseState = (allowResume: boolean) => {
+            if (allowResume && !activeHoldExpired && options.resumeResult !== 'failed' && options.resumeResult !== 'timeout') {
+              paused[request.role] = false
+            }
+            activeHoldStartedAt = null
+            activeHoldRole = null
+            activeHoldPeer = null
+          }
+          return {
+            role: request.role,
+            peer: request.peer,
+            initialLeadTime: initLead,
+            initialPeerTime: initPeer,
+            sample: () => ({
+              leadTime: positions[request.role],
+              peerTime: positions[request.peer],
+              leadPaused: paused[request.role],
+              peerAdvancingHealthy: !activeHoldExpired,
+              interrupted: false,
+              windowExpired: activeHoldExpired,
+            }),
+            finish: async (allowResume: boolean) => {
+              record.finishAllowResume.push(allowResume)
+              if (!finished) {
+                finished = true
+                if (allowResume && !activeHoldExpired && options.resumeLatencyMs) {
+                  await advance(options.resumeLatencyMs)
+                }
+                releaseState(allowResume)
+              }
+              if (activeHoldExpired) {
+                return {
+                  ok: false,
+                  afterLeadTime: positions[request.role],
+                  afterPeerTime: positions[request.peer],
+                  interrupted: false,
+                  windowExpired: true,
+                }
+              }
+              if (allowResume && options.resumeResult === 'failed') {
+                return {
+                  ok: false,
+                  afterLeadTime: positions[request.role],
+                  afterPeerTime: positions[request.peer],
+                  interrupted: false,
+                  windowExpired: false,
+                }
+              }
+              if (allowResume && options.resumeResult === 'timeout') {
+                return {
+                  ok: false,
+                  timedOut: true,
+                  afterLeadTime: positions[request.role],
+                  afterPeerTime: positions[request.peer],
+                  interrupted: false,
+                  windowExpired: false,
+                }
+              }
+              return {
+                ok: true,
+                afterLeadTime: positions[request.role],
+                afterPeerTime: positions[request.peer],
+                interrupted: false,
+                windowExpired: false,
+              }
+            },
+            abortSync: (allowResume: boolean) => {
+              record.abortedAllowResume.push(allowResume)
+              if (!finished) {
+                finished = true
+                releaseState(allowResume)
+              }
+            },
+            markCommitted: (clean: boolean) => {
+              record.committedClean.push(clean)
+            },
+          }
+        }
+
+    const deps: AutoSyncDeps = {
+      now: () => now,
+      monotonicNow: () => now,
+      readingClock: () => now,
+      sleep: advance,
+      ...(options.absorbUnplannedLiveLag ? { absorbUnplannedLiveLag: true } : {}),
+      snapshot: role => {
+        const kind = role === 'official' ? (options.officialKind ?? 'live') : (options.commentaryKind ?? 'live')
+        if (kind === 'vod') {
+          return { role, currentTime: positions[role], ready: true, timebase: { kind: 'vod', duration: 1000 } }
+        }
+        const headroom = role === 'official'
+          ? (options.officialLiveHeadroom ?? 3)
+          : (options.commentaryLiveHeadroom ?? 3)
+        return {
+          role,
+          currentTime: positions[role],
+          ready: true,
+          timebase: {
+            kind: 'live',
+            seekableStart: role === 'official' ? (options.officialSeekableStart ?? 400) : (options.commentarySeekableStart ?? 400),
+            seekableEnd: positions[role] + headroom + 3,
+          },
+        }
+      },
+      liveCeiling: role => {
+        const kind = role === 'official' ? (options.officialKind ?? 'live') : (options.commentaryKind ?? 'live')
+        if (kind === 'vod') return null
+        const headroom = role === 'official'
+          ? (options.officialLiveHeadroom ?? 3)
+          : (options.commentaryLiveHeadroom ?? 3)
+        return positions[role] + headroom
+      },
+      playbackState: role => ({
+        paused: paused[role],
+        seeking: false,
+        ended: false,
+        readyState: 4,
+        busy: false,
+        observationRevision: 0,
+        discontinuities: 0,
+        playbackRate: rates[role],
+        rewindWindowExpired: activeHoldExpired && role === activeHoldRole,
+      }),
+      isRoleSilent: role => {
+        if (options.silentRole === 'both') return true
+        if (options.silentRole === 'none') return false
+        return role === (options.silentRole ?? 'official')
+      },
+      ...(options.effectiveNudgeSpeed ? { effectiveNudgeSpeed: options.effectiveNudgeSpeed } : {}),
+      ...(beginPauseHold ? { beginPauseHold } : {}),
+      onPauseHoldChange: role => { holdingRoleHistory.push(role) },
+      setPlaybackRate: (role, rate) => {
+        rates[role] = rate
+        rateChanges.push({ role, rate })
+      },
+      beginFreshPreCapture: () => {
+        const id = beginPreCaptureCalls.length + 1
+        beginPreCaptureCalls.push(id)
+        return { __brand: 'FreshCaptureBoundary', id } as unknown as ReturnType<NonNullable<AutoSyncDeps['beginFreshPreCapture']>>
+      },
+      endFreshPreCapture: () => {},
+      seek: async () => false,
+      seekManualDetailed: async (role, to) => {
+        const from = positions[role]
+        const landed = snap(from, to)
+        positions[role] = landed
+        const confirmed = Math.abs(landed - to) <= 0.12
+        seeks.push({ role, from, to, landed, confirmed })
+        return {
+          ok: confirmed,
+          dispatched: true,
+          settled: true,
+          clean: true,
+          generation: 1,
+          reason: confirmed ? 'landed' : 'keyframe-miss',
+        }
+      },
+      sample: async () => {},
+      measureMatch: async req => {
+        if (req.fresh) {
+          verifyCalls += 1
+          verifyBoundaries.push(req.freshBoundary ?? null)
+          if (remainingVerifyFails > 0) {
+            remainingVerifyFails -= 1
+            await advance(600)
+            return {
+              samples: { official: 24, commentary: 24 },
+              reason: 'no-match',
+              message: '暂未对上',
+              freshContinuation: { __brand: 'FreshCaptureBoundary', cont: verifyCalls } as unknown as ReturnType<NonNullable<AutoSyncDeps['beginFreshPreCapture']>>,
+              diagnostics: { elapsedMs: 600, polls: 4, path: 'fine', rejectionReason: 'no-candidates' },
+            }
+          }
+        }
+        await advance(400)
+        const residual = currentResidual()
+        const total = Math.round((req.appliedOffsetSeconds + residual) * 1000) / 1000
+        return {
+          samples: { official: 30, commentary: 30 },
+          diagnostics: { elapsedMs: 400, polls: 2, path: 'fine', pairs: 30, spanSeconds: 1.5, residualSeconds: 0.01 },
+          estimate: {
+            status: 'ok',
+            residualSeconds: Math.round(residual * 1000) / 1000,
+            totalOffsetSeconds: total,
+            direction: Math.abs(total) <= 0.1 ? 'none' : total > 0 ? 'official' : 'commentary',
+            rewindSeconds: Math.abs(total),
+            confidence: 0.96,
+            officialAnchorSpread: 0.01,
+            commentaryAnchorSpread: 0.01,
+            officialEvents: 30,
+            commentaryEvents: 30,
+          },
+        }
+      },
+    }
+
+    return {
+      deps,
+      positions,
+      rates,
+      paused,
+      seeks,
+      rateChanges,
+      pauseHoldCalls,
+      holdingRoleHistory,
+      beginPreCaptureCalls,
+      verifyBoundaries,
+      currentResidual,
+      elapsedMs: () => now - 10_000,
+    }
+  }
+
+  it.each([
+    { gap: 0.16, role: 'official' as const, silent: 'none' as const, maxElapsedMs: 3_000 },
+    { gap: -1.5, role: 'commentary' as const, silent: 'official' as const, maxElapsedMs: 4_500 },
+    { gap: -2.5, role: 'commentary' as const, silent: 'none' as const, maxElapsedMs: 5_500 },
+    { gap: 4.0, role: 'official' as const, silent: 'official' as const, maxElapsedMs: 7_000 },
+  ])('uses Stage A Pause-to-Rewind directly for manual live gap $gap s with zero seeks regardless of audio mute', async ({ gap, role, silent, maxElapsedMs }) => {
+    const pair = asymmetricLivePair({ initialGapSeconds: gap, gopSeconds: 4, snapMode: 'ceil', silentRole: silent })
+    const result = await new AutoSyncController(pair.deps).run({ official: 0, commentary: 0 }, 'manual')
+
+    expect(result.phase, JSON.stringify(result)).toBe('done')
+    expect(Math.abs(pair.currentResidual())).toBeLessThanOrEqual(0.15)
+    expect(pair.seeks).toHaveLength(0)
+    expect(pair.rateChanges.some(c => c.rate !== 1)).toBe(false)
+    expect(pair.pauseHoldCalls).toHaveLength(1)
+    expect(pair.pauseHoldCalls[0]!.request.role).toBe(role)
+    expect(pair.pauseHoldCalls[0]!.request.stage).toBe('stage-a')
+    expect(pair.holdingRoleHistory).toEqual([role, null])
+    expect(result.diagnostics?.pauseHolds).toMatchObject([{ stage: 'stage-a', role, outcome: 'completed' }])
+    expect(pair.elapsedMs()).toBeLessThan(maxElapsedMs)
+    expect(result.appliedRewind).toBeDefined()
+    expect(Math.abs((result.appliedRewind!.official - result.appliedRewind!.commentary) - gap)).toBeLessThanOrEqual(0.1)
+  })
+
+  it('enforces Pause-to-Rewind scope boundaries: >4s seeks, <=0.15s skips, silent/dryRun/VOD/low-DVR/offset-limit never hold', async () => {
+    // 1. 4.01 s -> Stage A seeks (does NOT pause-hold in Stage A); post-seek/verify residual may pause-hold.
+    const over4 = asymmetricLivePair({ initialGapSeconds: 4.01, gopSeconds: 4, snapMode: 'floor', silentRole: 'none' })
+    const over4Res = await new AutoSyncController(over4.deps).run({ official: 0, commentary: 0 }, 'manual')
+    expect(over4Res.phase, JSON.stringify(over4Res)).toBe('done')
+    expect(over4.seeks.length).toBeGreaterThanOrEqual(1)
+    expect(over4Res.diagnostics?.pauseHolds.some(h => h.stage === 'stage-a')).toBe(false)
+
+    // 2. 0.15 s -> already within tolerance, zero holds and zero seeks.
+    const inTol = asymmetricLivePair({ initialGapSeconds: 0.15, silentRole: 'none' })
+    const inTolRes = await new AutoSyncController(inTol.deps).run({ official: 0, commentary: 0 }, 'manual')
+    expect(inTolRes.phase).toBe('done')
+    expect(inTol.pauseHoldCalls).toHaveLength(0)
+    expect(inTol.seeks).toHaveLength(0)
+
+    // 3. Silent background mode -> never pauses even for a 1.5 s live gap.
+    const silentMode = asymmetricLivePair({ initialGapSeconds: -1.5, silentRole: 'official' })
+    const silentRes = await new AutoSyncController(silentMode.deps).run({ official: 0, commentary: 0 }, 'silent')
+    expect(silentRes.phase).toBe('done')
+    expect(silentMode.pauseHoldCalls).toHaveLength(0)
+
+    // 4. dryRun -> never pauses.
+    const dryPair = asymmetricLivePair({ initialGapSeconds: 1.5, silentRole: 'none' })
+    const dryRes = await new AutoSyncController(dryPair.deps).dryRun({ official: 0, commentary: 0 })
+    expect(dryRes.phase).toBe('done')
+    expect(dryRes.dryRun).toBe(true)
+    expect(dryPair.pauseHoldCalls).toHaveLength(0)
+
+    // 5. VOD or mixed VOD/live -> never pauses.
+    const mixedVod = asymmetricLivePair({ initialGapSeconds: 1.5, officialKind: 'vod', commentaryKind: 'live', snapMode: 'exact' })
+    const mixedRes = await new AutoSyncController(mixedVod.deps).run({ official: 0, commentary: 0 }, 'manual')
+    expect(mixedRes.phase).toBe('done')
+    expect(mixedVod.pauseHoldCalls).toHaveLength(0)
+    expect(mixedVod.seeks).toHaveLength(1)
+
+    // 6. Low DVR eviction runway (500 - 498.5 = 1.5 < 2.0 + 0.5) -> skips pause-hold cleanly.
+    const lowDvr = asymmetricLivePair({ initialGapSeconds: 2.0, officialSeekableStart: 498.5, snapMode: 'exact' })
+    const lowDvrRes = await new AutoSyncController(lowDvr.deps).run({ official: 0, commentary: 0 }, 'manual')
+    expect(lowDvr.pauseHoldCalls).toHaveLength(0)
+    expect(lowDvrRes.phase).toBe('failed')
+
+    // 7. Projected offset exceeds maxOffsetSeconds (28 + 3.0 > 30) -> skips pause-hold cleanly.
+    const limitPair = asymmetricLivePair({ initialGapSeconds: -3.0, gopSeconds: 4, snapMode: 'stay', silentRole: 'none' })
+    limitPair.deps.maxOffsetSeconds = () => 30
+    const limitRes = await new AutoSyncController(limitPair.deps).run({ official: 0, commentary: 28 }, 'manual')
+    expect(limitPair.pauseHoldCalls).toHaveLength(0)
+    expect(limitRes.phase).toBe('failed')
+  })
+
+  it('closes large-seek keyframe landing misses via Pause-to-Rewind in verify/post-seek instead of slow audible rate crawl', async () => {
+    // 10s initial gap on a 4s-GOP ceil-snap stream: Stage A seeks official -10s (490 -> ceil lands 492, leaving +2.0s!).
+    // Verification closes the +2.0s residual in ~2s via Pause-to-Rewind (zero audible rate crawl!).
+    const pair = asymmetricLivePair({ initialGapSeconds: 10.0, gopSeconds: 4, snapMode: 'ceil', silentRole: 'none' })
+    const result = await new AutoSyncController(pair.deps).run({ official: 0, commentary: 0 }, 'manual')
+
+    expect(result.phase, JSON.stringify(result)).toBe('done')
+    expect(Math.abs(pair.currentResidual())).toBeLessThanOrEqual(0.15)
+    expect(pair.seeks).toHaveLength(1)
+    expect(pair.pauseHoldCalls).toHaveLength(1)
+    expect(pair.pauseHoldCalls[0]!.request.stage).toBe('verify')
+    expect(pair.rateChanges.some(c => c.rate !== 1)).toBe(false)
+    expect(pair.elapsedMs()).toBeLessThan(6_000)
+  })
+
+  it('respects lagging-role drain priority (forward seek & fast silent drain) and preserves physical accounting {0,2} + 1s -> {1,2}', async () => {
+    // 1. Silent lagging role carries rewind=5 with plenty of headroom and 0.4s residual ->
+    //    fast silent 1.25x drain (~1.6s <= 2.0s) runs directly in Stage A with ZERO pause and ZERO seek!
+    const fastDrain = asymmetricLivePair({ initialGapSeconds: 0.4, silentRole: 'commentary', commentaryLiveHeadroom: 4.0 })
+    const fastDrainRes = await new AutoSyncController(fastDrain.deps).run({ official: 0, commentary: 5.0 }, 'manual')
+    expect(fastDrainRes.phase, JSON.stringify(fastDrainRes)).toBe('done')
+    expect(fastDrain.pauseHoldCalls).toHaveLength(0)
+    expect(fastDrain.seeks).toHaveLength(0)
+    expect(fastDrain.rateChanges.some(c => c.role === 'commentary' && c.rate > 1.1)).toBe(true)
+
+    // 2. Lagging role carries rewind=5 and residual is +2.5s -> tries forward unwind seek on lagging commentary first;
+    //    when commentary snaps on 4s GOP (stay), verification falls back to Pause-to-Rewind on official!
+    const unwindSnap = asymmetricLivePair({
+      initialGapSeconds: 2.5,
+      gopSeconds: 4,
+      snapMode: 'stay',
+      silentRole: 'none',
+      commentaryLiveHeadroom: 6.0,
+    })
+    const unwindSnapRes = await new AutoSyncController(unwindSnap.deps).run({ official: 0, commentary: 5.0 }, 'manual')
+    expect(unwindSnapRes.phase, JSON.stringify(unwindSnapRes)).toBe('done')
+    expect(unwindSnap.seeks).toHaveLength(1)
+    expect(unwindSnap.seeks[0]!.role).toBe('commentary')
+    expect(unwindSnap.pauseHoldCalls).toHaveLength(1)
+    expect(unwindSnap.pauseHoldCalls[0]!.request.role).toBe('official')
+    expect(unwindSnap.pauseHoldCalls[0]!.request.stage).toBe('verify')
+
+    // 3. Physical hold accounting: starting from { official: 0, commentary: 2 }, pausing official by 1.0s
+    //    (when commentary forward seek is blocked by headroom=0) MUST record { official: ~1, commentary: 2 },
+    //    NOT normalized { official: 0, commentary: 1 }!
+    const physical = asymmetricLivePair({
+      initialGapSeconds: 1.0,
+      silentRole: 'none',
+      commentaryLiveHeadroom: 0,
+    })
+    const physicalRes = await new AutoSyncController(physical.deps).run({ official: 0, commentary: 2.0 }, 'manual')
+    expect(physicalRes.phase, JSON.stringify(physicalRes)).toBe('done')
+    expect(physical.pauseHoldCalls).toHaveLength(1)
+    expect(physicalRes.appliedRewind?.commentary).toBeCloseTo(2.0, 1)
+    expect(physicalRes.appliedRewind?.official).toBeCloseTo(1.0, 1)
+  })
+
+  it('tracks real relative media-time closure (0.8x peer, resume latency), aborts on peer stall/jump/window-expired/resume-fail, and enforces anti-oscillation caps', async () => {
+    // 1. Slow peer (0.8x progress) + 50ms resume latency: waits for actual media closure, not wall-clock!
+    const slowPeer = asymmetricLivePair({
+      initialGapSeconds: 1.6,
+      silentRole: 'none',
+      peerHoldSpeed: 0.8,
+      resumeLatencyMs: 50,
+    })
+    const slowRes = await new AutoSyncController(slowPeer.deps).run({ official: 0, commentary: 0 }, 'manual')
+    expect(slowRes.phase, JSON.stringify(slowRes)).toBe('done')
+    expect(Math.abs(slowPeer.currentResidual())).toBeLessThanOrEqual(0.15)
+    // At 0.8x speed, closing ~1.55s takes ~1938ms > 1550ms wall clock!
+    expect(slowRes.diagnostics?.pauseHolds[0]?.elapsedMs).toBeGreaterThanOrEqual(1_850)
+
+    // 2. Peer stalls after 600ms during a 2.0s hold -> aborts as 'stalled' after 600ms stall timeout,
+    //    settles honest ~0.6s partial rewind, resumes official, and finishes remaining ~1.4s on the next pass!
+    let stallHoldCount = 0
+    const stallPair = asymmetricLivePair({
+      initialGapSeconds: 2.0,
+      silentRole: 'none',
+    })
+    const origStallSleep = stallPair.deps.sleep!
+    let firstHoldStallTicks = 0
+    stallPair.deps.sleep = async ms => {
+      if (stallHoldCount === 1 && stallPair.paused.official) {
+        firstHoldStallTicks += ms
+        if (firstHoldStallTicks > 600) {
+          // Freeze peer progress after 600ms of real closure on the 1st hold!
+          const savedPeer = stallPair.positions.commentary
+          await origStallSleep(ms)
+          stallPair.positions.commentary = savedPeer
+          return
+        }
+      }
+      await origStallSleep(ms)
+    }
+    const origStallBegin = stallPair.deps.beginPauseHold!
+    stallPair.deps.beginPauseHold = req => {
+      stallHoldCount += 1
+      return origStallBegin(req)
+    }
+    const stallRes = await new AutoSyncController(stallPair.deps).run({ official: 0, commentary: 0 }, 'manual')
+    expect(stallRes.phase, JSON.stringify(stallRes)).toBe('done')
+    expect(stallRes.diagnostics?.pauseHolds[0]?.outcome).toBe('stalled')
+    expect(stallRes.diagnostics?.pauseHolds[0]?.actualHoldSeconds).toBeCloseTo(0.6, 1)
+    expect(stallRes.diagnostics?.pauseHolds[1]?.outcome).toBe('completed')
+
+    // 3. window-expired -> aborts with allowResume=false, NEVER forces play(), fails with buffer-limit.
+    const expiredPair = asymmetricLivePair({ initialGapSeconds: 2.0, silentRole: 'none', windowExpireAfterMs: 300 })
+    const expiredRes = await new AutoSyncController(expiredPair.deps).run({ official: 0, commentary: 0 }, 'manual')
+    expect(expiredRes.failure?.kind).toBe('buffer-limit')
+    expect(expiredPair.pauseHoldCalls[0]?.finishAllowResume).toEqual([false])
+    expect(expiredPair.paused.official).toBe(true)
+    expect(expiredRes.diagnostics?.pauseHolds[0]?.outcome).toBe('window-expired')
+
+    // 4. resume-failed & resume-timeout -> fail cleanly with seek-failed.
+    const resumeFail = asymmetricLivePair({ initialGapSeconds: 1.0, silentRole: 'none', resumeResult: 'failed' })
+    const resumeFailRes = await new AutoSyncController(resumeFail.deps).run({ official: 0, commentary: 0 }, 'manual')
+    expect(resumeFailRes.failure?.kind).toBe('seek-failed')
+    expect(resumeFailRes.diagnostics?.pauseHolds[0]?.outcome).toBe('resume-failed')
+
+    const resumeTimeout = asymmetricLivePair({
+      initialGapSeconds: 0.5,
+      silentRole: 'none',
+      resumeResult: 'timeout',
+      resumeLatencyMs: 1_550,
+    })
+    const resumeTimeoutRes = await new AutoSyncController(resumeTimeout.deps).run({ official: 0, commentary: 0 }, 'manual')
+    expect(resumeTimeoutRes.failure?.kind).toBe('seek-failed')
+    expect(resumeTimeoutRes.diagnostics?.pauseHolds[0]?.outcome).toBe('resume-timeout')
+    // Physical rewind (~2.0 s: 0.45 s hold + 1.55 s timeout stall) stays within requested + 2.5 s and is preserved honestly!
+    expect(resumeTimeoutRes.appliedRewind?.official).toBeGreaterThanOrEqual(1.9)
+
+    // 5. Unexpected lead advance mid-hold -> aborts as 'interrupted' without corrupting accounting.
+    const jumpPair = asymmetricLivePair({ initialGapSeconds: 1.5, silentRole: 'none', unexpectedLeadJumpAfterMs: 200 })
+    const jumpRes = await new AutoSyncController(jumpPair.deps).run({ official: 0, commentary: 0 }, 'manual')
+    expect(jumpRes.diagnostics?.pauseHolds[0]?.outcome).toBe('interrupted')
+    expect(jumpPair.pauseHoldCalls[0]?.committedClean).toEqual([false])
+
+    // 6. Reverse overshoot <= 0.5s after a hold on official -> prefers rate-nudge instead of ping-pong pausing commentary!
+    const pingPong = asymmetricLivePair({ initialGapSeconds: 1.0, silentRole: 'commentary', resumeLatencyMs: 350 })
+    const pingPongRes = await new AutoSyncController(pingPong.deps).run({ official: 0, commentary: 0 }, 'manual')
+    expect(pingPongRes.phase, JSON.stringify(pingPongRes)).toBe('done')
+    expect(pingPong.pauseHoldCalls).toHaveLength(1)
+    expect(pingPong.pauseHoldCalls[0]!.request.role).toBe('official')
+    expect(pingPong.rateChanges.some(c => c.role === 'commentary' && c.rate < 1)).toBe(true)
+
+    // 7. Unavailable hold (Session guard returns null) falls back seamlessly to normal seek/rate-nudge path.
+    const unavail = asymmetricLivePair({ initialGapSeconds: 1.5, gopSeconds: 2, snapMode: 'exact', pauseHoldUnavailable: true })
+    const unavailRes = await new AutoSyncController(unavail.deps).run({ official: 0, commentary: 0 }, 'manual')
+    expect(unavailRes.phase, JSON.stringify(unavailRes)).toBe('done')
+    expect(unavailRes.diagnostics?.pauseHolds[0]?.outcome).toBe('unavailable')
+    expect(unavail.seeks).toHaveLength(1)
+  })
+
+  it('distinguishes cancel() (allowResume=true) vs dispose() (allowResume=false) during an active pause hold', async () => {
+    for (const mode of ['cancel', 'dispose'] as const) {
+      let releaseHoldSleep!: () => void
+      const sleepStarted = new Promise<void>(resolve => { releaseHoldSleep = resolve })
+      const pair = asymmetricLivePair({ initialGapSeconds: 2.0, silentRole: 'none' })
+      let holdSleepEntered = false
+      const origSleep = pair.deps.sleep!
+      pair.deps.sleep = async ms => {
+        if (pair.pauseHoldCalls.length > 0 && !holdSleepEntered) {
+          holdSleepEntered = true
+          releaseHoldSleep()
+          await new Promise<void>(resolve => { setTimeout(resolve, 50) })
+          return
+        }
+        await origSleep(ms)
+      }
+      const ctrl = new AutoSyncController(pair.deps)
+      const pending = ctrl.run({ official: 0, commentary: 0 }, 'manual')
+      await sleepStarted
+      expect(ctrl.holdingRole).toBe('official')
+      if (mode === 'cancel') ctrl.cancel()
+      else ctrl.dispose()
+      expect(ctrl.holdingRole).toBeNull()
+      expect(pair.pauseHoldCalls[0]?.abortedAllowResume).toEqual([mode === 'cancel'])
+      expect(pair.paused.official).toBe(mode === 'dispose')
+      const res = await pending
+      expect(res.failure?.kind).toBe('cancelled')
+    }
+  })
+
+  it('prefers materially faster silent rate-nudge roles and relaxes applied headroom floor to 0.25s', async () => {
+    // Case 1: Official (silent) carries rewind=3.0 and has 1.1s forward headroom for a -0.8s residual
+    // (1.1 < 0.8 + 0.5 old threshold, >= 0.8 + 0.25 new threshold) -> accelerates silent official at 1.25x instead of slowing audible commentary!
+    const drainPair = asymmetricLivePair({
+      initialGapSeconds: -0.8,
+      silentRole: 'official',
+      officialLiveHeadroom: 1.1,
+    })
+    const drainRes = await new AutoSyncController(drainPair.deps).run({ official: 3.0, commentary: 0 }, 'silent')
+    expect(drainRes.phase, JSON.stringify(drainRes)).toBe('done')
+    expect(drainPair.rateChanges.some(c => c.role === 'official' && c.rate > 1.05)).toBe(true)
+    expect(drainPair.rateChanges.some(c => c.role === 'commentary' && c.rate !== 1)).toBe(false)
+
+    // Case 2: Official (silent) is ahead by +1.0s while audible commentary carries rewind=3.0 with plenty of headroom ->
+    // slows silent official at 0.75x (~4s) instead of accelerating audible commentary at 1.05x (~20s)!
+    const speedPair = asymmetricLivePair({
+      initialGapSeconds: 1.0,
+      silentRole: 'official',
+      commentaryLiveHeadroom: 4.0,
+    })
+    const speedRes = await new AutoSyncController(speedPair.deps).run({ official: 0, commentary: 3.0 }, 'silent')
+    expect(speedRes.phase, JSON.stringify(speedRes)).toBe('done')
+    expect(speedPair.rateChanges.some(c => c.role === 'official' && c.rate === 0.75)).toBe(true)
+    expect(speedPair.rateChanges.some(c => c.role === 'commentary' && c.rate !== 1)).toBe(false)
+    expect(speedPair.elapsedMs()).toBeLessThan(8_000)
+  })
+
+  it('separates verification match-retry budget from correction budget, preserves freshContinuation, and pre-captures on post-correction passes', async () => {
+    // Stage A snaps with 0.8s residual (pause-hold disabled so seek+nudge retry path is exercised directly);
+    // first 2 verification windows fail with no-match (returning freshContinuation),
+    // 3rd verification measures 0.8s -> MUST STILL have full correction budget (correctionsUsed=0 < 2),
+    // correct via silent nudge, pre-capture on post-correction settle, and verify to done!
+    const pair = asymmetricLivePair({
+      initialGapSeconds: 0.8,
+      gopSeconds: 2,
+      snapMode: 'stay',
+      silentRole: 'official',
+      failVerifyCount: 2,
+      enablePauseHold: false,
+    })
+    const result = await new AutoSyncController(pair.deps, { maxCorrectionPasses: 2 }).run({ official: 0, commentary: 0 }, 'manual')
+
+    expect(result.phase, JSON.stringify(result)).toBe('done')
+    expect(Math.abs(pair.currentResidual())).toBeLessThanOrEqual(0.15)
+    expect(result.diagnostics?.verifyRetriesUsed).toBe(2)
+    expect(result.diagnostics?.correctionsUsed).toBe(1)
+    expect(result.diagnostics?.verifyAttempts).toBe(4)
+    expect(result.diagnostics?.initialMatchMs).toBeGreaterThanOrEqual(0)
+    expect(result.diagnostics?.verifyTotalMs).toBeGreaterThan(0)
+    // Verify retry 2 and 3 received the preserved freshContinuation tokens from prior failed attempts!
+    expect(pair.verifyBoundaries[1]).toEqual({ __brand: 'FreshCaptureBoundary', cont: 1 })
+    expect(pair.verifyBoundaries[2]).toEqual({ __brand: 'FreshCaptureBoundary', cont: 2 })
+    // Cross-pass beginFreshPreCapture ran both on pass 0 AND after the post-correction nudge!
+    expect(pair.beginPreCaptureCalls.length).toBeGreaterThanOrEqual(2)
+  })
+
+  it('enforces verification retry time budget inclusively (M1) and uses post-seek Pause-to-Rewind when verify seek snaps (M2)', async () => {
+    // M1: A single 26 s failed verify attempt exceeds the 24 s retry cap and stops without scheduling a second 26 s retry.
+    const m1 = asymmetricLivePair({ initialGapSeconds: 0.8, gopSeconds: 2, snapMode: 'stay', silentRole: 'official', enablePauseHold: false })
+    let verifyAttempts = 0
+    const origMeasureM1 = m1.deps.measureMatch!
+    m1.deps.measureMatch = async req => {
+      if (req.fresh) {
+        verifyAttempts += 1
+        await m1.deps.sleep!(26_000)
+        return { samples: { official: 10, commentary: 10 }, reason: 'no-match', message: '暂未对上' }
+      }
+      return origMeasureM1(req)
+    }
+    const m1Res = await new AutoSyncController(m1.deps, { maxCorrectionPasses: 2 }).run({ official: 0, commentary: 0 }, 'manual')
+    expect(m1Res.failure?.kind).toBe('verify-failed')
+    expect(verifyAttempts).toBe(1)
+    expect(m1Res.diagnostics?.verifyRetriesUsed).toBe(0)
+
+    // M2: Verify seek on >4s residual (5.5s on 4s GOP -> lands 1.5s short) triggers same-pass post-seek Pause-to-Rewind!
+    const m2 = asymmetricLivePair({ initialGapSeconds: 5.5, gopSeconds: 4, snapMode: 'ceil', silentRole: 'none' })
+    let verifySeekTriggered = false
+    const origMeasureM2 = m2.deps.measureMatch!
+    m2.deps.measureMatch = async req => {
+      if (!req.fresh) {
+        // Stage A reports 5.5s, seek snaps to 496 (leaving 1.5s) -> wait, force Stage A seek to be interrupted
+        // so verify runs the 5.5s seek and triggers post-seek Pause-to-Rewind!
+        return origMeasureM2(req)
+      }
+      return origMeasureM2(req)
+    }
+    const origSeekM2 = m2.deps.seekManualDetailed!
+    m2.deps.seekManualDetailed = async (role, to) => {
+      if (!verifySeekTriggered) {
+        verifySeekTriggered = true
+        // Stage A seek interrupted cleanly without moving -> verify pass executes the 5.5s seek!
+        m2.seeks.push({ role, from: m2.positions[role], to, landed: m2.positions[role], confirmed: false })
+        return { ok: false, dispatched: true, settled: true, clean: false, generation: 1, reason: 'ambiguous' }
+      }
+      return origSeekM2(role, to)
+    }
+    const m2Res = await new AutoSyncController(m2.deps, { maxCorrectionPasses: 2 }).run({ official: 0, commentary: 0 }, 'manual')
+    expect(m2Res.phase, JSON.stringify(m2Res)).toBe('done')
+    expect(Math.abs(m2.currentResidual())).toBeLessThanOrEqual(0.15)
+    expect(m2Res.diagnostics?.pauseHolds.some(h => h.stage === 'post-seek' && h.outcome === 'completed')).toBe(true)
+    void vi
   })
 })

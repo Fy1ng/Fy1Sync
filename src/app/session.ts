@@ -45,7 +45,16 @@ import {
 } from '../core/syncPlan'
 import { MediaEngine, type EngineState, type MediaSeekOptions, type MediaSeekOutcome } from '../media/mediaEngine'
 import type { ActiveProfile } from '../core/activeProfile'
-import { AutoSyncController, type AutoSyncPhase, type AutoSyncRunResult } from '../sync/autoSync'
+import {
+  AutoSyncController,
+  type AutoSyncPhase,
+  type AutoSyncRunResult,
+  type PauseHoldFailureReason,
+  type PauseHoldHandle,
+  type PauseHoldRequest,
+  type PauseHoldResumeResult,
+  type PauseHoldSample,
+} from '../sync/autoSync'
 import { MAX_WIDE_ARBITRATED_RATE, PlaybackRateArbiter } from '../sync/playbackRateArbiter'
 import {
   LIVE_DRIFT_COMPLETE_COOLDOWN_MS,
@@ -484,6 +493,8 @@ export interface SessionSnapshot {
     phase: AutoSyncPhase
     /** True while AutoSyncController is actively converging via bounded playback-rate nudge. */
     nudging: boolean
+    /** Role temporarily paused during Pause-to-Rewind alignment; null otherwise. */
+    holdingRole: SourceRole | null
     authorized: boolean
     tracking: boolean
     lastResult: AutoSyncRunResult | null
@@ -626,6 +637,18 @@ type PendingSeekHandoff = {
   settled: Promise<void>
   /** Idempotent single-commit accounting hook; `clean` is false if any seek failed/timed out/jumped. */
   commit: (allowHandoff: boolean) => { committed: boolean; clean: boolean }
+}
+
+interface ActiveSyncHold {
+  readonly id: number
+  readonly role: SourceRole
+  readonly peer: SourceRole
+  state: 'holding' | 'resuming' | 'released'
+  forbidResume: boolean
+  forbidCommit: boolean
+  externalAbortReason: PauseHoldFailureReason | null
+  readonly wake: () => void
+  readonly abort: (allowResume: boolean, reason?: PauseHoldFailureReason) => void
 }
 
 /** Relay states worth surfacing. `connected` is the absence of a problem, so it has no text. */
@@ -831,6 +854,8 @@ export class Session {
   } | null = null
   private automaticSeek: PendingSeekHandoff | null = null
   private interruptedAutomaticSeek: PendingSeekHandoff | null = null
+  private activeSyncHold: ActiveSyncHold | null = null
+  private syncHoldSeq = 0
   private activeOffsetSeek: PendingSeekHandoff | null = null
   private activePlaybackSeek: PendingSeekHandoff | null = null
   private interruptedPlaybackSeek: PendingSeekHandoff | null = null
@@ -1029,6 +1054,7 @@ export class Session {
         seekManual: (role, target, meta) => this.seekAutomaticallyDetailed(role, target, true, meta).then(o => o.ok),
         seekDetailed: (role, target, meta) => this.seekAutomaticallyDetailed(role, target, false, meta),
         seekManualDetailed: (role, target, meta) => this.seekAutomaticallyDetailed(role, target, true, meta),
+        beginPauseHold: request => this.beginPauseHold(request),
         setPlaybackRate: (role, rate) => {
           if (this.localNudgeOwner === 'manual') return
           if (this.localNudgeOwner === 'audio-drift' && Math.abs(rate - 1) < 1e-4) return
@@ -1066,6 +1092,7 @@ export class Session {
           this.notify()
         },
         onRateNudgeChange: () => { this.notify() },
+        onPauseHoldChange: () => { this.notify() },
         onRunLifecycle: () => {
           if (!this.disposed) this.bumpAutoSwitchObservationEpoch()
         },
@@ -1089,6 +1116,12 @@ export class Session {
     this.releaseMediaReset = this.engine.onMediaReset(role => {
       if (this.disposed) return
       this.pendingMediaResetReconcile.set(role, 'awaiting-recovery')
+      if (this.activeSyncHold) {
+        this.activeSyncHold.forbidCommit = true
+        if (this.activeSyncHold.role === role) {
+          this.activeSyncHold.forbidResume = true
+        }
+      }
       // A MediaSource detach/reattach invalidates any in-flight auto-sync run so it can never
       // write pre-reset `appliedRewind` back over the reconciled post-recovery position.
       ++this.autoRequestRevision
@@ -1097,7 +1130,11 @@ export class Session {
     this.releaseRecovered = this.engine.onRecovered(role => {
       if (this.disposed) return
       const video = this.engine.element(role)
-      if (this.playingValue && video.paused && !video.ended) {
+      if (this.isSyncHolding(role)) {
+        // Never unpause a held element behind AutoSync's back; abort cleanly so AutoSync
+        // resumes through bounded ownership checks and re-verifies with fresh evidence.
+        this.abortActiveSyncHold(true, 'interrupted')
+      } else if (this.playingValue && video.paused && !video.ended) {
         void video.play().catch(() => {})
       } else if (!this.playingValue && this.playbackIntentRevision > 0 && !video.paused) {
         try { video.pause() } catch { /* ignore */ }
@@ -1435,6 +1472,7 @@ export class Session {
         ready: SOURCE_ROLES.every(role => this.isSyncReady(role)),
         phase: this.autoSync.phase,
         nudging: this.autoSync.isRateNudging,
+        holdingRole: this.autoSync.holdingRole,
         authorized: this.autoSync.autoApplyAuthorized,
         tracking: this.drift.locked && this.settingsValue.autoSyncEnabled && this.autoSync.autoApplyAuthorized,
         lastResult: this.autoSync.result === this.previousSourceResult ? null : this.autoSync.result,
@@ -1489,6 +1527,10 @@ export class Session {
     if (this.peerSyncActive === active) return
     this.peerSyncActive = active
     if (active) {
+      if (this.activeSyncHold) {
+        this.abortActiveSyncHold(true, 'cancelled')
+        this.autoSync.interrupt(true)
+      }
       this.suspendLiveDrift(LIVE_DRIFT_COMPLETE_COOLDOWN_MS, false)
     } else {
       this.setPeerAudioActive(false)
@@ -1632,6 +1674,10 @@ export class Session {
     this.castActive = active
     this.syncRateArbiterLocalNudgeBounds()
     if (active) {
+      if (this.activeSyncHold) {
+        this.abortActiveSyncHold(true, 'cancelled')
+        this.autoSync.interrupt(true)
+      }
       this.suspendLiveDrift(LIVE_DRIFT_COMPLETE_COOLDOWN_MS, true)
     }
   }
@@ -2556,6 +2602,32 @@ export class Session {
     return true
   }
 
+  private isSyncHolding(role?: SourceRole): boolean {
+    return this.activeSyncHold !== null
+      && this.activeSyncHold.state !== 'released'
+      && (role === undefined || this.activeSyncHold.role === role)
+  }
+
+  private abortActiveSyncHold(allowResume: boolean, reason: PauseHoldFailureReason = 'cancelled'): void {
+    const active = this.activeSyncHold
+    if (!active || active.state === 'released') return
+    if (!allowResume) active.forbidResume = true
+    active.externalAbortReason ??= reason
+    active.abort(allowResume, reason)
+  }
+
+  private canPreserveCommentaryMuteDuringSyncHold(): boolean {
+    if (!this.isSyncHolding('commentary')) return false
+    const media = this.engine.getState().commentary
+    if (media.status !== 'ready' || media.error !== null || media.buffering) return false
+    if (this.revivingBuffer.has('commentary') || this.changingSources.has('commentary') || this.qualityBusy.commentary) {
+      return false
+    }
+    const video = this.engine.element('commentary')
+    if (video.ended || video.seeking || video.readyState < video.HAVE_FUTURE_DATA) return false
+    return this.engine.hasActiveAudioTrack('commentary')
+  }
+
   private reconcileAutoSwitchMute(): boolean {
     if (!this.autoSwitchMutedOfficial) return false
     const stillValid = this.settingsValue.autoSwitchCommentary
@@ -2567,7 +2639,7 @@ export class Session {
       && !this.settingsValue.muted.official
       && this.settingsValue.volume.official > 0
       && this.isEffectivelyAudibleWithoutAutoSwitch('commentary')
-      && this.isRoleCanOutputAudio('commentary')
+      && (this.isRoleCanOutputAudio('commentary') || this.canPreserveCommentaryMuteDuringSyncHold())
     if (!stillValid) {
       return this.releaseAutoSwitchMute()
     }
@@ -3212,7 +3284,7 @@ export class Session {
             failedIds.add(nextTarget)
             continue
           }
-          const wasPlaying = !this.engine.element(role).paused
+          const wasPlaying = !this.engine.element(role).paused || (this.isSyncHolding(role) && this.playingValue)
           const replacement: MediaDescriptor = {
             ...activeDesc,
             url: nextStream.url,
@@ -3343,7 +3415,7 @@ export class Session {
     // Defer invalidating autoSync/playback until the switch actually produces a new buffer generation.
     const initialGeneration = this.sourceGeneration[role]
     const intent = this.playbackIntentRevision
-    const wasPlaying = !this.engine.element(role).paused
+    const wasPlaying = !this.engine.element(role).paused || (this.isSyncHolding(role) && this.playingValue)
     if (!this.acquireQualityBusy(role, opId)) return
     let ownsBusy = true
     const releaseBusy = () => {
@@ -3843,6 +3915,12 @@ export class Session {
   async setPlaying(playing: boolean): Promise<void> {
     const wasPlaying = this.playingValue
     this.cancelPeerSyncWait(false)
+    if (this.activeSyncHold) {
+      // Explicit user playback control wins immediately without racing play() and
+      // without revoking auto-apply authorization on normal pause/resume.
+      this.abortActiveSyncHold(false, 'cancelled')
+      this.autoSync.interrupt(false)
+    }
     const now = this.monotonicNow()
     let previousPausedAt: Record<SourceRole, number | null> | null = null
     if (!playing) {
@@ -4063,6 +4141,7 @@ export class Session {
       || this.autoSync.isRunning
       || this.autoSync.isActive
       || this.autoSync.isRateNudging
+      || this.activeSyncHold !== null
       || this.localNudgeOwner === 'audio-drift'
       || (this.settingsValue.recognitionMode === 'audio'
         && this.settingsValue.autoSyncEnabled
@@ -4311,7 +4390,13 @@ export class Session {
       const operation = this.playbackDrain.then(async (): Promise<{ synced: boolean; unclean: boolean }> => {
         if (automatic) {
           await automatic.settled
-          if (!automatic.commit(true).clean) this.playbackDrainClean = false
+          const res = automatic.commit(true)
+          if (!res.clean) this.playbackDrainClean = false
+          if (res.committed && !this.disposed && offsetRevision === this.manualOffsetRevision
+            && !this.pendingOffset && !this.offsetDrain) {
+            this.requestedOffset = offsetFromRewind(this.applied)
+            this.notify()
+          }
         }
         if (activeOffset) {
           await activeOffset.settled
@@ -4570,6 +4655,13 @@ export class Session {
     }
 
     this.enforceEnhancedPipInvariant()
+    if (
+      this.activeSyncHold
+      && (this.enhancedPipPhase === 'opening' || this.enhancedPipPhase === 'ready' || this.pipAudioOwnerValue === 'pip')
+    ) {
+      this.abortActiveSyncHold(true, 'cancelled')
+      this.autoSync.interrupt(true)
+    }
     if (wasSuppressed !== this.isEnhancedPipSuppressed()) {
       this.autoSwitchEpoch += 1
       this.lastAcceptedSceneGuard = null
@@ -4679,6 +4771,13 @@ export class Session {
     }
 
     this.enforceEnhancedPipInvariant()
+    if (
+      this.activeSyncHold
+      && (this.enhancedPipPhase === 'opening' || this.enhancedPipPhase === 'ready' || this.pipAudioOwnerValue === 'pip')
+    ) {
+      this.abortActiveSyncHold(true, 'cancelled')
+      this.autoSync.interrupt(true)
+    }
     if (wasSuppressed !== this.isEnhancedPipSuppressed()) {
       this.autoSwitchEpoch += 1
       this.lastAcceptedSceneGuard = null
@@ -4840,7 +4939,16 @@ export class Session {
     const offsetRevision = this.manualOffsetRevision
     ++this.playbackPending
     const operation = this.playbackDrain.then(async (): Promise<GroupShiftResult> => {
-      if (automatic) { await automatic.settled; if (!automatic.commit(true).clean) this.playbackDrainClean = false }
+      if (automatic) {
+        await automatic.settled
+        const res = automatic.commit(true)
+        if (!res.clean) this.playbackDrainClean = false
+        if (res.committed && !this.disposed && offsetRevision === this.manualOffsetRevision
+          && !this.pendingOffset && !this.offsetDrain) {
+          this.requestedOffset = offsetFromRewind(this.applied)
+          this.notify()
+        }
+      }
       if (activeOffset) { await activeOffset.settled; if (!activeOffset.commit(true).clean) this.playbackDrainClean = false }
       if (offsets && !(await offsets)) this.playbackDrainClean = false
       if (this.disposed || offsetRevision !== this.manualOffsetRevision
@@ -5059,7 +5167,16 @@ export class Session {
     const offsetRevision = this.manualOffsetRevision
     ++this.playbackPending
     const operation = this.playbackDrain.then(async () => {
-      if (automatic) { await automatic.settled; if (!automatic.commit(true).clean) this.playbackDrainClean = false }
+      if (automatic) {
+        await automatic.settled
+        const res = automatic.commit(true)
+        if (!res.clean) this.playbackDrainClean = false
+        if (res.committed && !this.disposed && offsetRevision === this.manualOffsetRevision
+          && !this.pendingOffset && !this.offsetDrain) {
+          this.requestedOffset = offsetFromRewind(this.applied)
+          this.notify()
+        }
+      }
       if (activeOffset) { await activeOffset.settled; if (!activeOffset.commit(true).clean) this.playbackDrainClean = false }
       if (offsets && !(await offsets)) this.playbackDrainClean = false
       if (this.disposed || offsetRevision !== this.manualOffsetRevision
@@ -5165,7 +5282,16 @@ export class Session {
     const offsetRevision = this.manualOffsetRevision
     ++this.playbackPending
     const operation = this.playbackDrain.then(async () => {
-      if (automatic) { await automatic.settled; if (!automatic.commit(true).clean) this.playbackDrainClean = false }
+      if (automatic) {
+        await automatic.settled
+        const res = automatic.commit(true)
+        if (!res.clean) this.playbackDrainClean = false
+        if (res.committed && !this.disposed && offsetRevision === this.manualOffsetRevision
+          && !this.pendingOffset && !this.offsetDrain) {
+          this.requestedOffset = offsetFromRewind(this.applied)
+          this.notify()
+        }
+      }
       if (activeOffset) { await activeOffset.settled; if (!activeOffset.commit(true).clean) this.playbackDrainClean = false }
       if (offsets && !(await offsets)) this.playbackDrainClean = false
       const res = await this.runLiveRolesInner(targets, {
@@ -5825,6 +5951,510 @@ export class Session {
     }
     this.automaticSeek = handoff
     return restored.finally(() => { if (this.automaticSeek === handoff) this.automaticSeek = null })
+  }
+
+  private beginPauseHold(request: PauseHoldRequest): PauseHoldHandle | null {
+    const { role, peer } = request
+    if (
+      this.disposed
+      || this.suspended
+      || !this.playingValue
+      || this.activeSyncHold !== null
+      || this.automaticSeek !== null
+      || this.activeOffsetSeek !== null
+      || this.activePlaybackSeek !== null
+      || this.manualNudge !== null
+      || this.offsetDrain !== null
+      || this.pendingOffset !== null
+      || this.playbackPending > 0
+      || this.peerSyncActive
+      || this.peerWaitHold !== null
+      || Math.abs(this.rateArbiter.snapshot().peerGroupRate - 1) >= 1e-4
+      || this.castActive
+      || this.pipPresentationReduced
+      || this.enhancedPipPhase === 'opening'
+      || this.enhancedPipPhase === 'ready'
+      || this.pipAudioOwnerValue === 'pip'
+      || this.syncingLiveForAlign
+      || this.reconnectCatchupActive
+      || this.reconnectCatchupInFlight.size > 0
+      || this.changingSources.size > 0
+      || this.revivingBuffer.size > 0
+    ) {
+      return null
+    }
+
+    const media = this.engine.getState()
+    const snaps = {
+      official: this.engine.snapshot('official'),
+      commentary: this.engine.snapshot('commentary'),
+    }
+    const samples = {
+      official: this.engine.playbackSample('official'),
+      commentary: this.engine.playbackSample('commentary'),
+    }
+    for (const candidate of SOURCE_ROLES) {
+      const m = media[candidate]
+      const snap = snaps[candidate]
+      const s = samples[candidate]
+      const video = this.engine.element(candidate)
+      if (
+        this.qualityBusy[candidate]
+        || this.isRoleInCommercialBreak(candidate)
+        || m.status !== 'ready'
+        || m.error !== null
+        || m.buffering
+        || !snap?.ready
+        || snap.timebase.kind !== 'live'
+        || !Number.isFinite(snap.currentTime)
+        || s.paused
+        || s.ended
+        || s.seeking
+        || s.busy
+        || s.rewindWindowExpired
+        || s.readyState < 3
+        || Math.abs((video.playbackRate || 1) - 1) > 0.05
+      ) {
+        return null
+      }
+    }
+
+    const leadVideo = this.engine.element(role)
+    const peerVideo = this.engine.element(peer)
+    if (currentBufferedEnd(leadVideo) === null) return null
+
+    // Clear background rate drift/nudge before pausing so peer advances at nominal 1x.
+    this.suspendLiveDrift(LIVE_DRIFT_COMPLETE_COOLDOWN_MS, false)
+    this.drift.hold()
+    if (this.localNudgeOwner !== 'manual') {
+      for (const candidate of SOURCE_ROLES) {
+        this.rateArbiter.setLocalNudge(candidate, 1)
+      }
+      this.localNudgeOwner = null
+    }
+
+    const holdId = ++this.syncHoldSeq
+    const startManualOffsetRevision = this.manualOffsetRevision
+    const startIntent = this.playbackIntentRevision
+    const startGen: Record<SourceRole, number> = {
+      official: this.sourceGeneration.official,
+      commentary: this.sourceGeneration.commentary,
+    }
+    const beforeStamps: Record<SourceRole, TimelineStamp> = {
+      official: this.timelineStampFor('official'),
+      commentary: this.timelineStampFor('commentary'),
+    }
+    const beforeMediaResets: Record<SourceRole, number> = {
+      official: samples.official.mediaResetRevision,
+      commentary: samples.commentary.mediaResetRevision,
+    }
+    const initialLeadTime = snaps[role]!.currentTime
+    const initialPeerTime = snaps[peer]!.currentTime
+    const baseApplied: AppliedRewind = { ...request.baseApplied }
+
+    const wakeListeners = new Set<() => void>()
+    const wake = (): void => {
+      for (const listener of [...wakeListeners]) {
+        try { listener() } catch { /* listener errors must not break hold lifecycle */ }
+      }
+    }
+
+    let unexpectedLeadResume = false
+    let listenersAttached = false
+    const onLeadPlay = (): void => {
+      if (hold.state === 'holding') {
+        unexpectedLeadResume = true
+        wake()
+      }
+    }
+    const onGenericEvent = (): void => { wake() }
+    const attachListeners = (): void => {
+      if (listenersAttached) return
+      listenersAttached = true
+      leadVideo.addEventListener('play', onLeadPlay)
+      leadVideo.addEventListener('playing', onLeadPlay)
+      leadVideo.addEventListener('ended', onGenericEvent)
+      leadVideo.addEventListener('seeking', onGenericEvent)
+      leadVideo.addEventListener('error', onGenericEvent)
+      peerVideo.addEventListener('pause', onGenericEvent)
+      peerVideo.addEventListener('ended', onGenericEvent)
+      peerVideo.addEventListener('seeking', onGenericEvent)
+      peerVideo.addEventListener('error', onGenericEvent)
+      peerVideo.addEventListener('timeupdate', onGenericEvent)
+    }
+    const detachListeners = (): void => {
+      if (!listenersAttached) return
+      listenersAttached = false
+      leadVideo.removeEventListener('play', onLeadPlay)
+      leadVideo.removeEventListener('playing', onLeadPlay)
+      leadVideo.removeEventListener('ended', onGenericEvent)
+      leadVideo.removeEventListener('seeking', onGenericEvent)
+      leadVideo.removeEventListener('error', onGenericEvent)
+      peerVideo.removeEventListener('pause', onGenericEvent)
+      peerVideo.removeEventListener('ended', onGenericEvent)
+      peerVideo.removeEventListener('seeking', onGenericEvent)
+      peerVideo.removeEventListener('error', onGenericEvent)
+      peerVideo.removeEventListener('timeupdate', onGenericEvent)
+    }
+
+    let resolveSettled!: () => void
+    const settledPromise = new Promise<void>(resolve => { resolveSettled = resolve })
+
+    let committed = false
+    let cachedCommit = { committed: false, clean: true }
+    let finalOutcome: PauseHoldResumeResult | null = null
+    let trustedSnapshot: { lead: number; peer: number } | null = null
+
+    const readTimelineStatus = (): {
+      corrupted: boolean
+      leadWindowExpired: boolean
+      peerWindowExpired: boolean
+    } => {
+      if (this.disposed) {
+        return { corrupted: true, leadWindowExpired: false, peerWindowExpired: false }
+      }
+      const m = this.engine.getState()
+      const leadS = this.engine.playbackSample(role)
+      const peerS = this.engine.playbackSample(peer)
+      const leadWindowExpired = leadS.rewindWindowExpired
+      const peerWindowExpired = peerS.rewindWindowExpired
+      const corrupted = startGen[role] !== this.sourceGeneration[role]
+        || startGen[peer] !== this.sourceGeneration[peer]
+        || leadVideo !== this.engine.element(role)
+        || peerVideo !== this.engine.element(peer)
+        || leadS.mediaResetRevision !== beforeMediaResets[role]
+        || peerS.mediaResetRevision !== beforeMediaResets[peer]
+        || hasTimelineJump(beforeStamps[role], this.timelineStampFor(role), { allowActiveSeek: false })
+        || hasTimelineJump(beforeStamps[peer], this.timelineStampFor(peer), { allowActiveSeek: false })
+        || m[role].status !== 'ready'
+        || m[role].error !== null
+        || m[peer].status !== 'ready'
+        || m[peer].error !== null
+        || leadVideo.ended
+        || peerVideo.ended
+        || leadVideo.seeking
+        || peerVideo.seeking
+      return { corrupted, leadWindowExpired, peerWindowExpired }
+    }
+
+    const readOwnershipBroken = (checkPausedLead: boolean): boolean => (
+      this.disposed
+      || this.suspended
+      || startIntent !== this.playbackIntentRevision
+      || (checkPausedLead && (peerVideo.paused || unexpectedLeadResume || currentBufferedEnd(leadVideo) === null))
+    )
+
+    const captureTrustedSnapshot = (): void => {
+      const timeline = readTimelineStatus()
+      if (
+        !timeline.corrupted
+        && !timeline.leadWindowExpired
+        && !timeline.peerWindowExpired
+        && Number.isFinite(leadVideo.currentTime)
+        && Number.isFinite(peerVideo.currentTime)
+      ) {
+        trustedSnapshot = { lead: leadVideo.currentTime, peer: peerVideo.currentTime }
+      }
+    }
+
+    const commit = (allowHandoff: boolean): { committed: boolean; clean: boolean } => {
+      if (!allowHandoff) return { committed: false, clean: true }
+      if (committed) return cachedCommit
+      committed = true
+      if (
+        this.disposed
+        || hold.forbidCommit
+        || startGen[role] !== this.sourceGeneration[role]
+        || startGen[peer] !== this.sourceGeneration[peer]
+        || leadVideo !== this.engine.element(role)
+        || peerVideo !== this.engine.element(peer)
+      ) {
+        cachedCommit = { committed: false, clean: false }
+        return cachedCommit
+      }
+      const outcome = finalOutcome
+      if (!outcome || outcome.accountingCorrupted || outcome.windowExpired) {
+        cachedCommit = { committed: false, clean: false }
+        return cachedCommit
+      }
+      const afterLead = outcome.afterLeadTime
+      const afterPeer = outcome.afterPeerTime
+      if (afterLead === null || afterPeer === null || !Number.isFinite(afterLead) || !Number.isFinite(afterPeer)) {
+        cachedCommit = { committed: false, clean: false }
+        return cachedCommit
+      }
+      const actualHold = (afterPeer - initialPeerTime) - (afterLead - initialLeadTime)
+      if (!Number.isFinite(actualHold) || actualHold < -0.15 || actualHold > request.requestedSeconds + 2.5) {
+        cachedCommit = { committed: false, clean: false }
+        return cachedCommit
+      }
+      const nextRoleRewind = roundMs(baseApplied[role] + Math.max(0, actualHold))
+      this.applied = { ...baseApplied, [role]: nextRoleRewind }
+      cachedCommit = { committed: true, clean: true }
+      return cachedCommit
+    }
+
+    const handoff: PendingSeekHandoff = {
+      settled: settledPromise,
+      commit,
+    }
+
+    let finishPromise: Promise<PauseHoldResumeResult> | null = null
+    const releaseHold = (): void => {
+      hold.state = 'released'
+      if (this.activeSyncHold === hold) this.activeSyncHold = null
+      if (!this.disposed) this.reconcileAutoSwitchMute()
+      wake()
+      resolveSettled()
+    }
+    const finish = (allowResume: boolean): Promise<PauseHoldResumeResult> => {
+      if (finishPromise) return finishPromise
+      detachListeners()
+      const canStillResume = allowResume
+        && !hold.forbidResume
+        && !this.disposed
+        && startIntent === this.playbackIntentRevision
+        && this.playingValue
+        && startGen[role] === this.sourceGeneration[role]
+        && leadVideo === this.engine.element(role)
+        && !this.engine.playbackSample(role).rewindWindowExpired
+        && this.engine.getState()[role].status === 'ready'
+        && this.engine.getState()[role].error === null
+        && !leadVideo.ended
+
+      if (!canStillResume) {
+        try {
+          const timeline = readTimelineStatus()
+          const windowExpired = timeline.leadWindowExpired || timeline.peerWindowExpired
+          const ownershipBroken = readOwnershipBroken(false)
+          const accountingCorrupted = timeline.corrupted || windowExpired
+          const afterLeadTime = !this.disposed && Number.isFinite(leadVideo.currentTime) ? leadVideo.currentTime : null
+          const afterPeerTime = !this.disposed && Number.isFinite(peerVideo.currentTime) ? peerVideo.currentTime : null
+          if (!this.disposed) this.frameSampler?.invalidateSyncHoldBoundary(role)
+          const result: PauseHoldResumeResult = {
+            ok: !allowResume || (!this.disposed && !leadVideo.paused),
+            afterLeadTime,
+            afterPeerTime,
+            interrupted: timeline.corrupted || ownershipBroken,
+            windowExpired,
+            accountingCorrupted,
+          }
+          finalOutcome = result
+          finishPromise = Promise.resolve(result)
+          return finishPromise
+        } finally {
+          releaseHold()
+        }
+      }
+
+      // Snapshot clean pre-resume media times before play() begins so a mid-resume user pause
+      // or play() failure/timeout never discards physical rewind that already occurred.
+      captureTrustedSnapshot()
+      hold.state = 'resuming'
+      finishPromise = (async (): Promise<PauseHoldResumeResult> => {
+        try {
+          let ok = true
+          let timedOut = false
+          let playErr: unknown = null
+          try {
+            const rawPlay = leadVideo.play()
+            if (rawPlay && typeof rawPlay.then === 'function') {
+              const safePlay = rawPlay.then(
+                () => ({ ok: true as const }),
+                (err: unknown) => ({ ok: false as const, err }),
+              )
+              let timer: ReturnType<typeof setTimeout> | null = null
+              const raced = await Promise.race([
+                safePlay,
+                new Promise<{ ok: false; timedOut: true }>(resolve => {
+                  timer = setTimeout(() => resolve({ ok: false, timedOut: true }), 1_500)
+                }),
+              ])
+              if (timer !== null) clearTimeout(timer)
+              if (!raced.ok) {
+                ok = false
+                if ('timedOut' in raced) timedOut = true
+                else playErr = raced.err
+              }
+            }
+          } catch (err) {
+            ok = false
+            playErr = err
+          }
+
+          if (this.disposed) {
+            const result: PauseHoldResumeResult = {
+              ok: false,
+              ...(timedOut ? { timedOut: true } : {}),
+              afterLeadTime: null,
+              afterPeerTime: null,
+              interrupted: true,
+              windowExpired: false,
+              accountingCorrupted: true,
+            }
+            finalOutcome = result
+            return result
+          }
+
+          // Inspect timeline integrity BEFORE reporting any non-fatal resume error so our own
+          // autoplay error state is not mistaken for media corruption.
+          const postTimeline = readTimelineStatus()
+          const ownershipBroken = readOwnershipBroken(false)
+          const stillOwned = !ownershipBroken
+            && this.playingValue
+            && startGen[role] === this.sourceGeneration[role]
+            && leadVideo === this.engine.element(role)
+          if (!ok && playErr !== null && stillOwned && !postTimeline.leadWindowExpired) {
+            const isAbort = playErr instanceof Error && playErr.name === 'AbortError'
+            if (!isAbort) {
+              this.engine.reportPlaybackResumeError(role, playErr)
+            }
+          }
+
+          this.frameSampler?.invalidateSyncHoldBoundary(role)
+          const windowExpired = postTimeline.leadWindowExpired || postTimeline.peerWindowExpired
+          const accountingCorrupted = postTimeline.corrupted || windowExpired
+          const trusted = ownershipBroken ? trustedSnapshot : null
+          const afterLeadTime = trusted !== null
+            ? trusted.lead
+            : (Number.isFinite(leadVideo.currentTime) ? leadVideo.currentTime : null)
+          const afterPeerTime = trusted !== null
+            ? trusted.peer
+            : (Number.isFinite(peerVideo.currentTime) ? peerVideo.currentTime : null)
+          const result: PauseHoldResumeResult = {
+            ok: ok && !leadVideo.paused,
+            ...(timedOut ? { timedOut: true } : {}),
+            afterLeadTime,
+            afterPeerTime,
+            interrupted: postTimeline.corrupted || ownershipBroken,
+            windowExpired,
+            accountingCorrupted,
+          }
+          finalOutcome = result
+          return result
+        } finally {
+          releaseHold()
+        }
+      })()
+      return finishPromise
+    }
+
+    const abortSync = (allowResume: boolean): void => {
+      if (!allowResume) hold.forbidResume = true
+      if (hold.state === 'resuming' && !allowResume) {
+        captureTrustedSnapshot()
+      }
+      void finish(allowResume)
+      void settledPromise.then(() => {
+        if (
+          committed
+          || this.disposed
+          || hold.forbidCommit
+          || this.pendingOffset !== null
+          || this.offsetDrain !== null
+          || this.playbackPending > 0
+          || this.manualOffsetRevision !== startManualOffsetRevision
+          || this.interruptedAutomaticSeek === handoff
+        ) {
+          return
+        }
+        const res = commit(true)
+        if (res.committed) {
+          this.requestedOffset = offsetFromRewind(this.applied)
+          this.notify()
+        }
+      })
+    }
+
+    const hold: ActiveSyncHold = {
+      id: holdId,
+      role,
+      peer,
+      state: 'holding',
+      forbidResume: false,
+      forbidCommit: false,
+      externalAbortReason: null,
+      wake,
+      abort: (allowResume, reason) => {
+        if (!allowResume) hold.forbidResume = true
+        if (hold.state === 'resuming' && !allowResume) {
+          captureTrustedSnapshot()
+        }
+        if (reason) hold.externalAbortReason ??= reason
+        wake()
+      },
+    }
+
+    // Register hold ownership BEFORE calling video.pause() so synchronous pause listeners
+    // (auto-switch mute reconciliation, danmaku drain, playback observation) see it immediately.
+    this.activeSyncHold = hold
+    this.automaticSeek = handoff
+    void settledPromise.finally(() => {
+      if (this.automaticSeek === handoff) this.automaticSeek = null
+    })
+    attachListeners()
+    this.frameSampler?.invalidateSyncHoldBoundary(role)
+    try {
+      leadVideo.pause()
+    } catch {
+      detachListeners()
+      hold.state = 'released'
+      if (this.activeSyncHold === hold) this.activeSyncHold = null
+      if (this.automaticSeek === handoff) this.automaticSeek = null
+      resolveSettled()
+      return null
+    }
+    if (!leadVideo.paused) {
+      detachListeners()
+      hold.state = 'released'
+      if (this.activeSyncHold === hold) this.activeSyncHold = null
+      if (this.automaticSeek === handoff) this.automaticSeek = null
+      resolveSettled()
+      return null
+    }
+
+    return {
+      role,
+      peer,
+      initialLeadTime,
+      initialPeerTime,
+      sample: (): PauseHoldSample => {
+        const timeline = readTimelineStatus()
+        const ownershipBroken = readOwnershipBroken(true)
+        const windowExpired = timeline.leadWindowExpired || timeline.peerWindowExpired
+        const interrupted = timeline.corrupted || ownershipBroken || hold.externalAbortReason !== null
+        const m = this.disposed ? null : this.engine.getState()
+        const peerS = this.disposed ? null : this.engine.playbackSample(peer)
+        const peerAdvancingHealthy = !interrupted
+          && !windowExpired
+          && peerS !== null
+          && m !== null
+          && !peerS.busy
+          && !m[peer].buffering
+          && peerVideo.readyState >= 3
+        return {
+          leadTime: leadVideo.currentTime,
+          peerTime: peerVideo.currentTime,
+          leadPaused: leadVideo.paused,
+          peerAdvancingHealthy,
+          interrupted,
+          windowExpired,
+          leadWindowExpired: timeline.leadWindowExpired,
+          ...(hold.externalAbortReason ? { failureReason: hold.externalAbortReason } : {}),
+        }
+      },
+      onWake: listener => {
+        wakeListeners.add(listener)
+        return () => { wakeListeners.delete(listener) }
+      },
+      finish,
+      abortSync,
+      markCommitted: (clean: boolean) => {
+        if (committed) return
+        committed = true
+        cachedCommit = { committed: false, clean }
+      },
+    }
   }
 
   private pickMicroStepSeek(
@@ -6706,7 +7336,7 @@ export class Session {
 
   private canObservePlayback(): boolean {
     return !this.disposed && !this.pipPresentationReduced && !this.autoSync.isRunning
-      && !this.automaticSeek && !this.offsetDrain && this.playbackPending === 0
+      && !this.automaticSeek && !this.activeSyncHold && !this.offsetDrain && this.playbackPending === 0
       && !this.manualNudge && !this.syncingLiveForAlign && !this.reconnectCatchupActive
       && this.changingSources.size === 0 && !SOURCE_ROLES.some(role => this.qualityBusy[role]
         || this.engine.playbackSample(role).busy)
@@ -8083,6 +8713,12 @@ export class Session {
     this.intentionalExtraLag[role] = 0
     this.pauseLagBaseline[role] = null
     this.resetPlaybackObservation()
+    if (this.activeSyncHold) {
+      this.activeSyncHold.forbidCommit = true
+      if (this.activeSyncHold.role === role) {
+        this.activeSyncHold.forbidResume = true
+      }
+    }
     ++this.autoRequestRevision
     this.autoSync.cancel(false)
     if (options?.preserveAutoSwitchOwnership) {
@@ -11657,9 +12293,9 @@ export class Session {
   drainDanmaku(): DanmakuMessage[] {
     const snapshot = this.engine.snapshot('commentary')
     const paused = snapshot !== null && this.engine.getState().commentary.paused
-    // During an anti-spoiler peer-sync wait hold, keep danmaku parked on the media timeline
-    // instead of flushing future messages early.
-    if (paused && this.peerWaitHold !== null) {
+    // During an anti-spoiler peer-sync wait hold or single-role sync pause hold, keep danmaku
+    // parked on the media timeline instead of flushing future messages early.
+    if (this.isSyncHolding('commentary') || (paused && this.peerWaitHold !== null)) {
       this.pausedClock = null
       return []
     }
@@ -11880,6 +12516,11 @@ export class Session {
   /** Tear the session down for good. Only its owner may call this. */
   dispose(): void {
     if (this.disposed) return
+    if (this.activeSyncHold) {
+      this.activeSyncHold.forbidResume = true
+      this.activeSyncHold.forbidCommit = true
+      this.activeSyncHold.abort(false, 'cancelled')
+    }
     this.cancelPeerSyncWait(false)
     this.abortReconnectCatchupWait()
     this.clearReconnectCatchup()

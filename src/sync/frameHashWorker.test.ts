@@ -714,4 +714,181 @@ describe('frameHash.worker peer-match isolation and fallback acceptance', () => 
       vi.stubGlobal('postMessage', origPostMessage)
     }
   }, 15_000)
+
+  it('uses time-based temporalBaselineSeconds to pass noisy 60fps slow-motion streams while rejecting unrelated motion', () => {
+    // Procedural 256x256 high-contrast texture scrolled smoothly along a non-periodic path so 50 ms diffs
+    // (3 frames @ 60fps) are overwhelmed by mild per-frame codec noise + tiny webcam overlay, while 0.35 s diffs agree cleanly.
+    const mapSize = 256
+    const texture = new Uint8Array(mapSize * mapSize)
+    for (let y = 0; y < mapSize; y++) {
+      for (let x = 0; x < mapSize; x++) {
+        const v = Math.sin(x * 0.22) * 58 + Math.cos(y * 0.19) * 52
+          + Math.sin((x + y) * 0.14) * 38 + Math.cos(x * 0.27 - y * 0.23) * 28
+        texture[y * mapSize + x] = Math.max(0, Math.min(255, Math.round(128 + v)))
+      }
+    }
+    const prng = (seed: number): number => {
+      let h = Math.imul(seed | 0, 374761393)
+      h = Math.imul(h ^ (h >>> 13), 1274126177)
+      return ((h ^ (h >>> 16)) >>> 0) / 4294967295
+    }
+    const renderSlowScene = (t: number, streamSeed: number, webcam: boolean): Uint8Array => {
+      const gray = new Uint8Array(WIDTH * HEIGHT)
+      const ox = (t * 9.0 + Math.sin(t * 0.7) * 2.5) % (mapSize - WIDTH)
+      const oy = (t * 6.5 + Math.cos(t * 0.5) * 2.0) % (mapSize - HEIGHT)
+      const fx = ((ox % (mapSize - WIDTH)) + (mapSize - WIDTH)) % (mapSize - WIDTH)
+      const fy = ((oy % (mapSize - HEIGHT)) + (mapSize - HEIGHT)) % (mapSize - HEIGHT)
+      const x0 = Math.floor(fx), y0 = Math.floor(fy)
+      const wx = fx - x0, wy = fy - y0
+      const frameKey = Math.round(t * 60) + streamSeed * 100_000
+      for (let y = 0; y < HEIGHT; y++) {
+        for (let x = 0; x < WIDTH; x++) {
+          let val: number
+          if (webcam && x >= WIDTH - 14 && y >= HEIGHT - 12) {
+            // Independent small streamer webcam corner (~1.8% of frame).
+            val = Math.round(128 + 30 * Math.sin(x * 0.4 + t * 4.2) * Math.cos(y * 0.3 - t * 3.1))
+          } else {
+            const p00 = texture[(y0 + y) * mapSize + (x0 + x)]!
+            const p10 = texture[(y0 + y) * mapSize + (x0 + x + 1)]!
+            const p01 = texture[(y0 + y + 1) * mapSize + (x0 + x)]!
+            const p11 = texture[(y0 + y + 1) * mapSize + (x0 + x + 1)]!
+            const base = (p00 * (1 - wx) + p10 * wx) * (1 - wy) + (p01 * (1 - wx) + p11 * wx) * wy
+            const noise = (prng(frameKey * 9217 + y * WIDTH + x) - 0.5) * 16
+            val = Math.round(base + noise)
+          }
+          gray[y * WIDTH + x] = Math.max(0, Math.min(255, val))
+        }
+      }
+      return gray
+    }
+
+    const a: HashFrame[] = []
+    const b: HashFrame[] = []
+    const unrelated: HashFrame[] = []
+    for (let i = 0; i < 120; i++) {
+      const t = 10 + i / 60
+      a.push({ pts: t, fp: fingerprint(renderSlowScene(t, 1, false)) })
+      b.push({ pts: t + 0.25, fp: fingerprint(renderSlowScene(t, 2, true)) })
+      // Unrelated scene with same static texture offset differently in time/direction.
+      unrelated.push({ pts: t, fp: fingerprint(renderSlowScene(40 - t, 3, false)) })
+    }
+
+    // Without time-based baseline, 3-frame (50ms) diffs at 60fps are dominated by noise + webcam and fail.
+    const legacy = matchFrames(a, b, { temporalStep: 3 })
+    expect(legacy.status).toBe('rejected')
+    expect(legacy.reason).toBe('inconsistent-motion')
+
+    // With 0.35 s temporal baseline, the same 60fps stream matches accurately.
+    const timeBased = matchFrames(a, b, { temporalStep: 3, temporalBaselineSeconds: 0.35 })
+    expect(timeBased.status).toBe('ok')
+    expect(timeBased.offset).toBeCloseTo(-0.25, 2)
+    expect(timeBased.temporalCorrelation ?? 0).toBeGreaterThanOrEqual(0.85)
+
+    // Unrelated motion is still rejected cleanly.
+    const rejected = matchFrames(a, unrelated, { temporalStep: 3, temporalBaselineSeconds: 0.35 })
+    expect(rejected.status).toBe('rejected')
+  })
+
+  it('computes fineConverging from visual head gap invariant to PTS origins and accepts strong coarse matches immediately', async () => {
+    const posted: HashResponse[] = []
+    const origPostMessage = globalThis.postMessage
+    vi.stubGlobal('postMessage', (msg: HashResponse) => { posted.push(msg) })
+    try {
+      await import('./frameHash.worker')
+      const handler = self.onmessage as ((event: MessageEvent<HashRequest>) => void) | null
+      expect(handler).toBeTypeOf('function')
+      const send = (data: HashRequest) => handler!(new MessageEvent('message', { data }))
+
+      let id = 1
+      // Populate 8 s of coarse history (~40 frames @ 5fps) with streams visually 0.4 s apart,
+      // while official PTS starts at 200 and commentary PTS starts at 10 (raw PTS offset ~190 s >> 9 s).
+      for (let i = 0; i <= 40; i += 1) {
+        const t = i * 0.2
+        send({
+          type: 'frame',
+          id: id++,
+          role: 'official',
+          pts: 200 + t,
+          wall: (10 + t) * 1000,
+          epoch: '1:0:0',
+          width: WIDTH,
+          height: HEIGHT,
+          pixels: renderDynamicRgba(10 + t),
+          masks: [],
+        })
+        send({
+          type: 'frame',
+          id: id++,
+          role: 'commentary',
+          pts: 10 + t,
+          wall: (10 + t) * 1000,
+          epoch: '1:0:0',
+          width: WIDTH,
+          height: HEIGHT,
+          pixels: renderDynamicRgba(10 + t - 0.4),
+          masks: [],
+        })
+      }
+      // Reset fine buffers only (preserveHistory: true), then feed only 1.1 s (15 fine frames) so
+      // fine is converging (< 20 pairs) while coarse history already has a tight >= 25-pair match.
+      send({ type: 'reset', preserveHistory: true })
+      for (let i = 0; i < 15; i += 1) {
+        const t = 8.2 + i * 0.075
+        send({
+          type: 'frame',
+          id: id++,
+          role: 'official',
+          pts: 200 + t,
+          wall: (10 + t) * 1000,
+          epoch: '1:0:1',
+          width: WIDTH,
+          height: HEIGHT,
+          pixels: renderDynamicRgba(10 + t),
+          masks: [],
+        })
+        send({
+          type: 'frame',
+          id: id++,
+          role: 'commentary',
+          pts: 10 + t,
+          wall: (10 + t) * 1000,
+          epoch: '1:0:1',
+          width: WIDTH,
+          height: HEIGHT,
+          pixels: renderDynamicRgba(10 + t - 0.4),
+          masks: [],
+        })
+      }
+
+      posted.length = 0
+      send({ type: 'match', id: id++, fresh: false })
+      const res = posted.find((m): m is Extract<HashResponse, { type: 'result' }> => m.type === 'result')
+      expect(res).toBeDefined()
+      expect(res!.coarse).toBe(true)
+      expect(res!.match.status).toBe('ok')
+      expect(res!.match.pairs?.length ?? 0).toBeGreaterThanOrEqual(25)
+      // Visual gap = (ptsA - ptsB) - offset = 190 - 189.6 = +0.4 s.
+      expect((200 - 10) - (res!.match.offset ?? 0)).toBeCloseTo(0.4, 1)
+    } finally {
+      vi.stubGlobal('postMessage', origPostMessage)
+    }
+  })
+
+  it('falls back to temporalStep when temporalBaselineSeconds aliases a strictly periodic animation (zero energy)', () => {
+    // Prefix with 12 unique frames so the offset is unambiguous, then follow with 33 frames of an
+    // 11-frame cycle at 30fps (period 11/30 = 0.3667 s, exact alias for temporalBaselineSeconds=0.35).
+    const cycle: Uint8Array[] = Array.from({ length: 11 }, (_, k) => renderDynamicGray(1 + k * 0.28))
+    const a: HashFrame[] = []
+    const b: HashFrame[] = []
+    for (let i = 0; i < 45; i++) {
+      const t = 10 + i / 30
+      const fp = fingerprint(i < 12 ? renderDynamicGray(50 + i * 0.4) : cycle[(i - 12) % 11]!)
+      a.push({ pts: t, fp })
+      b.push({ pts: t + 0.1, fp })
+    }
+    const matched = matchFrames(a, b, { temporalStep: 3, temporalBaselineSeconds: 0.35 })
+    expect(matched.status).toBe('ok')
+    expect(matched.offset).toBeCloseTo(-0.1, 2)
+    expect(matched.temporalCorrelation ?? 0).toBeGreaterThanOrEqual(0.95)
+  })
 })
