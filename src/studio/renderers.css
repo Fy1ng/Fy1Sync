@@ -222,7 +222,8 @@
   top: 0;
   white-space: pre;
   font-weight: 700;
-  text-shadow: 1px 1px 2px rgb(0 0 0 / 90%), 0 0 3px rgb(0 0 0 / 70%);
+  text-shadow: 0 1px 2px rgb(0 0 0 / 92%);
+  contain: layout style;
   will-change: transform;
   backface-visibility: hidden;
 }

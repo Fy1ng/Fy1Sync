@@ -17,9 +17,9 @@
  * - Live canvas mirror (`drawImage` driven by `requestVideoFrameCallback` with an adaptive
  *   `childWindow.requestAnimationFrame` + low-frequency backup timer fallback).
  * - The `<video>` element remains owned exclusively by `Studio` / `MediaEngine` inside the
- *   persistent `.pip-parked.is-live` host while popped out (never detached or moved into the
- *   child document), keeping `FrameHashSampler`, `CameraOverlay`, quick-switch state, and
- *   audio routing intact without relying on global Chromium media-suspend switches.
+ *   persistent `.pip-parked` host (with `.is-live` only on non-Windows platforms) while popped out
+ *   (never detached or moved into the child document), keeping `FrameHashSampler`, `CameraOverlay`,
+ *   quick-switch state, and audio routing intact without relying on global Chromium media-suspend switches.
  */
 
 import { useCallback, useEffect, useRef, useState } from 'react'

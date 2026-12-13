@@ -72,7 +72,7 @@ test.describe('独立副画面弹窗', () => {
     if (process.platform !== 'darwin') {
       await expect(popout.getByRole('button', { name: '最小化', exact: true })).toBeVisible()
       await expect(popout.getByRole('button', { name: '最大化', exact: true })).toBeVisible()
-      await expect(popout.getByRole('button', { name: '关闭', exact: true })).toBeVisible()
+      await expect(popout.getByRole('button', { name: '关闭并收回主窗口', exact: true })).toBeVisible()
     }
     const sampleCanvas = () => popout.evaluate(() => {
       const root = document.getElementById('secondary-popout-root')
@@ -115,21 +115,35 @@ test.describe('独立副画面弹窗', () => {
       nonBlack: true,
     })
 
-    // Confirm persistent .pip-parked.is-live keeps live-painted frames continuously and never intercepts pointer clicks.
+    // Confirm persistent `.pip-parked` keeps the secondary `<video>` connected and never intercepts
+    // pointer clicks (non-live `opacity: 0` on Windows to avoid dual-video half-Hz throttling;
+    // `.is-live` with near-zero opacity on non-Windows).
     const parkedHitTest = await page.evaluate(() => {
-      const parked = document.querySelector<HTMLElement>('.pip-parked.is-live')
+      const parked = document.querySelector<HTMLElement>('.pip-parked')
       if (!parked) return null
       const style = getComputedStyle(parked)
       const topLeftHit = document.elementFromPoint(1, 1)
+      const video = parked.querySelector<HTMLVideoElement>('video.media-element')
       return {
+        hasLiveClass: parked.classList.contains('is-live'),
+        hasConnectedVideo: Boolean(video && video.isConnected),
         pointerEvents: style.pointerEvents,
         opacity: Number.parseFloat(style.opacity),
         interceptsClick: topLeftHit !== null && parked.contains(topLeftHit),
       }
     })
-    expect(parkedHitTest).toMatchObject({ pointerEvents: 'none', interceptsClick: false })
-    expect(parkedHitTest!.opacity).toBeGreaterThan(0)
-    expect(parkedHitTest!.opacity).toBeLessThanOrEqual(0.01)
+    expect(parkedHitTest).toMatchObject({
+      hasLiveClass: process.platform !== 'win32',
+      hasConnectedVideo: true,
+      pointerEvents: 'none',
+      interceptsClick: false,
+    })
+    if (process.platform === 'win32') {
+      expect(parkedHitTest!.opacity).toBe(0)
+    } else {
+      expect(parkedHitTest!.opacity).toBeGreaterThan(0)
+      expect(parkedHitTest!.opacity).toBeLessThanOrEqual(0.01)
+    }
 
     await page.evaluate(() => Promise.all(Array.from(document.querySelectorAll('video')).map(v => v.play().catch(() => {}))))
     const firstFrame = await sampleCanvas()
@@ -174,6 +188,7 @@ test.describe('独立副画面弹窗', () => {
     // 5. Unloading the secondary source (now `official`) closes the popout cleanly.
     const officialPanel = await openSourcePanel(page, 'official')
     await officialPanel.getByRole('button', { name: '移除', exact: true }).click()
+    await expect(officialPanel).toBeHidden()
     await expect.poll(() => popout.isClosed()).toBe(true)
     await expect.poll(() => electronApp.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().length)).toBe(1)
 

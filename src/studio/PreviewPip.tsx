@@ -37,6 +37,43 @@ import { ROLE_LABEL } from './sources'
 export const PREVIEW_WINDOW_STORAGE_KEY = 'studio.previewWindow.v1'
 export const PREVIEW_WIDTH_BOUNDS = { min: 0.12, max: 0.6 } as const
 
+const PREVIEW_RVFC_STALE_MS = 200
+const PREVIEW_MIN_TIME_ONLY_INTERVAL_MS = 15
+const PREVIEW_BACKUP_INTERVAL_MS = 250
+const PREVIEW_RVFC_RETRY_MS = 1_000
+const PREVIEW_FALLBACK_MAX_DIM = 640
+
+/**
+ * Compute the backing-store size for the in-stage secondary preview mirror canvas.
+ * Preserves the source video's exact aspect ratio (so `.media-element`'s `object-fit: contain`
+ * never stretches), caps DPR at 2x, and never exceeds the source video resolution.
+ */
+export function computePreviewCanvasSize(
+  videoWidth: number,
+  videoHeight: number,
+  displayWidth: number,
+  displayHeight: number,
+  dpr: number,
+): { width: number; height: number } {
+  const safeVideoW = Math.max(1, Math.round(videoWidth))
+  const safeVideoH = Math.max(1, Math.round(videoHeight))
+  if (!(displayWidth > 0) || !(displayHeight > 0)) {
+    const scale = Math.min(1, PREVIEW_FALLBACK_MAX_DIM / safeVideoW, PREVIEW_FALLBACK_MAX_DIM / safeVideoH)
+    return {
+      width: Math.max(1, Math.round(safeVideoW * scale)),
+      height: Math.max(1, Math.round(safeVideoH * scale)),
+    }
+  }
+  const safeDpr = Number.isFinite(dpr) && dpr > 0 ? Math.min(2, dpr) : 1
+  const targetMaxW = Math.max(64, Math.ceil(displayWidth * safeDpr))
+  const targetMaxH = Math.max(64, Math.ceil(displayHeight * safeDpr))
+  const scale = Math.min(1, targetMaxW / safeVideoW, targetMaxH / safeVideoH)
+  return {
+    width: Math.max(1, Math.round(safeVideoW * scale)),
+    height: Math.max(1, Math.round(safeVideoH * scale)),
+  }
+}
+
 export type PreviewStorage = Pick<Storage, 'getItem' | 'setItem'> & Partial<Pick<Storage, 'removeItem'>>
 
 export interface PreviewStatusBadge {
@@ -91,6 +128,7 @@ export function clearPreviewWindow(storage: PreviewStorage | null = defaultStora
 export function PreviewPip({
   role,
   mountRef,
+  mirrorCanvas = false,
   stageRef,
   fitStage = false,
   safeInsets,
@@ -106,6 +144,8 @@ export function PreviewPip({
 }: {
   role: SourceRole
   mountRef: (node: HTMLDivElement | null) => void
+  /** Render a 2D canvas mirror of the parked `<video>` instead of mounting `<video>` directly. */
+  mirrorCanvas?: boolean
   stageRef: React.RefObject<HTMLDivElement | null>
   fitStage?: boolean
   safeInsets?: StageInsets
@@ -123,6 +163,7 @@ export function PreviewPip({
   const session = useSession()
   const rootRef = useRef<HTMLDivElement | null>(null)
   const swapRef = useRef<HTMLButtonElement | null>(null)
+  const mirrorCanvasRef = useRef<HTMLCanvasElement | null>(null)
   const [stage, setStage] = useState({ width: 0, height: 0 })
   const [saved, setSaved] = useState<AspectWindow | null>(() => loadPreviewWindow())
   const [draft, setDraft] = useState<AspectWindow | null>(null)
@@ -287,6 +328,347 @@ export function PreviewPip({
       { duration: 240, easing: EASE_OUT },
     ), true)
   }, [saved, cancelWindowAnimations, trackWindowAnimation])
+
+  // Mirror the parked secondary `<video>` onto a 2D canvas on Windows so Viz only composites
+  // one active `<video>` frame sink in the main window (avoiding dual-video half-refresh throttling).
+  useLayoutEffect(() => {
+    if (!mirrorCanvas) return
+    const canvas = mirrorCanvasRef.current
+    if (!canvas) return
+    const ctx = canvas.getContext('2d', { alpha: false }) ?? canvas.getContext('2d')
+    if (!ctx) return
+    const video = session.engine.element(role)
+
+    let cancelled = false
+    let rafId: number | null = null
+    let rvfcId: number | null = null
+    let staleTimer: ReturnType<typeof setTimeout> | null = null
+    let backupTimer: ReturnType<typeof setInterval> | null = null
+    let lastRvfcMs = 0
+    let lastRvfcRegisterMs = -Infinity
+    let lastDrawWallMs = 0
+    let lastTickWallMs = 0
+    let lastBlank = false
+    let lastWidth = 0
+    let lastHeight = 0
+    let lastMediaTime = -1
+    let lastFrameCount = -1
+    let lastFrameCountAdvanceMs = 0
+
+    const readVideoFrameCount = (): number => {
+      if (typeof video.getVideoPlaybackQuality === 'function') {
+        try {
+          const quality = video.getVideoPlaybackQuality()
+          if (quality && typeof quality.totalVideoFrames === 'number' && Number.isFinite(quality.totalVideoFrames)) {
+            return quality.totalVideoFrames
+          }
+        } catch { /* Ignore unsupported playback quality queries. */ }
+      }
+      const webkitDecoded = (video as HTMLVideoElement & { webkitDecodedFrameCount?: unknown }).webkitDecodedFrameCount
+      return typeof webkitDecoded === 'number' && Number.isFinite(webkitDecoded) ? webkitDecoded : -1
+    }
+
+    const resetDrawnState = (blank: boolean): void => {
+      lastBlank = blank
+      lastWidth = 0
+      lastHeight = 0
+      lastMediaTime = -1
+      lastFrameCount = -1
+      lastFrameCountAdvanceMs = 0
+      lastDrawWallMs = 0
+    }
+
+    const clearToBlack = (): void => {
+      if (canvas.width !== 16 || canvas.height !== 9) {
+        canvas.width = 16
+        canvas.height = 9
+      }
+      ctx.fillStyle = '#000'
+      ctx.fillRect(0, 0, canvas.width, canvas.height)
+    }
+
+    const draw = (force = false, explicitFrameCount?: number): void => {
+      if (cancelled) return
+      if (video.readyState < 2 || !video.videoWidth || !video.videoHeight) {
+        if (force || !lastBlank) {
+          clearToBlack()
+          resetDrawnState(true)
+        }
+        return
+      }
+      const now = performance.now()
+      const { width, height } = computePreviewCanvasSize(
+        video.videoWidth,
+        video.videoHeight,
+        canvas.clientWidth,
+        canvas.clientHeight,
+        window.devicePixelRatio || 1,
+      )
+      const mediaTime = video.currentTime
+      const frameCount = explicitFrameCount ?? readVideoFrameCount()
+      const dimensionsChanged = lastBlank || width !== lastWidth || height !== lastHeight
+      const frameCountChanged = frameCount >= 0 && frameCount !== lastFrameCount
+      const mediaTimeChanged = mediaTime !== lastMediaTime
+
+      if (!force && !dimensionsChanged) {
+        if (!frameCountChanged && !mediaTimeChanged) return
+        if (!frameCountChanged && frameCount > 0 && lastFrameCountAdvanceMs > 0
+          && now - lastFrameCountAdvanceMs < PREVIEW_RVFC_STALE_MS) {
+          return
+        }
+        if (!frameCountChanged && lastDrawWallMs > 0 && now - lastDrawWallMs < PREVIEW_MIN_TIME_ONLY_INTERVAL_MS) {
+          return
+        }
+      }
+
+      if (canvas.width !== width || canvas.height !== height) {
+        canvas.width = width
+        canvas.height = height
+      }
+      try {
+        ctx.drawImage(video, 0, 0, canvas.width, canvas.height)
+        if (frameCountChanged && frameCount > 0) {
+          lastFrameCountAdvanceMs = now
+        }
+        lastBlank = false
+        lastWidth = width
+        lastHeight = height
+        lastMediaTime = mediaTime
+        lastFrameCount = frameCount
+        lastDrawWallMs = now
+      } catch { /* Transient decode/teardown states must not terminate the mirror loop. */ }
+    }
+
+    const hasRvfc = (): boolean => typeof video.requestVideoFrameCallback === 'function'
+    const isDocumentHidden = (): boolean => typeof document !== 'undefined' && document.hidden
+    const isRvfcFresh = (now = performance.now()): boolean =>
+      hasRvfc() && lastRvfcMs > 0 && now - lastRvfcMs < PREVIEW_RVFC_STALE_MS
+
+    const cancelRaf = (): void => {
+      if (rafId !== null) {
+        cancelAnimationFrame(rafId)
+        rafId = null
+      }
+    }
+
+    const clearStaleTimer = (): void => {
+      if (staleTimer !== null) {
+        clearTimeout(staleTimer)
+        staleTimer = null
+      }
+    }
+
+    const stopBackupTimer = (): void => {
+      if (backupTimer !== null) {
+        clearInterval(backupTimer)
+        backupTimer = null
+      }
+    }
+
+    const reregisterRvfc = (): void => {
+      if (cancelled || !hasRvfc()) return
+      if (rvfcId !== null && typeof video.cancelVideoFrameCallback === 'function') {
+        try { video.cancelVideoFrameCallback(rvfcId) } catch { /* Ignore detached element. */ }
+        rvfcId = null
+      }
+      scheduleFrame()
+    }
+
+    const pollFallback = (): boolean => {
+      if (cancelled) return false
+      const now = performance.now()
+      lastTickWallMs = now
+      const rvfcFresh = isRvfcFresh(now)
+      if (!rvfcFresh) {
+        draw(false)
+      }
+      return rvfcFresh
+    }
+
+    const tick = (): void => {
+      rafId = null
+      if (cancelled || isDocumentHidden() || video.paused) {
+        stopBackupTimer()
+        return
+      }
+      const rvfcFresh = pollFallback()
+      if (rvfcFresh) {
+        stopBackupTimer()
+        armRvfcStaleDeadline()
+        return
+      }
+      scheduleRaf()
+    }
+
+    const scheduleRaf = (): void => {
+      if (cancelled || rafId !== null || isDocumentHidden() || video.paused) return
+      rafId = requestAnimationFrame(tick)
+    }
+
+    const startBackupTimer = (): void => {
+      if (cancelled || backupTimer !== null || isDocumentHidden() || video.paused) return
+      backupTimer = setInterval(() => {
+        if (cancelled || isDocumentHidden() || video.paused) {
+          stopBackupTimer()
+          cancelRaf()
+          return
+        }
+        const now = performance.now()
+        if (isRvfcFresh(now)) {
+          stopBackupTimer()
+          cancelRaf()
+          armRvfcStaleDeadline()
+          return
+        }
+        if (hasRvfc() && now - lastRvfcRegisterMs >= PREVIEW_RVFC_RETRY_MS) {
+          reregisterRvfc()
+        }
+        if (now - lastTickWallMs >= PREVIEW_RVFC_STALE_MS) {
+          pollFallback()
+          scheduleRaf()
+        }
+      }, PREVIEW_BACKUP_INTERVAL_MS)
+    }
+
+    const armRvfcStaleDeadline = (): void => {
+      clearStaleTimer()
+      if (cancelled || !hasRvfc() || isDocumentHidden() || video.paused) return
+      staleTimer = setTimeout(() => {
+        staleTimer = null
+        if (cancelled || isDocumentHidden() || video.paused) return
+        if (!isRvfcFresh()) {
+          reregisterRvfc()
+          pollFallback()
+          scheduleRaf()
+          startBackupTimer()
+        }
+      }, PREVIEW_RVFC_STALE_MS)
+    }
+
+    const scheduleFrame = (): void => {
+      if (cancelled || rvfcId !== null || !hasRvfc()) return
+      try {
+        lastRvfcRegisterMs = performance.now()
+        rvfcId = video.requestVideoFrameCallback((_now, metadata) => {
+          rvfcId = null
+          if (cancelled) return
+          lastRvfcMs = performance.now()
+          cancelRaf()
+          stopBackupTimer()
+          const presented = typeof metadata?.presentedFrames === 'number' ? metadata.presentedFrames : undefined
+          draw(true, presented)
+          scheduleFrame()
+          if (!video.paused && !isDocumentHidden()) armRvfcStaleDeadline()
+        })
+      } catch {
+        rvfcId = null
+      }
+    }
+
+    const onVideoUpdate = (event: Event): void => {
+      if (event.type === 'emptied') {
+        clearToBlack()
+        resetDrawnState(true)
+        cancelRaf()
+        clearStaleTimer()
+        stopBackupTimer()
+        if (rvfcId !== null && typeof video.cancelVideoFrameCallback === 'function') {
+          try { video.cancelVideoFrameCallback(rvfcId) } catch { /* Ignore detached element. */ }
+          rvfcId = null
+        }
+        lastRvfcMs = 0
+        lastRvfcRegisterMs = -Infinity
+        return
+      }
+      if (event.type === 'pause') {
+        lastRvfcMs = 0
+        cancelRaf()
+        clearStaleTimer()
+        stopBackupTimer()
+        draw(true)
+        return
+      }
+      if (event.type === 'loadeddata' || event.type === 'canplay' || event.type === 'playing') {
+        if (!video.paused && !isDocumentHidden()) {
+          const now = performance.now()
+          if (hasRvfc()) {
+            if (rvfcId === null) {
+              scheduleFrame()
+            } else if (!isRvfcFresh(now) && now - lastRvfcRegisterMs >= PREVIEW_RVFC_STALE_MS) {
+              reregisterRvfc()
+            }
+            armRvfcStaleDeadline()
+          } else {
+            scheduleRaf()
+            startBackupTimer()
+          }
+        }
+      }
+      draw(true)
+    }
+
+    const onVisibilityChange = (): void => {
+      if (isDocumentHidden()) {
+        cancelRaf()
+        clearStaleTimer()
+        stopBackupTimer()
+        return
+      }
+      draw(true)
+      if (!video.paused) {
+        if (hasRvfc()) {
+          const now = performance.now()
+          if (rvfcId === null) {
+            scheduleFrame()
+          } else if (!isRvfcFresh(now) && now - lastRvfcRegisterMs >= PREVIEW_RVFC_STALE_MS) {
+            reregisterRvfc()
+          }
+          armRvfcStaleDeadline()
+        } else {
+          scheduleRaf()
+          startBackupTimer()
+        }
+      }
+    }
+
+    const onResize = (): void => {
+      draw(true)
+    }
+
+    const events = ['loadedmetadata', 'loadeddata', 'canplay', 'resize', 'seeked', 'playing', 'pause', 'emptied'] as const
+    for (const name of events) video.addEventListener(name, onVideoUpdate)
+    const resizeObserver = typeof ResizeObserver === 'function' ? new ResizeObserver(onResize) : null
+    resizeObserver?.observe(canvas)
+    window.addEventListener('resize', onResize)
+    if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisibilityChange)
+
+    draw(true)
+    if (hasRvfc()) {
+      scheduleFrame()
+      if (!video.paused && !isDocumentHidden()) armRvfcStaleDeadline()
+    } else if (!video.paused && !isDocumentHidden()) {
+      scheduleRaf()
+      startBackupTimer()
+    }
+
+    return () => {
+      cancelled = true
+      for (const name of events) video.removeEventListener(name, onVideoUpdate)
+      resizeObserver?.disconnect()
+      window.removeEventListener('resize', onResize)
+      if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisibilityChange)
+      clearStaleTimer()
+      stopBackupTimer()
+      cancelRaf()
+      if (rvfcId !== null && typeof video.cancelVideoFrameCallback === 'function') {
+        try { video.cancelVideoFrameCallback(rvfcId) } catch { /* Ignore detached element. */ }
+      }
+      try {
+        canvas.width = 0
+        canvas.height = 0
+      } catch { /* Ignore torn-down element. */ }
+    }
+  }, [mirrorCanvas, role, session])
 
   useEffect(() => {
     const node = stageRef.current
@@ -528,7 +910,16 @@ export function PreviewPip({
         aria-label={`将${ROLE_LABEL[role]}切换为主画面`}
         title={statusBadge?.title ?? statusBadge?.text ?? '切换为主画面'}
       >
-        <span className="pip-mount" ref={mountRef} />
+        <span className="pip-mount" ref={mirrorCanvas ? undefined : mountRef}>
+          {mirrorCanvas && (
+            <canvas
+              ref={mirrorCanvasRef}
+              className="media-element pip-preview-canvas"
+              data-role={role}
+              aria-hidden="true"
+            />
+          )}
+        </span>
         {commercialBreak && (
           <span className="pip-ad-badge" title={TWITCH_COMMERCIAL_BREAK_NOTICE}>{TWITCH_COMMERCIAL_BREAK_BADGE}</span>
         )}

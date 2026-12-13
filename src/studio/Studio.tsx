@@ -165,8 +165,9 @@ function isInteractiveControlActivation(event: Pick<KeyboardEvent, 'code' | 'key
  * Decide whether the hidden secondary video container needs the `is-live` composited paint pass.
  * On Windows, exposing a second composited `<video>` (`opacity: 0.001; z-index: 1`) triggers
  * Chromium's dual-video half-refresh throttling on high-Hz displays, whereas keeping it in the
- * connected `opacity: 0` parked container still drives `requestVideoFrameCallback`, `createImageBitmap`
- * frame matching, and camera overlay capture at full frame rate without halving display Hz.
+ * connected `opacity: 0` parked container still drives `requestVideoFrameCallback`, `drawImage`
+ * mirroring (`PreviewPip` & `SecondaryPopout`), `createImageBitmap` frame matching, and camera
+ * overlay capture at full frame rate without halving display Hz.
  */
 export function shouldKeepParkedVideoLive(input: {
   secondaryPopoutOpen: boolean
@@ -180,9 +181,9 @@ export function shouldKeepParkedVideoLive(input: {
   cameraOverlayActive: boolean
   windows: boolean
 }): boolean {
+  if (input.windows) return false
   if (input.secondaryPopoutOpen) return true
   if (input.showPreview || input.secondaryInSplit || input.otherEmpty) return false
-  if (input.windows) return false
   if (input.otherRole === 'commentary' && input.framing) return true
   return (!input.pipPresentationReduced && !input.mainEmpty)
     || (input.otherRole === 'commentary' && input.cameraOverlayActive)
@@ -951,6 +952,11 @@ function StudioView({ settingsAt, setSettingsAt, giftOpen, setGiftOpen, giftBusy
     && !secondaryPopout.open
     && !secondaryInSplit
     && (quickSwitchControlsOfficialPreview ? !quickSwitch.previewDismissedDuringSwitch : !previewHidden)
+  const windows = isWindows()
+  // On Windows, mirror the in-stage secondary preview onto a 2D canvas while keeping its `<video>`
+  // in `.pip-parked` so Chromium Viz only sees one active composited video frame sink and never
+  // engages dual-video half-refresh throttling on scrolling danmaku.
+  const previewMirrorCanvas = windows
   const keepParkedVideoLive = shouldKeepParkedVideoLive({
     secondaryPopoutOpen: secondaryPopout.open,
     showPreview,
@@ -961,7 +967,7 @@ function StudioView({ settingsAt, setSettingsAt, giftOpen, setGiftOpen, giftBusy
     otherRole,
     framing,
     cameraOverlayActive: showCameraOverlay && Boolean(camera.config?.enabled),
-    windows: isWindows(),
+    windows,
   })
   const mainCommercialBreak = isCommercialBreakActive({
     platform: mainMedia.descriptor?.platform,
@@ -1086,13 +1092,15 @@ function StudioView({ settingsAt, setSettingsAt, giftOpen, setGiftOpen, giftBusy
   const parkedHostRef = useRef<HTMLSpanElement | null>(null)
   const showPreviewRef = useRef<boolean>(showPreview)
   showPreviewRef.current = showPreview
+  const previewMirrorCanvasRef = useRef<boolean>(previewMirrorCanvas)
+  previewMirrorCanvasRef.current = previewMirrorCanvas
   const handlePipMount = useCallback((node: HTMLDivElement | null) => {
     const previous = pipMountRef.current
     pipMountRef.current = node
     if (node) {
       // Restore the secondary `<video>` immediately on React 19 StrictMode child ref replays,
       // where `ref(null)` -> `ref(node)` runs without re-triggering parent `useLayoutEffect`.
-      if (showPreviewRef.current && !secondaryInSplitRef.current) {
+      if (showPreviewRef.current && !secondaryInSplitRef.current && !previewMirrorCanvasRef.current) {
         session.engine.mount(otherRoleRef.current, node)
       }
       return
@@ -1126,12 +1134,12 @@ function StudioView({ settingsAt, setSettingsAt, giftOpen, setGiftOpen, giftBusy
     const mainHost = mainHostRef.current
     const secondaryHost = secondaryInSplit
       ? (secondarySplitMountRef.current ?? parkedHostRef.current)
-      : showPreview
+      : showPreview && !previewMirrorCanvas
         ? (pipMountRef.current ?? parkedHostRef.current)
         : parkedHostRef.current
     if (mainHost) session.engine.mount(mainRole, mainHost)
     if (secondaryHost) session.engine.mount(otherRole, secondaryHost)
-  }, [mainRole, otherRole, secondaryInSplit, showPreview, session])
+  }, [mainRole, otherRole, previewMirrorCanvas, secondaryInSplit, showPreview, session])
 
   const secondarySplitConfig = useMemo<SecondarySplitConfig>(() => ({
     available: secondaryAvailable,
@@ -1706,6 +1714,7 @@ function StudioView({ settingsAt, setSettingsAt, giftOpen, setGiftOpen, giftBusy
                   <PreviewPip
                     role={otherRole}
                     mountRef={handlePipMount}
+                    mirrorCanvas={previewMirrorCanvas}
                     stageRef={primary}
                     fitStage={split}
                     safeInsets={stageInsets}

@@ -20,7 +20,7 @@ import { ComposerProvider } from './composer'
 import { DanmakuActionsProvider } from './danmakuActions'
 import { DanmakuPanel } from './DanmakuPanel'
 import { DanmakuStage } from './DanmakuStage'
-import { loadPreviewWindow, PREVIEW_WINDOW_STORAGE_KEY, savePreviewWindow } from './PreviewPip'
+import { computePreviewCanvasSize, loadPreviewWindow, PREVIEW_WINDOW_STORAGE_KEY, savePreviewWindow } from './PreviewPip'
 import { Studio } from './Studio'
 import { CameraOverlay } from '../ui/CameraOverlay'
 
@@ -971,6 +971,160 @@ describe('CameraOverlay click-vs-drag quick-switch and official recovery lifecyc
         expect(screen.queryByRole('status', { name: '官方画面恢复提示' })).toBeNull()
       }
     } finally {
+      vi.useRealTimers()
+    }
+  })
+})
+
+describe('Windows PreviewPip 2D canvas mirror lifecycle', () => {
+  it('computes preview backing store sizes capped to DPR <= 2, source dimensions, and fallback <= 640px', () => {
+    expect(computePreviewCanvasSize(1920, 1080, 240, 135, 1)).toEqual({ width: 240, height: 135 })
+    expect(computePreviewCanvasSize(1920, 1080, 240, 135, 3)).toEqual({ width: 480, height: 270 })
+    expect(computePreviewCanvasSize(320, 180, 300, 169, 2)).toEqual({ width: 320, height: 180 })
+    expect(computePreviewCanvasSize(1920, 1080, 0, 0, 2)).toEqual({ width: 640, height: 360 })
+    expect(computePreviewCanvasSize(720, 1280, 0, 0, 2)).toEqual({ width: 360, height: 640 })
+  })
+
+  it('keeps parked video off .pip-mount under StrictMode, avoids rAF spin during healthy rVFC, recovers on stall, clears on emptied, and redraws on paused seek and role swap', async () => {
+    vi.useFakeTimers()
+    const drawImage = vi.fn()
+    const fillRect = vi.fn()
+    const ctxSpy = vi.spyOn(HTMLCanvasElement.prototype, 'getContext')
+      .mockReturnValue({ drawImage, fillRect, fillStyle: '#000' } as unknown as CanvasRenderingContext2D)
+    const rafCallbacks: FrameRequestCallback[] = []
+    const rafSpy = vi.fn((cb: FrameRequestCallback) => {
+      rafCallbacks.push(cb)
+      return rafCallbacks.length
+    })
+    const cancelRafSpy = vi.fn()
+    vi.stubGlobal('requestAnimationFrame', rafSpy)
+    vi.stubGlobal('cancelAnimationFrame', cancelRafSpy)
+    vi.stubGlobal('streamSyncer', { ...window.streamSyncer, platform: 'win32' })
+
+    try {
+      const session = makeSession()
+      for (const role of ['official', 'commentary'] as const) {
+        await session.loadSource(role, {
+          kind: 'test', url: `/test-sources/${role}.mp4`, input: role, label: role, loop: true, viaProxy: false, platform: 'test',
+        })
+        const video = session.engine.element(role)
+        primeMediaElement(video, { duration: 120, currentTime: 10 })
+        Object.defineProperties(video, {
+          videoWidth: { configurable: true, value: 1920 },
+          videoHeight: { configurable: true, value: 1080 },
+          paused: { configurable: true, value: false },
+        })
+      }
+      const commentary = session.engine.element('commentary')
+      const official = session.engine.element('official')
+      let commentaryRvfcCb: ((now: number, metadata: VideoFrameCallbackMetadata) => void) | null = null
+      let nextRvfcId = 1
+      const commentaryRvfcSpy = vi.fn((cb: (now: number, metadata: VideoFrameCallbackMetadata) => void) => {
+        commentaryRvfcCb = cb
+        return nextRvfcId++
+      })
+      const commentaryCancelRvfcSpy = vi.fn()
+      Object.defineProperty(commentary, 'requestVideoFrameCallback', { configurable: true, value: commentaryRvfcSpy })
+      Object.defineProperty(commentary, 'cancelVideoFrameCallback', { configurable: true, value: commentaryCancelRvfcSpy })
+      Object.defineProperty(official, 'requestVideoFrameCallback', { configurable: true, value: vi.fn(() => nextRvfcId++) })
+      Object.defineProperty(official, 'cancelVideoFrameCallback', { configurable: true, value: vi.fn() })
+      session.flush()
+
+      const { container, unmount } = render(
+        <StrictMode>
+          <SessionProvider session={session}>
+            <Studio />
+          </SessionProvider>
+        </StrictMode>,
+      )
+
+      const canvas = container.querySelector<HTMLCanvasElement>('.pip-mount canvas.media-element.pip-preview-canvas')!
+      expect(canvas).not.toBeNull()
+      expect(canvas).toHaveAttribute('data-role', 'commentary')
+      expect(container.querySelector('.pip-mount video')).toBeNull()
+      expect(commentary.parentElement?.classList.contains('pip-parked')).toBe(true)
+      expect(commentary.parentElement?.classList.contains('is-live')).toBe(false)
+      expect(drawImage).toHaveBeenCalledWith(commentary, 0, 0, 640, 360)
+
+      // Healthy rVFC draws frames without spinning rAF at all.
+      const rafBeforeHealthy = rafSpy.mock.calls.length
+      drawImage.mockClear()
+      for (let i = 1; i <= 4; i += 1) {
+        await act(async () => { await vi.advanceTimersByTimeAsync(16) })
+        act(() => {
+          commentaryRvfcCb?.(performance.now(), { mediaTime: 10 + i / 60, presentedFrames: i } as VideoFrameCallbackMetadata)
+        })
+      }
+      expect(drawImage).toHaveBeenCalledTimes(4)
+      expect(rafSpy.mock.calls.length).toBe(rafBeforeHealthy)
+
+      // If rVFC stalls for >= 200ms while playing, stale watchdog re-arms rVFC and activates rAF fallback.
+      const rvfcBeforeStall = commentaryRvfcSpy.mock.calls.length
+      await act(async () => { await vi.advanceTimersByTimeAsync(210) })
+      expect(commentaryRvfcSpy.mock.calls.length).toBeGreaterThan(rvfcBeforeStall)
+      expect(rafSpy.mock.calls.length).toBeGreaterThan(rafBeforeHealthy)
+
+      // Once rVFC resumes, pending rAF fallback is cancelled immediately.
+      const cancelBeforeRecover = cancelRafSpy.mock.calls.length
+      act(() => {
+        commentaryRvfcCb?.(performance.now(), { mediaTime: 11, presentedFrames: 5 } as VideoFrameCallbackMetadata)
+      })
+      expect(cancelRafSpy.mock.calls.length).toBeGreaterThan(cancelBeforeRecover)
+
+      // Paused `seeked` event still triggers an immediate redraw.
+      Object.defineProperty(commentary, 'paused', { configurable: true, value: true })
+      act(() => { commentary.dispatchEvent(new Event('pause')) })
+      drawImage.mockClear()
+      act(() => { commentary.dispatchEvent(new Event('seeked')) })
+      expect(drawImage).toHaveBeenCalledTimes(1)
+
+      // Quick pause -> resume (< 200ms after a healthy rVFC) still re-arms the stale watchdog so
+      // a stalled rVFC after resume recovers via reregister + rAF fallback instead of freezing.
+      Object.defineProperty(commentary, 'paused', { configurable: true, value: false })
+      act(() => { commentary.dispatchEvent(new Event('playing')) })
+      act(() => {
+        commentaryRvfcCb?.(performance.now(), { mediaTime: 12, presentedFrames: 6 } as VideoFrameCallbackMetadata)
+      })
+      await act(async () => { await vi.advanceTimersByTimeAsync(20) })
+      Object.defineProperty(commentary, 'paused', { configurable: true, value: true })
+      act(() => { commentary.dispatchEvent(new Event('pause')) })
+      await act(async () => { await vi.advanceTimersByTimeAsync(80) })
+      Object.defineProperty(commentary, 'paused', { configurable: true, value: false })
+      const rvfcBeforeQuickResume = commentaryRvfcSpy.mock.calls.length
+      const rafBeforeQuickResume = rafSpy.mock.calls.length
+      act(() => { commentary.dispatchEvent(new Event('playing')) })
+      drawImage.mockClear()
+      Object.defineProperty(commentary, 'currentTime', { configurable: true, value: 13 })
+      await act(async () => { await vi.advanceTimersByTimeAsync(210) })
+      expect(commentaryRvfcSpy.mock.calls.length).toBeGreaterThan(rvfcBeforeQuickResume)
+      expect(rafSpy.mock.calls.length).toBeGreaterThan(rafBeforeQuickResume)
+      expect(drawImage).toHaveBeenCalledWith(commentary, 0, 0, 640, 360)
+
+      // `emptied` clears the preview canvas to black and cancels pending rVFC.
+      fillRect.mockClear()
+      const cancelRvfcBeforeEmptied = commentaryCancelRvfcSpy.mock.calls.length
+      act(() => { commentary.dispatchEvent(new Event('emptied')) })
+      expect(fillRect).toHaveBeenCalledWith(0, 0, 16, 9)
+      expect(commentaryCancelRvfcSpy.mock.calls.length).toBeGreaterThan(cancelRvfcBeforeEmptied)
+
+      // Role swap switches the canvas synchronously to official without detaching either `<video>`.
+      drawImage.mockClear()
+      fireEvent.click(screen.getByRole('button', { name: '将解说切换为主画面' }))
+      act(() => { session.flush() })
+      expect(session.snapshot.mainRole).toBe('commentary')
+      expect(container.querySelector('.pip-mount canvas.media-element')).toHaveAttribute('data-role', 'official')
+      expect(official.isConnected).toBe(true)
+      expect(commentary.isConnected).toBe(true)
+      expect(official.parentElement?.classList.contains('pip-parked')).toBe(true)
+      expect(drawImage).toHaveBeenCalledWith(official, 0, 0, 640, 360)
+
+      // Unmount releases canvas backing store before restoring globals/timers.
+      unmount()
+      expect(canvas.width).toBe(0)
+      expect(canvas.height).toBe(0)
+    } finally {
+      cleanup()
+      ctxSpy.mockRestore()
       vi.useRealTimers()
     }
   })

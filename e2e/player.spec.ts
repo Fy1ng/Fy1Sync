@@ -112,10 +112,28 @@ test.describe('双路播放与手动同步', () => {
     expect(opened).toEqual([])
     expect(electronApp.windows()).toEqual([page])
 
-    // One element in the stage, one in the preview slot — and they are the same two
-    // elements that existed before loading.
+    // One element in the stage, and the secondary picture in the preview slot (2D canvas mirror on
+    // Windows while the `<video>` stays in `.pip-parked`, direct `<video>` mount elsewhere).
     await expect(page.locator('.theater-main video.media-element')).toHaveCount(1)
-    await expect(page.locator('.pip-mount video.media-element')).toHaveCount(1)
+    if (process.platform === 'win32') {
+      await expect(page.locator('.pip-mount canvas.media-element')).toHaveCount(1)
+      await expect(page.locator('.pip-mount video.media-element')).toHaveCount(0)
+      await expect(page.locator('.pip-parked:not(.is-live) video.media-element[data-role="commentary"]')).toHaveCount(1)
+      // Verify the Windows canvas mirror renders real non-black video pixels from the parked `<video>`.
+      await expect.poll(() => page.evaluate(() => {
+        const canvas = document.querySelector<HTMLCanvasElement>('.pip-mount canvas.media-element')
+        if (!canvas || canvas.width <= 0 || canvas.height <= 0) return false
+        const ctx = canvas.getContext('2d')
+        if (!ctx) return false
+        const data = ctx.getImageData(0, 0, canvas.width, canvas.height).data
+        for (let i = 0; i < data.length; i += 64) {
+          if ((data[i] ?? 0) > 2 || (data[i + 1] ?? 0) > 2 || (data[i + 2] ?? 0) > 2) return true
+        }
+        return false
+      }), { timeout: 15_000 }).toBe(true)
+    } else {
+      await expect(page.locator('.pip-mount video.media-element')).toHaveCount(1)
+    }
     await expect(page.locator('.theater-main')).toHaveAttribute('data-role', 'official')
 
     const times = await mediaTimes(page)
@@ -136,11 +154,19 @@ test.describe('双路播放与手动同步', () => {
 
     await page.locator('.pip-swap').click()
     await expect(page.locator('.theater-main')).toHaveAttribute('data-role', 'commentary')
-    await expect(page.locator('.pip-mount video')).toHaveAttribute(
-      'data-e2e-mark',
-      'original-main',
-    )
-    await expect(page.locator('.pip-mount video')).toHaveAttribute('data-role', 'official')
+    if (process.platform === 'win32') {
+      await expect(page.locator('.pip-mount canvas.media-element')).toHaveAttribute('data-role', 'official')
+      await expect(page.locator('.pip-parked:not(.is-live) video[data-role="official"]')).toHaveAttribute(
+        'data-e2e-mark',
+        'original-main',
+      )
+    } else {
+      await expect(page.locator('.pip-mount video')).toHaveAttribute(
+        'data-e2e-mark',
+        'original-main',
+      )
+      await expect(page.locator('.pip-mount video')).toHaveAttribute('data-role', 'official')
+    }
   })
 
   test('手动偏移让画面相对解说提前', async ({ page }) => {

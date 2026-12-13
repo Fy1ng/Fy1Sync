@@ -122,7 +122,12 @@ test.describe('真实 HTTP 双路媒体取流', () => {
       await closeSourceDialog(page)
       await waitForBothReady(page)
       await expect(page.locator('.theater-main video.media-element')).toHaveCount(1)
-      await expect(page.locator('.pip-mount video.media-element')).toHaveCount(1)
+      if (process.platform === 'win32') {
+        await expect(page.locator('.pip-mount canvas.media-element')).toHaveCount(1)
+        await expect(page.locator('.pip-parked:not(.is-live) video.media-element')).toHaveCount(1)
+      } else {
+        await expect(page.locator('.pip-mount video.media-element')).toHaveCount(1)
+      }
 
       await setPlaying(page, false)
       for (const role of ['official', 'commentary']) {

@@ -9,11 +9,23 @@ let frames: Map<number, FrameRequestCallback>
 let nextFrame: number
 let resize: ResizeObserverCallback | null
 const port = { scrollToEnd: vi.fn(), cancelScroll: vi.fn() }
-function Fixture({ total = 40, count = 40, room = '288016' }: { total?: number; count?: number; room?: string }) {
+function Fixture({
+  total = 40,
+  count = 40,
+  room = '288016',
+  totalSize = geometry.height,
+  extra,
+}: {
+  total?: number
+  count?: number
+  room?: string
+  totalSize?: number
+  extra?: number
+}) {
   const node = useRef<HTMLDivElement>(null)
-  const follow = useChatFollow(node, port, total, count, room)
+  const follow = useChatFollow(node, port, total, count, room, totalSize)
   return <>
-    <div ref={node} role="log" tabIndex={0} onScroll={follow.onScroll} />
+    <div ref={node} role="log" tabIndex={0} data-extra={extra} onScroll={follow.onScroll} />
     <output aria-label="未读">{follow.unread}</output>
     <button onClick={follow.jump}>回到底部</button>
   </>
@@ -250,5 +262,26 @@ describe('chat follow intent', () => {
     view.unmount()
     expect(childWin.removeEventListener).toHaveBeenCalledWith('pointerup', expect.any(Function))
     expect(childWin.removeEventListener).toHaveBeenCalledWith('pointercancel', expect.any(Function))
+  })
+
+  it('skips redundant DOM layout reads on unrelated rerenders and reads only once when already at end', () => {
+    const scrollHeightSpy = vi.spyOn(HTMLElement.prototype, 'scrollHeight', 'get').mockImplementation(() => geometry.height)
+    const view = render(<Fixture total={40} count={40} totalSize={1200} extra={0} />)
+    // Initial mount at end reads layout once (not twice).
+    expect(scrollHeightSpy).toHaveBeenCalledTimes(1)
+    expect(port.scrollToEnd).not.toHaveBeenCalled()
+
+    // Unrelated rerenders (e.g. composer typing or hover state) do not re-read scroll geometry.
+    scrollHeightSpy.mockClear()
+    view.rerender(<Fixture total={40} count={40} totalSize={1200} extra={1} />)
+    view.rerender(<Fixture total={40} count={40} totalSize={1200} extra={2} />)
+    expect(scrollHeightSpy).not.toHaveBeenCalled()
+    expect(port.scrollToEnd).not.toHaveBeenCalled()
+
+    // A measured virtualizer height change still re-aligns follow cleanly.
+    geometry.height = 1320
+    view.rerender(<Fixture total={40} count={40} totalSize={1320} extra={2} />)
+    expect(port.scrollToEnd).toHaveBeenCalledOnce()
+    expect(geometry.top).toBe(720)
   })
 })
