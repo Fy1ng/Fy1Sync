@@ -10,7 +10,9 @@
 
 import { useRef } from 'react'
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import type { WindowState } from '../../electron/contracts'
+import { apiClient } from './apiClient'
 
 import { useChromeInsets, useFullscreen, usePublishedHeight } from './hooks'
 
@@ -150,9 +152,11 @@ describe('useChromeInsets', () => {
 function FullscreenHarness() {
   const target = useRef<HTMLDivElement | null>(null)
   const fullscreen = useFullscreen(target)
-  return <div ref={target}><button type="button" onClick={fullscreen.toggle}>切换</button>
+  return <div ref={target} data-active={fullscreen.active ? 'true' : 'false'}>
+    <button type="button" onClick={fullscreen.toggle}>{fullscreen.active ? '退出全屏' : '切换'}</button>
     <button type="button" onClick={fullscreen.clearError}>清除</button>
-    {fullscreen.error && <p role="alert">{fullscreen.error}</p>}</div>
+    {fullscreen.error && <p role="alert">{fullscreen.error}</p>}
+  </div>
 }
 
 describe('fullscreen errors', () => {
@@ -185,5 +189,157 @@ describe('fullscreen errors', () => {
       await Promise.resolve()
     })
     expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+  })
+})
+
+describe('unified HTML and native window fullscreen', () => {
+  const originalFullscreenElement = Object.getOwnPropertyDescriptor(document, 'fullscreenElement')
+
+  afterEach(() => {
+    vi.restoreAllMocks()
+    if (originalFullscreenElement) Object.defineProperty(document, 'fullscreenElement', originalFullscreenElement)
+    else Reflect.deleteProperty(document, 'fullscreenElement')
+  })
+
+  it('tracks native fullscreen state and exits via windowControl without stacking HTML fullscreen', async () => {
+    let pushState: ((state: WindowState) => void) | null = null
+    vi.spyOn(apiClient, 'subscribeWindowState').mockImplementation((listener) => {
+      pushState = listener
+      return () => { pushState = null }
+    })
+    vi.spyOn(apiClient, 'getWindowState').mockResolvedValue({
+      ok: true, value: { maximized: false, fullscreen: false, focused: true },
+    })
+    const control = vi.spyOn(apiClient, 'windowControl').mockResolvedValue({
+      ok: true, value: { maximized: false, fullscreen: false, focused: true },
+    })
+    const request = vi.spyOn(Element.prototype, 'requestFullscreen').mockResolvedValue(undefined)
+
+    const { container } = render(<FullscreenHarness />)
+    await waitFor(() => expect(apiClient.getWindowState).toHaveBeenCalledOnce())
+    expect(container.firstElementChild).toHaveAttribute('data-active', 'false')
+
+    act(() => {
+      pushState?.({ maximized: false, fullscreen: true, focused: true })
+    })
+    expect(container.firstElementChild).toHaveAttribute('data-active', 'true')
+    expect(screen.getByRole('button', { name: '退出全屏' })).toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('button', { name: '退出全屏' }))
+    await waitFor(() => expect(control).toHaveBeenCalledExactlyOnceWith('exit-fullscreen'))
+    expect(request).not.toHaveBeenCalled()
+    expect(container.firstElementChild).toHaveAttribute('data-active', 'false')
+  })
+
+  it('exits HTML fullscreen first and then native fullscreen when both are active', async () => {
+    const callOrder: string[] = []
+    let activeFsEl: Element | null = null
+    Object.defineProperty(document, 'fullscreenElement', { configurable: true, get: () => activeFsEl })
+
+    vi.spyOn(apiClient, 'subscribeWindowState').mockImplementation(() => () => {})
+    vi.spyOn(apiClient, 'getWindowState').mockResolvedValue({
+      ok: true, value: { maximized: false, fullscreen: true, focused: true },
+    })
+    vi.spyOn(apiClient, 'windowControl').mockImplementation(async (action) => {
+      callOrder.push(`ipc:${action}`)
+      return { ok: true, value: { maximized: false, fullscreen: false, focused: true } }
+    })
+    vi.spyOn(document, 'exitFullscreen').mockImplementation(async () => {
+      callOrder.push('html:exit')
+      activeFsEl = null
+      document.dispatchEvent(new Event('fullscreenchange'))
+    })
+
+    const { container } = render(<FullscreenHarness />)
+    await waitFor(() => expect(container.firstElementChild).toHaveAttribute('data-active', 'true'))
+    activeFsEl = container.firstElementChild
+    act(() => { document.dispatchEvent(new Event('fullscreenchange')) })
+
+    fireEvent.click(screen.getByRole('button', { name: '退出全屏' }))
+    await waitFor(() => expect(callOrder).toEqual(['html:exit', 'ipc:exit-fullscreen']))
+    expect(container.firstElementChild).toHaveAttribute('data-active', 'false')
+  })
+
+  it('ignores stale getWindowState and exit-fullscreen responses arriving after a newer push and surfaces native exit errors', async () => {
+    let pushState: ((state: WindowState) => void) | null = null
+    let resolveInitial!: (value: { ok: true; value: WindowState }) => void
+    let resolveExit!: (value: { ok: true; value: WindowState }) => void
+
+    vi.spyOn(apiClient, 'subscribeWindowState').mockImplementation((listener) => {
+      pushState = listener
+      return () => { pushState = null }
+    })
+    vi.spyOn(apiClient, 'getWindowState').mockImplementation(() => new Promise(resolve => { resolveInitial = resolve }))
+    const control = vi.spyOn(apiClient, 'windowControl')
+      .mockImplementationOnce(() => new Promise(resolve => { resolveExit = resolve }))
+      .mockResolvedValueOnce({ ok: false, code: 'not-available', message: '窗口不可用' })
+
+    const { container } = render(<FullscreenHarness />)
+    act(() => { pushState?.({ maximized: false, fullscreen: true, focused: true }) })
+    expect(container.firstElementChild).toHaveAttribute('data-active', 'true')
+
+    // Late initial getWindowState saying fullscreen: false must not clobber newer push fullscreen: true.
+    await act(async () => {
+      resolveInitial({ ok: true, value: { maximized: false, fullscreen: false, focused: true } })
+      await Promise.resolve()
+    })
+    expect(container.firstElementChild).toHaveAttribute('data-active', 'true')
+
+    // Late exit-fullscreen response saying fullscreen: true (e.g. macOS async animation) must not revert newer push fullscreen: false.
+    fireEvent.click(screen.getByRole('button', { name: '退出全屏' }))
+    await waitFor(() => expect(control).toHaveBeenCalledTimes(1))
+    act(() => { pushState?.({ maximized: false, fullscreen: false, focused: true }) })
+    expect(container.firstElementChild).toHaveAttribute('data-active', 'false')
+    await act(async () => {
+      resolveExit({ ok: true, value: { maximized: false, fullscreen: true, focused: true } })
+      await Promise.resolve()
+    })
+    expect(container.firstElementChild).toHaveAttribute('data-active', 'false')
+
+    // Failed native exit reports an error alert when window is still natively fullscreen.
+    act(() => { pushState?.({ maximized: false, fullscreen: true, focused: true }) })
+    fireEvent.click(screen.getByRole('button', { name: '退出全屏' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent('无法切换全屏')
+
+    // Late failed exit-fullscreen response after a newer fullscreen:false push must not show a false error.
+    let resolveLateFail!: (value: { ok: false; code: string; message: string }) => void
+    control.mockImplementationOnce(() => new Promise(resolve => { resolveLateFail = resolve }))
+    fireEvent.click(screen.getByRole('button', { name: '清除' }))
+    fireEvent.click(screen.getByRole('button', { name: '退出全屏' }))
+    await waitFor(() => expect(control).toHaveBeenCalledTimes(3))
+    act(() => { pushState?.({ maximized: false, fullscreen: false, focused: true }) })
+    await act(async () => {
+      resolveLateFail({ ok: false, code: 'not-available', message: '窗口不可用' })
+      await Promise.resolve()
+    })
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+  })
+
+  it('does not invoke native exit-fullscreen after unmounting while HTML exitFullscreen is pending', async () => {
+    let finishHtmlExit!: () => void
+    let activeFsEl: Element | null = null
+    Object.defineProperty(document, 'fullscreenElement', { configurable: true, get: () => activeFsEl })
+
+    vi.spyOn(apiClient, 'subscribeWindowState').mockImplementation(() => () => {})
+    vi.spyOn(apiClient, 'getWindowState').mockResolvedValue({
+      ok: true, value: { maximized: false, fullscreen: true, focused: true },
+    })
+    const control = vi.spyOn(apiClient, 'windowControl').mockResolvedValue({
+      ok: true, value: { maximized: false, fullscreen: false, focused: true },
+    })
+    vi.spyOn(document, 'exitFullscreen').mockImplementation(() => new Promise<void>(resolve => { finishHtmlExit = resolve }))
+
+    const { container, unmount } = render(<FullscreenHarness />)
+    await waitFor(() => expect(container.firstElementChild).toHaveAttribute('data-active', 'true'))
+    activeFsEl = container.firstElementChild
+    act(() => { document.dispatchEvent(new Event('fullscreenchange')) })
+
+    fireEvent.click(screen.getByRole('button', { name: '退出全屏' }))
+    unmount()
+    await act(async () => {
+      finishHtmlExit()
+      await Promise.resolve()
+    })
+    expect(control).not.toHaveBeenCalled()
   })
 })

@@ -11,7 +11,7 @@ function windowFixture(id: number) {
   const native = {
     webContents: contents, isDestroyed: vi.fn(() => false),
     isMaximized: vi.fn(() => false), isFullScreen: vi.fn(() => false), isFocused: vi.fn(() => true),
-    minimize: vi.fn(), maximize: vi.fn(), unmaximize: vi.fn(), close: vi.fn(),
+    minimize: vi.fn(), maximize: vi.fn(), unmaximize: vi.fn(), setFullScreen: vi.fn(), close: vi.fn(),
   }
   return { contents, native, win: native as unknown as BrowserWindow }
 }
@@ -49,7 +49,13 @@ describe('window IPC sender ownership', () => {
     expect(f.windowForContents).toHaveBeenCalledExactlyOnceWith(f.main.contents)
     expect(await f.call(f.main.contents, 'windowControl', { action: 'minimize' })).toMatchObject({ ok: true })
     expect(f.main.native.minimize).toHaveBeenCalledExactlyOnceWith()
+    f.main.native.isFullScreen.mockReturnValueOnce(true).mockReturnValue(false)
+    expect(await f.call(f.main.contents, 'windowControl', { action: 'exit-fullscreen' })).toMatchObject({
+      ok: true, value: { fullscreen: false },
+    })
+    expect(f.main.native.setFullScreen).toHaveBeenCalledExactlyOnceWith(false)
     expect(f.pip.native.minimize).not.toHaveBeenCalled()
+    expect(f.pip.native.setFullScreen).not.toHaveBeenCalled()
     expect(f.invoke).not.toHaveBeenCalled()
   })
 

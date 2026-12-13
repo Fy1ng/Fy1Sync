@@ -1954,4 +1954,60 @@ describe('the studio', () => {
       ctxSpy.mockRestore()
     }
   })
+
+  it('syncs Studio dock fullscreen state with native OS fullscreen and exits via windowControl on KeyF or button click without key-repeat oscillation', async () => {
+    const windowListeners = new Set<(state: { maximized: boolean; fullscreen: boolean; focused: boolean }) => void>()
+    const subSpy = vi.spyOn(apiClient, 'subscribeWindowState').mockImplementation((listener) => {
+      windowListeners.add(listener)
+      return () => { windowListeners.delete(listener) }
+    })
+    const getSpy = vi.spyOn(apiClient, 'getWindowState').mockResolvedValue({
+      ok: true, value: { maximized: false, fullscreen: false, focused: true },
+    })
+    const ctrlSpy = vi.spyOn(apiClient, 'windowControl').mockImplementation(async (action) => {
+      if (action === 'exit-fullscreen') {
+        for (const listener of windowListeners) listener({ maximized: false, fullscreen: false, focused: true })
+      }
+      return { ok: true, value: { maximized: false, fullscreen: false, focused: true } }
+    })
+    const reqSpy = vi.spyOn(Element.prototype, 'requestFullscreen').mockResolvedValue(undefined)
+
+    try {
+      const session = makeSession()
+      renderStudio(session)
+      await flush()
+      fireEvent.click(screen.getByRole('button', { name: '跳过' }))
+
+      expect(screen.getByRole('button', { name: '全屏' })).toHaveAttribute('aria-pressed', 'false')
+
+      // Native fullscreen push flips the dock button to 退出全屏.
+      act(() => {
+        for (const listener of windowListeners) listener({ maximized: false, fullscreen: true, focused: true })
+      })
+      const exitBtn = screen.getByRole('button', { name: '退出全屏' })
+      expect(exitBtn).toHaveAttribute('aria-pressed', 'true')
+
+      // Repeated KeyF is ignored; non-repeated KeyF exits native fullscreen without calling requestFullscreen().
+      fireEvent.keyDown(window, { code: 'KeyF', key: 'f', repeat: true })
+      expect(ctrlSpy).not.toHaveBeenCalled()
+      fireEvent.keyDown(window, { code: 'KeyF', key: 'f', repeat: false })
+      await waitFor(() => expect(ctrlSpy).toHaveBeenCalledExactlyOnceWith('exit-fullscreen'))
+      expect(reqSpy).not.toHaveBeenCalled()
+      expect(screen.getByRole('button', { name: '全屏' })).toHaveAttribute('aria-pressed', 'false')
+
+      // Clicking 退出全屏 button during native fullscreen also exits via IPC.
+      act(() => {
+        for (const listener of windowListeners) listener({ maximized: false, fullscreen: true, focused: true })
+      })
+      fireEvent.click(screen.getByRole('button', { name: '退出全屏' }))
+      await waitFor(() => expect(ctrlSpy).toHaveBeenCalledTimes(2))
+      expect(reqSpy).not.toHaveBeenCalled()
+      expect(screen.getByRole('button', { name: '全屏' })).toHaveAttribute('aria-pressed', 'false')
+    } finally {
+      subSpy.mockRestore()
+      getSpy.mockRestore()
+      ctrlSpy.mockRestore()
+      reqSpy.mockRestore()
+    }
+  })
 })

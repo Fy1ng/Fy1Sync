@@ -1361,7 +1361,9 @@ function StudioView({ settingsAt, setSettingsAt, giftOpen, setGiftOpen, giftBusy
             setSearchTarget(null)
           }
           break
-        case 'toggleFullscreen': fullscreen.toggle(); break
+        case 'toggleFullscreen':
+          if (!event.repeat) fullscreen.toggle()
+          break
       }
     }
     const onKeyUp = (event: KeyboardEvent): void => {

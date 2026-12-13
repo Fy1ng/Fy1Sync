@@ -19,6 +19,7 @@ function fixture() {
     minimize: vi.fn(() => { state.focused = false }),
     maximize: vi.fn(() => { state.maximized = true }),
     unmaximize: vi.fn(() => { state.maximized = false }),
+    setFullScreen: vi.fn((next: boolean) => { state.fullscreen = next }),
     close: vi.fn(),
   })
   return {
@@ -47,6 +48,18 @@ describe('native window controls', () => {
     expect(invokeWindowMethod(f.win, 'windowControl', { action: 'toggle-maximize' }))
       .toMatchObject({ ok: true, value: { maximized: false } })
     expect(f.native.unmaximize).toHaveBeenCalledExactlyOnceWith()
+  })
+
+  it('exits native fullscreen when active and treats exit-fullscreen as a safe no-op when windowed', () => {
+    const f = fixture()
+    expect(invokeWindowMethod(f.win, 'windowControl', { action: 'exit-fullscreen' }))
+      .toEqual({ ok: true, value: { maximized: false, fullscreen: false, focused: true } })
+    expect(f.native.setFullScreen).not.toHaveBeenCalled()
+
+    f.state.fullscreen = true
+    expect(invokeWindowMethod(f.win, 'windowControl', { action: 'exit-fullscreen' }))
+      .toEqual({ ok: true, value: { maximized: false, fullscreen: false, focused: true } })
+    expect(f.native.setFullScreen).toHaveBeenCalledExactlyOnceWith(false)
   })
 
   it('closes normally and returns a snapshot without reading a synchronously destroyed window', () => {
@@ -78,6 +91,7 @@ describe('native window controls', () => {
     expect(f.native.minimize).not.toHaveBeenCalled()
     expect(f.native.maximize).not.toHaveBeenCalled()
     expect(f.native.unmaximize).not.toHaveBeenCalled()
+    expect(f.native.setFullScreen).not.toHaveBeenCalled()
     expect(f.native.close).not.toHaveBeenCalled()
   })
 
