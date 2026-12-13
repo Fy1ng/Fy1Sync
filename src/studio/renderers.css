@@ -5,6 +5,7 @@
   inset: 0;
   overflow: hidden;
   pointer-events: none;
+  user-select: none;
   z-index: 5;
   /* Keep scrolling danmaku on its own composited stacking layer above fullscreen video
      even after top/bottom chrome fades to opacity: 0 and drops backdrop-filter passes. */
@@ -222,10 +223,15 @@
   top: 0;
   white-space: pre;
   font-weight: 700;
+  user-select: none;
   text-shadow: 0 1px 2px rgb(0 0 0 / 92%);
   contain: layout style;
   will-change: transform;
   backface-visibility: hidden;
+}
+
+.danmaku-item .bili-emote {
+  -webkit-user-drag: none;
 }
 
 .danmaku-layer[data-perf-mode='on'] .danmaku-item {

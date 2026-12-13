@@ -51,7 +51,7 @@ export function invokeWindowMethod(win: BrowserWindow | null, method: 'windowCon
   const descriptor = args && typeof args === 'object' && !Array.isArray(args) && Reflect.ownKeys(args).length === 1
     ? Object.getOwnPropertyDescriptor(args, 'action') : undefined
   const action: unknown = descriptor && 'value' in descriptor ? descriptor.value : undefined
-  if (method === 'getWindowState' ? args !== undefined : !['minimize', 'toggle-maximize', 'close'].includes(action as string)) {
+  if (method === 'getWindowState' ? args !== undefined : !['minimize', 'toggle-maximize', 'exit-fullscreen', 'close'].includes(action as string)) {
     return { ok: false, code: 'invalid-arguments', message: '窗口控制参数无效' }
   }
   if (!win || win.isDestroyed()) return { ok: false, code: 'not-available', message: '窗口已关闭或不可用' }
@@ -64,7 +64,11 @@ export function invokeWindowMethod(win: BrowserWindow | null, method: 'windowCon
     return { ok: true, value: state }
   }
   if (action === 'minimize') win.minimize()
-  else if (win.isMaximized()) win.unmaximize()
+  else if (action === 'exit-fullscreen') {
+    if (typeof win.isFullScreen === 'function' && win.isFullScreen() && typeof win.setFullScreen === 'function') {
+      win.setFullScreen(false)
+    }
+  } else if (win.isMaximized()) win.unmaximize()
   else win.maximize()
   return { ok: true, value: getWindowState(win) }
 }

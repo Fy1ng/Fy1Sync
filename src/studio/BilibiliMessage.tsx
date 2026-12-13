@@ -29,6 +29,7 @@ export function fillBilibiliMessage(node: HTMLElement, text: string, metadata: B
     image.src = src
     image.alt = part.text
     image.title = part.text
+    image.draggable = false
     image.referrerPolicy = 'no-referrer'
     image.onerror = () => image.replaceWith(document.createTextNode(part.text))
     node.append(image)

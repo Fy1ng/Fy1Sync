@@ -30,7 +30,8 @@ body,
 html,
 body,
 dialog,
-[popover] {
+[popover],
+:fullscreen {
   user-select: none;
 }
 

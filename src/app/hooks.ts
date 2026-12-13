@@ -10,6 +10,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react
 import { displayError, type ErrorDetails } from '../core/errorDetails'
 import { useErrorState } from '../ui/ErrorDetails'
 import type { SourceRole } from '../core/types'
+import { apiClient } from './apiClient'
 import { useSession } from './SessionContext'
 
 /**
@@ -354,7 +355,16 @@ export function useDockFold(row: React.RefObject<HTMLElement | null>, gap = 16):
   return fold
 }
 
-/** Element-level fullscreen with the state the browser actually reports. */
+function isValidWindowFullscreenState(value: unknown): value is { fullscreen: boolean } {
+  return Boolean(
+    value
+    && typeof value === 'object'
+    && !Array.isArray(value)
+    && typeof (value as { fullscreen?: unknown }).fullscreen === 'boolean',
+  )
+}
+
+/** Element-level and native window fullscreen kept in sync across HTML and OS fullscreen transitions. */
 export function useFullscreen(target: React.RefObject<HTMLElement | null>): {
   active: boolean
   toggle: () => void
@@ -362,25 +372,57 @@ export function useFullscreen(target: React.RefObject<HTMLElement | null>): {
   errorDetail: ErrorDetails | null
   clearError: () => void
 } {
-  const [active, setActive] = useState(false)
+  const [htmlActive, setHtmlActive] = useState(false)
+  const [nativeActive, setNativeActive] = useState(false)
   const [error, setError, errorDetail] = useErrorState()
   const mounted = useRef(false)
   const requestSeq = useRef(0)
+  const nativeActiveRef = useRef(false)
+  const windowControlsAvailableRef = useRef(false)
+  const pushRevisionRef = useRef(0)
+  const windowSeqRef = useRef(0)
+  const lastAppliedWindowSeqRef = useRef(0)
+
+  const setNativeFullscreen = useCallback((next: boolean): void => {
+    nativeActiveRef.current = next
+    setNativeActive(next)
+  }, [])
 
   useEffect(() => {
     mounted.current = true
+    let live = true
     // `Boolean`, not `!== null`: where the unprefixed Fullscreen API is missing the property
     // reads `undefined`, which is not `null`, and the page would come up believing it is
     // already fullscreen — sidebar hidden, button stuck on 退出全屏, nothing to click back.
-    const update = (): void => setActive(Boolean(document.fullscreenElement))
-    document.addEventListener('fullscreenchange', update)
-    update()
+    const updateHtml = (): void => setHtmlActive(Boolean(document.fullscreenElement))
+    document.addEventListener('fullscreenchange', updateHtml)
+    updateHtml()
+
+    const offWindowState = apiClient.subscribeWindowState((next) => {
+      if (!live || !isValidWindowFullscreenState(next)) return
+      pushRevisionRef.current += 1
+      windowControlsAvailableRef.current = true
+      setNativeFullscreen(next.fullscreen)
+    })
+    const reqPushRevision = pushRevisionRef.current
+    const reqWindowSeq = ++windowSeqRef.current
+    void apiClient.getWindowState().then((result) => {
+      if (!live || pushRevisionRef.current !== reqPushRevision || reqWindowSeq < lastAppliedWindowSeqRef.current) return
+      if (result.ok && isValidWindowFullscreenState(result.value)) {
+        lastAppliedWindowSeqRef.current = reqWindowSeq
+        windowControlsAvailableRef.current = true
+        setNativeFullscreen(result.value.fullscreen)
+      }
+    }).catch(() => {})
+
     return () => {
+      live = false
       mounted.current = false
       requestSeq.current += 1
-      document.removeEventListener('fullscreenchange', update)
+      document.removeEventListener('fullscreenchange', updateHtml)
+      offWindowState()
     }
-  }, [])
+  }, [setNativeFullscreen])
 
   const clearError = useCallback(() => {
     requestSeq.current += 1
@@ -397,14 +439,69 @@ export function useFullscreen(target: React.RefObject<HTMLElement | null>): {
         setError(displayError(caught, '无法切换全屏。请重试或使用窗口模式。'))
       }
     }
+    const inHtml = Boolean(document.fullscreenElement)
+    const inNative = windowControlsAvailableRef.current && nativeActiveRef.current
+
+    if (inHtml || inNative) {
+      void (async () => {
+        let htmlError: unknown = null
+        let hasHtmlError = false
+        if (inHtml) {
+          try {
+            if (typeof document.exitFullscreen === 'function') await document.exitFullscreen()
+            else {
+              hasHtmlError = true
+              htmlError = { code: 'fullscreen-unsupported' }
+            }
+          } catch (caught) {
+            hasHtmlError = true
+            htmlError = caught
+          }
+        }
+        if (!mounted.current || requestSeq.current !== req) return
+
+        const stillNative = windowControlsAvailableRef.current && nativeActiveRef.current
+        if (inNative || stillNative) {
+          const reqPushRevision = pushRevisionRef.current
+          const reqWindowSeq = ++windowSeqRef.current
+          try {
+            const result = await apiClient.windowControl('exit-fullscreen')
+            if (!mounted.current) return
+            if (result.ok && isValidWindowFullscreenState(result.value)) {
+              if (pushRevisionRef.current === reqPushRevision && reqWindowSeq >= lastAppliedWindowSeqRef.current) {
+                lastAppliedWindowSeqRef.current = reqWindowSeq
+                windowControlsAvailableRef.current = true
+                setNativeFullscreen(result.value.fullscreen)
+              }
+              if (hasHtmlError && document.fullscreenElement) fail(htmlError)
+            } else if (hasHtmlError && document.fullscreenElement) {
+              fail(htmlError)
+            } else if (nativeActiveRef.current) {
+              fail(result)
+            }
+          } catch (caught) {
+            if (!mounted.current) return
+            if (hasHtmlError && document.fullscreenElement) {
+              fail(htmlError)
+            } else if (nativeActiveRef.current) {
+              fail(caught)
+            }
+          }
+          return
+        }
+
+        if (hasHtmlError) fail(htmlError)
+      })()
+      return
+    }
+
     try {
-      if (document.fullscreenElement) void document.exitFullscreen().catch(fail)
-      else if (node.requestFullscreen) void node.requestFullscreen().catch(fail)
+      if (node.requestFullscreen) void node.requestFullscreen().catch(fail)
       else fail()
     } catch (caught) { fail(caught) }
-  }, [target, setError])
+  }, [target, setError, setNativeFullscreen])
 
-  return { active, toggle, error: error || null, errorDetail, clearError }
+  return { active: htmlActive || nativeActive, toggle, error: error || null, errorDetail, clearError }
 }
 
 /**

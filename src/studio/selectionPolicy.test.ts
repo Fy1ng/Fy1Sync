@@ -22,10 +22,16 @@ function hasRule(rules: Array<{ selector: string; body: string }>, selectorPart:
 describe('UI text selection baseline and copyable whitelist', () => {
   it('disables text selection globally while allowing editable controls and keeping buttons non-selectable', () => {
     const studio = rulesIn('src/studio/studio.css')
-    expect(hasRule(studio, 'html,\nbody,\ndialog,\n[popover]', 'user-select: none')).toBe(true)
+    const renderers = rulesIn('src/studio/renderers.css')
+    const secondaryPopout = rulesIn('src/studio/SecondaryPopout.tsx')
+    expect(hasRule(studio, 'html,\nbody,\ndialog,\n[popover],\n:fullscreen', 'user-select: none')).toBe(true)
     expect(hasRule(studio, 'textarea', 'user-select: text')).toBe(true)
     expect(hasRule(studio, "[contenteditable]:not([contenteditable='false'])", 'user-select: text')).toBe(true)
     expect(hasRule(studio, 'button', 'user-select: none')).toBe(true)
+    expect(hasRule(renderers, '.danmaku-layer', 'user-select: none')).toBe(true)
+    expect(hasRule(renderers, '.danmaku-item', 'user-select: none')).toBe(true)
+    expect(hasRule(renderers, '.danmaku-item .bili-emote', '-webkit-user-drag: none')).toBe(true)
+    expect(hasRule(secondaryPopout, ':fullscreen', 'user-select: none')).toBe(true)
     expect(studio.some(rule => /(^|,\s*)select(\s*,|$)/.test(rule.selector) && rule.body.includes('user-select: text'))).toBe(false)
   })
 

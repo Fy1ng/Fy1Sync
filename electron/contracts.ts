@@ -32,7 +32,7 @@ export interface DesktopMethods extends FeatureMethods, EmbeddedLoginMethods, Br
   getBilibiliDanmakuColors: { args: { room: string; refresh?: boolean }; result: import('../src/core/danmakuColor').DanmakuColorPalette }
   setBilibiliDanmakuColor: { args: import('../src/core/bilibiliMessage').BilibiliSetColorInput; result: import('../src/core/bilibiliMessage').BilibiliSetColorOutcome }
   sendPlatformMessage: { args: import('../src/core/bilibiliMessage').PlatformMessageInput; result: import('../src/core/bilibiliMessage').PlatformMessageOutcome }
-  windowControl: { args: { action: 'minimize' | 'toggle-maximize' | 'close' }; result: WindowState }
+  windowControl: { args: { action: 'minimize' | 'toggle-maximize' | 'exit-fullscreen' | 'close' }; result: WindowState }
   getWindowState: { args: undefined; result: WindowState }
   openAudioMonitor: { args: undefined; result: null }
   listDouyuAccounts: { args: undefined; result: DouyuAccountsSnapshot }
