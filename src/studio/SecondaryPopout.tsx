@@ -137,6 +137,9 @@ const POPOUT_STYLES = `
     font-family: var(--cjk);
     user-select: none;
   }
+  :fullscreen {
+    user-select: none;
+  }
   /* Hide the bootstrap React root from index.html so it never pushes the portal off-screen. */
   #root {
     display: none;

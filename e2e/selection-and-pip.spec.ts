@@ -60,6 +60,49 @@ test('主界面应用全局禁选、白名单真实选区、深色原生主题�
     await running.page.mouse.up()
     expect(await running.page.evaluate(() => (window.getSelection()?.toString() ?? '').trim())).toContain('可复制弹幕')
 
+    // Entering HTML fullscreen must preserve user-select: none on the fullscreen root and scrolling stage danmaku
+    // (overriding Chromium's UA `:fullscreen { user-select: text; }` rule).
+    await running.page.evaluate(() => window.getSelection()?.removeAllRanges())
+    await running.page.keyboard.press('f')
+    await expect.poll(() => running.page.evaluate(() => document.fullscreenElement?.classList.contains('studio') ?? false)).toBe(true)
+
+    await running.application.evaluate(() => {
+      const main = globalThis as typeof globalThis & { __streamSyncerTest: { emitDanmaku(room: string, event: string, data: unknown): number } }
+      main.__streamSyncerTest.emitDanmaku('288016', 'danmaku', {
+        id: 'sel-fs-1', room: '288016', text: '全屏飘屏禁选测试弹幕', username: '全屏观众', color: 0, level: 1, receivedAt: Date.now(), system: false,
+      })
+    })
+    const stageItem = running.page.locator('.danmaku-stage .danmaku-item', { hasText: '全屏飘屏禁选测试弹幕' })
+    await expect(stageItem).toBeVisible()
+    await stageItem.hover({ force: true })
+    const hoverMenu = running.page.getByRole('toolbar', { name: '弹幕操作：全屏飘屏禁选测试弹幕', exact: true })
+    await expect(hoverMenu).toBeVisible()
+
+    const fsStyles = await stageItem.evaluate((item) => {
+      const fsEl = document.fullscreenElement!
+      const menuUser = document.querySelector('.dm-menu-user')!
+      return {
+        fullscreenRoot: getComputedStyle(fsEl).userSelect,
+        stageItem: getComputedStyle(item).userSelect,
+        menuUser: getComputedStyle(menuUser).userSelect,
+      }
+    })
+    expect(fsStyles).toEqual({
+      fullscreenRoot: 'none',
+      stageItem: 'none',
+      menuUser: 'none',
+    })
+
+    const stageBox = (await stageItem.boundingBox())!
+    await running.page.mouse.move(stageBox.x + 4, stageBox.y + stageBox.height / 2)
+    await running.page.mouse.down()
+    await running.page.mouse.move(stageBox.x + Math.min(stageBox.width - 4, 180), stageBox.y + stageBox.height / 2, { steps: 6 })
+    await running.page.mouse.up()
+    expect(await running.page.evaluate(() => window.getSelection()?.toString() ?? '')).toBe('')
+
+    await running.page.keyboard.press('f')
+    await expect.poll(() => running.page.evaluate(() => document.fullscreenElement === null)).toBe(true)
+
     // Verify About version facts are selectable while labels stay non-selectable.
     await running.page.locator('.drawer').getByRole('button', { name: '设置', exact: true }).click()
     const settings = running.page.getByRole('dialog', { name: '设置', exact: true })

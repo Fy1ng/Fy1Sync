@@ -22,7 +22,9 @@ it('renders inline and full images, preserves their text on failure and treats t
   const node = document.createElement('span')
   fillBilibiliMessage(node, '<script>[笑]', inline)
   expect(node.querySelector('script')).toBeNull()
-  node.querySelector('img')!.dispatchEvent(new Event('error'))
+  const overlayImg = node.querySelector('img')!
+  expect(overlayImg.draggable).toBe(false)
+  overlayImg.dispatchEvent(new Event('error'))
   expect(node.textContent).toBe('<script>[笑]')
 })
 
