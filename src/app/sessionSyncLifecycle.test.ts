@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Session } from './session'
+import { apiClient } from './apiClient'
 import { hlsLoader } from '../media/hlsController'
 import { primeMediaElement } from '../test/setup'
 import type { AutoSyncRunResult } from '../sync/autoSync'
@@ -1825,7 +1826,8 @@ describe('manual sub-GOP smooth fine-tuning and keyframe-snap residual recovery'
     vi.spyOn(autoPriv, 'settlePlayback').mockResolvedValue(true)
     vi.spyOn(autoPriv, 'sleep').mockImplementation(() => new Promise<void>(resolve => { releaseNudgeSleep = resolve }))
 
-    const syncRun = session.syncNow()
+    // Silent mode exercises the rate-nudge verification path (manual 1.0s now uses Pause-to-Rewind).
+    const syncRun = session.autoSync.run({ official: 0, commentary: 0 }, 'silent')
     for (let i = 0; i < 20; i += 1) await Promise.resolve()
     restoreSnap()
     expect(session.flush().autoSync.nudging).toBe(true)
@@ -3630,5 +3632,442 @@ describe('manual sub-GOP smooth fine-tuning and keyframe-snap residual recovery'
     // Post-live-sync match window scales to max(autoAlignLimits) + 15 = 195 s!
     expect(measureFrames.mock.calls[1]![0].windowMs).toBeGreaterThanOrEqual(195_000)
     expect(session.flush().offsetSeconds).toBeCloseTo(-60, 1)
+  })
+})
+
+describe('Pause-to-Rewind Session lifecycle & takeover guards', () => {
+  async function livePauseHarness(initialGapSeconds = 1.5, options?: {
+    onSleepTick?: (info: { mono: number; holdMs: number; session: Session }) => void | Promise<void>
+  }) {
+    const officialZeroAt = 100
+    const commentaryZeroAt = 100 + initialGapSeconds
+    const currentResidual = () => {
+      const o = session.engine.element('official').currentTime
+      const c = session.engine.element('commentary').currentTime
+      return (o - officialZeroAt) - (c - commentaryZeroAt)
+    }
+    const measureFrames = vi.fn(async (request: FrameMeasureRequest): Promise<FrameMeasurement> => {
+      if (request.signal.aborted) return { samples: { official: 0, commentary: 0 }, message: '画面匹配已取消' }
+      const residual = Math.round(currentResidual() * 1000) / 1000
+      const total = Math.round((request.appliedOffsetSeconds + residual) * 1000) / 1000
+      return {
+        samples: { official: 24, commentary: 24 },
+        estimate: {
+          status: 'ok',
+          residualSeconds: residual,
+          totalOffsetSeconds: total,
+          direction: Math.abs(total) <= 0.1 ? 'none' : total > 0 ? 'official' : 'commentary',
+          rewindSeconds: Math.abs(total) <= 0.1 ? 0 : Math.abs(total),
+          confidence: 0.96,
+          officialAnchorSpread: 0.01,
+          commentaryAnchorSpread: 0.01,
+          officialEvents: 24,
+          commentaryEvents: 24,
+        },
+      }
+    })
+    let mono = 10_000
+    let holdStartedAt: number | null = null
+    session = new Session({ measureFrames, monotonicNow: () => mono })
+    await session.loadSource('official', { ...source, label: '官方流' })
+    await session.loadSource('commentary', { ...source, label: '解说流' })
+    for (const role of ['official', 'commentary'] as const) {
+      Object.defineProperty(session.engine.element(role), 'videoWidth', { configurable: true, value: 1920 })
+      Object.defineProperty(session.engine.element(role), 'videoHeight', { configurable: true, value: 1080 })
+      primeMediaElement(session.engine.element(role), { duration: Infinity, seekableStart: 0, seekableEnd: 200, currentTime: 100 })
+    }
+    await session.setPlaying(true)
+    vi.spyOn(session.autoSync as unknown as { sleep(ms: number): Promise<void> }, 'sleep').mockImplementation(async ms => {
+      mono += ms
+      for (const role of ['official', 'commentary'] as const) {
+        const video = session.engine.element(role)
+        if (!video.paused) {
+          primeMediaElement(video, {
+            duration: Infinity,
+            seekableStart: 0,
+            seekableEnd: Math.max(200, video.currentTime + 20),
+            currentTime: video.currentTime + (ms / 1000) * video.playbackRate,
+          })
+        }
+      }
+      if (session.flush().autoSync.holdingRole !== null) {
+        holdStartedAt ??= mono - ms
+        await options?.onSleepTick?.({ mono, holdMs: mono - holdStartedAt, session })
+      } else {
+        holdStartedAt = null
+      }
+    })
+    return { measureFrames, currentResidual, getMono: () => mono }
+  }
+
+  it('pauses only the leading live stream during manual syncNow without flipping session.playing or calling engine.seek', async () => {
+    let sawHoldState = false
+    const h = await livePauseHarness(1.5, {
+      onSleepTick: ({ session: s }) => {
+        if (!sawHoldState) {
+          sawHoldState = true
+          expect(s.flush().playing).toBe(true)
+          expect(s.flush().autoSync.holdingRole).toBe('official')
+          expect(s.engine.element('official').paused).toBe(true)
+          expect(s.engine.element('commentary').paused).toBe(false)
+        }
+      },
+    })
+    const seekSpy = vi.spyOn(session.engine, 'seek')
+    const result = await session.syncNow()
+
+    expect(result.phase, JSON.stringify(result)).toBe('done')
+    expect(sawHoldState).toBe(true)
+    expect(seekSpy).not.toHaveBeenCalled()
+    expect(session.flush().autoSync.holdingRole).toBeNull()
+    expect(session.flush().playing).toBe(true)
+    expect(session.engine.element('official').paused).toBe(false)
+    expect(session.engine.element('commentary').paused).toBe(false)
+    expect(Math.abs(h.currentResidual())).toBeLessThanOrEqual(0.15)
+    expect(session.flush().offsetSeconds).toBeCloseTo(1.5, 1)
+  })
+
+  it('resumes the held stream and commits partial rewind once when the user clicks cancelAutoSync mid-hold', async () => {
+    let cancelled = false
+    await livePauseHarness(2.0, {
+      onSleepTick: ({ holdMs, session: s }) => {
+        if (!cancelled && holdMs >= 600) {
+          cancelled = true
+          s.cancelAutoSync()
+        }
+      },
+    })
+    const res = await session.syncNow()
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(res.failure?.kind).toBe('cancelled')
+    expect(cancelled).toBe(true)
+    expect(session.flush().autoSync.holdingRole).toBeNull()
+    expect(session.engine.element('official').paused).toBe(false)
+    expect(session.flush().offsetSeconds).toBeCloseTo(0.6, 1)
+    expect(session.flush().requestedOffsetSeconds).toBeCloseTo(0.6, 1)
+  })
+
+  it('respects user setPlaying(false) mid-hold without racing play() or revoking auto-apply authorization', async () => {
+    let userPaused: Promise<void> | null = null
+    await livePauseHarness(2.0, {
+      onSleepTick: ({ holdMs, session: s }) => {
+        if (!userPaused && holdMs >= 600) {
+          userPaused = s.setPlaying(false)
+        }
+      },
+    })
+    const playSpy = vi.spyOn(session.engine.element('official'), 'play')
+    const res = await session.syncNow()
+    await userPaused
+    await Promise.resolve()
+    expect(res.failure?.kind).toBe('cancelled')
+    expect(playSpy).not.toHaveBeenCalled()
+    expect(session.flush().playing).toBe(false)
+    expect(session.engine.element('official').paused).toBe(true)
+    expect(session.engine.element('commentary').paused).toBe(true)
+    expect(session.flush().autoSync.authorized).toBe(true)
+    expect(session.flush().offsetSeconds).toBeCloseTo(0.6, 1)
+  })
+
+  it('serializes applyOffset and syncPlaybackToLive mid-hold via automaticSeek handoff without clobbering user targets', async () => {
+    // 1. User applyOffset(3.0) mid-hold waits for play() restoration and commits partial hold without overwriting requestedOffset.
+    let offsetPromise: Promise<unknown> | null = null
+    let releasePlay!: () => void
+    let holdPlayDeferred = false
+    await livePauseHarness(2.0, {
+      onSleepTick: ({ holdMs, session: s }) => {
+        if (!offsetPromise && holdMs >= 600) {
+          const v = s.engine.element('official')
+          const origPlay = v.play.bind(v)
+          vi.spyOn(v, 'play').mockImplementationOnce(async () => {
+            holdPlayDeferred = true
+            await new Promise<void>(resolve => { releasePlay = resolve })
+            return origPlay()
+          })
+          offsetPromise = s.applyOffset(3.0)
+          expect(s.flush().requestedOffsetSeconds).toBe(3.0)
+          releasePlay()
+        }
+      },
+    })
+    const runRes = await session.syncNow()
+    expect(runRes.failure?.kind).toBe('cancelled')
+    await offsetPromise
+    expect(holdPlayDeferred).toBe(true)
+    expect(session.engine.element('official').paused).toBe(false)
+    expect(session.flush().requestedOffsetSeconds).toBe(3.0)
+    expect(session.flush().offsetSeconds).toBeCloseTo(3.0, 1)
+
+    // 2. syncPlaybackToLive mid-hold serializes cleanly and leaves both elements unpaused.
+    session.dispose()
+    let liveSyncPromise: Promise<boolean> | null = null
+    await livePauseHarness(2.0, {
+      onSleepTick: ({ holdMs, session: s }) => {
+        if (!liveSyncPromise && holdMs >= 400) {
+          liveSyncPromise = s.syncPlaybackToLive('official')
+        }
+      },
+    })
+    const run2 = await session.syncNow()
+    expect(run2.failure?.kind).toBe('cancelled')
+    await liveSyncPromise
+    expect(session.engine.element('official').paused).toBe(false)
+    expect(session.engine.element('commentary').paused).toBe(false)
+  })
+
+  it('aborts cleanly on onRecovered(heldRole) without rogue play, never force-resumes on rewindWindowExpired, and yields to Peer Sync / Cast / source replacement', async () => {
+    // 1. onRecovered(heldRole) mid-hold must NOT bypass hold with a rogue play(); instead it aborts
+    //    the active hold so AutoSync finishes via bounded resume and re-verifies cleanly!
+    let recoveredTriggered = false
+    await livePauseHarness(1.5, {
+      onSleepTick: ({ holdMs, session: s }) => {
+        if (!recoveredTriggered && holdMs >= 200) {
+          recoveredTriggered = true
+          // Invoke MediaEngine's recovered listeners directly as HLS/MSE recovery would.
+          const listeners = (s.engine as unknown as { recoveredListeners: Set<(role: 'official' | 'commentary') => void> }).recoveredListeners
+          for (const listener of listeners) listener('official')
+          // Hold must still own playback rather than immediately firing a rogue play() inside onRecovered!
+          expect(s.engine.element('official').paused).toBe(true)
+        }
+      },
+    })
+    const recoveredRes = await session.syncNow()
+    expect(recoveredTriggered).toBe(true)
+    expect(recoveredRes.phase, JSON.stringify(recoveredRes)).toBe('done')
+    expect(recoveredRes.diagnostics?.pauseHolds[0]?.outcome).toBe('interrupted')
+    expect(session.engine.element('official').paused).toBe(false)
+
+    // 2. rewindWindowExpired mid-hold -> NEVER calls play() on expired leading stream and fails with buffer-limit.
+    session.dispose()
+    let expiredInjected = false
+    await livePauseHarness(2.0, {
+      onSleepTick: ({ holdMs, session: s }) => {
+        if (!expiredInjected && holdMs >= 200) {
+          expiredInjected = true
+          const origSample = s.engine.playbackSample.bind(s.engine)
+          vi.spyOn(s.engine, 'playbackSample').mockImplementation(role => ({
+            ...origSample(role),
+            ...(role === 'official' ? { rewindWindowExpired: true } : {}),
+          }))
+        }
+      },
+    })
+    const expiredPlaySpy = vi.spyOn(session.engine.element('official'), 'play')
+    const expiredRes = await session.syncNow()
+    expect(expiredRes.failure?.kind).toBe('buffer-limit')
+    expect(expiredPlaySpy).not.toHaveBeenCalled()
+    expect(session.engine.element('official').paused).toBe(true)
+
+    // 2. Cast / Peer Sync active blocks new Pause-to-Rewind holds (falls back to normal seek).
+    session.dispose()
+    await livePauseHarness(1.5)
+    session.setCastActive(true)
+    const castSeekSpy = vi.spyOn(session.engine, 'seek')
+    const castRes = await session.syncNow()
+    expect(castRes.phase, JSON.stringify(castRes)).toBe('done')
+    expect(castSeekSpy).toHaveBeenCalled()
+    expect(castRes.diagnostics?.pauseHolds.every(h => h.outcome === 'unavailable')).toBe(true)
+
+    session.dispose()
+    await livePauseHarness(1.5)
+    session.setPeerSyncActive(true)
+    const peerSeekSpy = vi.spyOn(session.engine, 'seek')
+    const peerRes = await session.syncNow()
+    expect(peerRes.phase, JSON.stringify(peerRes)).toBe('done')
+    expect(peerSeekSpy).toHaveBeenCalled()
+    expect(peerRes.diagnostics?.pauseHolds.every(h => h.outcome === 'unavailable')).toBe(true)
+
+    // 3. Source replacement on held leading role forbids resume; source replacement on peer resumes unaffected leading role!
+    session.dispose()
+    let replacedLead = false
+    await livePauseHarness(2.0, {
+      onSleepTick: ({ holdMs, session: s }) => {
+        if (!replacedLead && holdMs >= 200) {
+          replacedLead = true
+          s.beginSourceChange('official')
+        }
+      },
+    })
+    const leadReplacePlaySpy = vi.spyOn(session.engine.element('official'), 'play')
+    const leadReplaceRes = await session.syncNow()
+    expect(leadReplaceRes.failure?.kind).toBe('cancelled')
+    expect(leadReplacePlaySpy).not.toHaveBeenCalled()
+    expect(session.engine.element('official').paused).toBe(true)
+
+    session.dispose()
+    let replacedPeer = false
+    await livePauseHarness(2.0, {
+      onSleepTick: ({ holdMs, session: s }) => {
+        if (!replacedPeer && holdMs >= 200) {
+          replacedPeer = true
+          s.beginSourceChange('commentary')
+        }
+      },
+    })
+    const peerReplaceRes = await session.syncNow()
+    expect(peerReplaceRes.failure?.kind).toBe('cancelled')
+    expect(session.engine.element('official').paused).toBe(false)
+  })
+
+  it('guards H1 dispose-during-resuming, H2 quality-switch-while-held, H3 peer-only windowExpired, H4 pause/reject-during-resuming accounting, and H5 linked-seek requestedOffset sync', async () => {
+    // H1: dispose() while play() is pending during resuming MUST resolve handoff.settled and never hang applyOffset!
+    let releaseH1Play!: () => void
+    await livePauseHarness(1.0)
+    const h1v = session.engine.element('official')
+    let h1ResumingStarted!: () => void
+    const h1WaitResuming = new Promise<void>(resolve => { h1ResumingStarted = resolve })
+    vi.spyOn(h1v, 'play').mockImplementationOnce(async () => {
+      h1ResumingStarted()
+      await new Promise<void>(resolve => { releaseH1Play = resolve })
+    })
+    const h1Run = session.syncNow()
+    await h1WaitResuming
+    const h1OffsetPromise = session.applyOffset(2.5)
+    session.dispose()
+    releaseH1Play()
+    await expect(h1OffsetPromise).resolves.toBeDefined()
+    await h1Run
+
+    // H2: changeSourceQuality() on held leading role keeps wasPlaying=true so replacement source plays!
+    let qualityPromise: Promise<void> | null = null
+    await livePauseHarness(2.0, {
+      onSleepTick: ({ holdMs, session: s }) => {
+        if (!qualityPromise && holdMs >= 300) {
+          qualityPromise = s.changeSourceQuality('official', 'low')
+        }
+      },
+    })
+    await session.loadSource('official', {
+      ...source,
+      url: 'app://app/buffer/s1/official/g1/index.m3u8',
+      label: '官方流',
+      sourceQuality: 'high',
+      sourceQualities: [{ id: 'high', label: '高清' }, { id: 'low', label: '流畅' }],
+      bufferGeneration: 1,
+    })
+    primeMediaElement(session.engine.element('official'), { duration: Infinity, seekableStart: 0, seekableEnd: 200, currentTime: 100 })
+    await session.setPlaying(true)
+    vi.spyOn(apiClient, 'switchQuality').mockResolvedValueOnce({
+      ok: true,
+      value: {
+        ok: true,
+        stream: {
+          platform: 'youtube',
+          kind: 'progressive',
+          url: 'app://app/buffer/s1/official/g2/index.m3u8',
+          label: '官方流',
+          channel: 'id',
+          requiresProxy: false,
+          quality: 'low',
+          qualities: [{ id: 'high', label: '高清' }, { id: 'low', label: '流畅' }],
+          bufferGeneration: 2,
+        },
+      },
+    })
+    const h2Run = session.syncNow()
+    await h2Run
+    await qualityPromise
+    expect(session.engine.element('official').paused).toBe(false)
+    expect(session.flush().media.official.descriptor?.sourceQuality).toBe('low')
+
+    // H3: peer-only rewindWindowExpired aborts run with buffer-limit YET still resumes healthy leading official!
+    session.dispose()
+    let peerExpiredInjected = false
+    await livePauseHarness(2.0, {
+      onSleepTick: ({ holdMs, session: s }) => {
+        if (!peerExpiredInjected && holdMs >= 200) {
+          peerExpiredInjected = true
+          const origSample = s.engine.playbackSample.bind(s.engine)
+          vi.spyOn(s.engine, 'playbackSample').mockImplementation(role => ({
+            ...origSample(role),
+            ...(role === 'commentary' ? { rewindWindowExpired: true } : {}),
+          }))
+        }
+      },
+    })
+    const h3Res = await session.syncNow()
+    expect(h3Res.failure?.kind).toBe('buffer-limit')
+    expect(session.engine.element('official').paused).toBe(false)
+
+    // H4a: user setPlaying(false) while hold is in async resuming preserves already-accrued ~1.5s physical rewind!
+    session.dispose()
+    await livePauseHarness(1.5)
+    let h4aPlayStarted!: () => void
+    const h4aWaitPlay = new Promise<void>(resolve => { h4aPlayStarted = resolve })
+    let releaseH4aPlay!: () => void
+    const h4aOfficial = session.engine.element('official')
+    vi.spyOn(h4aOfficial, 'play').mockImplementationOnce(async () => {
+      h4aPlayStarted()
+      await new Promise<void>(resolve => { releaseH4aPlay = resolve })
+      throw Object.assign(new Error('interrupted by pause'), { name: 'AbortError' })
+    })
+    const h4aRun = session.syncNow()
+    await h4aWaitPlay
+    const h4aPause = session.setPlaying(false)
+    releaseH4aPlay()
+    await h4aPause
+    await h4aRun
+    await Promise.resolve()
+    expect(session.engine.element('official').paused).toBe(true)
+    expect(session.engine.element('commentary').paused).toBe(true)
+    expect(session.flush().offsetSeconds).toBeCloseTo(1.5, 1)
+    expect(session.flush().requestedOffsetSeconds).toBeCloseTo(1.5, 1)
+
+    // H4b: play() rejection (NotAllowedError) still preserves accrued ~1.5s rewind AND surfaces autoplay error!
+    session.dispose()
+    await livePauseHarness(1.5)
+    vi.spyOn(session.engine.element('official'), 'play').mockRejectedValueOnce(
+      Object.assign(new Error('NotAllowedError'), { name: 'NotAllowedError' }),
+    )
+    const h4bRes = await session.syncNow()
+    expect(h4bRes.failure?.kind).toBe('seek-failed')
+    expect(session.flush().media.official.error?.message).toBe('浏览器拒绝了自动播放')
+    expect(session.flush().offsetSeconds).toBeCloseTo(1.5, 1)
+
+    // H5: seekLinkedPlayback taking over an active hold syncs requestedOffsetSeconds with committed applied!
+    session.dispose()
+    let linkedPromise: Promise<boolean> | null = null
+    await livePauseHarness(2.0, {
+      onSleepTick: ({ holdMs, session: s }) => {
+        if (!linkedPromise && holdMs >= 1_200) {
+          linkedPromise = s.seekLinkedPlayback(-5)
+        }
+      },
+    })
+    const h5Run = await session.syncNow()
+    expect(h5Run.failure?.kind).toBe('cancelled')
+    expect(await linkedPromise).toBe(true)
+    expect(session.flush().offsetSeconds).toBeCloseTo(1.2, 1)
+    expect(session.flush().requestedOffsetSeconds).toBeCloseTo(1.2, 1)
+
+    // H5b: syncPlaybackToLive taking over a hold + user setPlaying(false) during resume settlement ->
+    // stale() returns early YET requestedOffsetSeconds MUST still match committed applied!
+    session.dispose()
+    let liveTakeoverPromise: Promise<boolean> | null = null
+    let releaseH5bPlay!: () => void
+    let h5bPausePromise: Promise<void> | null = null
+    await livePauseHarness(2.0, {
+      onSleepTick: ({ holdMs, session: s }) => {
+        if (!liveTakeoverPromise && holdMs >= 900) {
+          const v = s.engine.element('official')
+          const origPlay = v.play.bind(v)
+          vi.spyOn(v, 'play').mockImplementationOnce(async () => {
+            await new Promise<void>(resolve => { releaseH5bPlay = resolve })
+            return origPlay()
+          })
+          liveTakeoverPromise = s.syncPlaybackToLive('official')
+          // User pauses while syncPlaybackToLive is waiting on automatic.settled -> triggers stale() early return!
+          h5bPausePromise = s.setPlaying(false)
+          releaseH5bPlay()
+        }
+      },
+    })
+    const h5bRun = await session.syncNow()
+    expect(h5bRun.failure?.kind).toBe('cancelled')
+    await h5bPausePromise
+    expect(await liveTakeoverPromise).toBe(false)
+    expect(session.flush().offsetSeconds).toBeCloseTo(0.9, 1)
+    expect(session.flush().requestedOffsetSeconds).toBeCloseTo(0.9, 1)
   })
 })

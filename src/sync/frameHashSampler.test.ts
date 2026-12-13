@@ -2081,4 +2081,47 @@ describe('FrameHashSampler scene checks & real-worker invariants', () => {
       self.onmessage = origOnMessage
     }
   }, 20_000)
+
+  it('invalidateSyncHoldBoundary drops in-flight pre-pause grabs and resets only the short window while preserving coarse history', async () => {
+    const videos = { official: makeVideo('official', 120), commentary: makeVideo('commentary', 120) }
+    const rev = {
+      sourceGeneration: 1,
+      attachmentGeneration: 1,
+      observationRevision: 0,
+      continuity: '1:0:0',
+      seekRevision: 0,
+      nativeSeekRevision: 0,
+      readinessDropRevision: 0,
+    }
+    const sampler = new FrameHashSampler({
+      video: role => videos[role],
+      revision: () => rev,
+      config: () => ({ regions: { official: { x: 0, y: 0, w: 1, h: 1 }, commentary: { x: 0, y: 0, w: 1, h: 1 } }, masks: [] }),
+      onStatus: () => {},
+    })
+    try {
+      let releaseGrab!: () => void
+      grabScaledAsync.mockImplementationOnce(() => new Promise<AsyncGrabResult>(resolve => {
+        releaseGrab = () => resolve({
+          ok: true,
+          frame: { width: 2, height: 2, pixels: new Uint8ClampedArray(16), mediaTime: 120, wallTime: performance.now() },
+        })
+      }))
+      const worker = workerInstance!
+      worker.posted.length = 0
+
+      // Start an in-flight grab right before pause-hold starts, then invalidate sync hold boundary.
+      frameCallbackOfficial?.(120)
+      sampler.invalidateSyncHoldBoundary('official')
+      releaseGrab()
+      await vi.advanceTimersByTimeAsync(0)
+
+      // The worker received a preserveHistory=true short-window reset for official only,
+      // and the stale pre-pause grab (pts=120) was dropped!
+      expect(worker.posted).toContainEqual({ type: 'reset', role: 'official', preserveHistory: true })
+      expect(worker.posted.some(m => m.type === 'frame' && m.role === 'official' && m.pts === 120)).toBe(false)
+    } finally {
+      sampler.dispose()
+    }
+  })
 })

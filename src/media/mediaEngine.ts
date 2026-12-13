@@ -276,6 +276,10 @@ interface RoleRuntime {
   hlsAudioTrack: boolean | null
   /** Latched once `video.audioTracks` exposes >= 1 track for the current source, distinguishing real removal from empty DOM stubs. */
   sawAudioTrackEntries: boolean
+  /** True when the live DVR rewind window expired and hlsController paused loading to preserve alignment. */
+  rewindWindowExpired: boolean
+  /** True while `state.error` holds a non-fatal playback-resume error that should clear on confirmed playback. */
+  hasPlaybackResumeError: boolean
   detach: (() => void) | null
   pendingSeek: {
     generation: number
@@ -339,6 +343,8 @@ export class MediaEngine {
         liveHint: undefined,
         hlsAudioTrack: null,
         sawAudioTrackEntries: false,
+        rewindWindowExpired: false,
+        hasPlaybackResumeError: false,
         detach: null,
         pendingSeek: null,
       }
@@ -375,6 +381,13 @@ export class MediaEngine {
       if (event.type === 'playing' && runtime?.switchingLevel && element.readyState >= element.HAVE_FUTURE_DATA) {
         runtime.switchingLevel = false
         runtime.observationRevision++
+      }
+      if (event.type === 'playing' && runtime?.hasPlaybackResumeError && !element.paused) {
+        runtime.hasPlaybackResumeError = false
+        const current = this.state[role]
+        if (current.error && !current.error.fatal) {
+          this.commitRoleState(role, { ...current, error: null })
+        }
       }
       this.readElement(role)
     }
@@ -674,6 +687,8 @@ export class MediaEngine {
     runtime.liveHint = undefined
     runtime.hlsAudioTrack = null
     runtime.sawAudioTrackEntries = false
+    runtime.rewindWindowExpired = false
+    runtime.hasPlaybackResumeError = false
     runtime.continuity = null
     runtime.playingFragment = null
     runtime.discontinuities = 0
@@ -802,6 +817,7 @@ export class MediaEngine {
         },
         onError: (error) => {
           if (!current()) return
+          runtime.hasPlaybackResumeError = false
           this.commitRoleState(role, {
             ...this.state[role],
             error,
@@ -835,6 +851,8 @@ export class MediaEngine {
         },
         onRewindWindowExpired: () => {
           if (!current()) return
+          runtime.rewindWindowExpired = true
+          runtime.hasPlaybackResumeError = false
           this.commitRoleState(role, {
             ...this.state[role],
             error: {
@@ -847,6 +865,8 @@ export class MediaEngine {
         },
         onRecovered: () => {
           if (!current()) return
+          runtime.rewindWindowExpired = false
+          runtime.hasPlaybackResumeError = false
           const previous = this.state[role]
           if (previous.status !== 'error' && !previous.error) return
           this.commitRoleState(role, {
@@ -938,6 +958,8 @@ export class MediaEngine {
     runtime.liveHint = undefined
     runtime.hlsAudioTrack = null
     runtime.sawAudioTrackEntries = false
+    runtime.rewindWindowExpired = false
+    runtime.hasPlaybackResumeError = false
     runtime.lastLiveTail = null
     this.commitRoleState(role, {
       ...initialRoleState(role),
@@ -997,9 +1019,11 @@ export class MediaEngine {
   /** Read the actual elements, including fields that do not emit media events reliably. */
   playbackSample(role: SourceRole): Omit<PlaybackDiagnosticInput, 'at' | 'timerLateMs' | 'localBuffer' | 'observing'> & {
     generation: number
+    mediaResetRevision: number
     discontinuities: number
     continuityRevision: number
     busy: boolean
+    rewindWindowExpired: boolean
     observationRevision: number
     seekRevision: number
     nativeSeekRevision: number
@@ -1028,6 +1052,7 @@ export class MediaEngine {
       droppedFramesSuppressed,
       totalVideoFrames: quality?.totalVideoFrames ?? null,
       generation: runtime.generation,
+      mediaResetRevision: runtime.mediaResetRevision,
       discontinuities: runtime.discontinuities,
       continuityRevision: runtime.continuityRevision,
       observationRevision: runtime.observationRevision,
@@ -1036,6 +1061,7 @@ export class MediaEngine {
       readinessDropRevision: runtime.readinessDropRevision,
       playbackRate: Number.isFinite(video.playbackRate) && video.playbackRate > 0 ? video.playbackRate : 1,
       busy: runtime.pendingSeek !== null || runtime.switchingLevel,
+      rewindWindowExpired: runtime.rewindWindowExpired,
     }
   }
 
@@ -1150,6 +1176,7 @@ export class MediaEngine {
         },
       }
       try {
+        runtime.rewindWindowExpired = false
         runtime.attachment?.resumeLoad?.(clamped)
         element.currentTime = clamped
       } catch {
@@ -1224,6 +1251,26 @@ export class MediaEngine {
     })
   }
 
+  /** Surface a single-role play() rejection (e.g. after a transient sync pause hold) so the user can resume. */
+  reportPlaybackResumeError(role: SourceRole, reason: unknown): void {
+    const runtime = this.runtime.get(role)
+    if (!runtime || this.disposed || this.state[role].descriptor === null) return
+    // Do not overwrite an existing real media or rewind-window error with a non-fatal resume hint.
+    if (this.state[role].error !== null && !runtime.hasPlaybackResumeError) return
+    runtime.hasPlaybackResumeError = true
+    this.commitRoleState(role, {
+      ...this.state[role],
+      error: {
+        fatal: false,
+        message: '浏览器拒绝了自动播放',
+        detail: errorDetails(reason),
+        hint: '请点击「播放」重试',
+      },
+    })
+    this.readElement(role)
+    this.notify()
+  }
+
   /**
    * Start or stop both sources together. Playing them separately would drift them
    * apart by however long the user took between the two clicks.
@@ -1237,7 +1284,20 @@ export class MediaEngine {
     const results = await Promise.allSettled(targets.map((role) => this.element(role).play()))
     results.forEach((result, index) => {
       const role = targets[index]
-      if (result.status !== 'rejected' || !role) return
+      if (!role) return
+      const runtime = this.runtime.get(role)
+      if (result.status === 'fulfilled') {
+        if (runtime?.hasPlaybackResumeError) {
+          runtime.hasPlaybackResumeError = false
+          if (this.state[role].error && !this.state[role].error.fatal) {
+            this.commitRoleState(role, { ...this.state[role], error: null })
+            this.notify()
+          }
+        }
+        return
+      }
+      if (runtime && this.state[role].error !== null && !runtime.hasPlaybackResumeError) return
+      if (runtime) runtime.hasPlaybackResumeError = true
       // Autoplay is the usual cause, and it is the user's to fix, not a load failure.
       this.commitRoleState(role, {
         ...this.state[role],

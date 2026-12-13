@@ -668,6 +668,15 @@ export class FrameHashSampler implements MatchSampler {
     this.wakeMeasureNow()
   }
 
+  /**
+   * Invalidate stale short-window anchors and in-flight captures across a controlled sync pause
+   * hold while preserving the long coarse history window.
+   */
+  invalidateSyncHoldBoundary(role: SourceRole): void {
+    if (this.disposed) return
+    this.resetShortWindow(role, true)
+  }
+
   private resetShortWindow(role: SourceRole, clearInFlight = true): void {
     this.lastCapture[role] = -Infinity
     ++this.frameSeq[role]

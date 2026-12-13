@@ -1465,4 +1465,77 @@ describe('Session danmaku and sync', () => {
     expect(session.chatHistory()).toMatchObject([{ text: '荧光绿测试', color: '#66ff99' }])
     huyaSpy.mockRestore()
   })
+
+  it('freezes danmaku on the media timeline during commentary Pause-to-Rewind without releasing early, while normal user pause still releases', async () => {
+    let mono = 10_000
+    const engine = new MediaEngine()
+    const session = new Session({
+      engine,
+      storage: memoryStorage(),
+      createSampler: () => null,
+      monotonicNow: () => mono,
+      measureFrames: async req => {
+        const residual = req.fresh ? 0 : -1.0 // commentary leads by 1.0s -> Pause-to-Rewind pauses commentary
+        const total = req.appliedOffsetSeconds + residual
+        return {
+          samples: { official: 24, commentary: 24 },
+          estimate: {
+            status: 'ok',
+            residualSeconds: residual,
+            totalOffsetSeconds: total,
+            direction: 'commentary',
+            rewindSeconds: Math.abs(total),
+            confidence: 0.96,
+            officialAnchorSpread: 0.01,
+            commentaryAnchorSpread: 0.01,
+            officialEvents: 24,
+            commentaryEvents: 24,
+          },
+        }
+      },
+    })
+    sessions.push(session)
+
+    await session.loadSource('official', { ...descriptor(), label: '官方流' })
+    await session.loadSource('commentary', { ...descriptor(), label: '解说流' })
+    primeMediaElement(engine.element('official'), { duration: Infinity, seekableStart: 0, seekableEnd: 100, currentTime: 100 })
+    primeMediaElement(engine.element('commentary'), { duration: Infinity, seekableStart: 0, seekableEnd: 100, currentTime: 100 })
+    await session.setPlaying(true)
+
+    // Enqueue a future danmaku message at live edge 100, then rewind playhead to 98 so it sits 2s in the future.
+    session.pushDanmaku({ text: '防剧透弹幕', user: '观众', color: '#fff' })
+    primeMediaElement(engine.element('commentary'), { duration: Infinity, seekableStart: 0, seekableEnd: 100, currentTime: 98 })
+    expect(session.drainDanmaku()).toEqual([])
+
+    let drainedDuringHold: number | null = null
+    vi.spyOn(session.autoSync as unknown as { sleep(ms: number): Promise<void> }, 'sleep').mockImplementation(async ms => {
+      mono += ms
+      for (const role of ['official', 'commentary'] as const) {
+        const v = engine.element(role)
+        if (!v.paused) {
+          primeMediaElement(v, { duration: Infinity, seekableStart: 0, seekableEnd: 120, currentTime: v.currentTime + ms / 1000 })
+        }
+      }
+      if (session.flush().autoSync.holdingRole === 'commentary' && drainedDuringHold === null) {
+        expect(engine.element('commentary').paused).toBe(true)
+        // Must stay frozen (NOT call releaseAll() and dump future spoiler messages!).
+        drainedDuringHold = session.drainDanmaku().length
+      }
+    })
+
+    const res = await session.syncNow()
+    expect(res.phase, JSON.stringify(res)).toBe('done')
+    expect(drainedDuringHold).toBe(0)
+    expect(session.chatHistory()).toHaveLength(0)
+
+    // After resuming and advancing commentary to 100.5, the queued message releases cleanly on schedule.
+    primeMediaElement(engine.element('commentary'), { duration: Infinity, seekableStart: 0, seekableEnd: 120, currentTime: 100.5 })
+    expect(session.drainDanmaku()).toMatchObject([{ text: '防剧透弹幕' }])
+
+    // Contrast: normal user pause STILL releases queued danmaku immediately as before.
+    session.pushDanmaku({ text: '手动暂停弹幕', user: '观众', color: '#fff' })
+    primeMediaElement(engine.element('commentary'), { duration: Infinity, seekableStart: 0, seekableEnd: 120, currentTime: 99 })
+    await session.setPlaying(false)
+    expect(session.drainDanmaku()).toMatchObject([{ text: '手动暂停弹幕' }])
+  })
 })

@@ -941,4 +941,47 @@ describe('MediaEngine seek revision split, bidirectional CC, and seekDetailed cl
       parked.remove()
     }
   })
+
+  it('exposes rewindWindowExpired and mediaResetRevision in playbackSample and surfaces reportPlaybackResumeError cleanly', async () => {
+    const engine = makeEngine()
+    await engine.load('official', descriptor())
+    primeMediaElement(engine.element('official'), { duration: Infinity, seekableStart: 100, seekableEnd: 200, currentTime: 180 })
+    expect(engine.playbackSample('official')).toMatchObject({
+      rewindWindowExpired: false,
+      mediaResetRevision: 0,
+    })
+
+    // reportPlaybackResumeError mirrors setPlaying(true) autoplay refusal UI.
+    const autoplayErr = Object.assign(new Error('NotAllowedError'), { name: 'NotAllowedError' })
+    engine.reportPlaybackResumeError('official', autoplayErr)
+    expect(engine.getState().official.error).toMatchObject({
+      fatal: false,
+      message: '浏览器拒绝了自动播放',
+      hint: '请点击「播放」重试',
+    })
+
+    engine.reportPlaybackResumeError('official', new Error('decoder failed'))
+    expect(engine.getState().official.error).toMatchObject({
+      fatal: false,
+      message: '浏览器拒绝了自动播放',
+      hint: '请点击「播放」重试',
+    })
+
+    // Confirming playback via setPlaying(true) / 'playing' event clears the non-fatal resume error cleanly.
+    await engine.setPlaying(true)
+    expect(engine.getState().official.error).toBeNull()
+
+    // A late reportPlaybackResumeError MUST NOT overwrite an existing real media error.
+    const internal = engine as unknown as { commitRoleState: (r: 'official', s: unknown) => void }
+    internal.commitRoleState('official', {
+      ...engine.getState().official,
+      error: { fatal: false, message: '回看位置已超出本地缓冲窗口，已暂停以保留当前对齐状态' },
+    })
+    engine.reportPlaybackResumeError('official', autoplayErr)
+    expect(engine.getState().official.error?.message).toBe('回看位置已超出本地缓冲窗口，已暂停以保留当前对齐状态')
+
+    // Unloading clears rewindWindowExpired cleanly.
+    engine.unload('official')
+    expect(engine.playbackSample('official').rewindWindowExpired).toBe(false)
+  })
 })

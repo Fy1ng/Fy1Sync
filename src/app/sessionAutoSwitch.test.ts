@@ -2421,4 +2421,98 @@ describe('Session auto-switch commentary integration', () => {
       h.session.dispose()
     }
   })
+
+  it('preserves autoSwitchMutedOfficial while commentary is paused by Pause-to-Rewind and after resume, but still releases on real commentary error', async () => {
+    let holdObserved = false
+    let resumeOfficialMutedDuringHold: boolean | null = null
+    let autoSwitchMutedDuringHold: boolean | null = null
+    let gapSeconds = -1.2 // commentary ahead of official by 1.2s -> Pause-to-Rewind pauses commentary!
+    const h = await createHarness({
+      settings: {
+        autoSwitchCommentary: true,
+        autoSwitchBackToOfficial: true,
+        volume: { official: 0.7, commentary: 1 },
+        muted: { official: false, commentary: false },
+      },
+      measureFrames: async req => {
+        const residual = req.fresh ? 0 : gapSeconds
+        const total = req.appliedOffsetSeconds + residual
+        return {
+          samples: { official: 24, commentary: 24 },
+          estimate: {
+            status: 'ok',
+            residualSeconds: residual,
+            totalOffsetSeconds: total,
+            direction: total > 0 ? 'official' : 'commentary',
+            rewindSeconds: Math.abs(total),
+            confidence: 0.96,
+            officialAnchorSpread: 0.01,
+            commentaryAnchorSpread: 0.01,
+            officialEvents: 24,
+            commentaryEvents: 24,
+          },
+        }
+      },
+    })
+    try {
+      // Trigger auto-switch to commentary so autoSwitchMutedOfficial becomes true.
+      h.setRelation('matched')
+      await h.tick(4)
+      h.setRelation('diverged')
+      await h.tick(13)
+      expect(h.session.snapshot.mainRole).toBe('commentary')
+      expect(h.session.snapshot.autoSwitchMutedOfficial).toBe(true)
+      expect(h.session.engine.element('official').muted).toBe(true)
+
+      // Drive AutoSyncController sleep to advance only unpaused elements while inspecting mute state mid-hold.
+      vi.spyOn(h.session.autoSync as unknown as { sleep(ms: number): Promise<void> }, 'sleep').mockImplementation(async ms => {
+        h.setClock(h.getClock() + ms)
+        if (!h.session.engine.element('official').paused) h.vOfficial.setTime(h.vOfficial.getTime() + ms / 1000)
+        if (!h.session.engine.element('commentary').paused) h.vCommentary.setTime(h.vCommentary.getTime() + ms / 1000)
+        if (h.session.flush().autoSync.holdingRole === 'commentary' && !holdObserved) {
+          holdObserved = true
+          autoSwitchMutedDuringHold = h.session.flush().autoSwitchMutedOfficial
+          resumeOfficialMutedDuringHold = h.session.engine.element('official').muted
+          // Trigger an engine notification mid-hold to force reconcileAutoSwitchMute().
+          h.session.engine.element('commentary').dispatchEvent(new Event('pause'))
+          expect(h.session.flush().autoSwitchMutedOfficial).toBe(true)
+          expect(h.session.engine.element('official').muted).toBe(true)
+        }
+      })
+
+      const result = await h.session.syncNow()
+      expect(result.phase, JSON.stringify(result)).toBe('done')
+      expect(holdObserved).toBe(true)
+      expect(autoSwitchMutedDuringHold).toBe(true)
+      expect(resumeOfficialMutedDuringHold).toBe(true)
+      // Auto-switch mute ownership remains intact after commentary resumes!
+      expect(h.session.flush().autoSwitchMutedOfficial).toBe(true)
+      expect(h.session.engine.element('official').muted).toBe(true)
+
+      // Now verify a REAL commentary error mid-hold STILL releases autoSwitchMutedOfficial.
+      gapSeconds = -1.2
+      let errorInjected = false
+      vi.spyOn(h.session.autoSync as unknown as { sleep(ms: number): Promise<void> }, 'sleep').mockImplementation(async ms => {
+        h.setClock(h.getClock() + ms)
+        if (!h.session.engine.element('official').paused) h.vOfficial.setTime(h.vOfficial.getTime() + ms / 1000)
+        if (!h.session.engine.element('commentary').paused) h.vCommentary.setTime(h.vCommentary.getTime() + ms / 1000)
+        if (h.session.flush().autoSync.holdingRole === 'commentary' && !errorInjected) {
+          errorInjected = true
+          const internal = h.session.engine as unknown as { commitRoleState: (r: SourceRole, s: unknown) => void; notify: () => void }
+          internal.commitRoleState('commentary', {
+            ...h.session.engine.getState().commentary,
+            status: 'error',
+            error: 'fatal error',
+          })
+          internal.notify()
+        }
+      })
+      await h.session.syncNow()
+      expect(errorInjected).toBe(true)
+      expect(h.session.flush().autoSwitchMutedOfficial).toBe(false)
+      expect(h.session.engine.element('official').muted).toBe(false)
+    } finally {
+      h.session.dispose()
+    }
+  })
 })

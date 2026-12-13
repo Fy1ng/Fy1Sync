@@ -738,7 +738,7 @@ describe('reconnect live-lag catch-up and anti-ratchet protection', () => {
     // 1. Discontinuity arriving on the seeking role while autoSync.isRunning && (sample.seeking || sample.paused)
     //    must NOT be swallowed and must catch up once autoSync finishes.
     let resolveSeek!: () => void
-    const h = await liveReconnectHarness({ officialPos: 195.5, commentaryPos: 145.5, naturalDelaySeconds: -3 })
+    const h = await liveReconnectHarness({ officialPos: 195.5, commentaryPos: 145.5, naturalDelaySeconds: -5 })
     h.instances[1]!.emit('changed', { frag: { cc: 0 } })
     await h.step()
     h.session.setAutoSyncEnabled(false)
