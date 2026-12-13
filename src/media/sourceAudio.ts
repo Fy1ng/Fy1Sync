@@ -22,7 +22,8 @@ const SINC_TAPS = 12
 const MAX_SEGMENT_SECONDS = 80
 const MAX_IDLE_RAW_BYTES = 2 * 1024 * 1024
 const MAX_ACTIVE_RAW_BYTES = 4 * 1024 * 1024
-const MAX_SEGMENTS = 128
+const MAX_SEGMENTS = 256
+const MAX_FRAME_JITTER_SECONDS = 0.035
 
 function hasBox(bytes: Uint8Array, boxType: string): boolean {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
@@ -80,7 +81,7 @@ export async function decodeSourceAudio(track: Mp4AudioTrack, packets: AudioPack
   // Older MSE ignores the entire list when its first edit is empty. Check the
   // running engine only for tracks on which that would actually change the PTS.
   const ignoredEdit = track.leadingEmptyEdit && track.editOffset !== 0 && !(await mseAppliesEmptyEdit()) ? track.editOffset : 0
-  let previousEnd = -Infinity, totalSeconds = 0, failure: Error | undefined
+  let groupStart = -Infinity, groupSamples = 0, groupRate = 0, totalSeconds = 0, failure: Error | undefined
   const decoder = new AudioDecoder({
     output(frame) {
       try {
@@ -99,9 +100,15 @@ export async function decodeSourceAudio(track: Mp4AudioTrack, packets: AudioPack
           }
           for (let i = 0; i < n; i++) mono[i] = mono[i]! / channels
         }
-        if (Math.abs(stamp - previousEnd) > 1.5 / rate || groups.at(-1)?.[0]?.rate !== rate) groups.push([])
+        const expectedEnd = groupStart + groupSamples / groupRate
+        if (!groups.length || groupRate !== rate || Math.abs(stamp - expectedEnd) > MAX_FRAME_JITTER_SECONDS) {
+          groups.push([])
+          groupStart = stamp
+          groupSamples = 0
+          groupRate = rate
+        }
         groups.at(-1)!.push({ stamp, rate, samples: mono })
-        previousEnd = stamp + n / rate
+        groupSamples += n
       } catch (error) {
         failure = error instanceof Error ? error : Error('Invalid audio frame')
       } finally { frame.close() }
@@ -214,8 +221,23 @@ export class SourceAudioTap {
         duration: packets.reduce((n, packet) => n + packet.duration, 0) }
       const byteLimit = this.listeners.size ? MAX_ACTIVE_RAW_BYTES : MAX_IDLE_RAW_BYTES
       if (item.size > byteLimit || item.duration > MAX_SEGMENT_SECONDS) return
-      // MSE may replace a segment after a rewind or quality switch.
-      this.segments = this.segments.filter(s => s.cc !== cc || Math.abs(s.start - start) > 1 / SOURCE_AUDIO_RATE)
+      // MSE may replace a segment or supersede LL-HLS partial segments after a rewind or quality switch.
+      // Only prune covered sub-parts when every packet boundary in the new segment is contiguous.
+      const lastPacket = packets[packets.length - 1]!
+      const spanEnd = lastPacket.start + lastPacket.duration
+      let contiguous = true
+      let prevPacketEnd = start
+      for (const packet of packets) {
+        if (Math.abs(packet.start - prevPacketEnd) > MAX_FRAME_JITTER_SECONDS) {
+          contiguous = false
+          break
+        }
+        prevPacketEnd = packet.start + packet.duration
+      }
+      const eps = 1 / SOURCE_AUDIO_RATE
+      this.segments = this.segments.filter(s =>
+        s.cc !== cc || (Math.abs(s.start - start) > eps
+          && !(contiguous && s.start >= start - eps && s.start + s.duration <= spanEnd + eps)))
       this.segments.push(item)
       this.prune()
       void this.drain()

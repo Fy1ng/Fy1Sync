@@ -158,4 +158,91 @@ describe('source-timestamped HLS audio', () => {
       vi.stubGlobal('EncodedAudioChunk', originalChunk)
     }
   })
+
+  it('keeps jittered container frame timestamps inside one contiguous decoded block while splitting real discontinuities', async () => {
+    const originalDecoder = globalThis.AudioDecoder
+    const originalChunk = globalThis.EncodedAudioChunk
+    const frameSamples = 1024
+    class JitterEchoDecoder {
+      constructor(private readonly initOpts: { output: (frame: unknown) => void }) {}
+      configure() {}
+      decode(chunk: { timestamp: number }) {
+        const samples = new Float32Array(frameSamples).fill(0.25)
+        this.initOpts.output({
+          numberOfFrames: frameSamples,
+          sampleRate: 44100,
+          numberOfChannels: 1,
+          timestamp: chunk.timestamp,
+          copyTo(target: Float32Array) { target.set(samples) },
+          close() {},
+        })
+      }
+      async flush() {}
+      close() {}
+      state = 'configured'
+    }
+    vi.stubGlobal('AudioDecoder', JitterEchoDecoder)
+    vi.stubGlobal('EncodedAudioChunk', class {
+      timestamp: number
+      constructor(opts: { timestamp: number }) { this.timestamp = opts.timestamp }
+    })
+    try {
+      const track = readMp4AudioTrack(init())!
+      const frameSec = frameSamples / 44100
+      // 150 frames (> 128 old group limit) with ±18 ms jitter, followed by a real 200 ms discontinuity.
+      const packets = Array.from({ length: 150 }, (_, i) => ({
+        start: 10 + i * frameSec + (i % 2 === 0 ? 0.015 : -0.015),
+        duration: frameSec,
+        data: Uint8Array.of(1),
+      }))
+      packets.push({ start: 10 + 150 * frameSec + 0.2, duration: frameSec, data: Uint8Array.of(1) })
+      const blocks = await decodeSourceAudio({ ...track, leadingEmptyEdit: false, editOffset: 0 }, packets)
+      expect(blocks).toHaveLength(2)
+      expect(blocks[0]!.samples.length).toBeGreaterThan(3 * 16000)
+      expect(blocks[1]!.start).toBeCloseTo(10 + 150 * frameSec + 0.2, 3)
+    } finally {
+      vi.stubGlobal('AudioDecoder', originalDecoder)
+      vi.stubGlobal('EncodedAudioChunk', originalChunk)
+    }
+  })
+
+  it('prunes covered LL-HLS sub-parts on contiguous full-segment replacement without deleting across internal jumps', async () => {
+    const decodedStarts: number[] = []
+    const decode = vi.fn(async (_track, packets) => {
+      decodedStarts.push(packets[0]!.start)
+      return [{ start: packets[0]!.start, samples: Float32Array.of(0) }]
+    })
+    const tap = new SourceAudioTap(() => {}, decode)
+    append(tap, 0, init())
+    // Build a 2-moof fragment where moof 0 is at 1s and moof 1 jumps to 5s (internal discontinuity!).
+    const frag1 = fragment(48000)
+    const frag3 = fragment(144000) // unrelated segment at 3s (inside [1s..5s] hole)
+    const frag5 = fragment(240000)
+    const jumping = new Uint8Array(frag1.length + frag5.length)
+    jumping.set(frag1, 0)
+    jumping.set(frag5, frag1.length)
+    append(tap, 0, frag3)
+    append(tap, 0, jumping)
+    tap.subscribe(() => {})
+    await vi.waitFor(() => expect(decodedStarts).toHaveLength(2))
+    // frag3 (at 3s + 3.09s = 6.09s) must still be decoded, not falsely pruned by the jumping fragment.
+    expect(decodedStarts.some(s => Math.abs(s - 6.09) < 0.05)).toBe(true)
+
+    // Cancelling forward (+4s) and backward (-4s) internal jumps must also be treated as non-contiguous.
+    const cancelDecoded: number[] = []
+    const cancelTap = new SourceAudioTap(() => {}, vi.fn(async (_track, packets) => {
+      cancelDecoded.push(packets[0]!.start)
+      return [{ start: packets[0]!.start, samples: Float32Array.of(0) }]
+    }))
+    append(cancelTap, 0, init())
+    const fragEnd = fragment(48000 + 2048) // ends right at ~1s + 3*2048/48000
+    const cancelling = new Uint8Array(frag1.length + frag5.length + fragEnd.length)
+    cancelling.set(frag1, 0)
+    cancelling.set(frag5, frag1.length)
+    cancelling.set(fragEnd, frag1.length + frag5.length)
+    append(cancelTap, 0, fragment(48000 + 1024)) // sits inside [frag1..fragEnd] nominal span
+    append(cancelTap, 0, cancelling)
+    cancelTap.subscribe(() => {})
+    await vi.waitFor(() => expect(cancelDecoded).toHaveLength(2))
+  })
 })
