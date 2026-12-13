@@ -65,6 +65,8 @@ const MENU_MARGIN = 8
 const OFF_MODE_POP_FADE_MS = 580
 const BOOMERANG_FLIGHT_MS = 420
 const LAUNCH_RECORD_TTL_MS = 25_000
+/** Soft cap on concurrent scrolling DOM bullets in default mode (self-sent launches bypass). */
+export const DEFAULT_MAX_ACTIVE_DANMAKU = 96
 /** Soft cap on concurrent scrolling DOM bullets in extreme performance mode (self-sent launches bypass). */
 export const PERF_MODE_MAX_ACTIVE_DANMAKU = 48
 
@@ -157,7 +159,7 @@ export function DanmakuStage({ onReply }: { onReply: () => void }): React.ReactN
       laneHeight,
       areaHeight,
       ...(customLines ? { maxLanes: settings.maxLines } : {}),
-      ...(perfModeRef.current ? { maxActiveItems: PERF_MODE_MAX_ACTIVE_DANMAKU } : {}),
+      maxActiveItems: perfModeRef.current ? PERF_MODE_MAX_ACTIVE_DANMAKU : DEFAULT_MAX_ACTIVE_DANMAKU,
       width,
       speed: settings.speed,
     }
@@ -345,19 +347,25 @@ export function DanmakuStage({ onReply }: { onReply: () => void }): React.ReactN
   useEffect(() => session.subscribeChat(() => {
     const layer = layerRef.current
     if (!layer || layer.items.length === 0) return
-    const onScreen = new Map<string, ActiveItem>()
-    const onScreenBilibili = new Map<string, ActiveItem>()
+    let onScreen: Map<string, ActiveItem> | null = null
+    let onScreenBilibili: Map<string, ActiveItem> | null = null
     for (const item of layer.items) {
-      if (item.data.duplicateGroupId) onScreen.set(item.data.duplicateGroupId, item)
-      if (item.data.platform === 'bilibili' && item.data.bilibiliDmid) onScreenBilibili.set(item.data.bilibiliDmid, item)
+      if (item.data.duplicateGroupId) {
+        onScreen ??= new Map()
+        onScreen.set(item.data.duplicateGroupId, item)
+      }
+      if (item.data.platform === 'bilibili' && item.data.bilibiliDmid) {
+        onScreenBilibili ??= new Map()
+        onScreenBilibili.set(item.data.bilibiliDmid, item)
+      }
     }
-    if (onScreen.size === 0 && onScreenBilibili.size === 0) return
+    if (!onScreen && !onScreenBilibili) return
     const history = session.chatHistory()
     const toRefit = new Set<ActiveItem>()
     for (let i = history.length - 1, seen = 0; i >= 0 && seen < 300; i--, seen++) {
-      if (onScreen.size === 0 && onScreenBilibili.size === 0) break
+      if ((onScreen?.size ?? 0) === 0 && (onScreenBilibili?.size ?? 0) === 0) break
       const latest = history[i]!
-      const biliItem = latest.bilibiliDmid ? onScreenBilibili.get(latest.bilibiliDmid) : undefined
+      const biliItem = latest.bilibiliDmid && onScreenBilibili ? onScreenBilibili.get(latest.bilibiliDmid) : undefined
       if (biliItem && biliItem.data !== latest) {
         const hadEmotes = biliItem.data.emotes?.length ?? 0
         const nextEmotes = latest.emotes?.length ?? 0
@@ -377,15 +385,15 @@ export function DanmakuStage({ onReply }: { onReply: () => void }): React.ReactN
           needsRefit = true
         }
         if (needsRefit) toRefit.add(biliItem)
-        onScreenBilibili.delete(latest.bilibiliDmid!)
+        onScreenBilibili?.delete(latest.bilibiliDmid!)
       }
-      const item = latest.duplicateGroupId ? onScreen.get(latest.duplicateGroupId) : undefined
+      const item = latest.duplicateGroupId && onScreen ? onScreen.get(latest.duplicateGroupId) : undefined
       if (!item || item.data.duplicateCount === latest.duplicateCount) continue
       item.data = latest
       const badge = item.node.querySelector('.danmaku-count')
       if (badge) badge.textContent = countLabel(latest)
       toRefit.add(item)
-      onScreen.delete(latest.duplicateGroupId!)
+      onScreen?.delete(latest.duplicateGroupId!)
     }
     if (toRefit.size > 0) layer.refitBatch([...toRefit])
   }), [session])

@@ -1545,4 +1545,38 @@ describe('secondary preview popout window', () => {
       vi.useRealTimers()
     }
   })
+
+  it('keeps .pip-parked off .is-live on Windows while secondary popout still mirrors live frames across role swap', async () => {
+    vi.stubGlobal('streamSyncer', { ...window.streamSyncer, platform: 'win32' })
+    const fakePopout = createFakePopoutWindow()
+    vi.spyOn(window, 'open').mockReturnValue(fakePopout.window)
+    const previewCtxSpy = vi.spyOn(HTMLCanvasElement.prototype, 'getContext')
+      .mockReturnValue({ drawImage: vi.fn(), fillRect: vi.fn(), fillStyle: '#000' } as unknown as CanvasRenderingContext2D)
+
+    try {
+      const { session, container, unmount } = await mountDualSources()
+      const official = session.engine.element('official')
+      const commentary = session.engine.element('commentary')
+      await act(async () => { await new Promise((r) => setTimeout(r, 0)) })
+
+      fireEvent.click(screen.getByRole('button', { name: '弹出到独立窗口' }))
+      const parked = container.querySelector<HTMLElement>('.pip-parked')!
+      expect(parked).not.toBeNull()
+      expect(parked.classList.contains('is-live')).toBe(false)
+      expect(parked.contains(commentary)).toBe(true)
+      expect(fakePopout.drawImageSpy).toHaveBeenCalledWith(commentary, 0, 0, 1280, 720)
+
+      // Swap roles from inside the popout: parked host stays non-live and popout switches to official.
+      fakePopout.drawImageSpy.mockClear()
+      fireEvent.click(within(fakePopout.document.body).getByRole('button', { name: '将解说切换为主画面' }))
+      await waitFor(() => expect(session.snapshot.mainRole).toBe('commentary'))
+      expect(parked.classList.contains('is-live')).toBe(false)
+      expect(parked.contains(official)).toBe(true)
+      expect(fakePopout.drawImageSpy).toHaveBeenCalledWith(official, 0, 0, 1280, 720)
+
+      unmount()
+    } finally {
+      previewCtxSpy.mockRestore()
+    }
+  })
 })
