@@ -19,6 +19,8 @@ export interface LoginResult { cookieCount: number; authKeysPresent: string[]; s
 export interface PlatformLoginStatus extends LoginResult {
   loggedIn: boolean
   loginSource?: LoginSource
+  /** True when a manual YouTube cookie import explicitly opted into background keepalive. */
+  youtubeKeepalive?: boolean
   /** Douyu gateway readiness, distinct from website authentication. No values leave main. */
   canSend?: boolean
   missingCredentialFields?: string[]
@@ -43,6 +45,7 @@ export interface TemporaryCookieControls {
 export type YoutubeCookieRotationHook = (context: {
   cookies: readonly BrowserCookie[]
   loginSource: LoginSource
+  keepalive?: boolean
   signal?: AbortSignal
 }) => Promise<BrowserCookie[] | null | undefined>
 export type LoginStatus = Record<LoginPlatform, PlatformLoginStatus>
@@ -87,6 +90,7 @@ export interface AttachIdentityResult {
 const ACCOUNT_PREFIX = '# Fy1Sync-Account\t'
 const LOGIN_SOURCE_PREFIX = '# Fy1Sync-Login-Source\t'
 const COOKIE_SCOPE_PREFIX = '# Fy1Sync-Cookie-Scope\t'
+const YOUTUBE_KEEPALIVE_PREFIX = '# Fy1Sync-Youtube-Keepalive\t'
 const HUYA_NEUTRAL_ACCOUNT_NAME = '虎牙账号'
 
 function accountIdentity(value: unknown): BrowserAccountIdentity {
@@ -125,6 +129,14 @@ function readCookieScope(text: string): CookieScopeProvenance | undefined {
   const value = lines[0]!.slice(COOKIE_SCOPE_PREFIX.length)
   if (value !== 'verified' && value !== 'unverified') throw storageFailure()
   return value
+}
+function readYoutubeKeepalive(text: string): boolean | undefined {
+  const lines = text.split(/\r?\n/).filter(line => line.startsWith('# Fy1Sync-Youtube-Keepalive'))
+  if (lines.length > 1 || lines.length === 1 && !lines[0]!.startsWith(YOUTUBE_KEEPALIVE_PREFIX)) throw storageFailure()
+  if (!lines.length) return undefined
+  const value = lines[0]!.slice(YOUTUBE_KEEPALIVE_PREFIX.length)
+  if (value !== '1') throw storageFailure()
+  return true
 }
 function huyaSendScopeTrusted(loginSource?: LoginSource, cookieScope?: CookieScopeProvenance): boolean {
   return cookieScope === 'verified' || (cookieScope === undefined && loginSource === 'official')
@@ -186,6 +198,30 @@ export function scopedCookieHeader(cookies: readonly BrowserCookie[], target: UR
 /** Legacy YouTube cookie files predate Fy1Sync-Login-Source: only browser imports recorded an account header. */
 export function effectiveYoutubeLoginSource(loginSource?: LoginSource, identity?: BrowserAccountIdentity): LoginSource {
   return loginSource ?? (identity ? 'browser-import' : 'official')
+}
+
+const YOUTUBE_DBSC_RTS_NAMES: ReadonlySet<string> = new Set(['__Secure-1PSIDRTS', '__Secure-3PSIDRTS'])
+const YOUTUBE_DBSC_TS_NAMES: ReadonlySet<string> = new Set(['__Secure-1PSIDTS', '__Secure-3PSIDTS'])
+const YOUTUBE_DBSC_RTS_MAX_TTL_SECONDS = 3_600
+const YOUTUBE_DBSC_TS_SHORT_TTL_SECONDS = 1_800
+
+/**
+ * Detect Chromium Device Bound Session Credentials (DBSC) short-lived YouTube/Google cookies.
+ * Standard Google freshness cookies last ~6-12 months; DBSC-bound sessions issue ~10-minute
+ * `*PSIDRTS` / short-TTL `*PSIDTS` cookies tied to the originating browser's TPM private key.
+ */
+export function detectYoutubeBoundSession(cookies: readonly BrowserCookie[], now = Date.now() / 1000): boolean {
+  if (!Array.isArray(cookies)) return false
+  for (const cookie of cookies) {
+    if (!cookie || typeof cookie.domain !== 'string' || typeof cookie.name !== 'string' || typeof cookie.value !== 'string') continue
+    if (!cookie.value || !cookieDomainAllowed(cookie.domain, 'youtube')) continue
+    if (cookie.session || cookie.expirationDate === undefined || !Number.isFinite(cookie.expirationDate)) continue
+    const ttl = cookie.expirationDate - now
+    if (ttl <= 0) continue
+    if (YOUTUBE_DBSC_RTS_NAMES.has(cookie.name) && ttl <= YOUTUBE_DBSC_RTS_MAX_TTL_SECONDS) return true
+    if (YOUTUBE_DBSC_TS_NAMES.has(cookie.name) && ttl <= YOUTUBE_DBSC_TS_SHORT_TTL_SECONDS) return true
+  }
+  return false
 }
 
 /** Bind the same domain/path selection that the persisted current-user request will use. */
@@ -932,6 +968,7 @@ export class CookieStore {
     identity?: BrowserAccountIdentity
     loginSource?: LoginSource
     cookieScope?: CookieScopeProvenance
+    youtubeKeepalive?: boolean
   } | undefined> {
     try {
       const revision = this.revisions[platform]
@@ -991,6 +1028,7 @@ export class CookieStore {
         identity: readAccountIdentity(decoded),
         loginSource: readLoginSource(decoded),
         cookieScope: readCookieScope(decoded),
+        youtubeKeepalive: readYoutubeKeepalive(decoded),
       }
     } catch { throw storageFailure() }
   }
@@ -1001,8 +1039,9 @@ export class CookieStore {
     identity?: BrowserAccountIdentity,
     loginSource?: LoginSource,
     cookieScope?: CookieScopeProvenance,
+    youtubeKeepalive?: boolean,
   ): LoginResult {
-    return this.writeInternal(platform, cookies, identity, loginSource, cookieScope, false)
+    return this.writeInternal(platform, cookies, identity, loginSource, cookieScope, false, undefined, youtubeKeepalive)
   }
 
   private writeInternal(
@@ -1013,13 +1052,16 @@ export class CookieStore {
     cookieScope: CookieScopeProvenance | undefined,
     metadataOnly: boolean,
     onCommitted?: (snapshot: NonNullable<Awaited<ReturnType<CookieStore['read']>>>) => void,
+    youtubeKeepalive?: boolean,
   ): LoginResult {
     let temporary: string | undefined
     let descriptor: number | undefined
     try {
       if (!isLoginPlatform(platform) || !Array.isArray(cookies) || cookies.length > 50_000
         || (loginSource !== undefined && loginSource !== 'official' && loginSource !== 'browser-import')
-        || (cookieScope !== undefined && cookieScope !== 'verified' && cookieScope !== 'unverified')) throw storageFailure()
+        || (cookieScope !== undefined && cookieScope !== 'verified' && cookieScope !== 'unverified')
+        || (youtubeKeepalive !== undefined && typeof youtubeKeepalive !== 'boolean')) throw storageFailure()
+      const persistedYoutubeKeepalive = platform === 'youtube' && youtubeKeepalive === true ? true : undefined
       this.revisions[platform]++
       if (!metadataOnly) this.credentialRevisions[platform]++
       const lines = ['# Netscape HTTP Cookie File', '# Fy1Sync private login data. Do not share this file.', '']
@@ -1027,6 +1069,7 @@ export class CookieStore {
       if (identity) headers.push(ACCOUNT_PREFIX + JSON.stringify(accountIdentity(identity)))
       if (loginSource) headers.push(LOGIN_SOURCE_PREFIX + loginSource)
       if (cookieScope) headers.push(COOKIE_SCOPE_PREFIX + cookieScope)
+      if (persistedYoutubeKeepalive) headers.push(YOUTUBE_KEEPALIVE_PREFIX + '1')
       if (headers.length) lines.splice(2, 0, ...headers)
       for (const cookie of cookies) {
         if (!cookie || typeof cookie.domain !== 'string' || !cookieDomainAllowed(cookie.domain, platform)) continue
@@ -1079,8 +1122,9 @@ export class CookieStore {
         identity: readAccountIdentity(text),
         loginSource: readLoginSource(text),
         cookieScope: readCookieScope(text),
+        youtubeKeepalive: readYoutubeKeepalive(text),
       })
-      const { cookieCount, authKeysPresent } = this.summary(platform, selected, identity, loginSource, cookieScope)
+      const { cookieCount, authKeysPresent } = this.summary(platform, selected, identity, loginSource, cookieScope, persistedYoutubeKeepalive)
       return { cookieCount, authKeysPresent }
     } catch (error) { throw error instanceof CookieReplacementBusy ? error : storageFailure() }
     finally {
@@ -1098,8 +1142,9 @@ export class CookieStore {
     identity?: BrowserAccountIdentity,
     loginSource?: LoginSource,
     cookieScope?: CookieScopeProvenance,
+    youtubeKeepalive?: boolean,
   ): Promise<LoginResult> {
-    return this.writeAsyncInternal(platform, cookies, signal, current, identity, loginSource, cookieScope, false)
+    return this.writeAsyncInternal(platform, cookies, signal, current, identity, loginSource, cookieScope, false, undefined, youtubeKeepalive)
   }
 
   private async writeAsyncInternal(
@@ -1112,16 +1157,18 @@ export class CookieStore {
     cookieScope: CookieScopeProvenance | undefined,
     metadataOnly: boolean,
     onCommitted?: (snapshot: NonNullable<Awaited<ReturnType<CookieStore['read']>>>) => void,
+    youtubeKeepalive?: boolean,
   ): Promise<LoginResult> {
     if (!isLoginPlatform(platform) || !Array.isArray(cookies) || cookies.length > 50_000
       || (loginSource !== undefined && loginSource !== 'official' && loginSource !== 'browser-import')
-      || (cookieScope !== undefined && cookieScope !== 'verified' && cookieScope !== 'unverified')) throw storageFailure()
+      || (cookieScope !== undefined && cookieScope !== 'verified' && cookieScope !== 'unverified')
+      || (youtubeKeepalive !== undefined && typeof youtubeKeepalive !== 'boolean')) throw storageFailure()
     let snapshot: BrowserCookie[]
     try { snapshot = structuredClone(cookies) } catch { throw storageFailure() }
     let revision = this.revisions[platform]
     for (let attempt = 0; attempt < 6; attempt++) {
       if (signal?.aborted || !current() || revision !== this.revisions[platform]) throw storageFailure()
-      try { return this.writeInternal(platform, snapshot, identity, loginSource, cookieScope, metadataOnly, onCommitted) }
+      try { return this.writeInternal(platform, snapshot, identity, loginSource, cookieScope, metadataOnly, onCommitted, youtubeKeepalive) }
       catch (error) {
         if (!(error instanceof CookieReplacementBusy) || attempt === 5) throw error
         revision++
@@ -1226,7 +1273,7 @@ export class CookieStore {
     if (!current() || fileRevision !== this.revisions[platform] || credRevision !== this.credentialRevisions[platform]) {
       return { updated: false, complete: false, settled: false, stale: true }
     }
-    this.writeInternal(platform, loaded.cookies, merged, loaded.loginSource, loaded.cookieScope, true)
+    this.writeInternal(platform, loaded.cookies, merged, loaded.loginSource, loaded.cookieScope, true, undefined, loaded.youtubeKeepalive)
     const complete = this.isIdentityComplete(platform, merged)
     return { updated: true, complete, settled: platform === 'huya' ? complete : true }
   }
@@ -1269,6 +1316,7 @@ export class CookieStore {
     identity?: BrowserAccountIdentity,
     loginSource?: LoginSource,
     cookieScope?: CookieScopeProvenance,
+    youtubeKeepalive?: boolean,
   ): PlatformLoginStatus {
     const known: readonly string[] = LOGIN_PLATFORMS[platform].authKeys
     const auth = cookies.filter(cookie => platform === 'douyin' ? isDouyinAuthenticationCookie(cookie, this.now())
@@ -1279,6 +1327,7 @@ export class CookieStore {
     const loggedIn = hasAuthenticationCookies(cookies, platform, this.now())
     return { cookieCount: cookies.length, authKeysPresent: known.filter(key => present.has(key)), loggedIn,
       ...(loggedIn && loginSource ? { loginSource } : {}),
+      ...(platform === 'youtube' && loggedIn && youtubeKeepalive === true ? { youtubeKeepalive: true } : {}),
       expiresAt: loggedIn && expiries.length ? Math.min(...expiries) : null, hasSessionCookies: auth.some(cookie => cookie.expires === 0),
       ...(platform === 'douyu' ? messageCredentialStatus(platformHeader(cookies, new URL('https://www.douyu.com/'))) : {}),
       ...(platform === 'bilibili' && loggedIn
@@ -1345,7 +1394,7 @@ export class CookieStore {
   async status(): Promise<LoginStatus> {
     return Object.fromEntries(await Promise.all((Object.keys(LOGIN_PLATFORMS) as LoginPlatform[]).map(async platform => {
       const loaded = await this.readStableForStatus(platform)
-      return [platform, this.summary(platform, loaded?.cookies ?? [], loaded?.identity, loaded?.loginSource, loaded?.cookieScope)]
+      return [platform, this.summary(platform, loaded?.cookies ?? [], loaded?.identity, loaded?.loginSource, loaded?.cookieScope, loaded?.youtubeKeepalive)]
     }))) as LoginStatus
   }
 
@@ -1593,6 +1642,7 @@ export class CookieStore {
       const updated = await rotate({
         cookies: loaded.cookies.map(cookie => ({ ...cookie })),
         loginSource,
+        keepalive: loaded.youtubeKeepalive === true,
         signal,
       })
       if (!updated || !Array.isArray(updated) || signal?.aborted || !current() || revision !== this.revisions.youtube) {
@@ -1602,7 +1652,7 @@ export class CookieStore {
       if (!hasAuthenticationCookies(updated, 'youtube', afterNow)) return 'unchanged'
       if (cookieListSignature(updated) === cookieListSignature(loaded.cookies)) return 'unchanged'
       try {
-        await this.writeAsyncInternal('youtube', updated, signal, () => current() && !signal?.aborted, loaded.identity, loaded.loginSource, loaded.cookieScope, true)
+        await this.writeAsyncInternal('youtube', updated, signal, () => current() && !signal?.aborted, loaded.identity, loaded.loginSource, loaded.cookieScope, true, undefined, loaded.youtubeKeepalive)
         return 'rotated'
       } catch {
         return 'unchanged'
@@ -1643,6 +1693,7 @@ export class CookieStore {
       identity?: BrowserAccountIdentity
       loginSource?: LoginSource
       cookieScope?: CookieScopeProvenance
+      youtubeKeepalive?: boolean
       expectedRevision: number
       metadataOnly: boolean
       allowAuthLoss: boolean
@@ -1758,9 +1809,10 @@ export class CookieStore {
           const nextIdentity = hasAuth ? loaded.identity : undefined
           const nextSource = hasAuth ? loaded.loginSource : undefined
           const nextScope = hasAuth ? loaded.cookieScope : undefined
+          const nextKeepalive = hasAuth ? loaded.youtubeKeepalive : undefined
           const authPreserved = hadAuth && hasAuth
           try {
-            this.writeInternal('youtube', merged, nextIdentity, nextSource, nextScope, authPreserved)
+            this.writeInternal('youtube', merged, nextIdentity, nextSource, nextScope, authPreserved, undefined, nextKeepalive)
             revision = this.revisions.youtube
           } catch (error) {
             if (error instanceof CookieReplacementBusy) {
@@ -1769,6 +1821,7 @@ export class CookieStore {
                 identity: nextIdentity,
                 loginSource: nextSource,
                 cookieScope: nextScope,
+                youtubeKeepalive: nextKeepalive,
                 expectedRevision: this.revisions.youtube,
                 metadataOnly: authPreserved,
                 allowAuthLoss: invalidated || allowAuthLoss,
@@ -1841,6 +1894,7 @@ export class CookieStore {
             rotated = await beforeMaterialize({
               cookies: loaded.cookies.map(cookie => ({ ...cookie })),
               loginSource,
+              keepalive: loaded.youtubeKeepalive === true,
               signal,
             })
           } catch {
@@ -1870,6 +1924,7 @@ export class CookieStore {
                   committedSnapshot = snapshot
                   committedRevision = this.revisions.youtube
                 },
+                loaded.youtubeKeepalive,
               )
               if (!committedSnapshot || committedRevision === undefined) throw storageFailure()
               if (signal?.aborted) throw new DOMException('Aborted', 'AbortError')
@@ -1941,6 +1996,8 @@ export class CookieStore {
             pendingRetry.loginSource,
             pendingRetry.cookieScope,
             pendingRetry.metadataOnly,
+            undefined,
+            pendingRetry.youtubeKeepalive,
           )
         } catch { /* Never mask extraction results on transient storage errors. */ }
       }

@@ -311,4 +311,24 @@ describe('YouTubeCookieRotator', () => {
     expect(resolve).toHaveBeenCalledWith('accounts.youtube.com')
     rotator.dispose()
   })
+
+  it('rotates browser-import sessions only when isolated keepalive is explicitly opted in', async () => {
+    let clockMs = 1_700_000_000_000
+    const fetchImpl = vi.fn(async () => responseWithSetCookies(200, `)]}'\n[["identity.hfcr",600]]`, [
+      `__Secure-1PSIDTS=isolated-new; Domain=.youtube.com; Path=/; Secure; HttpOnly; Max-Age=7200`,
+    ]))
+    const rotator = new YouTubeCookieRotator({ fetchImpl, now: () => clockMs })
+
+    expect(await rotator.ensureFreshForExtraction({ cookies: baseYoutubeCookies(), loginSource: 'browser-import' })).toBeNull()
+    expect(fetchImpl).not.toHaveBeenCalled()
+
+    const rotated = await rotator.ensureFreshForExtraction({
+      cookies: baseYoutubeCookies(),
+      loginSource: 'browser-import',
+      keepalive: true,
+    })
+    expect(fetchImpl).toHaveBeenCalledTimes(1)
+    expect(rotated?.find(cookie => cookie.name === '__Secure-1PSIDTS')?.value).toBe('isolated-new')
+    rotator.dispose()
+  })
 })

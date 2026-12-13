@@ -517,4 +517,45 @@ describe('PlaybackStatsHud', () => {
     const arg = onOpenFeedback.mock.calls[0]![0] as { telemetrySummary?: string }
     expect(arg.telemetrySummary).toContain('Fy1Sync 播放统计摘要')
   })
+
+  it('shows active DVR retention limit (seconds / retainSeconds) and dynamic retention tooltip on low-latency badge', async () => {
+    const session = makeSession()
+    await act(async () => {
+      await session.loadSource('official', {
+        kind: 'hls',
+        url: 'app://app/buffer/s/official/g1/index.m3u8',
+        input: 'https://www.huya.com/660000',
+        label: '虎牙 660000',
+        loop: false,
+        viaProxy: false,
+        platform: 'huya',
+        bufferRetainSeconds: 300,
+      })
+    })
+    session.flush()
+    const baseSnapshot = session.snapshot
+    vi.spyOn(session, 'snapshot', 'get').mockReturnValue({
+      ...baseSnapshot,
+      buffers: {
+        official: {
+          role: 'official', state: 'ready', seconds: 45.0, retainSeconds: 300,
+          completeSegments: 20, lowLatency: true, lowLatencyStatus: 'active',
+        },
+        commentary: null,
+      },
+    })
+
+    render(
+      <Harness
+        session={session}
+        defaultOpen
+        readDecoderRuntime={async () => ({ mode: 'hardware', label: '硬件加速（自动解码）', detail: null })}
+      />,
+    )
+    await act(async () => { await Promise.resolve() })
+
+    const officialCard = within(screen.getByRole('region', { name: '播放统计信息' })).getByRole('region', { name: '画面播放统计' })
+    expect(officialCard.querySelector('[data-metric="dvr-buffer"]')).toHaveTextContent('45.0s / 300s · 就绪')
+    expect(officialCard.querySelector('[data-metric="dvr-low-latency"]')).toHaveAttribute('title', expect.stringContaining('保留约 5 分钟本地回看'))
+  })
 })

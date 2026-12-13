@@ -136,7 +136,8 @@ export const ChatDrawer = memo(function ChatDrawer({ onClose, onPopout, poppedOu
     // plus overscan, and the rows above went missing while the list was still filling up.
     initialOffset: () => Math.max(0, entries.length * ROW - (scroller.current?.clientHeight ?? 0)),
   })
-  const { unread, jump, onScroll } = useChatFollow(scroller, virtualizer, total, entries.length, danmaku.room)
+  const totalSize = virtualizer.getTotalSize()
+  const { unread, jump, onScroll } = useChatFollow(scroller, virtualizer, total, entries.length, danmaku.room, totalSize)
   const jumpLabel = unread > 0 ? `${unread > 99 ? '99+' : unread} 条新弹幕` : null
   const [jumpExit, setJumpExit] = useState<{ prevUnread: number; leavingLabel: string | null }>({
     prevUnread: unread,

@@ -373,8 +373,10 @@ function detailDistanceBounded(pa, pb, maxDetail) {
   return count ? sum / count / 255 : Infinity
 }
 
+const MAX_MATCH_FRAMES = 1200
+
 function validateFrames(frames) {
-  if (frames.length > 900) throw new Error('experiment window exceeds 900 frames')
+  if (frames.length > MAX_MATCH_FRAMES) throw new Error(`experiment window exceeds ${MAX_MATCH_FRAMES} frames`)
   for (let i = 0; i < frames.length; i++) {
     if (!Number.isFinite(frames[i].pts) || (i && frames[i].pts <= frames[i - 1].pts)) {
       throw new Error('timestamp discontinuity: split the generation before matching')

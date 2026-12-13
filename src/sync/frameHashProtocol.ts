@@ -1,4 +1,4 @@
-import type { SourceRole } from '../core/types'
+import type { OffsetLimit, SourceRole } from '../core/types'
 import type { RoiRect } from '../core/profileSchema'
 import type { FrameFingerprint, HashFrame, HashMatch, SceneRelation, SceneVerifiedMapping } from './frameHashCore.mjs'
 
@@ -8,9 +8,12 @@ export interface FrameHashConfig {
   commentaryCameraCrop?: RoiRect | null
   /** Optional visual scene sensitivity (0..100, default 50) forwarded to `evaluateSceneRelation`. */
   sceneSensitivity?: number
+  /** Optional symmetric or directional automatic alignment offset limit (seconds, capped at 180 s). */
+  maxOffsetSeconds?: OffsetLimit
 }
 export type HashRequest =
   | { type: 'reset'; role?: SourceRole; preserveHistory?: boolean }
+  | { type: 'configure'; maxHistorySeconds: number }
   | { type: 'fresh'; since: number }
   | { type: 'frame'; id: number; role: SourceRole; pts: number; wall: number; capturedAt?: number; epoch: string; seq?: number; width: number; height: number; pixels: Uint8ClampedArray; masks: RoiRect[] }
   | { type: 'match'; id: number; fresh: boolean }

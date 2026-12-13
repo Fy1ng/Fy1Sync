@@ -256,7 +256,7 @@ describe('manual cookie import dialog', () => {
     expect(importButton).toBeEnabled()
   })
 
-  it('cancels unconsumed preview on close and lets non-Windows browser import hand off to manual cookie import', async () => {
+  it('cancels unconsumed manual preview on close and omits manual-import switch button from browser import dialog', async () => {
     let previewId = ''
     vi.mocked(apiClient.previewManualCookies).mockImplementation(async (args) => {
       previewId = args.requestId
@@ -276,14 +276,20 @@ describe('manual cookie import dialog', () => {
     render(
       <BrowserLoginImportProvider>
         <BrowserImportButton platform="bilibili" />
+        <ManualCookieImportButton platform="bilibili" />
       </BrowserLoginImportProvider>,
     )
 
+    // Non-Windows browser import dialog does not render a manual switch button.
     fireEvent.click(screen.getByRole('button', { name: '从浏览器导入' }))
     const browserDialog = await screen.findByRole('dialog', { name: '从浏览器导入 哔哩哔哩 账号' })
-    const handoffButton = await within(browserDialog).findByRole('button', { name: '改用手动导入 Cookie' })
-    fireEvent.click(handoffButton)
+    await within(browserDialog).findByText('仅支持在 Windows 导入浏览器账号')
+    expect(within(browserDialog).queryByRole('button', { name: '改用手动导入 Cookie' })).toBeNull()
+    expect(within(browserDialog).queryByRole('button', { name: '手动导入 Cookie' })).toBeNull()
+    fireEvent.click(within(browserDialog).getByRole('button', { name: '取消' }))
 
+    // Manual cookie import opens directly and cancels unconsumed preview on close.
+    fireEvent.click(screen.getByRole('button', { name: '导入 Cookie' }))
     const manualDialog = await screen.findByRole('dialog', { name: '导入 哔哩哔哩 Cookie' })
     fireEvent.change(within(manualDialog).getByLabelText('Cookie 内容'), { target: { value: 'DedeUserID=42; SESSDATA=abc' } })
     fireEvent.click(within(manualDialog).getByRole('button', { name: '验证 Cookie' }))
@@ -459,6 +465,10 @@ describe('manual cookie import dialog', () => {
     const note = within(dialog).getByRole('note')
     expect(note).toHaveTextContent('独立窗口登录')
     expect(note).toHaveTextContent('https://www.youtube.com/robots.txt')
+    const robotsLink = within(note).getByRole('link', { name: 'https://www.youtube.com/robots.txt' })
+    expect(robotsLink).toHaveAttribute('href', 'https://www.youtube.com/robots.txt')
+    expect(robotsLink).toHaveAttribute('target', '_blank')
+    expect(robotsLink).toHaveAttribute('rel', 'noopener noreferrer')
     expect(note).toHaveTextContent('无痕/隐私窗口')
     expect(note).toHaveTextContent('代理出口')
 
@@ -474,5 +484,87 @@ describe('manual cookie import dialog', () => {
     fireEvent.click(importButton)
     await within(dialog).findByText(/已导入账号/)
     expect(within(dialog).queryByRole('note')).toBeNull()
+  })
+
+  it('offers unchecked-by-default keepalive opt-in for manual YouTube import and disables it for DBSC bound sessions', async () => {
+    const standardId = '1'.repeat(32)
+    const boundId = '2'.repeat(32)
+    vi.mocked(apiClient.previewManualCookies)
+      .mockImplementationOnce(async (args) => ({
+        ok: true,
+        value: {
+          id: args.requestId,
+          platform: 'youtube',
+          format: 'netscape',
+          expiresAt: Date.now() + 300_000,
+          account: { id: standardId, platform: 'youtube', state: 'ready', username: '无痕标准号', cookieCount: 4 },
+          skippedCount: 0,
+        },
+      }))
+      .mockImplementationOnce(async (args) => ({
+        ok: true,
+        value: {
+          id: args.requestId,
+          platform: 'youtube',
+          format: 'netscape',
+          expiresAt: Date.now() + 300_000,
+          account: { id: boundId, platform: 'youtube', state: 'ready', username: 'DBSC 绑定号', cookieCount: 4, youtubeBoundSession: true },
+          skippedCount: 0,
+        },
+      }))
+    vi.mocked(apiClient.importBrowserLogins).mockResolvedValue({
+      ok: true,
+      value: { outcomes: [{ platform: 'youtube', imported: true, username: '无痕标准号', message: '已导入账号（已开启后台自动续期，请勿在原无痕或独立窗口外继续使用该会话）' }] },
+    })
+
+    const { unmount } = render(
+      <BrowserLoginImportProvider>
+        <ManualCookieImportButton platform="youtube" />
+      </BrowserLoginImportProvider>,
+    )
+
+    // 1. Standard non-bound manual YouTube import: keepalive starts unchecked, opting in sends youtubeKeepalive: true.
+    fireEvent.click(screen.getByRole('button', { name: '导入 Cookie' }))
+    const dialog = await screen.findByRole('dialog', { name: '导入 YouTube Cookie' })
+    fireEvent.change(within(dialog).getByLabelText('Cookie 内容'), { target: { value: 'LOGIN_INFO=a; SAPISID=b' } })
+    fireEvent.click(within(dialog).getByRole('button', { name: '验证 Cookie' }))
+    await within(dialog).findByText('无痕标准号')
+
+    const keepaliveBox = within(dialog).getByRole('checkbox', { name: '开启 YouTube 后台自动续期' })
+    expect(keepaliveBox).toBeEnabled()
+    expect(keepaliveBox).not.toBeChecked()
+    fireEvent.click(keepaliveBox)
+    expect(keepaliveBox).toBeChecked()
+
+    fireEvent.click(within(dialog).getByRole('button', { name: '导入账号' }))
+    await within(dialog).findByText(/已开启后台自动续期/)
+    expect(apiClient.importBrowserLogins).toHaveBeenCalledWith(expect.objectContaining({
+      accountIds: [standardId],
+      youtubeKeepalive: true,
+    }))
+    unmount()
+    forgetAll()
+
+    // 2. DBSC bound manual YouTube import: surfaces 10-minute warning and disables keepalive checkbox.
+    vi.mocked(apiClient.importBrowserLogins).mockClear()
+    render(
+      <BrowserLoginImportProvider>
+        <ManualCookieImportButton platform="youtube" />
+      </BrowserLoginImportProvider>,
+    )
+    fireEvent.click(screen.getByRole('button', { name: '导入 Cookie' }))
+    const boundDialog = await screen.findByRole('dialog', { name: '导入 YouTube Cookie' })
+    fireEvent.change(within(boundDialog).getByLabelText('Cookie 内容'), { target: { value: 'LOGIN_INFO=a; SAPISID=b; __Secure-1PSIDRTS=c' } })
+    fireEvent.click(within(boundDialog).getByRole('button', { name: '验证 Cookie' }))
+    await within(boundDialog).findByText('DBSC 绑定号')
+    expect(within(boundDialog).getByText(/硬件设备绑定（DBSC）短期票据.*约 10 分钟即失效/)).toBeInTheDocument()
+    const boundKeepalive = within(boundDialog).getByRole('checkbox', { name: '开启 YouTube 后台自动续期' })
+    expect(boundKeepalive).toBeDisabled()
+    expect(boundKeepalive).not.toBeChecked()
+
+    fireEvent.click(within(boundDialog).getByRole('button', { name: '导入账号' }))
+    await waitFor(() => expect(apiClient.importBrowserLogins).toHaveBeenCalledWith(expect.not.objectContaining({
+      youtubeKeepalive: true,
+    })))
   })
 })

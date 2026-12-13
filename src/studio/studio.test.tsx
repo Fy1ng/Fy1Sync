@@ -1836,11 +1836,13 @@ describe('the studio', () => {
     expect(shouldKeepParkedVideoLive({ ...base, windows: false, cameraOverlayActive: false })).toBe(true)
     expect(shouldKeepParkedVideoLive({ ...base, windows: false, cameraOverlayActive: false, pipPresentationReduced: true })).toBe(false)
     expect(shouldKeepParkedVideoLive({ ...base, windows: false, cameraOverlayActive: true, pipPresentationReduced: true })).toBe(true)
-    // Windows keeps framing off the live composited layer too (non-live parked video still feeds 60fps canvas capture);
-    // macOS / Linux retain live paint for framing, and independent secondary popout retains live paint on every platform.
+    // Windows keeps framing and independent secondary popout off the live composited layer too
+    // (non-live `.pip-parked` still drives 60fps rVFC + canvas capture without triggering Chromium's
+    // dual-video half-refresh throttling); macOS / Linux retain live paint for both.
     expect(shouldKeepParkedVideoLive({ ...base, windows: true, framing: true })).toBe(false)
     expect(shouldKeepParkedVideoLive({ ...base, windows: false, framing: true })).toBe(true)
-    expect(shouldKeepParkedVideoLive({ ...base, windows: true, secondaryPopoutOpen: true })).toBe(true)
+    expect(shouldKeepParkedVideoLive({ ...base, windows: true, secondaryPopoutOpen: true })).toBe(false)
+    expect(shouldKeepParkedVideoLive({ ...base, windows: false, secondaryPopoutOpen: true })).toBe(true)
     // When secondary video is already mounted in PreviewPip, split-screen, or empty, parked host never paints live.
     expect(shouldKeepParkedVideoLive({ ...base, windows: false, showPreview: true })).toBe(false)
     expect(shouldKeepParkedVideoLive({ ...base, windows: false, secondaryInSplit: true })).toBe(false)
@@ -1893,5 +1895,63 @@ describe('the studio', () => {
     expect(commentary.isConnected).toBe(true)
     expect(commentary.parentElement).toBe(parkedHost)
     expect(parkedHost?.classList.contains('is-live')).toBe(expectLiveDuringCamera)
+  })
+
+  it.each([
+    { platform: 'win32' as const, expectCanvasMirror: true },
+    { platform: 'darwin' as const, expectCanvasMirror: false },
+    { platform: 'linux' as const, expectCanvasMirror: false },
+  ])('on $platform mounts PreviewPip via canvas mirror on Windows and keeps videos connected across swaps', async ({ platform, expectCanvasMirror }) => {
+    vi.stubGlobal('streamSyncer', { ...window.streamSyncer, platform })
+    const drawImage = vi.fn()
+    const fillRect = vi.fn()
+    const ctxSpy = vi.spyOn(HTMLCanvasElement.prototype, 'getContext')
+      .mockReturnValue({ drawImage, fillRect, fillStyle: '#000' } as unknown as CanvasRenderingContext2D)
+    try {
+      const session = makeSession()
+      const { container } = renderStudio(session)
+      const official = session.engine.element('official')
+      const commentary = session.engine.element('commentary')
+      for (const video of [official, commentary]) {
+        Object.defineProperties(video, {
+          videoWidth: { configurable: true, value: 1280 },
+          videoHeight: { configurable: true, value: 720 },
+        })
+      }
+      await act(async () => {
+        await session.loadSource('official', { kind: 'test', url: '/test-sources/official.mp4', input: 'o', label: 'o', loop: true, viaProxy: false, platform: 'test' })
+        await session.loadSource('commentary', { kind: 'test', url: '/test-sources/commentary.mp4', input: 'c', label: 'c', loop: true, viaProxy: false, platform: 'test' })
+        primeMediaElement(official, { duration: 120, currentTime: 5 })
+        primeMediaElement(commentary, { duration: 120, currentTime: 5 })
+        session.flush()
+      })
+
+      if (expectCanvasMirror) {
+        expect(container.querySelector('.pip-mount canvas.media-element[data-role="commentary"]')).not.toBeNull()
+        expect(container.querySelector('.pip-mount video')).toBeNull()
+        expect(commentary.parentElement?.classList.contains('pip-parked')).toBe(true)
+        expect(commentary.parentElement?.classList.contains('is-live')).toBe(false)
+      } else {
+        expect(container.querySelector('.pip-mount canvas')).toBeNull()
+        expect(container.querySelector('.pip-mount video[data-role="commentary"]')).toBe(commentary)
+      }
+
+      // Swap roles: videos relocate cleanly without detaching and mirror switches to official.
+      fireEvent.click(screen.getByRole('button', { name: '将解说切换为主画面' }))
+      await waitFor(() => expect(session.snapshot.mainRole).toBe('commentary'))
+      expect(commentary.isConnected).toBe(true)
+      expect(official.isConnected).toBe(true)
+      expect(container.querySelector('.theater-main video')).toBe(commentary)
+      if (expectCanvasMirror) {
+        expect(container.querySelector('.pip-mount canvas.media-element[data-role="official"]')).not.toBeNull()
+        expect(container.querySelector('.pip-mount video')).toBeNull()
+        expect(official.parentElement?.classList.contains('pip-parked')).toBe(true)
+        expect(official.parentElement?.classList.contains('is-live')).toBe(false)
+      } else {
+        expect(container.querySelector('.pip-mount video[data-role="official"]')).toBe(official)
+      }
+    } finally {
+      ctxSpy.mockRestore()
+    }
   })
 })

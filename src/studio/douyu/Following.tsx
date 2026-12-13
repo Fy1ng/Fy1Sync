@@ -12,6 +12,7 @@ import { ErrorText, useErrorState } from '../../ui/ErrorDetails'
 import { displayError } from '../../core/errorDetails'
 import { apiClient } from '../../app/apiClient'
 import { loadSettings } from '../../app/settings'
+import { DEFAULT_BUFFER_RETENTION_SECONDS, normalizeBufferRetentionSeconds } from '../../core/types'
 import type { DouyuFollowedRoom, DouyuFollowedRooms } from '../../../server/douyu/insightsTypes'
 import { Icon, Segmented, Switch } from '../kit'
 import { formatDuration, formatTime } from '../insights/format'
@@ -134,11 +135,14 @@ export function Following({ data, onWatch }: {
     setOpening((items) => [...items, room.room])
     setNotes(({ [room.room]: _, ...rest }) => rest)
     const settings = loadSettings()
+    const configuredRetain = normalizeBufferRetentionSeconds(settings.bufferRetentionSeconds)
+    const retainSeconds = configuredRetain !== DEFAULT_BUFFER_RETENTION_SECONDS ? configuredRetain : undefined
     void apiClient.feature('openStreamSession', {
       input: room.room,
       platform: 'douyu',
       preferHighestQuality: settings.performanceMode ? false : settings.autoHighestQuality,
       ...(settings.performanceMode ? { compactStream: true } : {}),
+      ...(retainSeconds !== undefined ? { retainSeconds } : {}),
     }).then((result) => {
       if (!mounted.current || mine !== generation.current) return
       setOpening((items) => items.filter((item) => item !== room.room))

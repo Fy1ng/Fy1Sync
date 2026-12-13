@@ -30,7 +30,12 @@ import { loadSettings, youtubeResolveQuality, type AppSettings } from '../../app
 import { EMPTY_DIRECT_DRAFT, hasDirectDraft, hasDirectOptions, hasExplicitDirectHeaders, parseDirectDraft, type DirectStreamDraft, type DirectStreamOptions } from '../../core/directStream'
 import { parseSourceInput } from '../../core/mediaSources'
 import { isRtmpScheme } from '../../core/rtmpUrl'
-import type { MediaDescriptor, SourceRole } from '../../core/types'
+import {
+  DEFAULT_BUFFER_RETENTION_SECONDS,
+  normalizeBufferRetentionSeconds,
+  type MediaDescriptor,
+  type SourceRole,
+} from '../../core/types'
 import { detectUnsupportedYoutubeCodecs } from '../../media/quality'
 import type { PipState } from '../../../electron/pipManager'
 import { isExtraStreamId } from '../../../electron/streamIdentity'
@@ -1108,6 +1113,10 @@ export function ExtraStreams({
     setComboNotice(null)
   }, [combos, persistCombos])
 
+  const getBufferRetentionSeconds = useCallback(
+    () => normalizeBufferRetentionSeconds((session?.settings ?? loadSettings()).bufferRetentionSeconds),
+    [session],
+  )
   const handleApplyCombo = useCallback((combo: WatchCombo) => {
     setRestoringComboId(combo.id)
     setComboNotice(`正在恢复「${combo.name}」…`)
@@ -1116,6 +1125,8 @@ export function ExtraStreams({
 
     const currentSettings = session?.settings ?? loadSettings()
     const compactStream = currentSettings.performanceMode === true
+    const configuredRetain = normalizeBufferRetentionSeconds(currentSettings.bufferRetentionSeconds)
+    const retainSeconds = configuredRetain !== DEFAULT_BUFFER_RETENTION_SECONDS ? configuredRetain : undefined
     const preferHighestQuality = compactStream
       ? false
       : (typeof currentSettings.autoHighestQuality === 'boolean' ? currentSettings.autoHighestQuality : undefined)
@@ -1154,7 +1165,7 @@ export function ExtraStreams({
       openExtraSession: async (source) => {
         const result = await apiClient.feature(
           'openStreamSession',
-          openInputFromComboSource(source, preferHighestQuality, excludeYoutubeCodecs, compactStream || undefined),
+          openInputFromComboSource(source, preferHighestQuality, excludeYoutubeCodecs, compactStream || undefined, retainSeconds),
         ).catch((caught) => ({ ok: false as const, message: displayError(caught, '打开失败').message }))
         if (result.ok) {
           if (result.value.phase === 'failed') {
@@ -1581,6 +1592,7 @@ export function ExtraStreams({
               selected={selected === view.id}
               pip={pip}
               registry={registry}
+              getBufferRetentionSeconds={getBufferRetentionSeconds}
               onSelect={select}
               onRect={commitRect}
               onView={applyView}
@@ -1744,9 +1756,15 @@ export function openInputFor(
   text: string,
   roomPlatform: RoomPlatform,
   direct?: DirectStreamOptions,
-  qualitySettings?: Partial<Pick<AppSettings, 'autoHighestQuality' | 'youtubeDefaultQuality' | 'preferAdaptive' | 'performanceMode'>>,
+  qualitySettings?: Partial<Pick<AppSettings, 'autoHighestQuality' | 'youtubeDefaultQuality' | 'preferAdaptive' | 'performanceMode' | 'bufferRetentionSeconds'>>,
 ): OpenStreamInput {
   const perfCapped = qualitySettings?.performanceMode === true
+  const configuredRetain = qualitySettings?.bufferRetentionSeconds !== undefined
+    ? normalizeBufferRetentionSeconds(qualitySettings.bufferRetentionSeconds)
+    : undefined
+  const retainSeconds = configuredRetain !== undefined && configuredRetain !== DEFAULT_BUFFER_RETENTION_SECONDS
+    ? configuredRetain
+    : undefined
   const preferHighestQuality = perfCapped
     ? false
     : (typeof qualitySettings?.autoHighestQuality === 'boolean' ? qualitySettings.autoHighestQuality : undefined)
@@ -1757,6 +1775,7 @@ export function openInputFor(
       platform: typed.platform ?? roomPlatform,
       ...(preferHighestQuality !== undefined ? { preferHighestQuality } : {}),
       ...(perfCapped ? { compactStream: true } : {}),
+      ...(retainSeconds !== undefined ? { retainSeconds } : {}),
     }
   }
   const trimmed = text.trim()
@@ -1772,6 +1791,7 @@ export function openInputFor(
       ...(normalized !== trimmed || hasDirectOptions(effectiveDirect) ? { platform: 'direct' } : {}),
       ...(hasDirectOptions(effectiveDirect) ? { direct: effectiveDirect } : {}),
       ...(perfCapped ? { compactStream: true } : {}),
+      ...(retainSeconds !== undefined ? { retainSeconds } : {}),
     }
   }
   if (parsed.ok && parsed.platform === 'youtube') {
@@ -1785,6 +1805,7 @@ export function openInputFor(
       ...(resolved?.preferAdaptive ? { preferAdaptive: true } : {}),
       ...(preferHighestQuality !== undefined ? { preferHighestQuality } : {}),
       ...(perfCapped ? { compactStream: true } : {}),
+      ...(retainSeconds !== undefined ? { retainSeconds } : {}),
       ...(excludeVideoCodecs.length > 0 ? { excludeVideoCodecs } : {}),
     }
   }
@@ -1792,6 +1813,7 @@ export function openInputFor(
     input: trimmed,
     ...(preferHighestQuality !== undefined ? { preferHighestQuality } : {}),
     ...(perfCapped ? { compactStream: true } : {}),
+    ...(retainSeconds !== undefined ? { retainSeconds } : {}),
   }
 }
 
@@ -2097,6 +2119,9 @@ function AddStreamForm({
         </div>
       )}
       {full && <p className="muted">同屏已满，关闭一路后可继续添加</p>}
+      {loggingInYoutube && (
+        <p className="muted" role="status">请在弹出的浏览器窗口中登录 YouTube，完成后关闭该窗口（独立窗口不加载浏览器代理插件，如页面无内容请确认系统代理或 YouTube 专用代理已开启）</p>
+      )}
       {problem && (
         <div className="form-error" role="alert">
           <p><ErrorText error={problemDetail ?? problem} message={problem} /></p>

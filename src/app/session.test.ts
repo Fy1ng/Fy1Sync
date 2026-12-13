@@ -563,10 +563,20 @@ describe('Session snapshot', () => {
 
 describe('Session offset bookkeeping', () => {
   it('keeps the requested value within the same manual range as the applied plan', async () => {
-    const { session, engine } = await harness()
-    const plan = await session.applyOffset(65)
-    expect(plan).toMatchObject({ requestedOffset: 60, effectiveOffset: 60, limited: false })
-    expect(timeOf(engine, 'official')).toBe(40)
+    const { session, engine } = await harness({ official: 250, commentary: 250 })
+    // Default bufferRetentionSeconds is 180 s: offsets above 180 s clamp to 180 s.
+    const planDefault = await session.applyOffset(195)
+    expect(planDefault).toMatchObject({ requestedOffset: 180, effectiveOffset: 180, limited: false })
+    expect(timeOf(engine, 'official')).toBe(70)
+    expect(session.flush()).toMatchObject({ requestedOffsetSeconds: 180, offsetSeconds: 180 })
+    await session.nudgeOffset(5)
+    expect(session.flush()).toMatchObject({ requestedOffsetSeconds: 180, offsetSeconds: 180 })
+
+    // Lowering bufferRetentionSeconds to 60 s clamps manual offsets at 60 s on unbuffered VOD sources.
+    session.updateSettings({ bufferRetentionSeconds: 60 })
+    const plan60 = await session.applyOffset(65)
+    expect(plan60).toMatchObject({ requestedOffset: 60, effectiveOffset: 60, limited: false })
+    expect(timeOf(engine, 'official')).toBe(190)
     expect(session.flush()).toMatchObject({ requestedOffsetSeconds: 60, offsetSeconds: 60 })
     await session.nudgeOffset(5)
     expect(session.flush()).toMatchObject({ requestedOffsetSeconds: 60, offsetSeconds: 60 })

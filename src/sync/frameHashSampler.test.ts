@@ -1765,4 +1765,75 @@ describe('FrameHashSampler scene checks & real-worker invariants', () => {
       self.onmessage = origOnMessage
     }
   })
+
+  it('sends configure on spawn, updates worker maxHistorySeconds on dynamic limit change and worker restart, and uses directional limits in rejection messages', async () => {
+    const videos = { official: makeVideo('official', 200), commentary: makeVideo('commentary', 100) }
+    let maxOffsetSeconds: { official: number; commentary: number } = { official: 180, commentary: 180 }
+    const sampler = new FrameHashSampler({
+      video: role => videos[role],
+      revision: () => ({ sourceGeneration: 1, observationRevision: 0, continuity: '1:0', seekRevision: 0 }),
+      config: () => ({
+        regions: { official: { x: 0, y: 0, w: 1, h: 1 }, commentary: { x: 0, y: 0, w: 1, h: 1 } },
+        masks: [],
+        maxOffsetSeconds,
+      }),
+      onStatus: () => {},
+    })
+
+    // 1. Initial spawn posts configure with max(180, 180) + 15 = 195 s.
+    const firstWorker = workerInstance!
+    expect(firstWorker.posted).toContainEqual({ type: 'configure', maxHistorySeconds: 195 })
+
+    // 2. Measuring a 120 s offset succeeds under 180 s limit (anchor diff 200 - 100 = 100, + appliedOffset 20 = 120).
+    const pairs = Array.from({ length: 24 }, (_, i) => ({ a: 100 + i * 0.2, b: 100 + i * 0.2, cost: 0.01 }))
+    firstWorker.nextResponse = {
+      match: { status: 'ok', offset: 0, residual: 0.01, span: 4.6, pairs, confidence: 0.95 },
+      counts: { official: 120, commentary: 120 },
+      historySpan: { official: 160, commentary: 160 },
+      coarse: true,
+    }
+    const okPending = sampler.measure({ windowMs: 1000, appliedOffsetSeconds: 20, fresh: false, signal: { aborted: false } })
+    await vi.advanceTimersByTimeAsync(450)
+    frameCallbackOfficial?.(200)
+    frameCallbackCommentary?.(100)
+    await vi.advanceTimersByTimeAsync(200)
+    const okRun = await okPending
+    expect(okRun.estimate?.status).toBe('ok')
+    expect(okRun.estimate?.totalOffsetSeconds).toBeCloseTo(120, 1)
+
+    // 3. Asymmetric limit { official: 30, commentary: 180 } rejects +120 s with limitSeconds=30.
+    maxOffsetSeconds = { official: 30, commentary: 180 }
+    const outPending = sampler.measure({ windowMs: 1000, appliedOffsetSeconds: 20, fresh: false, signal: { aborted: false } })
+    await vi.advanceTimersByTimeAsync(450)
+    frameCallbackOfficial?.(200)
+    frameCallbackCommentary?.(100)
+    await vi.advanceTimersByTimeAsync(200)
+    const outRun = await outPending
+    expect(outRun.reason).toBe('offset-out-of-range')
+    expect(outRun.limitSeconds).toBe(30)
+    expect(outRun.message).toContain('最多支持 30 秒')
+
+    // 4. Lowering both sides to 60 s triggers a new configure message (75 s) and uses 60 s in no-match guidance.
+    maxOffsetSeconds = { official: 60, commentary: 60 }
+    firstWorker.nextResponse = {
+      match: { status: 'rejected', reason: 'no-candidates' },
+      counts: { official: 120, commentary: 120 },
+      historySpan: { official: 62, commentary: 62 },
+      coarse: false,
+    }
+    const noMatchPending = sampler.measure({ windowMs: 1000, appliedOffsetSeconds: 0, fresh: false, signal: { aborted: false } })
+    await vi.advanceTimersByTimeAsync(10_000)
+    const noMatch = await noMatchPending
+    expect(firstWorker.posted).toContainEqual({ type: 'configure', maxHistorySeconds: 75 })
+    expect(noMatch.message).toContain('差值不超过 60 秒')
+
+    // 5. Worker crash-restart automatically re-applies configure with current maxHistorySeconds.
+    maxOffsetSeconds = { official: 120, commentary: 120 }
+    firstWorker.onerror?.()
+    await vi.advanceTimersByTimeAsync(2000)
+    const restartedWorker = workerInstances.at(-1)!
+    expect(restartedWorker).not.toBe(firstWorker)
+    expect(restartedWorker.posted).toContainEqual({ type: 'configure', maxHistorySeconds: 135 })
+    sampler.dispose()
+  })
 })

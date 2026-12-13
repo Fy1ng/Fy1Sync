@@ -8,7 +8,14 @@ const atEnd = (layout: Layout) => layout.height - layout.viewport - layout.top <
 const sameSize = (a: Layout, b: Layout) => a.height === b.height && a.viewport === b.viewport && a.width === b.width
 
 /** Following is user intent, not a transient gap while measured rows or the viewport resize. */
-export function useChatFollow(scroller: RefObject<HTMLDivElement | null>, port: ScrollPort, total: number, count: number, room: string | null) {
+export function useChatFollow(
+  scroller: RefObject<HTMLDivElement | null>,
+  port: ScrollPort,
+  total: number,
+  count: number,
+  room: string | null,
+  totalSize?: number,
+) {
   const following = useRef(true)
   const intentUp = useRef(false)
   const dragging = useRef(false)
@@ -20,8 +27,13 @@ export function useChatFollow(scroller: RefObject<HTMLDivElement | null>, port: 
   const restore = useCallback(() => {
     const node = scroller.current
     if (!node) return
-    if (following.current && !dragging.current && !atEnd(read(node))) port.scrollToEnd()
-    lastLayout.current = read(node)
+    const before = read(node)
+    if (following.current && !dragging.current && !atEnd(before)) {
+      port.scrollToEnd()
+      lastLayout.current = read(node)
+      return
+    }
+    lastLayout.current = before
   }, [port, scroller])
   const scheduleRestore = useCallback(() => {
     if (pendingFrame.current !== null) return
@@ -72,8 +84,9 @@ export function useChatFollow(scroller: RefObject<HTMLDivElement | null>, port: 
     seen.current = { total, room }
   }, [total, count, room])
 
-  // Every committed measurement can move the end, even with a fixed-length trimmed history.
-  useLayoutEffect(restore)
+  // Re-check follow alignment when history counts, measured virtualizer height, or room change
+  // (viewport resizes are already handled by the ResizeObserver below).
+  useLayoutEffect(restore, [restore, total, count, room, totalSize])
   useLayoutEffect(() => {
     const node = scroller.current
     if (!node) return

@@ -92,6 +92,7 @@ export function descriptorFor(view: StreamSessionView, stream: NonNullable<Strea
     ...(stream.audioCodec ? { audioCodec: stream.audioCodec } : {}),
     ...(view.bufferGeneration !== undefined || stream.bufferGeneration !== undefined
       ? { bufferGeneration: view.bufferGeneration ?? stream.bufferGeneration } : {}),
+    ...(stream.bufferRetainSeconds !== undefined ? { bufferRetainSeconds: stream.bufferRetainSeconds } : {}),
     ...(stream.streamerName ? { streamerName: stream.streamerName } : {}),
     ...(stream.displayRoom ? { displayRoom: stream.displayRoom } : {}),
     ...(room ? { sourceRoom: room } : {}),

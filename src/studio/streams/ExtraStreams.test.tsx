@@ -2100,4 +2100,78 @@ describe('split layout', () => {
     expect(await screen.findByRole('textbox', { name: '直播间房间号或链接' })).toBeInTheDocument()
     expect(screen.queryByText('填入已选空位')).toBeNull()
   })
+
+  it('keeps close-window and proxy-plugin guidance visible while logging into YouTube from the extra-stream add form', async () => {
+    let finishLogin!: () => void
+    const prevImpl = invoke.getMockImplementation() as ((method: string, args: unknown) => Promise<unknown>) | undefined
+    invoke.mockImplementation(async (method: string, args: unknown) => {
+      if (method === 'loginStatus') {
+        return {
+          ok: true,
+          value: {
+            youtube: { loggedIn: false, cookieCount: 0, authKeysPresent: [], expiresAt: null, hasSessionCookies: false },
+          },
+        }
+      }
+      if (method === 'login') {
+        return await new Promise(resolve => {
+          finishLogin = () => resolve({ ok: false, code: 'login-cancelled', message: '已取消登录' })
+        })
+      }
+      return prevImpl ? prevImpl(method, args) : { ok: false, code: 'unexpected', message: method }
+    })
+
+    renderStreams(true)
+    await flush()
+    const input = await screen.findByRole('textbox', { name: '直播间房间号或链接' })
+    fireEvent.change(input, { target: { value: 'https://www.youtube.com/watch?v=abcdefghijk' } })
+    fireEvent.submit(input.closest('form')!)
+
+    const loginBtn = await screen.findByRole('button', { name: '登录 YouTube 并重试' })
+    fireEvent.click(loginBtn)
+
+    const status = await screen.findByRole('status')
+    expect(status).toHaveTextContent('请在弹出的浏览器窗口中登录 YouTube，完成后关闭该窗口')
+    expect(status).toHaveTextContent('独立窗口不加载浏览器代理插件')
+    await act(async () => { finishLogin() })
+    await waitFor(() => expect(screen.queryByText(/独立窗口不加载浏览器代理插件/)).toBeNull())
+  })
+
+  it.each([600, 30])('sends explicit retainSeconds=180 on manual retry after a failed %d s extra stream when reset to default', async initialRetain => {
+    sessions = [view(ID, { phase: 'failed', stream: null, buffer: null, retainSeconds: initialRetain, error: '直播间未开播' })]
+    renderStreams()
+    await flush()
+    fireEvent.click(screen.getByRole('button', { name: /重试/ }))
+    await flush()
+    expect(invoke).toHaveBeenCalledWith('restartStreamSession', { id: ID, retainSeconds: 180 })
+  })
+
+  it('prefers live getBufferRetentionSeconds over stale localStorage on StreamWindow retry', async () => {
+    const failedView = view(ID, { phase: 'failed', stream: null, buffer: null, retainSeconds: 600, error: '直播间未开播' })
+    const registry = new MediaRegistry()
+    try {
+      render(
+        <div className="studio">
+          <StreamWindow
+            view={failedView}
+            placement={null}
+            selected={false}
+            pip={null}
+            registry={registry}
+            getBufferRetentionSeconds={() => 240}
+            onSelect={() => {}}
+            onRect={() => {}}
+            onView={() => {}}
+            onClosed={() => {}}
+            onPip={() => {}}
+          />
+        </div>,
+      )
+      fireEvent.click(screen.getByRole('button', { name: /重试/ }))
+      await flush()
+      expect(invoke).toHaveBeenCalledWith('restartStreamSession', { id: ID, retainSeconds: 240 })
+    } finally {
+      registry.dispose(ID)
+    }
+  })
 })

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { clockAnchorMs, estimateOffset, median } from './offsetEstimator'
+import { clockAnchorMs, estimateOffset, median, offsetRejectionText } from './offsetEstimator'
 import type { ClockJumpEvent, SourceRole } from './types'
 
 function jump(
@@ -183,5 +183,35 @@ describe('estimateOffset', () => {
       estimateOffset(validOfficial, validCommentary, { appliedOffsetSeconds: Number.NaN }),
     ).toEqual({ status: 'rejected', reason: 'out-of-range' })
     expect(Number.isNaN(median([1, Number.NaN, 3]))).toBe(true)
+  })
+
+  it('enforces directional OffsetLimit bounds and formats rejection copy with the active cap', () => {
+    const limits = { official: 30, commentary: 180 }
+    // +40 s exceeds official's 30 s limit -> rejected.
+    expect(
+      estimateOffset([jump('official', 45, 10)], [jump('commentary', 45, 50)], { maxOffsetSeconds: limits }),
+    ).toEqual({ status: 'rejected', reason: 'out-of-range' })
+
+    // -120 s fits inside commentary's 180 s limit -> accepted.
+    const withinCommentary = estimateOffset(
+      [jump('official', 45, 130)],
+      [jump('commentary', 45, 10)],
+      { maxOffsetSeconds: limits },
+    )
+    expect(withinCommentary.status).toBe('ok')
+    if (withinCommentary.status === 'ok') {
+      expect(withinCommentary.totalOffsetSeconds).toBeCloseTo(-120, 2)
+      expect(withinCommentary.direction).toBe('commentary')
+    }
+
+    // -190 s exceeds commentary's 180 s limit -> rejected.
+    expect(
+      estimateOffset([jump('official', 45, 200)], [jump('commentary', 45, 10)], { maxOffsetSeconds: limits }),
+    ).toEqual({ status: 'rejected', reason: 'out-of-range' })
+
+    expect(offsetRejectionText('out-of-range', 180)).toContain('180 秒')
+    const asymmetricText = offsetRejectionText('out-of-range', { official: 30, commentary: 180 })
+    expect(asymmetricText).toContain('画面最多 30 秒')
+    expect(asymmetricText).toContain('解说最多 180 秒')
   })
 })

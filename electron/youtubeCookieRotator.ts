@@ -65,6 +65,7 @@ export interface YouTubeCookieRotatorLike {
   ensureFreshForExtraction(context: {
     cookies: readonly BrowserCookie[]
     loginSource: LoginSource
+    keepalive?: boolean
     signal?: AbortSignal
   }): Promise<BrowserCookie[] | null>
   resetState(justLoggedIn?: boolean): void
@@ -255,9 +256,10 @@ function publicOnlyResolver(base: Resolver): Resolver {
 }
 
 /**
- * Lightweight active keepalive for standalone YouTube logins via accounts.youtube.com/RotateCookies.
- * Never modifies browser-imported sessions, never deletes credentials on failure, and always respects
- * throttling, backoff, and abort/disposal lifecycles.
+ * Lightweight active keepalive for standalone YouTube logins (and isolated manual imports that
+ * explicitly opted into keepalive) via accounts.youtube.com/RotateCookies.
+ * Never modifies daily browser-imported sessions, never deletes credentials on failure, and always
+ * respects throttling, backoff, and abort/disposal lifecycles.
  */
 export class YouTubeCookieRotator implements YouTubeCookieRotatorLike {
   private readonly enabled: boolean
@@ -268,7 +270,7 @@ export class YouTubeCookieRotator implements YouTubeCookieRotatorLike {
   private readonly request: RotateCookiesFetch
   private lifecycleController = new AbortController()
   private timer: ReturnType<typeof setTimeout> | undefined
-  private backgroundRunner: ((rotate: (context: { cookies: readonly BrowserCookie[]; loginSource: LoginSource; signal?: AbortSignal }) => Promise<BrowserCookie[] | null>) => Promise<unknown>) | undefined
+  private backgroundRunner: ((rotate: (context: { cookies: readonly BrowserCookie[]; loginSource: LoginSource; keepalive?: boolean; signal?: AbortSignal }) => Promise<BrowserCookie[] | null>) => Promise<unknown>) | undefined
   private backgroundInFlight = false
   private initialTickCompleted = false
   private disposed = false
@@ -351,8 +353,9 @@ export class YouTubeCookieRotator implements YouTubeCookieRotatorLike {
     loginSource: LoginSource,
     timeoutMs: number,
     callerSignal?: AbortSignal,
+    keepalive = false,
   ): Promise<BrowserCookie[] | null> {
-    if (!this.enabled || this.disposed || loginSource !== 'official') return null
+    if (!this.enabled || this.disposed || (loginSource !== 'official' && !keepalive)) return null
     const nowMs = this.now()
     if (!this.isDue(nowMs)) return null
     const cookieHeader = scopedCookieHeader(cookies, ROTATE_URL, nowMs / 1000)
@@ -417,14 +420,15 @@ export class YouTubeCookieRotator implements YouTubeCookieRotatorLike {
   async ensureFreshForExtraction(context: {
     cookies: readonly BrowserCookie[]
     loginSource: LoginSource
+    keepalive?: boolean
     signal?: AbortSignal
   }): Promise<BrowserCookie[] | null> {
-    return this.performRotation(context.cookies, context.loginSource, this.onDemandTimeoutMs, context.signal)
+    return this.performRotation(context.cookies, context.loginSource, this.onDemandTimeoutMs, context.signal, context.keepalive === true)
   }
 
   /** Start non-overlapping background keepalive timer. Safe to call once after LoginManager creation. */
   startBackground(
-    runInStore: (rotate: (context: { cookies: readonly BrowserCookie[]; loginSource: LoginSource; signal?: AbortSignal }) => Promise<BrowserCookie[] | null>) => Promise<unknown>,
+    runInStore: (rotate: (context: { cookies: readonly BrowserCookie[]; loginSource: LoginSource; keepalive?: boolean; signal?: AbortSignal }) => Promise<BrowserCookie[] | null>) => Promise<unknown>,
   ): void {
     if (!this.enabled || this.disposed) return
     this.backgroundRunner = runInStore
@@ -451,7 +455,7 @@ export class YouTubeCookieRotator implements YouTubeCookieRotatorLike {
     this.initialTickCompleted = true
     try {
       await this.backgroundRunner(context =>
-        this.performRotation(context.cookies, context.loginSource, this.backgroundTimeoutMs, context.signal))
+        this.performRotation(context.cookies, context.loginSource, this.backgroundTimeoutMs, context.signal, context.keepalive === true))
     } catch {
       /* Background keepalive is strictly best-effort and never throws unhandled rejections. */
     } finally {

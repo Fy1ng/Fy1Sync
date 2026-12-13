@@ -34,6 +34,8 @@ export interface MatchMeasurement {
   measuredResidualSeconds?: number
   /** Signed total offset when out of range. */
   measuredOffsetSeconds?: number
+  /** Active directional offset cap (seconds) that was exceeded when `reason === 'offset-out-of-range'`. */
+  limitSeconds?: number
   samples: Record<SourceRole, number>
 }
 

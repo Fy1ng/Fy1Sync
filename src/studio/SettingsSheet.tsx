@@ -39,6 +39,14 @@ import { refreshLoginStatus } from './login/status'
 import { AccountAvatar, BrowserImportButton, BrowserLoginImportProvider, ManualCookieImportButton } from './login/BrowserLoginImport'
 import { ReadError } from './ReadError'
 import { InlineConfirm } from './InlineConfirm'
+import {
+  autoAlignMaxOffsetForRetention,
+  BUFFER_RETENTION_PRESETS,
+  DEFAULT_BUFFER_RETENTION_SECONDS,
+  MAX_BUFFER_RETENTION_SECONDS,
+  MIN_BUFFER_RETENTION_SECONDS,
+  SOURCE_ROLES,
+} from '../core/types'
 import { ShortcutSettings } from './ShortcutSettings'
 import {
   AUTO_SWITCH_DIVERGE_MAX_SECONDS,
@@ -392,7 +400,8 @@ function YouTubeAccount(): React.ReactNode {
           {youtube?.nickname && <><AccountAvatar username={youtube.nickname} avatar={youtube.avatar} /><b>{youtube.nickname}</b></>}
           {loadError ? '登录状态读取失败' : status === null ? '正在检查登录状态' : youtube?.loggedIn ? '已登录' : '未登录'}
           {youtubeSource === 'official' ? <span className="muted">（独立窗口登录）</span>
-            : youtubeSource === 'browser-import' ? <span className="note-warn">（浏览器导入，易失效）</span> : null}
+            : youtubeSource === 'browser-import' && youtube?.youtubeKeepalive ? <span className="muted">（手动导入 · 自动续期）</span>
+              : youtubeSource === 'browser-import' ? <span className="note-warn">（浏览器导入，易失效）</span> : null}
           {youtube?.loggedIn && youtube.expiresAt ? <span className="muted">，{new Date(youtube.expiresAt * 1000).toLocaleDateString('zh-CN')} 到期</span> : null}
         </span>
         <span className="row-end account-row-actions">
@@ -402,12 +411,17 @@ function YouTubeAccount(): React.ReactNode {
           <button type="button" className="btn-solid small" disabled={busy || checking || status === null} onClick={() => void act(false)}>{youtube?.loggedIn ? '重新登录' : '登录'}</button>
         </span>
       </div>
-      {youtubeSource === 'browser-import' && (
+      {youtubeSource === 'browser-import' && !youtube?.youtubeKeepalive && (
         <p className="note-warn">
           当前登录态来自浏览器导入，日常浏览器后台会自动轮换 Google 凭据，容易频繁掉线。建议点击「重新登录」改用独立窗口登录以持久保持登录态。
         </p>
       )}
-      <p className="muted">观看会员直播或提示需要验证时，请点击「{youtube?.loggedIn ? '重新登录' : '登录'}」通过独立窗口登录 YouTube（支持系统 Chrome、Edge 或 Firefox，比浏览器导入更稳定）</p>
+      {youtubeSource === 'browser-import' && youtube?.youtubeKeepalive && (
+        <p className="muted">
+          当前手动导入的登录态已开启后台自动续期；请勿在原浏览器窗口中继续打开 YouTube，以免触发会话轮换失效。
+        </p>
+      )}
+      <p className="muted">观看会员直播或提示需要验证时，请点击「{youtube?.loggedIn ? '重新登录' : '登录'}」通过独立窗口登录 YouTube（优先使用系统默认浏览器，支持 Chrome、Edge 或 Firefox，比浏览器导入更稳定；独立窗口不加载浏览器代理插件，如页面无内容请先开启系统代理或在「通用 → 网络」配置 YouTube 专用代理；若 Google 提示通行密钥，点击页面「尝试其他方式」即可改用密码登录）</p>
       {message && <p className="muted" role="status">{message}</p>}
       {loadError && <ReadError error={loadError} detail={loadErrorDetail} onRetry={() => void refresh()} />}
       {error && <p className="form-error" role="alert"><ErrorText error={errorDetail ?? error} message={error} /></p>}
@@ -635,9 +649,29 @@ function QualityPrefs(): React.ReactNode {
   )
 }
 
+type BufferRetentionMode = `${(typeof BUFFER_RETENTION_PRESETS)[number]}` | 'custom'
+
+const BUFFER_RETENTION_OPTIONS: { value: BufferRetentionMode; label: string }[] = [
+  ...BUFFER_RETENTION_PRESETS.map((seconds) => ({
+    value: `${seconds}` as BufferRetentionMode,
+    label: seconds < 60 ? `${seconds} 秒` : `${seconds / 60} 分钟`,
+  })),
+  { value: 'custom', label: '自定义' },
+]
+
+function formatBufferRetentionLabel(seconds: number): string {
+  const rounded = Math.round(seconds)
+  if (rounded >= 60 && rounded % 60 === 0) return `${rounded} 秒（${rounded / 60} 分钟）`
+  return `${rounded} 秒`
+}
+
+function isBufferRetentionPreset(seconds: number): boolean {
+  return (BUFFER_RETENTION_PRESETS as readonly number[]).includes(seconds)
+}
+
 function AlignPrefs(): React.ReactNode {
   const session = useSession()
-  const { settings } = useSessionSnapshot()
+  const { settings, media, offsetLimits } = useSessionSnapshot()
   const sensitivity = settings.autoSwitchSensitivity
   const audioMode = settings.recognitionMode === 'audio'
   const autoSwitchOn = settings.autoSwitchCommentary
@@ -646,9 +680,122 @@ function AlignPrefs(): React.ReactNode {
   const customAtDefault = sensitivity.visual === balancedDefaults.visual
     && sensitivity.divergeSeconds === balancedDefaults.divergeSeconds
     && sensitivity.recoverSeconds === balancedDefaults.recoverSeconds
+  const retentionSeconds = settings.bufferRetentionSeconds
+  const [customRetentionOpen, setCustomRetentionOpen] = useState(() => !isBufferRetentionPreset(retentionSeconds))
+  const [retentionDraft, setRetentionDraft] = useState(() => String(retentionSeconds))
+  useEffect(() => {
+    setRetentionDraft(String(retentionSeconds))
+    if (!isBufferRetentionPreset(retentionSeconds)) setCustomRetentionOpen(true)
+  }, [retentionSeconds])
+  const retentionMode: BufferRetentionMode = customRetentionOpen || !isBufferRetentionPreset(retentionSeconds)
+    ? 'custom'
+    : (`${retentionSeconds}` as BufferRetentionMode)
+  const trimmedRetention = retentionDraft.trim()
+  const parsedRetention = /^\d+$/.test(trimmedRetention) ? Number(trimmedRetention) : Number.NaN
+  const retentionDraftValid = Number.isSafeInteger(parsedRetention)
+    && parsedRetention >= MIN_BUFFER_RETENTION_SECONDS
+    && parsedRetention <= MAX_BUFFER_RETENTION_SECONDS
+  const autoAlignCap = autoAlignMaxOffsetForRetention(retentionSeconds)
+  const activeLocalRetentions = SOURCE_ROLES
+    .filter((role) => Boolean(media[role].descriptor?.url.includes('/buffer/')))
+    .map((role) => offsetLimits[role])
+  const pendingReloadRetentions = [...new Set(activeLocalRetentions.filter((active) => active !== retentionSeconds))]
+  const handleRetentionMode = (mode: BufferRetentionMode): void => {
+    if (mode === 'custom') {
+      setCustomRetentionOpen(true)
+      setRetentionDraft(String(retentionSeconds))
+      return
+    }
+    const next = Number(mode)
+    setCustomRetentionOpen(false)
+    setRetentionDraft(String(next))
+    session.updateSettings({ bufferRetentionSeconds: next })
+  }
+  const handleRetentionInput = (raw: string): void => {
+    setRetentionDraft(raw)
+    const trimmed = raw.trim()
+    if (!/^\d+$/.test(trimmed)) return
+    const next = Number(trimmed)
+    if (next >= MIN_BUFFER_RETENTION_SECONDS && next <= MAX_BUFFER_RETENTION_SECONDS) {
+      session.updateSettings({ bufferRetentionSeconds: next })
+    }
+  }
+  const handleRetentionBlur = (): void => {
+    if (!retentionDraftValid) {
+      setRetentionDraft(String(retentionSeconds))
+    }
+  }
   return (
     <Group title="对齐">
       <div className="field-stack"><span className="field-label">匹配方式</span><MatchMethodSelect /></div>
+      <div className="field-stack">
+        <span className="field-label">本地回看缓存</span>
+        <Segmented
+          label="本地回看缓存"
+          value={retentionMode}
+          onChange={handleRetentionMode}
+          options={BUFFER_RETENTION_OPTIONS}
+        />
+        {retentionMode === 'custom' && (
+          <div className="auto-switch-custom">
+            <Range
+              label="缓存时长"
+              value={retentionSeconds}
+              min={MIN_BUFFER_RETENTION_SECONDS}
+              max={MAX_BUFFER_RETENTION_SECONDS}
+              step={10}
+              format={formatBufferRetentionLabel}
+              onChange={(value) => {
+                setRetentionDraft(String(value))
+                session.updateSettings({ bufferRetentionSeconds: value })
+              }}
+            />
+            <div className="buffer-retention-input-row">
+              <label className="buffer-retention-input">
+                <span className="muted">精确秒数</span>
+                <input
+                  type="number"
+                  className="text-input"
+                  inputMode="numeric"
+                  aria-label="自定义本地回看缓存秒数"
+                  aria-invalid={!retentionDraftValid}
+                  min={MIN_BUFFER_RETENTION_SECONDS}
+                  max={MAX_BUFFER_RETENTION_SECONDS}
+                  step={1}
+                  value={retentionDraft}
+                  onChange={(event) => handleRetentionInput(event.target.value)}
+                  onBlur={handleRetentionBlur}
+                />
+                <span className="muted">秒</span>
+              </label>
+              <button
+                type="button"
+                className="btn-quiet small"
+                disabled={retentionSeconds === DEFAULT_BUFFER_RETENTION_SECONDS}
+                onClick={() => {
+                  setRetentionDraft(String(DEFAULT_BUFFER_RETENTION_SECONDS))
+                  session.updateSettings({ bufferRetentionSeconds: DEFAULT_BUFFER_RETENTION_SECONDS })
+                }}
+              >
+                恢复默认（3 分钟）
+              </button>
+            </div>
+            {!retentionDraftValid && (
+              <p className="form-error">请输入 {MIN_BUFFER_RETENTION_SECONDS} 到 {MAX_BUFFER_RETENTION_SECONDS} 之间的整数秒</p>
+            )}
+          </div>
+        )}
+        <p className="muted">
+          {retentionSeconds > autoAlignCap
+            ? `手动回退上限随缓存放宽至 ±${retentionSeconds} 秒，自动画面匹配最高支持 ${autoAlignCap} 秒；修改后下次载入直播生效（高码率长缓存会占用更多临时磁盘空间）`
+            : `同时决定最大对齐与回退范围（当前 ±${retentionSeconds} 秒）；修改后下次载入直播生效`}
+        </p>
+        {pendingReloadRetentions.length > 0 && (
+          <p className="muted" role="status">
+            当前播放中的直播仍沿用 {pendingReloadRetentions.map((value) => `${value} 秒`).join(' / ')}缓存，重新载入后将使用新的 {retentionSeconds} 秒设置
+          </p>
+        )}
+      </div>
       <Switch label="画面不一致时自动切解说"
         detail={audioMode ? '音频匹配模式下已暂停，切回「画面指纹」自动恢复' : '对齐后若两路画面持续不一致，自动切换到解说画面'}
         disabled={audioMode}
@@ -992,6 +1139,7 @@ function Network(): React.ReactNode {
   const [fieldErrors, setFieldErrorsState] = useState<Partial<Record<ProxyUrlKey, string>>>({})
   const [pendingCustomRouting, setPendingCustomRoutingState] = useState(false)
   const [statusMessage, setStatusMessage] = useState('')
+  const [refreshingProxy, setRefreshingProxy] = useState(false)
   const [error, setError, errorDetail] = useErrorState()
   const [loadError, setLoadError, loadErrorDetail] = useErrorState()
 
@@ -1000,6 +1148,7 @@ function Network(): React.ReactNode {
   const fieldErrorsRef = useRef<Partial<Record<ProxyUrlKey, string>>>({})
   const pendingCustomRoutingRef = useRef(false)
   const readVersionRef = useRef(0)
+  const refreshRequestRef = useRef(0)
   const refreshAfterSaveRef = useRef(false)
 
   const setSaved = (next: NetworkPreferenceState): void => {
@@ -1032,8 +1181,10 @@ function Network(): React.ReactNode {
 
   const refresh = async (): Promise<void> => {
     const version = ++readVersionRef.current
+    const refreshId = ++refreshRequestRef.current
     const current = () => mounted.current && version === readVersionRef.current
     setLoadError('')
+    setRefreshingProxy(true)
     try {
       const result = await apiClient.getNetworkPreferences()
       if (!current()) return
@@ -1051,6 +1202,8 @@ function Network(): React.ReactNode {
       }
     } catch (caught) {
       if (current()) setLoadError(displayError(caught, '网络设置读取失败，请重试'))
+    } finally {
+      if (mounted.current && refreshId === refreshRequestRef.current) setRefreshingProxy(false)
     }
   }
 
@@ -1064,6 +1217,8 @@ function Network(): React.ReactNode {
       }
       if (event.kind === 'saved') {
         readVersionRef.current++
+        refreshRequestRef.current++
+        setRefreshingProxy(false)
         setSaved(event.value)
         if (event.patch.media?.routing === 'custom' && !networkSaveQueue.queued?.media?.routing) {
           setPendingCustomRouting(false)
@@ -1100,7 +1255,7 @@ function Network(): React.ReactNode {
       else void refresh()
     })
     void refresh()
-    return () => { readVersionRef.current++; releaseQueue(); unsubscribe() }
+    return () => { readVersionRef.current++; refreshRequestRef.current++; releaseQueue(); unsubscribe() }
   }, [])
 
   const enqueuePatch = (patch: NetworkPreferencePatch): void => {
@@ -1257,15 +1412,27 @@ function Network(): React.ReactNode {
     <Group title="网络">
       <div className="row-split">
         <span>系统代理</span>
-        <span className="muted">{loadError ? '读取失败' : proxy ? PROXY_NAME[proxy.type] : '正在读取'}</span>
+        <span className="row-end">
+          <span className="muted">{loadError ? '读取失败' : proxy ? PROXY_NAME[proxy.type] : '正在读取'}</span>
+          <button
+            className="btn-quiet small"
+            type="button"
+            disabled={refreshingProxy || networkSaveQueue.saving}
+            onClick={() => void refresh()}
+          >
+            {refreshingProxy ? '检测中…' : '重新检测'}
+          </button>
+        </span>
       </div>
       {proxy?.fallbackReason === 'socks4-unsupported' && (
-        <p className="note-warn">不支持 SOCKS4，请改用 HTTP 或 SOCKS5 代理</p>
+        <p className="note-warn">系统代理被识别为 SOCKS4（Windows 系统代理中的纯 SOCKS 配置通常会按 SOCKS4 返回），暂不支持；请在代理软件改用 HTTP／混合端口，或在下方将「取流连接方式」改为「自定义代理」（支持 socks5://）或「全部直接连接」。</p>
       )}
       {proxy?.fallbackReason === 'proxy-type-unsupported' && (
-        <p className="note-warn">不支持当前系统代理，请改用 HTTP 或 SOCKS5 代理</p>
+        <p className="note-warn">当前系统代理类型不受支持或地址无效；如已关闭代理软件仍提示此问题，请检查系统代理是否残留失效配置，或在下方将「取流连接方式」改为「全部直接连接」或「自定义代理」。</p>
       )}
-      {proxy?.fallbackReason === 'proxy-resolution-failed' && <p className="note-warn">无法读取系统代理，请检查系统代理设置</p>}
+      {proxy?.fallbackReason === 'proxy-resolution-failed' && (
+        <p className="note-warn">无法读取系统代理，请检查系统代理或 PAC 设置，也可在下方直接切换为「全部直接连接」或「自定义代理」。</p>
+      )}
       {credentialsUnavailable && (
         <div className="field-stack">
           <p className="note-warn">
@@ -1285,7 +1452,7 @@ function Network(): React.ReactNode {
           </div>
         </div>
       )}
-      <p className="muted">修改后自动保存，下次载入直播间或片源生效。选择「按平台连接」时，YouTube 和 Twitch 默认使用系统代理，也可分别指定专用代理。</p>
+      <p className="muted">修改后自动保存，下次载入直播间或片源生效。选择「按平台连接」时，YouTube 和 Twitch 默认使用系统代理，也可分别指定专用代理；如关闭代理软件后仍提示无法连接代理，可点击「重新检测」确认系统未残留代理，或改选「全部直接连接」。</p>
       {saved && (
         <div className="field-stack">
           <Switch

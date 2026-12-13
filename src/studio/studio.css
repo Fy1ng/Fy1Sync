@@ -583,6 +583,24 @@ button {
   gap: 12px;
 }
 
+.studio .buffer-retention-input-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.studio .buffer-retention-input {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.studio .buffer-retention-input .text-input {
+  width: 96px;
+}
+
 /* ---------- popovers ---------- */
 
 /* Native popovers in the top layer, placed against their trigger (anchor positioning) and
@@ -708,7 +726,7 @@ button {
   z-index: -1;
 }
 
-/* Keep the secondary <video> live-painted (not opacity:0 / behind stage) while mirrored into the popout. */
+/* Keep the secondary <video> live-painted on non-Windows platforms while mirrored into the popout. */
 .studio .pip-parked.is-live {
   width: 2px;
   height: 2px;
@@ -764,13 +782,13 @@ button {
   transform: scale(0.9);
 }
 
-/* Drop idle backdrop-filter passes and blinking dots while chrome is hidden above fullscreen video. */
-.studio:fullscreen .theater[data-chrome='off']:not(:has(.pop[data-open])) :is(.topbar, .dock) :is(.btn-glass, .icon-btn.glass, .chip, .chip-swap, .capsule, .prompt),
-.studio:fullscreen .theater[data-chrome='off']:not(:has(.pop[data-open])) .quick-say[data-open='false']:not([data-dragging='true']) .quick-say-tab {
+/* Drop idle backdrop-filter passes and blinking dots while chrome is hidden above video. */
+.studio .theater[data-chrome='off']:not(:has(.pop[data-open])) :is(.topbar, .dock) :is(.btn-glass, .icon-btn.glass, .chip, .chip-swap, .capsule, .prompt),
+.studio .theater[data-chrome='off']:not(:has(.pop[data-open])) .quick-say[data-open='false']:not([data-dragging='true']) .quick-say-tab {
   backdrop-filter: none;
 }
 
-.studio:fullscreen .theater[data-chrome='off']:not(:has(.pop[data-open])) .topbar .chip[data-status='loading'] .chip-dot {
+.studio .theater[data-chrome='off']:not(:has(.pop[data-open])) .topbar .chip[data-status='loading'] .chip-dot {
   animation: none;
 }
 
@@ -2096,7 +2114,7 @@ button {
   opacity: 0;
 }
 
-.studio:fullscreen .theater[data-chrome='off']:not(:has(.pop[data-open])) .pip:not([data-dragging='true']) .pip-action {
+.studio .theater[data-chrome='off']:not(:has(.pop[data-open])) .pip:not([data-dragging='true']) .pip-action {
   backdrop-filter: none;
 }
 

@@ -74,6 +74,8 @@ export type ResolvedStream = {
   audioCodec?: 'eac3'
   /** Monotonic local buffer generation assigned by Acquisition; unchanged on buffer-preserving no-ops. */
   bufferGeneration?: number
+  /** Local DVR retention window (seconds) configured for this locally buffered stream. */
+  bufferRetainSeconds?: number
   /** Immutable Acquisition producer identity; constant across internal reconnects and URL/codec rotations. */
   producerId?: number
   /** True when served by experimental sub-second CMAF / LL-HLS local DVR buffering. */

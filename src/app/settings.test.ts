@@ -518,3 +518,25 @@ describe('performanceMode setting', () => {
     }
   })
 })
+
+describe('bufferRetentionSeconds setting', () => {
+  it('defaults to 180 s, clamps out-of-range values to 30..600 s, rounds fractional inputs, and repairs invalid types', () => {
+    const storage = fakeStorage()
+    expect(DEFAULT_SETTINGS.bufferRetentionSeconds).toBe(180)
+    expect(loadSettings(storage).bufferRetentionSeconds).toBe(180)
+
+    saveSettings({ ...DEFAULT_SETTINGS, bufferRetentionSeconds: 300 }, storage)
+    expect(loadSettings(storage).bufferRetentionSeconds).toBe(300)
+
+    expect(mergeSettings({ bufferRetentionSeconds: 30 }).bufferRetentionSeconds).toBe(30)
+    expect(mergeSettings({ bufferRetentionSeconds: 600 }).bufferRetentionSeconds).toBe(600)
+    expect(mergeSettings({ bufferRetentionSeconds: 10 }).bufferRetentionSeconds).toBe(30)
+    expect(mergeSettings({ bufferRetentionSeconds: 1200 }).bufferRetentionSeconds).toBe(600)
+    expect(mergeSettings({ bufferRetentionSeconds: 120.4 }).bufferRetentionSeconds).toBe(120)
+    expect(mergeSettings({ bufferRetentionSeconds: 120.6 }).bufferRetentionSeconds).toBe(121)
+
+    for (const invalid of [null, undefined, '300', true, Number.NaN, Number.POSITIVE_INFINITY, {}, []]) {
+      expect(mergeSettings({ bufferRetentionSeconds: invalid }).bufferRetentionSeconds).toBe(180)
+    }
+  })
+})

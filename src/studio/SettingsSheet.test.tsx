@@ -1614,4 +1614,152 @@ describe('decoding hardware acceleration safe-mode status and recovery', () => {
     expect(session.settings.showManualAdjustControls).toBe(false)
     expect(loadSettings().showManualAdjustControls).toBe(false)
   })
+
+  it('displays calm keepalive status for manual YouTube import with youtubeKeepalive enabled', async () => {
+    const base = { douyu: anonymous, bilibili: anonymous, huya: anonymous, douyin: anonymous, twitch: anonymous }
+    vi.spyOn(apiClient, 'loginStatus').mockResolvedValue({
+      ok: true,
+      value: {
+        ...base,
+        youtube: {
+          ...anonymous,
+          loggedIn: true,
+          loginSource: 'browser-import',
+          youtubeKeepalive: true,
+          nickname: '无痕保活频道',
+          cookieCount: 4,
+          authKeysPresent: ['LOGIN_INFO', 'SAPISID'],
+        },
+      },
+    })
+    mount()
+    section('账号')
+    platform('YouTube')
+    expect(await screen.findByText('（手动导入 · 自动续期）')).toBeInTheDocument()
+    expect(screen.getByText(/当前手动导入的登录态已开启后台自动续期/)).toBeInTheDocument()
+    expect(screen.queryByText('（浏览器导入，易失效）')).toBeNull()
+    expect(screen.getByText(/独立窗口不加载浏览器代理插件.*尝试其他方式/)).toBeInTheDocument()
+  })
+
+  it('refreshes live OS system proxy state on 重新检测 and shows detailed SOCKS4 guidance', async () => {
+    const getPrefs = vi.spyOn(apiClient, 'getNetworkPreferences')
+      .mockResolvedValueOnce({
+        ok: true,
+        value: {
+          ...networkPreferences,
+          systemProxy: { type: 'SOCKS', fallbackReason: 'socks4-unsupported' },
+        },
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        value: {
+          ...networkPreferences,
+          systemProxy: { type: 'direct' },
+        },
+      })
+    mount()
+    generalPage('网络')
+    expect(await screen.findByText(/系统代理被识别为 SOCKS4.*HTTP／混合端口.*自定义代理/)).toBeInTheDocument()
+    const refreshBtn = screen.getByRole('button', { name: '重新检测' })
+    expect(refreshBtn).toBeEnabled()
+    fireEvent.click(refreshBtn)
+    await waitFor(() => expect(getPrefs).toHaveBeenCalledTimes(2))
+    expect(await screen.findByText('未设置，直接连接')).toBeInTheDocument()
+    expect(screen.queryByText(/系统代理被识别为 SOCKS4/)).toBeNull()
+  })
+
+  it('re-enables 重新检测 even when an auto-save completes while a manual refresh request is still in flight', async () => {
+    let finishSecondRead!: (result: { ok: true; value: NetworkPreferenceState }) => void
+    const getPrefs = vi.spyOn(apiClient, 'getNetworkPreferences')
+      .mockResolvedValueOnce({ ok: true, value: networkPreferences })
+      .mockImplementationOnce(() => new Promise(resolve => { finishSecondRead = resolve }))
+    const save = vi.spyOn(apiClient, 'setNetworkPreferences').mockResolvedValueOnce({
+      ok: true,
+      value: { ...networkPreferences, domesticRouting: 'system' },
+    })
+
+    mount()
+    generalPage('网络')
+    const refreshBtn = await screen.findByRole('button', { name: '重新检测' })
+    expect(refreshBtn).toBeEnabled()
+
+    // Start manual refresh (stays in flight).
+    fireEvent.click(refreshBtn)
+    await waitFor(() => expect(getPrefs).toHaveBeenCalledTimes(2))
+    expect(screen.getByRole('button', { name: '检测中…' })).toBeDisabled()
+
+    // Trigger an auto-save that resolves BEFORE the earlier refresh completes.
+    fireEvent.click(screen.getByRole('switch', { name: /^国内平台直接连接/ }))
+    await waitFor(() => expect(save).toHaveBeenCalledTimes(1))
+    await screen.findByText('已自动保存')
+
+    // Refresh button must already be restored and stay enabled after the stale read finishes.
+    expect(screen.getByRole('button', { name: '重新检测' })).toBeEnabled()
+    await act(async () => { finishSecondRead({ ok: true, value: networkPreferences }) })
+    expect(screen.getByRole('button', { name: '重新检测' })).toBeEnabled()
+  })
+
+  it('configures 本地回看缓存 under 对齐 settings with presets, custom validation, dynamic alignment hints, and pending-reload notice', async () => {
+    const { session } = mount()
+    // Mount an active local buffered stream at default 180 s before opening settings adjustments.
+    await act(async () => {
+      await session.loadSource('official', {
+        kind: 'hls',
+        url: 'app://app/buffer/s1/official/g1/index.m3u8',
+        input: 'https://live.bilibili.com/6',
+        label: 'B站 6',
+        loop: false,
+        viaProxy: false,
+        platform: 'bilibili',
+        bufferRetainSeconds: 180,
+      })
+    })
+
+    generalPage('对齐')
+    const group = screen.getByRole('radiogroup', { name: '本地回看缓存' })
+    for (const label of ['1 分钟', '3 分钟', '5 分钟', '10 分钟', '自定义']) {
+      expect(within(group).getByRole('radio', { name: label })).toBeInTheDocument()
+    }
+    expect(within(group).getByRole('radio', { name: '3 分钟' })).toBeChecked()
+    expect(session.settings.bufferRetentionSeconds).toBe(180)
+    expect(screen.getByText(/同时决定最大对齐与回退范围（当前 ±180 秒）；修改后下次载入直播生效/)).toBeInTheDocument()
+    expect(screen.queryByRole('status')).toBeNull()
+
+    // Select 5 分钟 (300 s): updates saved setting, displays >180 s split-cap hint AND active-stream pending-reload notice.
+    await act(async () => { fireEvent.click(within(group).getByRole('radio', { name: '5 分钟' })) })
+    expect(session.settings.bufferRetentionSeconds).toBe(300)
+    expect(loadSettings().bufferRetentionSeconds).toBe(300)
+    expect(screen.getByText(/手动回退上限随缓存放宽至 ±300 秒，自动画面匹配最高支持 180 秒/)).toBeInTheDocument()
+    expect(screen.getByRole('status')).toHaveTextContent('当前播放中的直播仍沿用 180 秒缓存，重新载入后将使用新的 300 秒设置')
+
+    // Active buffered stream keeps its mounted 180 s limit ("下次生效").
+    expect(session.flush().offsetLimits.official).toBe(180)
+
+    // Switch to 自定义: reveals slider, exact numeric input, validation, blur recovery, and reset button.
+    await act(async () => { fireEvent.click(within(group).getByRole('radio', { name: '自定义' })) })
+    const input = screen.getByRole('spinbutton', { name: '自定义本地回看缓存秒数' })
+    expect(input).toHaveValue(300)
+
+    // Enter invalid value (< 30) -> shows error and does NOT overwrite saved setting; blur restores valid value.
+    await act(async () => { fireEvent.change(input, { target: { value: '15' } }) })
+    expect(input).toHaveAttribute('aria-invalid', 'true')
+    expect(screen.getByText('请输入 30 到 600 之间的整数秒')).toBeInTheDocument()
+    expect(session.settings.bufferRetentionSeconds).toBe(300)
+
+    await act(async () => { fireEvent.blur(input) })
+    expect(input).toHaveValue(300)
+    expect(input).toHaveAttribute('aria-invalid', 'false')
+
+    // Enter valid custom value (90 s) -> persists immediately and updates hint.
+    await act(async () => { fireEvent.change(input, { target: { value: '90' } }) })
+    expect(session.settings.bufferRetentionSeconds).toBe(90)
+    expect(loadSettings().bufferRetentionSeconds).toBe(90)
+    expect(screen.getByText(/当前 ±90 秒/)).toBeInTheDocument()
+
+    // Click 恢复默认（3 分钟）-> resets to 180 s and clears pending-reload notice since mounted stream is 180 s.
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: '恢复默认（3 分钟）' })) })
+    expect(session.settings.bufferRetentionSeconds).toBe(180)
+    expect(loadSettings().bufferRetentionSeconds).toBe(180)
+    expect(screen.queryByRole('status')).toBeNull()
+  })
 })

@@ -141,8 +141,10 @@ export async function loadSource(
 ): Promise<void> {
   const chip = page.locator(`.chip[data-role="${role}"]`)
   if (await sourceDialog(page).isVisible()) {
+    await dismissOnboardingIfVisible(page)
     const dialog = sourceDialog(page)
     await dialog.getByRole('radiogroup', { name: '添加到' }).getByRole('radio', { name: new RegExp(`^${role === 'official' ? '画面' : '解说'}`) }).click()
+    await dismissOnboardingIfVisible(page)
     await dialog.getByRole('textbox', { name: '直播间链接' }).fill(url)
     const platform = dialog.getByRole('radiogroup', { name: '选择房间号所属平台' })
     if (await platform.isVisible()) await platform.getByRole('radio', { name: '斗鱼', exact: true }).click()

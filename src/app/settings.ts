@@ -14,7 +14,11 @@ import type { DanmakuArea } from '../core/danmakuLanes'
 import { DEFAULT_FILTER_SETTINGS, type DanmakuFilterSettings } from '../core/danmakuFilter'
 import { normalizeSteps } from '../ui/controls/manualOffset'
 import type { RoiRect } from '../core/profileSchema'
-import type { SourceRole } from '../core/types'
+import {
+  DEFAULT_BUFFER_RETENTION_SECONDS,
+  normalizeBufferRetentionSeconds,
+  type SourceRole,
+} from '../core/types'
 import { normalizeBasicClockMemory, type BasicClockMemoryEntry } from '../core/basicClockMemory'
 import {
   DEFAULT_AUTO_SWITCH_SENSITIVITY,
@@ -84,6 +88,8 @@ export interface AppSettings {
   basicClockMemory: BasicClockMemoryEntry[]
   detectWindowSeconds: number
   seekThresholdSeconds: number
+  /** Local DVR buffer retention window (seconds), applied on next stream load; sync offset limits follow this. */
+  bufferRetentionSeconds: number
   sidebarVisible: boolean
   /** Global default quality preference: true picks highest available across platforms; false caps auto-load to <=1080p/standard original. */
   autoHighestQuality: boolean
@@ -133,6 +139,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   basicClockMemory: [],
   detectWindowSeconds: 3,
   seekThresholdSeconds: 0.5,
+  bufferRetentionSeconds: DEFAULT_BUFFER_RETENTION_SECONDS,
   sidebarVisible: true,
   autoHighestQuality: true,
   performanceMode: false,
@@ -259,6 +266,7 @@ export function mergeSettings(raw: unknown): AppSettings {
     // Only 2 s and 3 s windows are offered; anything else came from a bad blob.
     detectWindowSeconds: stored.detectWindowSeconds === 2 ? 2 : 3,
     seekThresholdSeconds: clamp(stored.seekThresholdSeconds, 0.2, 2, 0.5),
+    bufferRetentionSeconds: normalizeBufferRetentionSeconds(stored.bufferRetentionSeconds, defaults.bufferRetentionSeconds),
     sidebarVisible: boolean(stored.sidebarVisible, defaults.sidebarVisible),
     autoHighestQuality,
     performanceMode: boolean(stored.performanceMode, defaults.performanceMode),

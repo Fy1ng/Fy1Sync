@@ -8,7 +8,7 @@ import { SessionProvider } from '../app/SessionContext'
 import { ComposerProvider } from './composer'
 import { DanmakuActionsProvider } from './danmakuActions'
 import { ScrollingLayer } from './danmakuLayer'
-import { DanmakuStage } from './DanmakuStage'
+import { DanmakuStage, DEFAULT_MAX_ACTIVE_DANMAKU } from './DanmakuStage'
 import { SourceLoaderProvider } from './sources'
 
 const sessions: Session[] = []
@@ -494,20 +494,65 @@ describe('DanmakuStage fullscreen measurement recovery', () => {
       vi.useRealTimers()
     }
   })
+
+  it('bounds concurrent scrolling bullets to DEFAULT_MAX_ACTIVE_DANMAKU in default mode while keeping merged counts working', async () => {
+    let nextFrame: FrameRequestCallback | null = null
+    vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) => {
+      nextFrame = cb
+      return 1
+    })
+    vi.stubGlobal('cancelAnimationFrame', vi.fn())
+    vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(1920)
+    vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(4000)
+
+    const session = new Session({
+      createSampler: () => null,
+      storage: { getItem: () => null, setItem() {} },
+    })
+    sessions.push(session)
+    session.updateSettings({ danmaku: { area: 'full', fontSize: 18, maxLines: 0 }, performanceMode: false })
+    session.connectDanmaku('huya:660000')
+    session.flush()
+
+    const { container } = render(
+      <SessionProvider session={session}>
+        <SourceLoaderProvider>
+          <ComposerProvider>
+            <DanmakuActionsProvider onOpenRecords={() => {}}>
+              <DanmakuStage onReply={() => {}} />
+            </DanmakuActionsProvider>
+          </ComposerProvider>
+        </SourceLoaderProvider>
+      </SessionProvider>,
+    )
+    await act(async () => { await Promise.resolve() })
+
+    act(() => {
+      for (let i = 0; i < DEFAULT_MAX_ACTIVE_DANMAKU + 30; i += 1) {
+        session.pushDanmaku({ text: `高密弹幕-${i}`, user: `u${i}`, color: '#fff', platform: 'huya' })
+      }
+      nextFrame?.(1_000)
+      session.flush()
+    })
+
+    expect(container.querySelectorAll('.danmaku-item').length).toBe(DEFAULT_MAX_ACTIVE_DANMAKU)
+  })
 })
 
 describe('fullscreen danmaku compositing stylesheet invariants', () => {
-  it('isolates the video host and promotes main and PiP danmaku layers to dedicated compositing layers', () => {
+  it('isolates the video host, drops idle backdrop-filter across windowed and fullscreen modes, and isolates danmaku items', () => {
     const renderersCss = readFileSync(resolve(__dirname, 'renderers.css'), 'utf8')
     const studioCss = readFileSync(resolve(__dirname, 'studio.css'), 'utf8')
     const pipCss = readFileSync(resolve(__dirname, 'pip/pip.css'), 'utf8')
 
     expect(renderersCss).toMatch(/\.danmaku-layer\s*\{[^}]*z-index:\s*5;[^}]*isolation:\s*isolate;[^}]*contain:\s*layout style paint;[^}]*transform:\s*translateZ\(0\);[^}]*backface-visibility:\s*hidden;/s)
-    expect(renderersCss).toMatch(/\.danmaku-item\s*\{[^}]*will-change:\s*transform;[^}]*backface-visibility:\s*hidden;/s)
+    expect(renderersCss).toMatch(/\.danmaku-item\s*\{[^}]*text-shadow:\s*0 1px 2px rgb\(0 0 0 \/ 92%\);[^}]*contain:\s*layout style;[^}]*will-change:\s*transform;[^}]*backface-visibility:\s*hidden;/s)
     expect(studioCss).toMatch(/\.studio\s+\.theater-main\s*\{[^}]*z-index:\s*0;[^}]*isolation:\s*isolate;/s)
     expect(studioCss).toMatch(/\.studio\s+\.theater\[data-chrome='off'\]:not\(:has\(\.pop\[data-open\]\)\)\s+\.danmaku-stage\s+\.danmaku-item:not\(\.is-held\)\s*\{[^}]*cursor:\s*none;/s)
-    expect(studioCss).toMatch(/\.studio:fullscreen\s+\.theater\[data-chrome='off'\]:not\(:has\(\.pop\[data-open\]\)\)\s+:is\(\.topbar,\s*\.dock\)\s+:is\([^)]*\.capsule[^)]*\.prompt[^)]*\),\s*\.studio:fullscreen\s+\.theater\[data-chrome='off'\]:not\(:has\(\.pop\[data-open\]\)\)\s+\.quick-say\[data-open='false'\]:not\(\[data-dragging='true'\]\)\s+\.quick-say-tab\s*\{[^}]*backdrop-filter:\s*none;/s)
+    expect(studioCss).toMatch(/\.studio\s+\.theater\[data-chrome='off'\]:not\(:has\(\.pop\[data-open\]\)\)\s+:is\(\.topbar,\s*\.dock\)\s+:is\([^)]*\.capsule[^)]*\.prompt[^)]*\),\s*\.studio\s+\.theater\[data-chrome='off'\]:not\(:has\(\.pop\[data-open\]\)\)\s+\.quick-say\[data-open='false'\]:not\(\[data-dragging='true'\]\)\s+\.quick-say-tab\s*\{[^}]*backdrop-filter:\s*none;/s)
+    expect(studioCss).toMatch(/\.studio\s+\.theater\[data-chrome='off'\]:not\(:has\(\.pop\[data-open\]\)\)\s+\.pip:not\(\[data-dragging='true'\]\)\s+\.pip-action\s*\{[^}]*backdrop-filter:\s*none;/s)
     expect(pipCss).toMatch(/\.pip-page\s+\.pip-video\s*\{[^}]*z-index:\s*0;[^}]*isolation:\s*isolate;/s)
     expect(pipCss).toMatch(/\.pip-page\s+\.pip-danmaku\s*\{[^}]*z-index:\s*1;[^}]*isolation:\s*isolate;[^}]*contain:\s*layout style paint;[^}]*transform:\s*translateZ\(0\);[^}]*backface-visibility:\s*hidden;/s)
+    expect(pipCss).toMatch(/\.pip-page\s+\.pip-dm\s*\{[^}]*contain:\s*layout style;[^}]*will-change:\s*transform;[^}]*backface-visibility:\s*hidden;/s)
   })
 })

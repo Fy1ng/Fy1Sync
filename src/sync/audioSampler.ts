@@ -1,4 +1,4 @@
-import { SOURCE_ROLES, type SourceRole } from '../core/types'
+import { MAX_OFFSET_SECONDS, resolveOffsetLimits, SOURCE_ROLES, type OffsetLimit, type SourceRole } from '../core/types'
 import { DEBUG_BUILD } from '../core/buildMode'
 import { AUDIO_RATE, blockSpectrumDbfs } from './audioMatch'
 import { WAVE_BUCKETS, WAVE_BUCKET_SAMPLES, waveEnvelope, type AudioProbe, type AudioMonitorSnapshot, type SpectrumPair } from './audioMonitor'
@@ -11,6 +11,7 @@ interface Options {
   video(role: SourceRole): HTMLVideoElement
   revision(role: SourceRole): string
   paused(): boolean
+  maxOffsetSeconds?: () => OffsetLimit
   onStatus(status: string): void
 }
 type CaptureVideo = HTMLVideoElement & { captureStream?: () => MediaStream }
@@ -297,13 +298,21 @@ export class AudioSampler implements MatchSampler {
         const match = probe?.match
         if (match?.ok) {
           const total = request.appliedOffsetSeconds + match.lag
-          if (!Number.isFinite(total) || Math.abs(total) > 60) {
+          const round = (value: number): number => Math.round(value * 1000) / 1000
+          const limits = resolveOffsetLimits(this.options.maxOffsetSeconds?.() ?? MAX_OFFSET_SECONDS)
+          const directionalLimit = Number.isFinite(total)
+            ? (total >= 0 ? limits.official : limits.commentary)
+            : Math.max(limits.official, limits.commentary)
+          if (!Number.isFinite(total) || Math.abs(round(total)) > directionalLimit) {
             return {
               samples,
               reason: 'offset-out-of-range',
-              ...(Number.isFinite(match.lag) ? { measuredResidualSeconds: Math.round(match.lag * 1000) / 1000 } : {}),
-              ...(Number.isFinite(total) ? { measuredOffsetSeconds: Math.round(total * 1000) / 1000 } : {}),
-              message: '两路偏差超出 60 秒可调整范围',
+              limitSeconds: directionalLimit,
+              ...(Number.isFinite(match.lag) ? { measuredResidualSeconds: round(match.lag) } : {}),
+              ...(Number.isFinite(total) ? { measuredOffsetSeconds: round(total) } : {}),
+              message: Number.isFinite(total)
+                ? `两路相差约 ${Math.round(Math.abs(total))} 秒（最多支持 ${directionalLimit} 秒），请确认是同一局或先追新`
+                : `两路偏差超出 ${directionalLimit} 秒可调整范围，请确认是同一局或先追新`,
             }
           }
           this.options.onStatus('已找到共同声音')

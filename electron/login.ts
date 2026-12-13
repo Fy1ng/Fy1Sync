@@ -20,12 +20,16 @@ export type LoginErrorCode = 'chrome-not-found' | 'login-busy' | 'login-cancelle
 export class LoginError extends Error {
   readonly detail?: import('../src/core/errorDetails').ErrorDetails
   constructor(readonly code: LoginErrorCode, platform?: LoginPlatform, cause?: unknown) {
-    super(platform === 'douyin' && code === 'login-failed' ? '抖音登录未完成，请在应用内重试' : { 'chrome-not-found': '未找到系统 Chrome、Edge 或 Firefox 浏览器，请先安装其中之一后重试',
-      'login-busy': '该平台正在登录，请先关闭已有的登录页面', 'login-cancelled': '登录已取消',
-      'login-failed': '平台登录或账号读取失败，请关闭此平台的登录页面后重试',
-      'login-incomplete': '登录未完成，原账号已保留，请重试',
-      'cookie-storage-failed': '登录信息保存失败，请重试',
-      'proxy-unsupported': '当前 YouTube 自定义代理包含鉴权或不被所选登录浏览器支持，请改用无鉴权的本地 HTTP/SOCKS5 代理或换用 Chrome/Edge 后重试' }[code])
+    super(platform === 'douyin' && code === 'login-failed'
+      ? '抖音登录未完成，请在应用内重试'
+      : platform === 'youtube' && code === 'login-incomplete'
+        ? 'YouTube 登录未完成，原账号已保留。请在弹出的浏览器窗口完成登录后再关闭该窗口；如页面加载不出内容，请先确认系统代理或 YouTube 专用代理已生效'
+        : { 'chrome-not-found': '未找到系统 Chrome、Edge 或 Firefox 浏览器，请先安装其中之一后重试',
+          'login-busy': '该平台正在登录，请先关闭已有的登录页面', 'login-cancelled': '登录已取消',
+          'login-failed': '平台登录或账号读取失败，请关闭此平台的登录页面后重试',
+          'login-incomplete': '登录未完成，原账号已保留，请重试',
+          'cookie-storage-failed': '登录信息保存失败，请重试',
+          'proxy-unsupported': '当前 YouTube 自定义代理包含鉴权或不被所选登录浏览器支持，请改用无鉴权的本地 HTTP/SOCKS5 代理或换用 Chrome/Edge 后重试' }[code])
     this.name = 'LoginError'
     if (cause !== undefined) this.detail = diagnosticDetails(cause)
   }
@@ -38,6 +42,7 @@ export interface SystemLoginBrowser {
 
 export interface BrowserLoginDriver {
   login(executable: string, profile: string, platform: LoginPlatform, signal: AbortSignal, destination?: LoginDestination, browser?: LoginBrowserKind): Promise<BrowserCookie[]>
+  resolveProxy?(platform: LoginPlatform): LoginBrowserProxy | undefined | Promise<LoginBrowserProxy | undefined>
 }
 export interface LoginManagerOptions extends CookieStoreOptions {
   driver?: BrowserLoginDriver
@@ -45,6 +50,7 @@ export interface LoginManagerOptions extends CookieStoreOptions {
   chromeExecutable?: string
   findChrome?: () => string | undefined
   findBrowser?: () => SystemLoginBrowser | undefined
+  detectDefaultBrowser?: () => Promise<LoginBrowserKind | undefined>
   store?: CookieStore
   douyinSigning?: Pick<DouyinSigningStore,'save'|'load'|'clear'|'dispose'>
   youtubeRotator?: YouTubeCookieRotatorLike
@@ -101,14 +107,28 @@ export function findSystemFirefox(environment: NodeJS.ProcessEnv = process.env, 
   return firstInstalledExecutable(candidates)
 }
 
-export function findSystemBrowser(environment: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): SystemLoginBrowser | undefined {
-  const chrome = findSystemChrome(environment, platform)
-  if (chrome) return { kind: 'chrome', executable: chrome }
-  const edge = findSystemEdge(environment, platform)
-  if (edge) return { kind: 'edge', executable: edge }
-  const firefox = findSystemFirefox(environment, platform)
-  if (firefox) return { kind: 'firefox', executable: firefox }
-  return undefined
+export function findSystemBrowser(
+  environment: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+  preferred?: LoginBrowserKind,
+  proxy?: LoginBrowserProxy,
+): SystemLoginBrowser | undefined {
+  const order: LoginBrowserKind[] = preferred
+    ? [preferred, ...(['chrome', 'edge', 'firefox'] as const).filter(kind => kind !== preferred)]
+    : ['chrome', 'edge', 'firefox']
+  let fallback: SystemLoginBrowser | undefined
+  for (const kind of order) {
+    const executable = kind === 'chrome'
+      ? findSystemChrome(environment, platform)
+      : kind === 'edge'
+        ? findSystemEdge(environment, platform)
+        : findSystemFirefox(environment, platform)
+    if (!executable) continue
+    const candidate: SystemLoginBrowser = { kind, executable }
+    if (!proxy || browserSupportsLoginProxy(kind, proxy)) return candidate
+    if (!fallback) fallback = candidate
+  }
+  return fallback
 }
 
 const CHROME_FLAGS = ['--no-first-run', '--no-default-browser-check', '--disable-sync', '--disable-background-mode']
@@ -153,6 +173,17 @@ function parseUncredentialedBrowserProxy(proxyUrl: string): { scheme: 'http' | '
     throw new LoginError('proxy-unsupported', 'youtube')
   }
   return { scheme, hostname, bareHost, port }
+}
+
+export function browserSupportsLoginProxy(browser: LoginBrowserKind, proxy: LoginBrowserProxy | undefined): boolean {
+  if (!proxy || proxy.kind === 'direct') return true
+  if (proxy.kind === 'unsupported') return false
+  try {
+    const { scheme } = parseUncredentialedBrowserProxy(proxy.proxyUrl)
+    return !(browser === 'firefox' && scheme === 'https')
+  } catch {
+    return false
+  }
 }
 
 export function formatChromiumProxyArgs(proxy: LoginBrowserProxy | undefined): string[] {
@@ -236,18 +267,24 @@ export class ChromeLoginDriver implements BrowserLoginDriver {
     this.platform = options.platform ?? process.platform
   }
 
-  private async hasWindow(pid: number, signal: AbortSignal): Promise<boolean> {
+  private async hasWindow(pid: number, signal: AbortSignal): Promise<boolean | null> {
     cancelled(signal)
     if (this.options.hasWindow) return this.options.hasWindow(pid, signal)
     const executable = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
-    return await new Promise<boolean>((resolve, reject) => {
-      const child = this.spawn(executable, ['-NoProfile', '-NonInteractive', '-Command',
-        `$p = Get-Process -Id ${Number(pid)} -ErrorAction SilentlyContinue; if ($p -and $p.MainWindowHandle -ne 0) { 'yes' } else { 'no' }`], {
-        shell: false, windowsHide: true, env: powershellEnvironment(), stdio: ['ignore', 'pipe', 'ignore'],
-      })
+    return await new Promise<boolean | null>((resolve, reject) => {
+      let child: ChildProcess
+      try {
+        child = this.spawn(executable, ['-NoProfile', '-NonInteractive', '-Command',
+          `$p = Get-Process -Id ${Number(pid)} -ErrorAction SilentlyContinue; if ($p -and $p.MainWindowHandle -ne 0) { 'yes' } else { 'no' }`], {
+          shell: false, windowsHide: true, env: powershellEnvironment(), stdio: ['ignore', 'pipe', 'ignore'],
+        })
+      } catch {
+        resolve(null)
+        return
+      }
       let output = ''
       let settled = false
-      const finish = (error?: LoginError, value = false) => {
+      const finish = (error?: LoginError, value: boolean | null = null) => {
         if (settled) return
         settled = true
         clearTimeout(timer)
@@ -256,14 +293,19 @@ export class ChromeLoginDriver implements BrowserLoginDriver {
         else resolve(value)
       }
       const onAbort = () => { child.kill(); finish(new LoginError('login-cancelled')) }
-      const timer = setTimeout(() => { child.kill(); finish(new LoginError('login-failed')) }, 15_000)
+      // Never abort a live browser login when AV/EDR blocks or stalls PowerShell; degrade to waiting for browser exit.
+      const timer = setTimeout(() => { child.kill(); finish(undefined, null) }, 15_000)
       signal.addEventListener('abort', onAbort, { once: true })
       child.stdout?.on('data', (chunk: Buffer) => {
         output += chunk.toString('utf8')
-        if (output.length > 1024) { child.kill(); finish(new LoginError('login-failed')) }
+        if (output.length > 1024) { child.kill(); finish(undefined, null) }
       })
-      child.once('error', () => finish(new LoginError('login-failed')))
-      child.once('close', code => finish(code === 0 ? undefined : new LoginError('login-failed'), output.trim() === 'yes'))
+      child.once('error', () => finish(undefined, null))
+      child.once('close', code => {
+        if (code !== 0) { finish(undefined, null); return }
+        const trimmed = output.trim()
+        finish(undefined, trimmed === 'yes' ? true : trimmed === 'no' ? false : null)
+      })
       if (signal.aborted) onAbort()
     })
   }
@@ -313,6 +355,7 @@ export class ChromeLoginDriver implements BrowserLoginDriver {
     child.on('error', onError)
     let sawWindow = false
     let disappearedAt = 0
+    let windowProbeUnavailable = false
     const deadline = Date.now() + (this.options.loginTimeoutMs ?? 30 * 60_000)
     try {
       while (!exited) {
@@ -320,11 +363,12 @@ export class ChromeLoginDriver implements BrowserLoginDriver {
         if (Date.now() >= deadline) throw new LoginError('login-failed')
         await delay(this.options.windowPollMs ?? 2_000, signal)
         if (exited) break
-        if (this.platform !== 'win32') continue
+        if (this.platform !== 'win32' || windowProbeUnavailable) continue
         if (!child.pid) throw new LoginError('login-failed')
         const visible = await this.hasWindow(child.pid, signal)
         cancelled(signal)
         if (exited) break
+        if (visible === null) { windowProbeUnavailable = true; disappearedAt = 0; continue }
         if (visible) { sawWindow = true; disappearedAt = 0; continue }
         if (!sawWindow) continue
         if (!disappearedAt) { disappearedAt = Date.now(); continue }
@@ -410,7 +454,7 @@ export class ChromeLoginDriver implements BrowserLoginDriver {
               continue
             }
             closeRequested = true
-            finish(hasAuthenticationCookies(selected, platform) ? undefined : new LoginError('login-incomplete'), selected)
+            finish(hasAuthenticationCookies(selected, platform) ? undefined : new LoginError('login-incomplete', platform), selected)
             writer?.write(`${JSON.stringify({ id: attempts + 1, method: 'Browser.close' })}\0`)
           }
         }
@@ -505,7 +549,16 @@ export class ChromeLoginDriver implements BrowserLoginDriver {
       if (selected && hasAuthenticationCookies(selected, platform)) return selected
       if (attempt < attempts) await delay(this.options.cookieRetryMs ?? 750, signal)
     }
-    throw new LoginError('login-incomplete')
+    throw new LoginError('login-incomplete', platform)
+  }
+
+  async resolveProxy(platform: LoginPlatform): Promise<LoginBrowserProxy | undefined> {
+    if (!this.options.resolveProxy) return undefined
+    try {
+      return await this.options.resolveProxy(platform)
+    } catch {
+      return undefined
+    }
   }
 
   async login(executable: string, profile: string, platform: LoginPlatform, signal: AbortSignal, destination?: LoginDestination, browser: LoginBrowserKind = 'chrome'): Promise<BrowserCookie[]> {
@@ -597,13 +650,25 @@ export class LoginManager {
           })
         } else {
           if (platform === 'bilibili' || platform === 'huya' || platform === 'douyin' && !this.options.driver) throw new LoginError('login-failed')
-          const browser: SystemLoginBrowser | undefined = this.options.chromeExecutable
-            ? { kind: 'chrome', executable: this.options.chromeExecutable }
-            : this.options.findBrowser
-              ? this.options.findBrowser()
-              : this.options.findChrome
-                ? (() => { const found = this.options.findChrome(); return found ? { kind: 'chrome', executable: found } : undefined })()
-                : findSystemBrowser()
+          let browser: SystemLoginBrowser | undefined
+          if (this.options.chromeExecutable) {
+            browser = { kind: 'chrome', executable: this.options.chromeExecutable }
+          } else if (this.options.findBrowser) {
+            browser = this.options.findBrowser()
+          } else if (this.options.findChrome) {
+            const found = this.options.findChrome()
+            browser = found ? { kind: 'chrome', executable: found } : undefined
+          } else {
+            const [preferred, loginProxy] = await Promise.all([
+              this.options.detectDefaultBrowser?.().catch(() => undefined) ?? Promise.resolve(undefined),
+              this.driver.resolveProxy
+                ? Promise.resolve().then(() => this.driver.resolveProxy!(platform)).catch(() => undefined)
+                : Promise.resolve(undefined),
+            ])
+            cancelled(controller.signal)
+            if (this.disposed || this.loggingOut.has(platform) || revision !== this.revisions[platform]) throw new LoginError('login-cancelled')
+            browser = findSystemBrowser(process.env, process.platform, preferred, loginProxy)
+          }
           if (!browser) throw new LoginError('chrome-not-found')
           let profile: string
           try {
@@ -619,7 +684,7 @@ export class LoginManager {
         }
         cancelled(controller.signal)
         if (this.disposed || this.loggingOut.has(platform) || revision !== this.revisions[platform]) throw new LoginError('login-cancelled')
-        if (!hasAuthenticationCookies(cookies, platform, this.options.now?.())) throw new LoginError('login-incomplete')
+        if (!hasAuthenticationCookies(cookies, platform, this.options.now?.())) throw new LoginError('login-incomplete', platform)
         // Best effort: the login is already verified, so a missing nickname or avatar never fails it.
         const identity = await this.lookupIdentity(platform, cookies, controller.signal)
         cancelled(controller.signal)
@@ -743,7 +808,7 @@ export class LoginManager {
   /** Only a main-owned, online-verified import reaches this writer; it shares login/logout ownership. */
   importCookies(platform: LoginPlatform, cookies: BrowserCookie[], identity: BrowserAccountIdentity,
     signal?: AbortSignal, douyinSigning?: DouyinSigningSnapshot | null,
-    cookieScope: CookieScopeProvenance = 'unverified'): Promise<LoginResult> {
+    cookieScope: CookieScopeProvenance = 'unverified', youtubeKeepalive = false): Promise<LoginResult> {
     if (!isLoginPlatform(platform) || this.disposed || signal?.aborted) return Promise.reject(new LoginError('login-cancelled'))
     if (this.loginInProgress(platform)) return Promise.reject(new LoginError('login-busy'))
     if (!hasAuthenticationCookies(cookies, platform, this.options.now?.())) return Promise.reject(new LoginError('login-incomplete'))
@@ -751,6 +816,7 @@ export class LoginManager {
     if (!safeIdentity) return Promise.reject(new LoginError('cookie-storage-failed', platform))
     this.identityRetryAt.set(platform, this.isIdentityComplete(platform, safeIdentity) ? Infinity : this.seconds() + IDENTITY_RETRY_SECONDS)
     const revision = ++this.revisions[platform]
+    const persistKeepalive = platform === 'youtube' && youtubeKeepalive === true ? true : undefined
     if (platform === 'youtube') this.options.youtubeRotator?.abortAndReset()
     const controller = new AbortController()
     const abort = () => controller.abort()
@@ -758,7 +824,7 @@ export class LoginManager {
     const current = () => !this.disposed && !this.loggingOut.has(platform) && revision === this.revisions[platform]
     const promise = (async () => {
       try {
-        const result = await this.store.writeAsync(platform, cookies, controller.signal, current, safeIdentity, 'browser-import', cookieScope)
+        const result = await this.store.writeAsync(platform, cookies, controller.signal, current, safeIdentity, 'browser-import', cookieScope, persistKeepalive)
         if (platform === 'douyin' && this.options.douyinSigning) {
           this.signingBlocked = true
           this.signingProblem = undefined
@@ -792,7 +858,8 @@ export class LoginManager {
         }
         if (platform === 'youtube') {
           this.cancelYoutubeCookieWaiters()
-          this.options.youtubeRotator?.abortAndReset()
+          if (persistKeepalive) this.options.youtubeRotator?.resetState(true)
+          else this.options.youtubeRotator?.abortAndReset()
         }
         return result
       } catch (error) {
