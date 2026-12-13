@@ -50,7 +50,7 @@ export class FramePairDistanceCache {
   clearRole(side: 'a' | 'b' | 'official' | 'commentary'): void
 }
 export function matchFrames(a: HashFrame[], b: HashFrame[], options?: {
-  minSpan?: number; stepTolerance?: number; maxCoarse?: number; maxDetail?: number; maxGap?: number; minTemporalCorrelation?: number; temporalStep?: number; pairCache?: FramePairDistanceCache;
+  minSpan?: number; stepTolerance?: number; maxCoarse?: number; maxDetail?: number; maxGap?: number; minTemporalCorrelation?: number; temporalStep?: number; temporalBaselineSeconds?: number; pairCache?: FramePairDistanceCache;
 }): HashMatch
 export function comparePair(a: FrameFingerprint, b: FrameFingerprint, extraMasks?: MaskBox[]): {
   coarse: number; detail: number; luma: number; cost: number; blocks: number

@@ -1836,4 +1836,249 @@ describe('FrameHashSampler scene checks & real-worker invariants', () => {
     expect(restartedWorker.posted).toContainEqual({ type: 'configure', maxHistorySeconds: 135 })
     sampler.dispose()
   })
+
+  it('keeps 15fps idle dual capture on 30fps streams with 90kHz PTS rounding instead of dropping to 10fps', async () => {
+    const videos = { official: makeVideo('official', 100), commentary: makeVideo('commentary', 100) }
+    const sampler = new FrameHashSampler({
+      video: role => videos[role],
+      revision: () => ({ sourceGeneration: 1, observationRevision: 0, continuity: '1:0', seekRevision: 0 }),
+      config: () => ({
+        regions: { official: { x: 0, y: 0, w: 1, h: 1 }, commentary: { x: 0, y: 0, w: 1, h: 1 } },
+        masks: [],
+      }),
+      onStatus: () => {},
+    })
+    grabScaledAsync.mockImplementation(async (video?: HTMLVideoElement) => ({
+      ok: true,
+      frame: { width: 2, height: 2, pixels: new Uint8ClampedArray(16), mediaTime: video?.currentTime ?? 0, wallTime: performance.now() },
+    }))
+    grabScaledAsync.mockClear()
+    // Simulate 30fps stream with 90kHz PTS rounding where 2-frame delta is 0.066655 s (< 1/15 = 0.066667 s).
+    let pts = 100.0
+    const step = 0.066655 / 2
+    for (let i = 0; i < 30; i += 1) {
+      await vi.advanceTimersByTimeAsync(1000 / 30)
+      pts += step
+      Object.defineProperty(videos.official, 'currentTime', { configurable: true, value: pts })
+      frameCallbackOfficial?.(pts)
+      await vi.advanceTimersByTimeAsync(0)
+    }
+    // 30 frames (1 second) at 30fps should capture ~15 frames (every 2nd frame), not 10 frames (every 3rd frame).
+    expect(grabScaledAsync).toHaveBeenCalledTimes(15)
+    sampler.dispose()
+  })
+
+  it('triggers bounded full-rate phase burst on inconsistent-motion while keeping static-sequence excluded', async () => {
+    const videos = { official: makeVideo('official', 200), commentary: makeVideo('commentary', 200) }
+    const sampler = new FrameHashSampler({
+      video: role => videos[role],
+      revision: () => ({ sourceGeneration: 1, observationRevision: 0, continuity: '1:0', seekRevision: 0 }),
+      config: () => ({
+        regions: { official: { x: 0, y: 0, w: 1, h: 1 }, commentary: { x: 0, y: 0, w: 1, h: 1 } },
+        masks: [],
+      }),
+      onStatus: () => {},
+    })
+    grabScaledAsync.mockImplementation(async (video?: HTMLVideoElement) => ({
+      ok: true,
+      frame: { width: 2, height: 2, pixels: new Uint8ClampedArray(16), mediaTime: video?.currentTime ?? 0, wallTime: performance.now() },
+    }))
+    let pts = 200
+    const step60 = async () => {
+      await vi.advanceTimersByTimeAsync(1000 / 60)
+      pts += 1 / 60
+      Object.defineProperty(videos.official, 'currentTime', { configurable: true, value: pts })
+      Object.defineProperty(videos.commentary, 'currentTime', { configurable: true, value: pts })
+      frameCallbackOfficial?.(pts)
+      frameCallbackCommentary?.(pts)
+      await vi.advanceTimersByTimeAsync(0)
+    }
+    // 1. static-sequence must NOT trigger full-rate burst (stays capped at ~30fps).
+    workerInstance!.nextResponse = {
+      match: { status: 'rejected', reason: 'static-sequence' },
+      counts: { official: 48, commentary: 48 },
+      historySpan: { official: 10, commentary: 10 },
+      coarse: false,
+    }
+    const staticAc = new AbortController()
+    const staticRun = sampler.measure({ windowMs: 2500, appliedOffsetSeconds: 0, fresh: false, signal: staticAc.signal })
+    for (let i = 0; i < 90; i += 1) await step60()
+    grabScaledAsync.mockClear()
+    for (let i = 0; i < 6; i += 1) await step60()
+    // 6 frames x 2 roles at ~30fps cap -> 6 total grabs (3 per role), NOT 9 (6 commentary + 3 official).
+    expect(grabScaledAsync).toHaveBeenCalledTimes(6)
+    staticAc.abort()
+    await vi.advanceTimersByTimeAsync(300)
+    const staticRes = await staticRun
+    expect(staticRes.diagnostics?.fullRateBurst).toBeUndefined()
+
+    // 2. inconsistent-motion DOES trigger bounded full-rate burst on commentary.
+    workerInstance!.nextResponse = {
+      match: { status: 'rejected', reason: 'inconsistent-motion' },
+      counts: { official: 48, commentary: 48 },
+      historySpan: { official: 10, commentary: 10 },
+      coarse: false,
+    }
+    const incAc = new AbortController()
+    const incRun = sampler.measure({ windowMs: 2500, appliedOffsetSeconds: 0, fresh: false, signal: incAc.signal })
+    for (let i = 0; i < 20; i += 1) await step60()
+    grabScaledAsync.mockClear()
+    for (let i = 0; i < 6; i += 1) await step60()
+    // Commentary at full 60fps (6 grabs) + official at ~30fps (3 grabs) = 9 grabs!
+    expect(grabScaledAsync).toHaveBeenCalledTimes(9)
+    incAc.abort()
+    await vi.advanceTimersByTimeAsync(300)
+    const incRes = await incRun
+    expect(incRes.diagnostics?.fullRateBurst).toBe(true)
+    sampler.dispose()
+  })
+
+  it('retains a clean fresh verification window via freshContinuation across no-match retries, excludes static-sequence, and invalidates on seekRevision', async () => {
+    let monoClock = 30_000
+    const videos = { official: makeVideo('official', 50), commentary: makeVideo('commentary', 50) }
+    const revisions = {
+      official: { sourceGeneration: 1, attachmentGeneration: 1, observationRevision: 0, continuity: '1:0:0', seekRevision: 0, nativeSeekRevision: 0, readinessDropRevision: 0 },
+      commentary: { sourceGeneration: 1, attachmentGeneration: 1, observationRevision: 0, continuity: '1:0:0', seekRevision: 0, nativeSeekRevision: 0, readinessDropRevision: 0 },
+    }
+    const sampler = new FrameHashSampler({
+      video: role => videos[role],
+      revision: role => revisions[role],
+      monotonicNow: () => monoClock,
+      config: () => ({
+        regions: { official: { x: 0, y: 0, w: 1, h: 1 }, commentary: { x: 0, y: 0, w: 1, h: 1 } },
+        masks: [],
+      }),
+      onStatus: () => {},
+    })
+    const origOnMessage = self.onmessage
+    const worker = workerInstance!
+    vi.stubGlobal('postMessage', (data: HashResponse) => worker.onmessage?.(new MessageEvent('message', { data })))
+    vi.resetModules()
+    await import('./frameHash.worker')
+    worker.handleWorkerRequest = self.onmessage
+
+    let mode: 'offset-5s' | 'static' | 'aligned' = 'offset-5s'
+    let nextO = renderPatternRgba(50, false, false)
+    let nextC = renderPatternRgba(45, false, false)
+    grabScaledAsync.mockImplementation(async (video?: HTMLVideoElement) => ({
+      ok: true,
+      frame: {
+        width: 128,
+        height: 72,
+        pixels: (video?.dataset.role === 'official' ? nextO : nextC).slice(),
+        mediaTime: video?.currentTime ?? 0,
+        wallTime: performance.now(),
+      },
+    }))
+
+    let pts = 50
+    const step20 = async () => {
+      const dtMs = 50
+      monoClock += dtMs
+      await vi.advanceTimersByTimeAsync(dtMs)
+      pts += dtMs / 1000
+      if (mode === 'static') {
+        nextO = renderPatternRgba(50, false, false)
+        nextC = renderPatternRgba(50, false, false)
+      } else if (mode === 'offset-5s') {
+        // 5.0 s residual: a standalone 6.0 s fresh window only sees 1.0 s overlap (< 1.25 s gate!).
+        nextO = renderPatternRgba(pts, false, false)
+        nextC = renderPatternRgba(pts - 5.0, false, false)
+      } else {
+        nextO = renderPatternRgba(pts, false, false)
+        nextC = renderPatternRgba(pts, false, false)
+      }
+      Object.defineProperty(videos.official, 'currentTime', { configurable: true, value: pts })
+      Object.defineProperty(videos.commentary, 'currentTime', { configurable: true, value: pts })
+      frameCallbackOfficial!(pts)
+      frameCallbackCommentary!(pts)
+      await vi.advanceTimersByTimeAsync(0)
+    }
+
+    try {
+      await step20()
+      // 1. First 6 s fresh verification with 5.0 s residual only collects ~1.0 s overlap (< 1.25 s),
+      //    so it times out with no-match and emits freshContinuation.
+      const p1 = sampler.measure({ windowMs: 3000, appliedOffsetSeconds: 0, fresh: true, signal: new AbortController().signal })
+      let p1Done = false
+      void p1.finally(() => { p1Done = true })
+      for (let i = 0; i < 150 && !p1Done; i += 1) await step20()
+      const res1 = await p1
+      expect(res1.estimate).toBeUndefined()
+      expect(res1.reason).toBe('no-match')
+      expect(res1.freshContinuation).toBeTruthy()
+
+      // 2. Second fresh verification passes freshContinuation: continues accumulating past 1.25 s overlap
+      //    and resolves the 5.0 s residual within ~600 ms instead of resetting from 0!
+      const p2Start = performance.now()
+      const p2 = sampler.measure({
+        windowMs: 3000,
+        appliedOffsetSeconds: 0,
+        fresh: true,
+        freshBoundary: res1.freshContinuation,
+        signal: new AbortController().signal,
+      })
+      let p2Done = false
+      void p2.finally(() => { p2Done = true })
+      for (let i = 0; i < 40 && !p2Done; i += 1) await step20()
+      const res2 = await p2
+      expect(res2.estimate?.status, JSON.stringify(res2)).toBe('ok')
+      expect(res2.estimate?.residualSeconds).toBeCloseTo(5.0, 1)
+      expect(res2.diagnostics?.usedFreshContinuation).toBe(true)
+      expect(performance.now() - p2Start).toBeLessThan(1_200)
+
+      // 3. static/ambiguous sequences must NOT mint freshContinuation (stale static frames must never poison retries).
+      mode = 'static'
+      const pStatic = sampler.measure({ windowMs: 3000, appliedOffsetSeconds: 0, fresh: true, signal: new AbortController().signal })
+      let pStaticDone = false
+      void pStatic.finally(() => { pStaticDone = true })
+      for (let i = 0; i < 150 && !pStaticDone; i += 1) await step20()
+      const resStatic = await pStatic
+      expect(['static-sequence', 'ambiguous-sequence']).toContain(resStatic.reason)
+      expect(resStatic.freshContinuation).toBeUndefined()
+
+      // 4. If seekRevision bumps before retrying with a freshContinuation, it must be rejected safely.
+      mode = 'offset-5s'
+      const p3 = sampler.measure({ windowMs: 3000, appliedOffsetSeconds: 0, fresh: true, signal: new AbortController().signal })
+      let p3Done = false
+      void p3.finally(() => { p3Done = true })
+      for (let i = 0; i < 150 && !p3Done; i += 1) await step20()
+      const res3 = await p3
+      expect(res3.freshContinuation).toBeTruthy()
+      revisions.official.seekRevision += 1
+      mode = 'aligned'
+      await step20()
+      const p4Start = performance.now()
+      const p4 = sampler.measure({
+        windowMs: 3000,
+        appliedOffsetSeconds: 0,
+        fresh: true,
+        freshBoundary: res3.freshContinuation,
+        signal: new AbortController().signal,
+      })
+      let p4Done = false
+      void p4.finally(() => { p4Done = true })
+      for (let i = 0; i < 60 && !p4Done; i += 1) await step20()
+      const res4 = await p4
+      expect(res4.estimate?.status).toBe('ok')
+      expect(res4.diagnostics?.usedFreshContinuation).toBeUndefined()
+      expect(performance.now() - p4Start).toBeGreaterThanOrEqual(1_200)
+
+      // 5. A transient readinessDropRevision bump during measure() must interrupt cleanly and never mint freshContinuation.
+      mode = 'offset-5s'
+      const p5 = sampler.measure({ windowMs: 3000, appliedOffsetSeconds: 0, fresh: true, signal: new AbortController().signal })
+      let p5Done = false
+      void p5.finally(() => { p5Done = true })
+      for (let i = 0; i < 40 && !p5Done; i += 1) {
+        if (i === 15) revisions.official.readinessDropRevision += 1
+        await step20()
+      }
+      const res5 = await p5
+      expect(res5.reason).toBe('interrupted')
+      expect(res5.freshContinuation).toBeUndefined()
+    } finally {
+      sampler.dispose()
+      self.onmessage = origOnMessage
+    }
+  }, 20_000)
 })

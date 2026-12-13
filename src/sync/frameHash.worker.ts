@@ -290,7 +290,7 @@ self.onmessage = (event: MessageEvent<HashRequest>) => {
           || spanOf(a) < MIN_ACCEPTED_SPAN)
       let result: ReturnType<typeof matchFrames> = freshTooShort
         ? { status: 'rejected', reason: 'short-window' }
-        : matchFrames(a, b, { temporalStep: 3, pairCache: finePairCache })
+        : matchFrames(a, b, { temporalStep: 3, temporalBaselineSeconds: 0.35, pairCache: finePairCache })
       let coarse = false
       const localMaxFrames = maxFramesForSeconds(localHistorySeconds)
       const localHistoryA = localHistorySeconds < storageHistorySeconds()
@@ -302,12 +302,17 @@ self.onmessage = (event: MessageEvent<HashRequest>) => {
       // Fall back to the coarse history window whenever the 12 s fine buffer does not meet
       // the full acceptance gate (e.g. ~11 s live offset edge overlap or 25/30 fps jitter).
       if (!request.fresh && !isAcceptedMatch(result, false)) {
+        // Compute visual head gap invariant to arbitrary per-stream PTS origins.
+        const fineVisualGap = result.status === 'ok' && result.offset !== undefined && a.length > 0 && b.length > 0
+          ? Math.abs((a.at(-1)!.pts - b.at(-1)!.pts) - result.offset)
+          : Infinity
         const fineConverging = result.status === 'ok'
           && result.offset !== undefined
           && (result.residual ?? Infinity) <= FINE_MAX_RESIDUAL
-          && (result.pairs?.length ?? 0) >= 10
-          && Math.abs(result.offset) < 9.0
-          && Math.min(spanOf(a), spanOf(b)) < 4.0
+          && (result.pairs?.length ?? 0) >= 14
+          && (result.span ?? 0) >= 0.9
+          && fineVisualGap < 9.0
+          && Math.min(spanOf(a), spanOf(b)) < 2.5
         const coarseKey = `${localHistorySeconds}:${historyGen.official}:${historyGen.commentary}:${historyVersion.official}:${historyVersion.commentary}`
         let found: ReturnType<typeof matchFrames>
         if (lastCoarseScan?.key === coarseKey) {
@@ -327,9 +332,9 @@ self.onmessage = (event: MessageEvent<HashRequest>) => {
           lastCoarseScan = { key: coarseKey, match: found }
         }
         if (isAcceptedMatch(found, true)) {
-          // If the fine buffer is actively converging on an in-window match (< 9 s), avoid
-          // preempting it with a noisy low-pair coarse estimate that can force an extra verify pass.
-          const coarseTight = (found.residual ?? Infinity) <= 0.04 && (found.pairs?.length ?? 0) >= 35
+          // If the fine buffer is actively converging on an in-window match (< 9 s visual gap),
+          // avoid preempting it with a noisy low-pair coarse estimate, while accepting strong coarse matches immediately.
+          const coarseTight = (found.residual ?? Infinity) <= 0.055 && (found.pairs?.length ?? 0) >= 25
           if (!fineConverging || coarseTight) {
             result = found
             coarse = true

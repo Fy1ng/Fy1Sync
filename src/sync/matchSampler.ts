@@ -26,6 +26,19 @@ export interface MatchRequest {
   signal: { readonly aborted: boolean }
 }
 
+export interface MatchDiagnostics {
+  path?: 'fine' | 'coarse'
+  elapsedMs: number
+  polls: number
+  pairs?: number
+  spanSeconds?: number
+  residualSeconds?: number
+  rejectionReason?: string
+  usedPreCapture?: boolean
+  usedFreshContinuation?: boolean
+  fullRateBurst?: boolean
+}
+
 export interface MatchMeasurement {
   estimate?: OffsetEstimate
   message?: string
@@ -36,6 +49,10 @@ export interface MatchMeasurement {
   measuredOffsetSeconds?: number
   /** Active directional offset cap (seconds) that was exceeded when `reason === 'offset-out-of-range'`. */
   limitSeconds?: number
+  /** Opaque continuation boundary for reusing a clean fresh capture window on a no-action verification retry. */
+  freshContinuation?: FreshCaptureBoundary | null
+  /** Non-sensitive diagnostic summary for alignment troubleshooting. */
+  diagnostics?: MatchDiagnostics
   samples: Record<SourceRole, number>
 }
 
