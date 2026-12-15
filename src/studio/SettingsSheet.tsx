@@ -422,7 +422,7 @@ function YouTubeAccount(): React.ReactNode {
           当前手动导入的登录态已开启后台自动续期；请勿在原浏览器窗口中继续打开 YouTube，以免触发会话轮换失效。
         </p>
       )}
-      <p className="muted">观看会员直播或提示需要验证时，请点击「{youtube?.loggedIn ? '重新登录' : '登录'}」通过独立窗口登录 YouTube（优先使用系统默认浏览器，支持 Chrome、Edge 或 Firefox，比浏览器导入更稳定；独立窗口不加载浏览器代理插件，如页面无内容请先开启系统代理或在「通用 → 网络」配置 YouTube 专用代理；若 Google 提示通行密钥，点击页面「尝试其他方式」即可改用密码登录）</p>
+      <p className="muted">观看会员直播或触发验证时，通过独立窗口登录 YouTube（支持 Chrome、Edge、Firefox，比浏览器导入更稳定）；无内容请先确认代理已开启。</p>
       {message && <p className="muted" role="status">{message}</p>}
       {loadError && <ReadError error={loadError} detail={loadErrorDetail} onRetry={() => void refresh()} />}
       {error && <p className="form-error" role="alert"><ErrorText error={errorDetail ?? error} message={error} /></p>}
@@ -636,13 +636,13 @@ function QualityPrefs(): React.ReactNode {
     <Group title="画质">
       <Switch
         label="自动使用最高画质"
-        detail="载入各平台直播间时自动选择当前可用的最高清晰度（如 4K、2K 超高清、1440p 等）；关闭后优先使用 1080p 或常规原画以兼顾流畅与省流"
+        detail="关闭后优先 1080p 或常规原画，兼顾流畅与省流"
         checked={settings.autoHighestQuality}
         onChange={(autoHighestQuality) => session.updateSettings({ autoHighestQuality })}
       />
       <Switch
         label="极端流畅模式（低配 / 多路分屏）"
-        detail="新增多路分屏时优先选用轻量画质与常规切片缓冲（不影响主画面与手动选档），并简化弹幕阴影、限制极高密度同屏弹幕与关闭界面背景模糊"
+        detail="新增分屏优先轻量画质，并简化弹幕与模糊效果（不影响主画面）"
         checked={settings.performanceMode}
         onChange={(performanceMode) => session.updateSettings({ performanceMode })}
       />
@@ -798,11 +798,11 @@ function AlignPrefs(): React.ReactNode {
         )}
       </div>
       <Switch label="画面不一致时自动切解说"
-        detail={audioMode ? '音频匹配模式下已暂停，切回「画面指纹」自动恢复' : '对齐后若两路画面持续不一致，自动切换到解说画面'}
+        detail={audioMode ? '音频匹配模式下已暂停，切回「画面指纹」自动恢复' : undefined}
         disabled={audioMode}
         checked={autoSwitchActive}
         onChange={(checked) => session.setAutoSwitchCommentary(checked)} />
-      <Switch label="画面恢复后自动切回主画面" detail="两路重新回到同一比赛画面时，自动切回主画面"
+      <Switch label="画面恢复后自动切回主画面"
         disabled={!autoSwitchActive}
         checked={settings.autoSwitchBackToOfficial}
         onChange={(checked) => session.updateSettings({ autoSwitchBackToOfficial: checked })} />
@@ -1453,12 +1453,11 @@ function Network(): React.ReactNode {
           </div>
         </div>
       )}
-      <p className="muted">修改后自动保存，下次载入直播间或片源生效。选择「按平台连接」时，YouTube 和 Twitch 默认使用系统代理，也可分别指定专用代理；如关闭代理软件后仍提示无法连接代理，可点击「重新检测」确认系统未残留代理，或改选「全部直接连接」。</p>
+      <p className="muted">修改自动保存，下次载入生效；「按平台连接」默认仅海外平台走系统代理。</p>
       {saved && (
         <div className="field-stack">
           <Switch
             label="国内平台直接连接"
-            detail="国内平台的直播流、接口与弹幕不走系统代理"
             checked={effectiveDomesticRouting === 'direct'}
             onChange={on => enqueuePatch({ domesticRouting: on ? 'direct' : 'system' })}
           />
@@ -1497,7 +1496,7 @@ function Network(): React.ReactNode {
               value={proxyValue('youtubeProxyUrl')}
               savedValue={savedMedia.youtubeProxyUrl}
               placeholder="留空则跟随系统代理，如 http://127.0.0.1:7890"
-              hint="仅用于 YouTube 解析、拉流与取流工具更新；支持 HTTP、HTTPS 和 SOCKS5，按回车或移开焦点自动保存"
+              hint="用于 YouTube 与取流工具更新，支持 HTTP/HTTPS/SOCKS5"
               disabled={false}
               error={fieldErrors.youtubeProxyUrl}
               onChange={value => handleProxyChange('youtubeProxyUrl', value)}
@@ -1508,7 +1507,7 @@ function Network(): React.ReactNode {
               value={proxyValue('twitchProxyUrl')}
               savedValue={savedMedia.twitchProxyUrl}
               placeholder="留空则跟随系统代理，如 http://127.0.0.1:7890"
-              hint="仅用于 Twitch 解析与拉流；支持 HTTP、HTTPS 和 SOCKS5，按回车或移开焦点自动保存"
+              hint="用于 Twitch 解析与拉流，支持 HTTP/HTTPS/SOCKS5"
               disabled={false}
               error={fieldErrors.twitchProxyUrl}
               onChange={value => handleProxyChange('twitchProxyUrl', value)}
@@ -1517,13 +1516,13 @@ function Network(): React.ReactNode {
           </>}
           <Switch
             label="Twitch 视频分片尝试直连"
-            detail="控制面走代理，视频分片优先直连以节省代理流量；直连失败或超时自动回退代理"
+            detail="控制面走代理，视频分片优先直连以省流量，失败自动回退"
             checked={effectiveMedia.twitchDirectSegments}
             onChange={value => enqueuePatch({ media: { twitchDirectSegments: value } })}
           />
           <Switch
             label="YouTube 省流编码优先（AV1／VP9）"
-            detail="同画质优先选用低码率 AV1 或 VP9 编码（约省 25%–35% 流量），默认关闭以保持 1080p 快启；不可用或无法解码时自动回退兼容流"
+            detail="同画质优先低码率编码（约省 25%–35% 流量），不可用时自动回退"
             checked={effectiveMedia.youtubePreferLowBitrate}
             onChange={value => enqueuePatch({ media: { youtubePreferLowBitrate: value } })}
           />
@@ -1532,13 +1531,11 @@ function Network(): React.ReactNode {
             <div className="fh-details-body">
               <Switch
                 label="代理连接失败后允许直连"
-                detail="代理不可用时自动尝试直连取流"
                 checked={effectiveMedia.fallbackDirect}
                 onChange={value => enqueuePatch({ media: { fallbackDirect: value } })}
               />
               <Switch
                 label="允许媒体访问本机和局域网"
-                detail="关闭后将阻止加载指向本机或内网地址的自定义直播流"
                 checked={effectiveMedia.allowPrivate}
                 onChange={value => enqueuePatch({ media: { allowPrivate: value } })}
               />
@@ -1858,7 +1855,7 @@ function Decoding(): React.ReactNode {
         <>
           <Switch
             label="防全屏闪烁兼容模式"
-            detail="已默认关闭视频硬件覆盖层；若 Windows 全屏播放仍出现画面闪烁、闪白或刷新率异常（如开启 G-Sync、FreeSync 或 HDR），请启用此项关闭 DirectComposition 合成（仍保留硬件解码），重启应用后生效"
+            detail="全屏闪烁或刷新率异常时启用，关闭 DirectComposition 合成（重启生效）"
             checked={state?.directComposition === 'disabled'}
             disabled={pending || !state}
             onChange={(on) => void save({ directComposition: on ? 'disabled' : 'auto' })}

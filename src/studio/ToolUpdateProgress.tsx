@@ -30,19 +30,10 @@ export function deriveToolUpdateProgress(update?: ToolUpdateState | null): {
     ? (update.downloadedVersion ? `正在下载 yt-dlp ${update.downloadedVersion}` : update.message || '正在下载…')
     : update?.phase === 'verifying'
       ? '正在校验 yt-dlp…'
-      : update?.message || '正在检查更新…'
-  const speedText = update?.phase === 'downloading' && update.bytesPerSecond && update.bytesPerSecond > 0
-    ? formatToolSpeed(update.bytesPerSecond)
-    : null
+      : '正在检查 yt-dlp 更新…'
   const buttonLabel = update?.phase === 'verifying'
     ? '正在校验 yt-dlp…'
-    : update?.phase === 'downloading'
-      ? [
-          '正在更新 yt-dlp',
-          percent !== undefined ? `${percent}%` : null,
-          speedText,
-        ].filter(Boolean).join(' · ')
-      : '正在更新 yt-dlp…'
+    : '正在更新 yt-dlp…'
   return { determinate, percent, title, buttonLabel }
 }
 

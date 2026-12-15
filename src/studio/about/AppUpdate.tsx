@@ -505,8 +505,7 @@ export function AppUpdateSettings({ onStartOnboarding }: { onStartOnboarding?: (
           onClick={() => void perform('read', () => apiClient.feature('getOnlineUpdateState', undefined))}>重新读取状态</button>
       </div>}
       {onStartOnboarding && (
-        <div className="row-split">
-          <span className="muted">交互式功能教学</span>
+        <div className="row-end">
           <button type="button" className="btn-quiet small" onClick={onStartOnboarding}>
             重新查看新手引导
           </button>

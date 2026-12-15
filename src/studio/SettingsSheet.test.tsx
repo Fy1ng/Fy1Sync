@@ -1642,7 +1642,7 @@ describe('decoding hardware acceleration safe-mode status and recovery', () => {
     expect(await screen.findByText('（手动导入 · 自动续期）')).toBeInTheDocument()
     expect(screen.getByText(/当前手动导入的登录态已开启后台自动续期/)).toBeInTheDocument()
     expect(screen.queryByText('（浏览器导入，易失效）')).toBeNull()
-    expect(screen.getByText(/独立窗口不加载浏览器代理插件.*尝试其他方式/)).toBeInTheDocument()
+    expect(screen.getByText(/通过独立窗口登录 YouTube.*代理已开启/)).toBeInTheDocument()
   })
 
   it('refreshes live OS system proxy state on 重新检测 and shows detailed SOCKS4 guidance', async () => {

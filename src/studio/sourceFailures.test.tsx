@@ -349,7 +349,7 @@ describe('source failure explanations', () => {
     expect(screen.getByText('正在下载 yt-dlp 2026.12.06')).toBeInTheDocument()
     expect(screen.getByText('10.0 MB / 20.0 MB')).toBeInTheDocument()
     expect(screen.getByText('2.50 MB/s')).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: '正在更新 yt-dlp · 50% · 2.50 MB/s' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: '正在更新 yt-dlp…' })).toBeDisabled()
 
     // First cancel returns { ok: false }: button must re-enable so the user can retry cancellation.
     fireEvent.click(screen.getByRole('button', { name: '取消' }))
