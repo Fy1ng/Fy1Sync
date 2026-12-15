@@ -1,5 +1,6 @@
 import { ErrorText, useErrorState } from '../../ui/ErrorDetails'
 import { displayError } from '../../core/errorDetails'
+import { subscribeLoginStateChanged } from '../../core/loginEvents'
 /**
  * Multi-stream split wall and floating windows.
  *
@@ -1707,6 +1708,7 @@ export function ExtraStreams({
           initialDraft={savedDraft}
           resetSeq={formResetSeq}
           submitLockRef={submitLockRef}
+          hasPendingImport={() => Boolean(pendingImportRef.current && !pendingImportRef.current.dialogClosed)}
           onPrepareYoutubeImport={prepareYoutubeImport}
           onOpenSearch={onOpenSearch ? () => {
             if (targetSlotForAdd) {
@@ -1825,6 +1827,7 @@ function AddStreamForm({
   initialDraft,
   resetSeq,
   submitLockRef,
+  hasPendingImport,
   onPrepareYoutubeImport,
   onOpenSearch,
   onOpenedPrimary,
@@ -1837,6 +1840,7 @@ function AddStreamForm({
   initialDraft: AddStreamDraft | null
   resetSeq: number
   submitLockRef: React.MutableRefObject<boolean>
+  hasPendingImport?: () => boolean
   onPrepareYoutubeImport: (draft: AddStreamDraft) => BrowserImportOpenOptions
   onOpenSearch?: () => void
   onOpenedPrimary?: (clearForm: boolean) => void
@@ -1858,6 +1862,9 @@ function AddStreamForm({
   const [loggingInYoutube, setLoggingInYoutube] = useState(false)
   const [problem, setProblem, problemDetail] = useErrorState()
   const inputVersionRef = useRef(0)
+  const loginCheckSeqRef = useRef(0)
+  const hasPendingImportRef = useRef(hasPendingImport)
+  hasPendingImportRef.current = hasPendingImport
   const lastResetSeqRef = useRef(resetSeq)
   const mountedRef = useRef(true)
   useEffect(() => {
@@ -1869,6 +1876,7 @@ function AddStreamForm({
     if (resetSeq === lastResetSeqRef.current) return
     lastResetSeqRef.current = resetSeq
     inputVersionRef.current++
+    loginCheckSeqRef.current++
     setText('')
     setDirectDraft({ ...EMPTY_DIRECT_DRAFT })
     setDirectOpen(false)
@@ -1994,6 +2002,7 @@ function AddStreamForm({
 
   const submitStream = async (skipYoutubeLoginCheck = false): Promise<void> => {
     if (submitLockRef.current || busy || loggingInYoutube || full || !text.trim()) return
+    loginCheckSeqRef.current++
     submitLockRef.current = true
     try {
       await submitStreamLocked(skipYoutubeLoginCheck)
@@ -2002,8 +2011,35 @@ function AddStreamForm({
     }
   }
 
+  const submitStreamRef = useRef(submitStream)
+  submitStreamRef.current = submitStream
+  useEffect(() => {
+    if (!youtubeLoginNeeded) return
+    const version = inputVersionRef.current
+    const release = subscribeLoginStateChanged(({ platforms, action }) => {
+      if (platforms && !platforms.includes('youtube')) return
+      const seq = ++loginCheckSeqRef.current
+      if (action === 'logout') return
+      if (!mountedRef.current || inputVersionRef.current !== version) return
+      if (submitLockRef.current || busy || loggingInYoutube || hasPendingImportRef.current?.()) return
+      void apiClient.loginStatus().then((status) => {
+        if (!mountedRef.current || inputVersionRef.current !== version || loginCheckSeqRef.current !== seq) return
+        if (!status?.ok || !status.value?.youtube?.loggedIn) return
+        if (submitLockRef.current || hasPendingImportRef.current?.()) return
+        setYoutubeLoginNeeded(false)
+        setProblem(null)
+        void submitStreamRef.current(true)
+      }).catch(() => {})
+    })
+    return () => {
+      loginCheckSeqRef.current++
+      release()
+    }
+  }, [youtubeLoginNeeded, busy, loggingInYoutube, submitLockRef])
+
   const loginYoutubeAndRetry = async (): Promise<void> => {
     if (submitLockRef.current || busy || loggingInYoutube) return
+    loginCheckSeqRef.current++
     submitLockRef.current = true
     setLoggingInYoutube(true)
     setProblem(null)
@@ -2059,6 +2095,7 @@ function AddStreamForm({
         <input value={text} autoFocus spellCheck={false} onChange={(event) => {
           const next = event.target.value
           inputVersionRef.current++
+          loginCheckSeqRef.current++
           setText(next)
           if (parseRoomInput(next)?.platform === null && directOpen) setDirectOpen(false)
           setYoutubeLoginNeeded(false)
@@ -2120,7 +2157,7 @@ function AddStreamForm({
       )}
       {full && <p className="muted">同屏已满，关闭一路后可继续添加</p>}
       {loggingInYoutube && (
-        <p className="muted" role="status">请在弹出的浏览器窗口中登录 YouTube，完成后关闭该窗口（独立窗口不加载浏览器代理插件，如页面无内容请确认系统代理或 YouTube 专用代理已开启）</p>
+        <p className="muted" role="status">请在弹出的浏览器窗口中登录 YouTube，登录完成后将自动关闭窗口并继续载入（如未自动关闭请手动关闭；独立窗口不加载浏览器代理插件，如页面无内容请确认系统代理或 YouTube 专用代理已开启）</p>
       )}
       {problem && (
         <div className="form-error" role="alert">

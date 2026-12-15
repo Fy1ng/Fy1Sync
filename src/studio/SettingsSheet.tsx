@@ -378,7 +378,7 @@ function YouTubeAccount(): React.ReactNode {
     pending.current = true
     setBusy(true)
     setError('')
-    setMessage(logout ? '' : '请在弹出的浏览器窗口中登录，完成后关闭该窗口')
+    setMessage(logout ? '' : '请在弹出的浏览器窗口中登录，登录完成后将自动关闭窗口（如未自动关闭请手动关闭）')
     try {
       const result = logout ? await apiClient.logout('youtube') : await apiClient.login('youtube')
       if (mounted.current) {

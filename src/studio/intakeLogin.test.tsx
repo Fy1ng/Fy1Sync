@@ -440,7 +440,7 @@ describe('the login offer on the intake screen', () => {
     expect(dialog).toBeInTheDocument()
   })
 
-  it('shows close-window and proxy-plugin guidance while YouTube standalone login is in progress', async () => {
+  it('shows auto-close and proxy-plugin guidance while YouTube standalone login is in progress, and blocks duplicate submit until login completes', async () => {
     let finishLogin!: () => void
     vi.spyOn(apiClient, 'login').mockImplementation(() => new Promise(resolve => {
       finishLogin = () => {
@@ -448,7 +448,7 @@ describe('the login offer on the intake screen', () => {
         resolve({ ok: true, value: { cookieCount: 4, authKeysPresent: ['LOGIN_INFO'] } })
       }
     }))
-    vi.spyOn(apiClient, 'resolve').mockResolvedValue(stepDown)
+    const resolveSpy = vi.spyOn(apiClient, 'resolve').mockResolvedValue(stepDown)
     mount()
     fireEvent.click(screen.getByRole('radio', { name: /画面/ }))
     const field = screen.getByLabelText('直播间链接')
@@ -456,9 +456,20 @@ describe('the login offer on the intake screen', () => {
     fireEvent.submit(field.closest('form')!)
     const loginBtn = await screen.findByRole('button', { name: '登录 YouTube 并重试' })
     fireEvent.click(loginBtn)
-    expect(await screen.findByRole('status')).toHaveTextContent('请在弹出的浏览器窗口中登录 YouTube，完成后关闭该窗口')
+    expect(await screen.findByRole('status')).toHaveTextContent('请在弹出的浏览器窗口中登录 YouTube，登录完成后将自动关闭窗口并继续载入')
     expect(screen.getByRole('status')).toHaveTextContent('独立窗口不加载浏览器代理插件')
+
+    // Selecting the logging-in slot, typing, or trying to re-submit while login is in progress
+    // must not clear the login hint or disrupt auto-reload.
+    fireEvent.click(screen.getByRole('radio', { name: /画面/ }))
+    fireEvent.change(field, { target: { value: 'https://www.youtube.com/watch?v=abcdefghijk' } })
+    expect(screen.getByRole('status')).toHaveTextContent('登录完成后将自动关闭窗口并继续载入')
+    expect(screen.getByRole('button', { name: '添加' })).toBeDisabled()
+    fireEvent.submit(field.closest('form')!)
+    expect(resolveSpy).not.toHaveBeenCalled()
+
     finishLogin()
+    await waitFor(() => expect(resolveSpy).toHaveBeenCalledTimes(1))
     await waitFor(() => expect(screen.queryByText(/独立窗口不加载浏览器代理插件/)).toBeNull())
   })
 })

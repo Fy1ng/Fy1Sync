@@ -1176,7 +1176,11 @@ describe('settings account navigation', () => {
       expect(importBtn).toHaveAttribute('title', expect.stringContaining('Edge'))
       await waitFor(() => expect(screen.getByRole('button', { name: '登录' })).toBeEnabled())
       fireEvent.click(screen.getByRole('button', { name: '登录' }))
-      expect(screen.getByRole('status')).toHaveTextContent('请在弹出的浏览器窗口中登录，完成后关闭该窗口')
+      expect(screen.getByRole('status')).toHaveTextContent(
+        name === 'YouTube'
+          ? '请在弹出的浏览器窗口中登录，登录完成后将自动关闭窗口（如未自动关闭请手动关闭）'
+          : '请在弹出的浏览器窗口中登录，完成后关闭该窗口',
+      )
       await act(async () => resolveLogin({ ok: false, code: 'login-cancelled', message: '已取消登录' }))
     }
   })

@@ -271,7 +271,7 @@ export function douyinBrowserSigningServerProofs(cookies: BrowserCookie[], now=D
 
 export const LOGIN_PLATFORMS = {
   douyin: { url: 'https://live.douyin.com/', authKeys: ['sessionid', 'sessionid_ss'] },
-  youtube: { url: 'https://www.youtube.com', authKeys: ['LOGIN_INFO', 'SAPISID', '__Secure-1PAPISID', '__Secure-3PAPISID', '__Secure-3PSID', '__Secure-1PSID', 'SID', 'HSID', 'SSID'] },
+  youtube: { url: 'https://www.youtube.com/account', authKeys: ['LOGIN_INFO', 'SAPISID', '__Secure-1PAPISID', '__Secure-3PAPISID', '__Secure-3PSID', '__Secure-1PSID', 'SID', 'HSID', 'SSID'] },
   twitch: { url: 'https://www.twitch.tv/login', apiUrl: 'https://gql.twitch.tv/gql', authKeys: ['auth-token'] },
   douyu: { url: 'https://www.douyu.com', apiUrl: 'https://www.douyu.com/lapi/live/getH5PlayV1/',
     authKeys: ['acf_uid', 'acf_auth', 'acf_auth_wl', 'acf_dmjwt_token', 'acf_ltkid', 'acf_biz', 'acf_stk'] },

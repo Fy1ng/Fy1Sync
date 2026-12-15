@@ -776,17 +776,22 @@ export function SourceLoaderProvider({ children, onOpenSettings, onSourceAttachi
     }
     try {
       patch(role, { loggingIn: true, problem: null })
+      let loggedInNow = false
       try {
         const result = await apiClient.login(platform)
         if (!result.ok) {
           if (stillCurrent()) patch(role, { problem: result.code === 'login-cancelled' ? null : { ...displayError(result), code: result.code, platform } })
           return
         }
+        loggedInNow = true
+        patch(role, { loggingIn: false })
         void refreshLoginStatus()
       } catch (error) {
         if (stillCurrent()) patch(role, { problem: { ...displayError(error, '登录暂时失败，请重试'), code: 'login-failed', platform } })
         return
-      } finally { patch(role, { loggingIn: false }) }
+      } finally {
+        if (!loggedInNow) patch(role, { loggingIn: false })
+      }
       if (again && stillCurrent()) await loadInput(role, again.input, again.platform, ...(again.direct ? [again.direct] : []))
     } finally {
       loginGuards.current[role] = false
@@ -1162,6 +1167,17 @@ export function SourceLoaderProvider({ children, onOpenSettings, onSourceAttachi
         ready.push(platform)
       }
     }
+    if (deferredVerifyPlatforms.current.size > 0) {
+      const stillReferenced = new Set<LoginPlatform>()
+      for (const role of SOURCE_ROLES) {
+        const currentLoad = live.current[role]
+        if (currentLoad.login) stillReferenced.add(currentLoad.login)
+        if (currentLoad.qualityDowngrade) stillReferenced.add(currentLoad.qualityDowngrade.platform)
+      }
+      for (const platform of [...deferredVerifyPlatforms.current]) {
+        if (!stillReferenced.has(platform)) deferredVerifyPlatforms.current.delete(platform)
+      }
+    }
     if (ready.length > 0) scheduleVerifyRef.current?.(ready, false)
   }, [
     state.official.busy,
@@ -1180,9 +1196,10 @@ export function SourceLoaderProvider({ children, onOpenSettings, onSourceAttachi
 
   const clearProblem = useCallback((role: SourceRole) => {
     const hasLoadedStream = session.snapshot.media[role].status !== 'empty'
+    const isLoggingIn = live.current[role].loggingIn
     patch(role, {
       problem: null,
-      ...(!hasLoadedStream ? { login: null, signedIn: false } : {}),
+      ...(!hasLoadedStream && !isLoggingIn ? { login: null, signedIn: false } : {}),
     })
   }, [patch, session])
 
@@ -1392,7 +1409,7 @@ export function SourceIssue({ role, className }: { role: SourceRole; className?:
   const activeLoginPlatform = load.login ?? load.qualityDowngrade?.platform ?? null
   const browserLoginHint = load.loggingIn && (activeLoginPlatform === 'youtube' || activeLoginPlatform === 'twitch')
     ? activeLoginPlatform === 'youtube'
-      ? '请在弹出的浏览器窗口中登录 YouTube，完成后关闭该窗口（独立窗口不加载浏览器代理插件，如页面无内容请确认系统代理或 YouTube 专用代理已开启）'
+      ? '请在弹出的浏览器窗口中登录 YouTube，登录完成后将自动关闭窗口并继续载入（如未自动关闭请手动关闭；独立窗口不加载浏览器代理插件，如页面无内容请确认系统代理或 YouTube 专用代理已开启）'
       : '请在弹出的浏览器窗口中登录 Twitch，完成后关闭该窗口'
     : null
   if (!problem && !mediaError && browserLoginHint) {

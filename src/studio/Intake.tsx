@@ -146,7 +146,8 @@ export function Intake({
       event.preventDefault()
     }
   }
-  const canSubmit = role !== null && text.trim() !== '' && (bare === null || roomPlatform !== null) && !loader.state[role].busy
+  const canSubmit = role !== null && text.trim() !== '' && (bare === null || roomPlatform !== null)
+    && !loader.state[role].busy && !loader.state[role].loggingIn && !loader.state[role].updatingTool
 
   // After 画面 is added externally (e.g. from CS2 赛程 or 收藏夹), always move selection to 解说 regardless of success or failure.
   useEffect(() => {
@@ -340,7 +341,7 @@ export function Intake({
                   input={text}
                   draft={directDraft}
                   open={directOpen}
-                  disabled={Boolean(load?.busy) || tourLockInput}
+                  disabled={Boolean(load?.busy || load?.loggingIn || load?.updatingTool) || tourLockInput}
                   onToggle={() => { if (!tourLockInput) setDirectOpen(open => !open) }}
                   onChange={next => { if (tourLockInput) return; draftRevision.current++; setDirectDraft(next); setDirectProblem(null) }}
                 />

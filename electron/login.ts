@@ -1,8 +1,12 @@
+import { createHash } from 'node:crypto'
 import fs from 'node:fs'
+import http from 'node:http'
+import net from 'node:net'
 import path from 'node:path'
 import { spawn } from 'node:child_process'
 import type { ChildProcess, SpawnOptions } from 'node:child_process'
 import type { Readable, Writable } from 'node:stream'
+import { Agent, WebSocket as UndiciWebSocket } from 'undici'
 import { CookieStore, filterStorableBrowserCookies, hasAuthenticationCookies, isLoginPlatform, isStorableBrowserCookie, LOGIN_PLATFORMS, douyinBrowserCookieFingerprint, validAccountIdentity } from './cookies'
 import type { BrowserCookie, BrowserAccountIdentity, CookieHeaderPlatform, CookieScopeProvenance, CookieStoreOptions, LoginBrowserKind, LoginCookieSession, LoginPlatform, LoginResult, LoginStatus, TemporaryCookieControls, YoutubeCookieRotationHook, YoutubeCookieSession } from './cookies'
 import { assertRegularPath, containedPath, powershellEnvironment } from './privateStorage'
@@ -23,7 +27,7 @@ export class LoginError extends Error {
     super(platform === 'douyin' && code === 'login-failed'
       ? '抖音登录未完成，请在应用内重试'
       : platform === 'youtube' && code === 'login-incomplete'
-        ? 'YouTube 登录未完成，原账号已保留。请在弹出的浏览器窗口完成登录后再关闭该窗口；如页面加载不出内容，请先确认系统代理或 YouTube 专用代理已生效'
+        ? 'YouTube 登录未完成，原账号已保留。请在弹出的浏览器窗口完成登录（成功后将自动关闭窗口，如未自动关闭请手动关闭该窗口）；如页面加载不出内容，请先确认系统代理或 YouTube 专用代理已生效'
         : { 'chrome-not-found': '未找到系统 Chrome、Edge 或 Firefox 浏览器，请先安装其中之一后重试',
           'login-busy': '该平台正在登录，请先关闭已有的登录页面', 'login-cancelled': '登录已取消',
           'login-failed': '平台登录或账号读取失败，请关闭此平台的登录页面后重试',
@@ -132,9 +136,333 @@ export function findSystemBrowser(
 }
 
 const CHROME_FLAGS = ['--no-first-run', '--no-default-browser-check', '--disable-sync', '--disable-background-mode']
+/** Disable Edge compat-layer relaunch on Windows so the spawned PID keeps window and pipe ownership. */
+export const EDGE_SKIP_COMPAT_RELAUNCH_FLAG = '--edge-skip-compat-layer-relaunch'
+/** Prevent Windows Chrome/Edge from relaunching a de-elevated sibling process when started elevated. */
+export const CHROMIUM_DO_NOT_DE_ELEVATE_FLAG = '--do-not-de-elevate'
 /** Disable Chromium DBSC on disposable YouTube login profiles so Google does not issue 10-minute TPM-bound cookies. */
 export const YOUTUBE_CHROMIUM_DISABLE_DBSC_FLAG =
   '--disable-features=EnableBoundSessionCredentials,DeviceBoundSessions,DeviceBoundSessionsForRestrictedSites'
+
+const YOUTUBE_AUTH_PENDING_HOSTS = new Set([
+  'accounts.google.com',
+  'accounts.youtube.com',
+  'myaccount.google.com',
+  'consent.google.com',
+  'consent.youtube.com',
+])
+const YOUTUBE_AUTH_PENDING_PATHS = /^\/(?:signin|channel_switcher|select_account|create_channel|SignOutOptions|AccountChooser|Logout|v3\/signin)(?:\/|$)/i
+const YOUTUBE_SETTLED_HOSTS = new Set([
+  'www.youtube.com',
+  'youtube.com',
+  'm.youtube.com',
+  'studio.youtube.com',
+  'music.youtube.com',
+])
+
+function isYoutubeAuthPendingUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl)
+    const host = parsed.hostname.toLowerCase()
+    if (YOUTUBE_AUTH_PENDING_HOSTS.has(host)) return true
+    if (YOUTUBE_SETTLED_HOSTS.has(host) && YOUTUBE_AUTH_PENDING_PATHS.test(parsed.pathname)) return true
+    return false
+  } catch {
+    return false
+  }
+}
+
+function isYoutubeSettledUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl)
+    const host = parsed.hostname.toLowerCase()
+    return parsed.protocol === 'https:' && YOUTUBE_SETTLED_HOSTS.has(host) && !YOUTUBE_AUTH_PENDING_PATHS.test(parsed.pathname)
+  } catch {
+    return false
+  }
+}
+
+function parseCdpCookies(rawCookies: unknown, platform: LoginPlatform): BrowserCookie[] | null {
+  if (!Array.isArray(rawCookies) || rawCookies.length > 50_000) return null
+  const mapped: BrowserCookie[] = []
+  for (const item of rawCookies) {
+    if (!item || typeof item !== 'object') return null
+    const cookie = item as Record<string, unknown>
+    if (typeof cookie.domain !== 'string' || typeof cookie.name !== 'string' || typeof cookie.value !== 'string') return null
+    mapped.push({
+      domain: cookie.domain,
+      name: cookie.name,
+      value: cookie.value,
+      path: typeof cookie.path === 'string' && cookie.path ? cookie.path : '/',
+      httpOnly: cookie.httpOnly === true,
+      secure: cookie.secure === true,
+      hostOnly: !cookie.domain.startsWith('.'),
+      session: cookie.session === true || !(typeof cookie.expires === 'number' && cookie.expires > 0),
+      expirationDate: typeof cookie.expires === 'number' && cookie.expires > 0 ? cookie.expires : undefined,
+      ...(cookie.sameSite === 'Strict' ? { sameSite: 'strict' as const }
+        : cookie.sameSite === 'Lax' ? { sameSite: 'lax' as const }
+          : cookie.sameSite === 'None' ? { sameSite: 'no_restriction' as const } : {}),
+    })
+  }
+  return filterStorableBrowserCookies(mapped, platform)
+}
+
+export interface LiveCdpSession {
+  send(method: string, params?: Record<string, unknown>): Promise<unknown>
+  isClosed(): boolean
+  close(): void
+}
+
+function allocateLoopbackPort(): Promise<number | null> {
+  return new Promise(resolve => {
+    const server = net.createServer()
+    server.unref()
+    const fail = () => { try { server.close() } catch {}; resolve(null) }
+    server.once('error', fail)
+    server.listen(0, '127.0.0.1', () => {
+      const address = server.address()
+      const port = typeof address === 'object' && address && Number.isInteger(address.port) && address.port > 0 && address.port <= 65535
+        ? address.port : null
+      server.close(() => resolve(port))
+    })
+  })
+}
+
+/**
+ * Fail-closed check that `127.0.0.1:<port>` is actually owned by our spawned browser PID before
+ * speaking CDP over it, preventing loopback port-allocation race hijacks.
+ * Note: The loopback CDP port itself is an explicit user-approved tradeoff for live Chromium
+ * YouTube login detection without the unsupported-flag banner; it lives only on 127.0.0.1 for the
+ * isolated disposable login profile, relies on Chromium's default Origin rejection, and closes
+ * immediately upon login completion.
+ */
+function verifyLoopbackPortOwner(
+  port: number,
+  expectedPid: number,
+  platform: NodeJS.Platform,
+  child: ChildProcess,
+  signal: AbortSignal,
+): Promise<boolean> {
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) { reject(new LoginError('login-cancelled')); return }
+    if (child.exitCode !== null || child.signalCode !== null) { resolve(false); return }
+    if (!Number.isInteger(port) || port < 1 || port > 65535 || !Number.isInteger(expectedPid) || expectedPid <= 0) {
+      resolve(false)
+      return
+    }
+    const executable = platform === 'win32'
+      ? path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'netstat.exe')
+      : 'lsof'
+    const args = platform === 'win32'
+      ? ['-ano', '-p', 'TCP']
+      : ['-nP', '-a', '-p', String(expectedPid), `-i4TCP@127.0.0.1:${port}`, '-sTCP:LISTEN', '-t']
+    let probe: ChildProcess
+    try {
+      probe = spawn(executable, args, {
+        shell: false,
+        windowsHide: true,
+        stdio: ['ignore', 'pipe', 'ignore'],
+      })
+    } catch {
+      resolve(false)
+      return
+    }
+    let output = ''
+    let settled = false
+    const finish = (error?: LoginError, owned = false) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      signal.removeEventListener('abort', onAbort)
+      child.removeListener('exit', onChildExit)
+      child.removeListener('error', onChildExit)
+      if (error) reject(error)
+      else resolve(owned)
+    }
+    const onAbort = () => { try { probe.kill() } catch {}; finish(new LoginError('login-cancelled')) }
+    const onChildExit = () => { try { probe.kill() } catch {}; finish(undefined, false) }
+    const timer = setTimeout(() => { try { probe.kill() } catch {}; finish(undefined, false) }, 3_000)
+    signal.addEventListener('abort', onAbort, { once: true })
+    child.once('exit', onChildExit)
+    child.once('error', onChildExit)
+    probe.stdout?.on('data', (chunk: Buffer) => {
+      output += chunk.toString('utf8')
+      if (output.length > 2 * 1024 * 1024) { try { probe.kill() } catch {}; finish(undefined, false) }
+    })
+    probe.once('error', () => finish(undefined, false))
+    probe.once('close', code => {
+      if (code !== 0) { finish(undefined, false); return }
+      if (platform === 'win32') {
+        const matched = output.split(/\r?\n/).some(line => {
+          // Match Foreign Address 0.0.0.0:0 so listening detection works on all Windows UI locales.
+          const match = /^\s*TCP\s+127\.0\.0\.1:(\d+)\s+0\.0\.0\.0:0\s+\S+\s+(\d+)\s*$/i.exec(line)
+          return Boolean(match && Number(match[1]) === port && Number(match[2]) === expectedPid)
+        })
+        finish(undefined, matched)
+        return
+      }
+      const matched = output.split(/\r?\n/).some(line => line.trim() === String(expectedPid))
+      finish(undefined, matched)
+    })
+  })
+}
+
+function fetchLoopbackCdpVersion(port: number, timeoutMs: number, signal: AbortSignal): Promise<{ wsUrl: string; browser?: string } | null> {
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) { reject(new LoginError('login-cancelled')); return }
+    let settled = false
+    const finish = (error?: LoginError, value: { wsUrl: string; browser?: string } | null = null) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      signal.removeEventListener('abort', onAbort)
+      if (error) reject(error)
+      else resolve(value)
+    }
+    const req = http.request({
+      host: '127.0.0.1',
+      port,
+      path: '/json/version',
+      method: 'GET',
+      agent: false,
+      headers: { Host: `127.0.0.1:${port}`, Connection: 'close' },
+    }, res => {
+      if (res.statusCode !== 200) { res.resume(); finish(undefined, null); return }
+      let body = ''
+      res.setEncoding('utf8')
+      res.on('data', chunk => {
+        body += chunk
+        if (body.length > 65_536) { req.destroy(); finish(undefined, null) }
+      })
+      res.on('end', () => {
+        try {
+          const parsed = JSON.parse(body) as { webSocketDebuggerUrl?: unknown; Browser?: unknown }
+          if (typeof parsed.webSocketDebuggerUrl !== 'string') { finish(undefined, null); return }
+          const wsParsed = new URL(parsed.webSocketDebuggerUrl)
+          if (wsParsed.protocol !== 'ws:' || wsParsed.hostname !== '127.0.0.1'
+            || Number(wsParsed.port) !== port || !wsParsed.pathname.startsWith('/devtools/browser/')) {
+            finish(undefined, null)
+            return
+          }
+          finish(undefined, {
+            wsUrl: parsed.webSocketDebuggerUrl,
+            ...(typeof parsed.Browser === 'string' ? { browser: parsed.Browser } : {}),
+          })
+        } catch {
+          finish(undefined, null)
+        }
+      })
+      res.on('error', () => finish(undefined, null))
+    })
+    const onAbort = () => { req.destroy(); finish(new LoginError('login-cancelled')) }
+    const timer = setTimeout(() => { req.destroy(); finish(undefined, null) }, timeoutMs)
+    signal.addEventListener('abort', onAbort, { once: true })
+    req.on('error', () => finish(undefined, null))
+    req.end()
+  })
+}
+
+async function openLoopbackCdpWebSocket(wsUrl: string, signal: AbortSignal): Promise<LiveCdpSession | null> {
+  cancelled(signal)
+  const dispatcher = new Agent({ connections: 1 })
+  let ws: UndiciWebSocket
+  try {
+    ws = new UndiciWebSocket(wsUrl, { dispatcher })
+  } catch {
+    void dispatcher.destroy().catch(() => {})
+    return null
+  }
+  const opened = await new Promise<boolean>((resolve, reject) => {
+    let settled = false
+    const finish = (error?: LoginError, ok = false) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      signal.removeEventListener('abort', onAbort)
+      if (error) reject(error)
+      else resolve(ok)
+    }
+    const onAbort = () => { try { ws.close() } catch {}; finish(new LoginError('login-cancelled')) }
+    const timer = setTimeout(() => { try { ws.close() } catch {}; finish(undefined, false) }, 4_000)
+    signal.addEventListener('abort', onAbort, { once: true })
+    ws.addEventListener('open', () => finish(undefined, true), { once: true })
+    ws.addEventListener('error', () => finish(undefined, false), { once: true })
+    ws.addEventListener('close', () => finish(undefined, false), { once: true })
+  }).catch(error => {
+    void dispatcher.destroy().catch(() => {})
+    throw error
+  })
+  if (!opened) {
+    void dispatcher.destroy().catch(() => {})
+    return null
+  }
+
+  let closed = false
+  let nextId = 1
+  const pending = new Map<number, { resolve: (value: unknown) => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout> }>()
+  const cleanup = () => {
+    if (closed) return
+    closed = true
+    signal.removeEventListener('abort', onSessionAbort)
+    const rejection = signal.aborted ? new LoginError('login-cancelled') : new Error('cdp-closed')
+    for (const entry of pending.values()) {
+      clearTimeout(entry.timer)
+      entry.reject(rejection)
+    }
+    pending.clear()
+    void dispatcher.destroy().catch(() => {})
+  }
+  const onSessionAbort = () => {
+    try { ws.close() } catch {}
+    cleanup()
+  }
+  signal.addEventListener('abort', onSessionAbort, { once: true })
+  if (signal.aborted) {
+    onSessionAbort()
+    throw new LoginError('login-cancelled')
+  }
+  ws.addEventListener('close', cleanup)
+  ws.addEventListener('error', cleanup)
+  ws.addEventListener('message', event => {
+    const raw = typeof event.data === 'string' ? event.data : ''
+    if (!raw || raw.length > 4 * 1024 * 1024) return
+    let message: { id?: number; error?: { message?: string }; result?: unknown }
+    try { message = JSON.parse(raw) as typeof message } catch { return }
+    if (typeof message.id !== 'number') return
+    const entry = pending.get(message.id)
+    if (!entry) return
+    pending.delete(message.id)
+    clearTimeout(entry.timer)
+    if (message.error) entry.reject(new Error(message.error.message || 'cdp-error'))
+    else entry.resolve(message.result)
+  })
+  return {
+    isClosed: () => closed,
+    send(method: string, params: Record<string, unknown> = {}): Promise<unknown> {
+      if (signal.aborted) return Promise.reject(new LoginError('login-cancelled'))
+      if (closed) return Promise.reject(new Error('cdp-closed'))
+      const id = nextId++
+      return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          pending.delete(id)
+          reject(new Error(`cdp-timeout:${method}`))
+        }, 5_000)
+        pending.set(id, { resolve, reject, timer })
+        try {
+          ws.send(JSON.stringify({ id, method, params }))
+        } catch (error) {
+          pending.delete(id)
+          clearTimeout(timer)
+          reject(error instanceof Error ? error : new Error('cdp-send-failed'))
+        }
+      })
+    },
+    close() {
+      try { ws.close() } catch {}
+      cleanup()
+    },
+  }
+}
 
 export type LoginBrowserProxy =
   | { kind: 'direct' }
@@ -226,6 +554,8 @@ const FIREFOX_PREFS = [
   'user_pref("browser.startup.homepage_override.mstone", "ignore");',
   'user_pref("browser.tabs.warnOnClose", false);',
   'user_pref("browser.warnOnQuitShortcut", false);',
+  'user_pref("network.cookie.db.flushIntervalMs", 200);',
+  'user_pref("places.history.enabled", true);',
   '',
 ].join('\n')
 type SpawnChrome = (executable: string, args: string[], options: SpawnOptions) => ChildProcess
@@ -233,8 +563,12 @@ export interface ChromeLoginDriverOptions {
   spawn?: SpawnChrome
   platform?: NodeJS.Platform
   hasWindow?: (pid: number, signal?: AbortSignal) => boolean | Promise<boolean>
+  requestGracefulClose?: (child: ChildProcess) => Promise<void>
   killTree?: (child: ChildProcess) => Promise<void>
   resolveProxy?: (platform: LoginPlatform) => LoginBrowserProxy | undefined | Promise<LoginBrowserProxy | undefined>
+  allocateDebugPort?: () => Promise<number | null>
+  verifyDebugPortOwner?: (port: number, pid: number, signal: AbortSignal) => Promise<boolean>
+  connectDebugSession?: (port: number, browser: Exclude<LoginBrowserKind, 'firefox'>, signal: AbortSignal, hasExited: () => boolean) => Promise<LiveCdpSession | null>
   loginTimeoutMs?: number
   cookieTimeoutMs?: number
   windowPollMs?: number
@@ -243,6 +577,13 @@ export interface ChromeLoginDriverOptions {
   gracefulExitTimeoutMs?: number
   cookieReadAttempts?: number
   cookieRetryMs?: number
+  liveConnectTimeoutMs?: number
+  livePollMs?: number
+  liveSettleMs?: number
+  liveUnsettledMaxMs?: number
+  liveEmptyPagesGraceMs?: number
+  firefoxLivePollMs?: number
+  firefoxLiveSettleMs?: number
 }
 
 function cancelled(signal: AbortSignal): void { if (signal.aborted) throw new LoginError('login-cancelled') }
@@ -310,13 +651,36 @@ export class ChromeLoginDriver implements BrowserLoginDriver {
     })
   }
 
-  private async allowNormalExit(child: ChildProcess): Promise<void> {
-    if (child.exitCode !== null || child.signalCode !== null) return
+  private async allowNormalExit(child: ChildProcess, signal?: AbortSignal): Promise<void> {
+    if (child.exitCode !== null || child.signalCode !== null || signal?.aborted) return
     await new Promise<void>(resolve => {
-      const finish = () => { clearTimeout(timer); child.removeListener('exit', finish); resolve() }
+      const finish = () => {
+        clearTimeout(timer)
+        child.removeListener('exit', finish)
+        signal?.removeEventListener('abort', finish)
+        resolve()
+      }
       const timer = setTimeout(finish, this.options.gracefulExitTimeoutMs ?? 5_000)
       child.once('exit', finish)
+      signal?.addEventListener('abort', finish, { once: true })
     })
+  }
+
+  private async requestGracefulClose(child: ChildProcess): Promise<void> {
+    if (this.options.requestGracefulClose) return await this.options.requestGracefulClose(child)
+    if (child.exitCode !== null || child.signalCode !== null || !child.pid) return
+    if (this.platform === 'win32') {
+      await new Promise<void>(resolve => {
+        // Without /F, taskkill sends WM_CLOSE to windows in the process tree so Firefox flushes cookies cleanly.
+        const closer = this.spawn('taskkill.exe', ['/PID', String(child.pid), '/T'], { shell: false, windowsHide: true, stdio: 'ignore' })
+        const timer = setTimeout(() => { closer.kill(); resolve() }, 3_000)
+        const finish = () => { clearTimeout(timer); resolve() }
+        closer.once('error', finish)
+        closer.once('exit', finish)
+      })
+    } else {
+      try { process.kill(-child.pid, 'SIGTERM') } catch { try { child.kill('SIGTERM') } catch {} }
+    }
   }
 
   private async killTree(child: ChildProcess): Promise<void> {
@@ -345,11 +709,33 @@ export class ChromeLoginDriver implements BrowserLoginDriver {
     })
   }
 
-  private async waitForLoginWindow(child: ChildProcess, signal: AbortSignal): Promise<void> {
+  private async delayOrExit(milliseconds: number, child: ChildProcess, signal: AbortSignal): Promise<void> {
+    cancelled(signal)
+    if (child.exitCode !== null || child.signalCode !== null) return
+    await new Promise<void>((resolve, reject) => {
+      const cleanup = () => {
+        clearTimeout(timer)
+        signal.removeEventListener('abort', onAbort)
+        child.removeListener('exit', onExit)
+        child.removeListener('error', onExit)
+      }
+      const onAbort = () => { cleanup(); reject(new LoginError('login-cancelled')) }
+      const onExit = () => { cleanup(); resolve() }
+      const timer = setTimeout(() => { cleanup(); resolve() }, milliseconds)
+      signal.addEventListener('abort', onAbort, { once: true })
+      child.once('exit', onExit)
+      child.once('error', onExit)
+    })
+  }
+
+  private async waitForLoginWindow(child: ChildProcess, signal: AbortSignal, skipWindowProbe = false): Promise<void> {
     let exited = child.exitCode !== null || child.signalCode !== null
-    let failed = false
+    let failed = (child.exitCode !== null && child.exitCode !== 0) || child.signalCode !== null
     let stoppingAfterClose = false
-    const onExit = (code: number | null) => { exited = true; failed = !stoppingAfterClose && code !== 0 && code !== null }
+    const onExit = (code: number | null, exitSignal: NodeJS.Signals | null) => {
+      exited = true
+      failed = !stoppingAfterClose && ((code !== 0 && code != null) || exitSignal != null)
+    }
     const onError = () => { exited = true; failed = true }
     child.on('exit', onExit)
     child.on('error', onError)
@@ -361,9 +747,9 @@ export class ChromeLoginDriver implements BrowserLoginDriver {
       while (!exited) {
         cancelled(signal)
         if (Date.now() >= deadline) throw new LoginError('login-failed')
-        await delay(this.options.windowPollMs ?? 2_000, signal)
+        await this.delayOrExit(this.options.windowPollMs ?? 2_000, child, signal)
         if (exited) break
-        if (this.platform !== 'win32' || windowProbeUnavailable) continue
+        if (this.platform !== 'win32' || skipWindowProbe || windowProbeUnavailable) continue
         if (!child.pid) throw new LoginError('login-failed')
         const visible = await this.hasWindow(child.pid, signal)
         cancelled(signal)
@@ -372,7 +758,7 @@ export class ChromeLoginDriver implements BrowserLoginDriver {
         if (visible) { sawWindow = true; disappearedAt = 0; continue }
         if (!sawWindow) continue
         if (!disappearedAt) { disappearedAt = Date.now(); continue }
-        // Give Chrome time to persist profile data after its final visible window closes.
+        // Give Chrome/Edge time to persist profile data after its final visible window closes.
         if (Date.now() - disappearedAt >= (this.options.windowCloseGraceMs ?? 15_000)) {
           stoppingAfterClose = true
           await this.killTree(child)
@@ -382,6 +768,182 @@ export class ChromeLoginDriver implements BrowserLoginDriver {
       cancelled(signal)
       if (failed) throw new LoginError('login-failed')
     } finally {
+      child.removeListener('exit', onExit)
+      child.removeListener('error', onError)
+    }
+  }
+
+  private async connectLiveCdpSession(
+    port: number,
+    browser: Exclude<LoginBrowserKind, 'firefox'>,
+    child: ChildProcess,
+    signal: AbortSignal,
+    hasExited: () => boolean,
+  ): Promise<LiveCdpSession | null> {
+    if (this.options.connectDebugSession) {
+      return await this.options.connectDebugSession(port, browser, signal, hasExited)
+    }
+    const pid = child.pid
+    if (!pid) return null
+    const deadline = Date.now() + (this.options.liveConnectTimeoutMs ?? 5_000)
+    while (!hasExited() && Date.now() < deadline) {
+      cancelled(signal)
+      const owned = await (this.options.verifyDebugPortOwner
+        ? this.options.verifyDebugPortOwner(port, pid, signal)
+        : verifyLoopbackPortOwner(port, pid, this.platform, child, signal))
+      cancelled(signal)
+      if (hasExited()) return null
+      if (owned) {
+        const info = await fetchLoopbackCdpVersion(port, 1_500, signal)
+        if (hasExited()) return null
+        if (info) {
+          const expectedBrowser = !info.browser
+            || (browser === 'edge' ? /Edg/i.test(info.browser) : /Chrome|Chromium/i.test(info.browser))
+          if (expectedBrowser) {
+            const session = await openLoopbackCdpWebSocket(info.wsUrl, signal)
+            if (session) return session
+          }
+        }
+      }
+      if (hasExited() || Date.now() >= deadline) break
+      await this.delayOrExit(120, child, signal)
+    }
+    return null
+  }
+
+  private async waitForLiveChromiumLogin(
+    child: ChildProcess,
+    port: number,
+    browser: Exclude<LoginBrowserKind, 'firefox'>,
+    platform: LoginPlatform,
+    signal: AbortSignal,
+  ): Promise<{ kind: 'captured'; cookies: BrowserCookie[] } | { kind: 'fallback'; exited: boolean; failed: boolean }> {
+    let exited = child.exitCode !== null || child.signalCode !== null
+    let failed = (child.exitCode !== null && child.exitCode !== 0) || child.signalCode !== null
+    let stoppingAfterClose = false
+    const onExit = (code: number | null, exitSignal: NodeJS.Signals | null) => {
+      exited = true
+      failed = !stoppingAfterClose && ((code !== 0 && code != null) || exitSignal != null)
+    }
+    const onError = () => { exited = true; failed = true }
+    child.on('exit', onExit)
+    child.on('error', onError)
+    let session: LiveCdpSession | null = null
+    const deadline = Date.now() + (this.options.loginTimeoutMs ?? 30 * 60_000)
+    try {
+      session = await this.connectLiveCdpSession(port, browser, child, signal, () => exited)
+      cancelled(signal)
+      if (!session) {
+        if (exited && failed) throw new LoginError('login-failed')
+        return { kind: 'fallback', exited, failed }
+      }
+      const pollMs = Math.max(10, this.options.livePollMs ?? 250)
+      const settleMs = Math.max(0, this.options.liveSettleMs ?? 250)
+      const unsettledMaxMs = Math.max(settleMs, this.options.liveUnsettledMaxMs ?? 8_000)
+      const emptyPagesGraceMs = Math.max(0, this.options.liveEmptyPagesGraceMs ?? 1_500)
+      let settledAuthSince = 0
+      let unsettledAuthSince = 0
+      let sawPage = false
+      let emptyPagesSince = 0
+
+      while (!exited && !session.isClosed()) {
+        cancelled(signal)
+        if (Date.now() >= deadline) throw new LoginError('login-failed')
+        let cookiesResult: { cookies?: unknown } | undefined
+        let targetsResult: { targetInfos?: Array<{ type?: unknown; url?: unknown }> } | undefined
+        try {
+          cookiesResult = await session.send('Storage.getCookies') as { cookies?: unknown }
+          targetsResult = await session.send('Target.getTargets') as { targetInfos?: Array<{ type?: unknown; url?: unknown }> }
+        } catch {
+          break
+        }
+        cancelled(signal)
+        if (exited || session.isClosed()) break
+
+        const pages = Array.isArray(targetsResult?.targetInfos)
+          ? targetsResult.targetInfos.filter(target => target && target.type === 'page')
+          : []
+        const pageUrls = pages.map(target => (typeof target.url === 'string' ? target.url : '')).filter(Boolean)
+        if (pages.length > 0) {
+          sawPage = true
+          emptyPagesSince = 0
+        } else if (sawPage) {
+          if (!emptyPagesSince) emptyPagesSince = Date.now()
+          else if (Date.now() - emptyPagesSince >= emptyPagesGraceMs) {
+            cancelled(signal)
+            stoppingAfterClose = true
+            await session.send('Browser.close').catch(() => {})
+            session.close()
+            await this.allowNormalExit(child, signal)
+            cancelled(signal)
+            return { kind: 'fallback', exited: child.exitCode !== null || child.signalCode !== null, failed: false }
+          }
+        }
+
+        const selected = parseCdpCookies(cookiesResult?.cookies, platform)
+        const hasAuth = selected !== null && hasAuthenticationCookies(selected, platform)
+        const anyAuthPending = pageUrls.some(isYoutubeAuthPendingUrl)
+        const onSettledYoutube = !anyAuthPending && pageUrls.some(isYoutubeSettledUrl)
+
+        if (hasAuth && !anyAuthPending) {
+          const now = Date.now()
+          if (onSettledYoutube) {
+            if (!settledAuthSince) settledAuthSince = now
+            unsettledAuthSince = 0
+          } else {
+            settledAuthSince = 0
+            if (!unsettledAuthSince) unsettledAuthSince = now
+          }
+          const readyToCapture = (settledAuthSince > 0 && now - settledAuthSince >= settleMs)
+            || (unsettledAuthSince > 0 && now - unsettledAuthSince >= unsettledMaxMs)
+          if (readyToCapture) {
+            let confirmCookiesRes: { cookies?: unknown } | undefined
+            let confirmTargetsRes: { targetInfos?: Array<{ type?: unknown; url?: unknown }> } | undefined
+            try {
+              confirmCookiesRes = await session.send('Storage.getCookies') as { cookies?: unknown }
+              confirmTargetsRes = await session.send('Target.getTargets') as { targetInfos?: Array<{ type?: unknown; url?: unknown }> }
+            } catch {
+              cancelled(signal)
+              // Confirmation failed (crash, timeout, or disconnect): fall through to exit-code check and disk fallback.
+              break
+            }
+            cancelled(signal)
+            if (exited || session.isClosed()) break
+            const confirmUrls = Array.isArray(confirmTargetsRes?.targetInfos)
+              ? confirmTargetsRes.targetInfos.filter(t => t && t.type === 'page' && typeof t.url === 'string').map(t => t.url as string)
+              : []
+            if (confirmUrls.some(isYoutubeAuthPendingUrl)) {
+              settledAuthSince = 0
+              unsettledAuthSince = 0
+              await this.delayOrExit(pollMs, child, signal)
+              continue
+            }
+            const finalCookies = parseCdpCookies(confirmCookiesRes?.cookies, platform)
+            if (!finalCookies || !hasAuthenticationCookies(finalCookies, platform)) {
+              settledAuthSince = 0
+              unsettledAuthSince = 0
+              await this.delayOrExit(pollMs, child, signal)
+              continue
+            }
+            cancelled(signal)
+            stoppingAfterClose = true
+            await session.send('Browser.close').catch(() => {})
+            session.close()
+            await this.allowNormalExit(child, signal)
+            cancelled(signal)
+            return { kind: 'captured', cookies: finalCookies }
+          }
+        } else {
+          settledAuthSince = 0
+          unsettledAuthSince = 0
+        }
+        await this.delayOrExit(pollMs, child, signal)
+      }
+      cancelled(signal)
+      if (exited && failed) throw new LoginError('login-failed')
+      return { kind: 'fallback', exited, failed }
+    } finally {
+      session?.close()
       child.removeListener('exit', onExit)
       child.removeListener('error', onError)
     }
@@ -426,24 +988,12 @@ export class ChromeLoginDriver implements BrowserLoginDriver {
           while ((end = buffered.indexOf(0)) !== -1) {
             const raw = buffered.subarray(0, end).toString('utf8')
             buffered = buffered.subarray(end + 1)
-            let message: { id?: number; error?: unknown; result?: { cookies?: Array<Record<string, unknown>> } }
+            let message: { id?: number; error?: unknown; result?: { cookies?: unknown } }
             try { message = JSON.parse(raw) as typeof message } catch { onFailure(); return }
             if (!message || typeof message !== 'object') { onFailure(); return }
             if (message.id !== requestId) continue
-            const cookies = message.result?.cookies
-            if (message.error || !Array.isArray(cookies) || cookies.length > 50_000
-              || cookies.some(cookie => !cookie || typeof cookie !== 'object' || typeof cookie.domain !== 'string'
-                || typeof cookie.name !== 'string' || typeof cookie.value !== 'string')) { onFailure(); return }
-            const selected: BrowserCookie[] = filterStorableBrowserCookies(cookies.map(cookie => ({
-              domain: cookie.domain as string, name: cookie.name as string, value: cookie.value as string,
-              path: typeof cookie.path === 'string' && cookie.path ? cookie.path : '/', httpOnly: cookie.httpOnly === true, secure: cookie.secure === true,
-              hostOnly: typeof cookie.domain === 'string' && !cookie.domain.startsWith('.'),
-              session: cookie.session === true || !(typeof cookie.expires === 'number' && cookie.expires > 0),
-              expirationDate: typeof cookie.expires === 'number' && cookie.expires > 0 ? cookie.expires : undefined,
-              ...(cookie.sameSite === 'Strict' ? { sameSite: 'strict' as const }
-                : cookie.sameSite === 'Lax' ? { sameSite: 'lax' as const }
-                  : cookie.sameSite === 'None' ? { sameSite: 'no_restriction' as const } : {}),
-            })), platform)
+            const selected = message.error ? null : parseCdpCookies(message.result?.cookies, platform)
+            if (selected === null) { onFailure(); return }
             if (!hasAuthenticationCookies(selected, platform) && requestId < attempts) {
               // Poll the same profile owner instead of relaunching another reader.
               retryTimer = setTimeout(() => {
@@ -469,7 +1019,7 @@ export class ChromeLoginDriver implements BrowserLoginDriver {
         writer.write(`${JSON.stringify({ id: 1, method: 'Storage.getCookies' })}\0`)
       })
     } finally {
-      if (closeRequested) await this.allowNormalExit(child)
+      if (closeRequested) await this.allowNormalExit(child, signal)
       await this.killTree(child)
     }
   }
@@ -489,63 +1039,191 @@ export class ChromeLoginDriver implements BrowserLoginDriver {
     }
   }
 
-  private async readFirefoxCookies(profile: string, platform: LoginPlatform, signal: AbortSignal): Promise<BrowserCookie[]> {
-    const attempts = Math.max(1, Math.min(10, this.options.cookieReadAttempts ?? 4))
+  private async tryReadFirefoxCookiesSnapshot(profile: string, platform: LoginPlatform, tolerateTransient: boolean): Promise<BrowserCookie[] | null> {
     const root = path.resolve(profile)
     const databaseFile = containedPath(root, path.join(root, 'cookies.sqlite'))
+    if (!fs.existsSync(databaseFile)) return null
     const { DatabaseSync } = await import('node:sqlite')
-    for (let attempt = 1; attempt <= attempts; attempt++) {
-      cancelled(signal)
-      let selected: BrowserCookie[] | undefined
-      if (fs.existsSync(databaseFile)) {
-        let database: InstanceType<typeof DatabaseSync> | undefined
-        try {
-          const stat = fs.lstatSync(databaseFile)
-          if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 256 * 1024 * 1024) throw new LoginError('login-failed')
-          database = new DatabaseSync(databaseFile, { readOnly: true })
-          database.exec('PRAGMA query_only=ON; PRAGMA busy_timeout=2000')
-          const schemaRow = database.prepare('PRAGMA user_version').get()
-          const schema = Number(schemaRow?.user_version)
-          if (!Number.isInteger(schema) || schema < 0) throw new LoginError('login-failed')
-          const statement = database.prepare('SELECT host, name, value, path, expiry, isSecure, isHttpOnly, sameSite, originAttributes FROM moz_cookies LIMIT 50001')
-          statement.setReadBigInts(true)
-          const rows = statement.all()
-          if (rows.length > 50_000) throw new LoginError('login-failed')
-          selected = []
-          for (const row of rows) {
-            if (String(row.originAttributes ?? '')) continue
-            const host = String(row.host ?? '')
-            const name = String(row.name ?? '')
-            const value = String(row.value ?? '')
-            if (!host || !name || !value || value.length > 32_768 || /[\x00-\x20\x7f;]/.test(value)
-              || !/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(name)) continue
-            const rawExpiry = typeof row.expiry === 'bigint' ? row.expiry : typeof row.expiry === 'number' ? BigInt(Math.trunc(row.expiry)) : 0n
-            const seconds = rawExpiry > 0n ? Number(schema >= 16 ? rawExpiry / 1000n : rawExpiry) : 0
-            const expirationDate = Number.isSafeInteger(seconds) && seconds > 0 ? seconds : undefined
-            const sameSiteNum = Number(row.sameSite)
-            const candidate: BrowserCookie = {
-              domain: host,
-              name,
-              value,
-              path: String(row.path || '/'),
-              httpOnly: Boolean(row.isHttpOnly),
-              secure: Boolean(row.isSecure),
-              hostOnly: !host.startsWith('.'),
-              session: expirationDate === undefined,
-              ...(expirationDate !== undefined ? { expirationDate } : {}),
-              ...(sameSiteNum === 2 ? { sameSite: 'strict' as const }
-                : sameSiteNum === 1 ? { sameSite: 'lax' as const }
-                  : sameSiteNum === 0 ? { sameSite: 'no_restriction' as const } : {}),
-            }
-            if (isStorableBrowserCookie(candidate, platform)) selected.push(candidate)
-          }
-        } catch (error) {
-          if (error instanceof LoginError) throw error
-          throw new LoginError('login-failed', platform, error)
-        } finally {
-          database?.close()
+    let database: InstanceType<typeof DatabaseSync> | undefined
+    try {
+      const stat = fs.lstatSync(databaseFile)
+      if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 256 * 1024 * 1024) throw new LoginError('login-failed')
+      database = new DatabaseSync(databaseFile, { readOnly: true })
+      database.exec(`PRAGMA query_only=ON; PRAGMA busy_timeout=${tolerateTransient ? 1000 : 2000}`)
+      const schemaRow = database.prepare('PRAGMA user_version').get()
+      const schema = Number(schemaRow?.user_version)
+      if (!Number.isInteger(schema) || schema < 0) throw new LoginError('login-failed')
+      const statement = database.prepare('SELECT host, name, value, path, expiry, isSecure, isHttpOnly, sameSite, originAttributes FROM moz_cookies LIMIT 50001')
+      statement.setReadBigInts(true)
+      const rows = statement.all()
+      if (rows.length > 50_000) throw new LoginError('login-failed')
+      const selected: BrowserCookie[] = []
+      for (const row of rows) {
+        if (String(row.originAttributes ?? '')) continue
+        const host = String(row.host ?? '')
+        const name = String(row.name ?? '')
+        const value = String(row.value ?? '')
+        if (!host || !name || !value || value.length > 32_768 || /[\x00-\x20\x7f;]/.test(value)
+          || !/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(name)) continue
+        const rawExpiry = typeof row.expiry === 'bigint' ? row.expiry : typeof row.expiry === 'number' ? BigInt(Math.trunc(row.expiry)) : 0n
+        const seconds = rawExpiry > 0n ? Number(schema >= 16 ? rawExpiry / 1000n : rawExpiry) : 0
+        const expirationDate = Number.isSafeInteger(seconds) && seconds > 0 ? seconds : undefined
+        const sameSiteNum = Number(row.sameSite)
+        const candidate: BrowserCookie = {
+          domain: host,
+          name,
+          value,
+          path: String(row.path || '/'),
+          httpOnly: Boolean(row.isHttpOnly),
+          secure: Boolean(row.isSecure),
+          hostOnly: !host.startsWith('.'),
+          session: expirationDate === undefined,
+          ...(expirationDate !== undefined ? { expirationDate } : {}),
+          ...(sameSiteNum === 2 ? { sameSite: 'strict' as const }
+            : sameSiteNum === 1 ? { sameSite: 'lax' as const }
+              : sameSiteNum === 0 ? { sameSite: 'no_restriction' as const } : {}),
+        }
+        if (isStorableBrowserCookie(candidate, platform)) selected.push(candidate)
+      }
+      return selected
+    } catch (error) {
+      if (error instanceof LoginError) throw error
+      if (tolerateTransient) return null
+      throw new LoginError('login-failed', platform, error)
+    } finally {
+      database?.close()
+    }
+  }
+
+  /**
+   * Verify via Firefox's WAL `places.sqlite` that the most recent HTTPS navigation landed on a
+   * settled YouTube page AND links via `from_visit` back to an auth/chooser URL (so opening an
+   * unrelated YouTube tab while another tab remains on `channel_switcher` never triggers auto-close).
+   */
+  private async hasFirefoxSettledFromAuthChain(profile: string): Promise<boolean> {
+    const root = path.resolve(profile)
+    const placesFile = containedPath(root, path.join(root, 'places.sqlite'))
+    if (!fs.existsSync(placesFile)) return false
+    const { DatabaseSync } = await import('node:sqlite')
+    let database: InstanceType<typeof DatabaseSync> | undefined
+    try {
+      const stat = fs.lstatSync(placesFile)
+      if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 256 * 1024 * 1024) throw new LoginError('login-failed')
+      database = new DatabaseSync(placesFile, { readOnly: true })
+      database.exec('PRAGMA query_only=ON; PRAGMA busy_timeout=1000')
+      const rows = database.prepare(
+        "SELECT v.id, v.from_visit, p.url FROM moz_historyvisits v JOIN moz_places p ON v.place_id = p.id WHERE p.url LIKE 'https://%' ORDER BY v.visit_date DESC, v.id DESC LIMIT 20",
+      ).all() as Array<{ id?: unknown; from_visit?: unknown; url?: unknown }>
+      if (rows.length === 0) return false
+      const latest = rows[0]
+      if (!latest || typeof latest.url !== 'string') return false
+      if (!isYoutubeSettledUrl(latest.url) || isYoutubeAuthPendingUrl(latest.url)) return false
+      const byId = new Map<number, { fromVisit: number; url: string }>()
+      for (const row of rows) {
+        const id = Number(row.id)
+        const fromVisit = Number(row.from_visit ?? 0)
+        if (Number.isSafeInteger(id) && id > 0 && typeof row.url === 'string') {
+          byId.set(id, { fromVisit: Number.isSafeInteger(fromVisit) && fromVisit > 0 ? fromVisit : 0, url: row.url })
         }
       }
+      let cursor = Number(latest.from_visit ?? 0)
+      const visited = new Set<number>()
+      for (let hop = 0; hop < 8 && Number.isSafeInteger(cursor) && cursor > 0 && !visited.has(cursor); hop++) {
+        visited.add(cursor)
+        const parent = byId.get(cursor)
+        if (!parent) break
+        if (isYoutubeAuthPendingUrl(parent.url)) return true
+        cursor = parent.fromVisit
+      }
+      return false
+    } catch (error) {
+      if (error instanceof LoginError) throw error
+      return false
+    } finally {
+      database?.close()
+    }
+  }
+
+  private async waitForLiveFirefoxLogin(
+    child: ChildProcess,
+    profile: string,
+    platform: LoginPlatform,
+    signal: AbortSignal,
+  ): Promise<{ kind: 'captured'; cookies: BrowserCookie[] } | { kind: 'fallback'; exited: boolean; failed: boolean }> {
+    let exited = child.exitCode !== null || child.signalCode !== null
+    let failed = (child.exitCode !== null && child.exitCode !== 0) || child.signalCode !== null
+    let stoppingAfterClose = false
+    const onExit = (code: number | null, exitSignal: NodeJS.Signals | null) => {
+      exited = true
+      failed = !stoppingAfterClose && ((code !== 0 && code != null) || exitSignal != null)
+    }
+    const onError = () => { exited = true; failed = true }
+    child.on('exit', onExit)
+    child.on('error', onError)
+    const pollMs = Math.max(10, this.options.firefoxLivePollMs ?? 400)
+    const settleMs = Math.max(0, this.options.firefoxLiveSettleMs ?? 600)
+    const deadline = Date.now() + (this.options.loginTimeoutMs ?? 30 * 60_000)
+    let lastChangedAt = 0
+    let lastDigest = ''
+    try {
+      while (!exited) {
+        cancelled(signal)
+        if (Date.now() >= deadline) throw new LoginError('login-failed')
+        const [snapshot, pageSettled] = await Promise.all([
+          this.tryReadFirefoxCookiesSnapshot(profile, platform, true),
+          this.hasFirefoxSettledFromAuthChain(profile),
+        ])
+        cancelled(signal)
+        if (exited) break
+        // Only auto-close Firefox when places.sqlite confirms the settled YouTube landing
+        // followed directly from an auth/chooser navigation; otherwise wait for manual close.
+        if (snapshot && hasAuthenticationCookies(snapshot, platform) && pageSettled) {
+          const now = Date.now()
+          const hasher = createHash('sha256')
+          for (const entry of snapshot
+            .map(c => `${c.domain}\0${c.name}\0${c.path ?? '/'}\0${c.value}\0${c.expirationDate ?? 0}`)
+            .sort()) {
+            hasher.update(entry)
+            hasher.update('\n')
+          }
+          const digest = hasher.digest('hex')
+          if (!lastChangedAt || digest !== lastDigest) {
+            lastChangedAt = now
+            lastDigest = digest
+          }
+          if (now - lastChangedAt >= settleMs) {
+            cancelled(signal)
+            stoppingAfterClose = true
+            await this.requestGracefulClose(child)
+            await this.allowNormalExit(child, signal)
+            await this.killTree(child)
+            cancelled(signal)
+            const flushDelay = Math.min(this.options.releaseDelayMs ?? 1_500, 250)
+            if (flushDelay > 0) await delay(flushDelay, signal)
+            // Always validate the authoritative post-close cookie DB so invalidated auth is never persisted.
+            const verified = await this.readFirefoxCookies(profile, platform, signal)
+            return { kind: 'captured', cookies: verified }
+          }
+        } else {
+          lastChangedAt = 0
+          lastDigest = ''
+        }
+        await this.delayOrExit(pollMs, child, signal)
+      }
+      cancelled(signal)
+      if (failed) throw new LoginError('login-failed')
+      return { kind: 'fallback', exited: true, failed: false }
+    } finally {
+      child.removeListener('exit', onExit)
+      child.removeListener('error', onError)
+    }
+  }
+
+  private async readFirefoxCookies(profile: string, platform: LoginPlatform, signal: AbortSignal): Promise<BrowserCookie[]> {
+    const attempts = Math.max(1, Math.min(10, this.options.cookieReadAttempts ?? 4))
+    for (let attempt = 1; attempt <= attempts; attempt++) {
+      cancelled(signal)
+      const selected = await this.tryReadFirefoxCookiesSnapshot(profile, platform, false)
       if (selected && hasAuthenticationCookies(selected, platform)) return selected
       if (attempt < attempts) await delay(this.options.cookieRetryMs ?? 750, signal)
     }
@@ -579,18 +1257,52 @@ export class ChromeLoginDriver implements BrowserLoginDriver {
     const url = destination === 'yuba' ? 'https://yuba.douyu.com/'
       : destination?.startsWith('room:') ? `https://www.douyu.com/${destination.slice(5)}`
       : destination?.startsWith('fish-act:') ? `https://www.douyu.com/pages/fish-act?rid=${destination.slice(9)}` : LOGIN_PLATFORMS[platform].url
+    const chromiumStabilityArgs = browser === 'firefox'
+      ? []
+      : [
+          ...(this.platform === 'win32' ? [CHROMIUM_DO_NOT_DE_ELEVATE_FLAG] : []),
+          ...(browser === 'edge' ? [EDGE_SKIP_COMPAT_RELAUNCH_FLAG] : []),
+        ]
     const chromiumExtraArgs = browser === 'firefox'
       ? []
-      : [...(platform === 'youtube' ? [YOUTUBE_CHROMIUM_DISABLE_DBSC_FLAG] : []), ...formatChromiumProxyArgs(proxy)]
+      : [...chromiumStabilityArgs, ...(platform === 'youtube' ? [YOUTUBE_CHROMIUM_DISABLE_DBSC_FLAG] : []), ...formatChromiumProxyArgs(proxy)]
+    const liveYoutube = platform === 'youtube' && !destination
+    let liveDebugPort: number | null = null
+    if (liveYoutube && browser !== 'firefox') {
+      liveDebugPort = await (this.options.allocateDebugPort ? this.options.allocateDebugPort() : allocateLoopbackPort())
+      cancelled(signal)
+    }
     if (browser === 'firefox') this.prepareFirefoxProfile(profile, formatFirefoxProxyPrefs(proxy))
     const args = browser === 'firefox'
-      ? ['-profile', profile, '-no-remote', url]
-      : [`--user-data-dir=${profile}`, ...CHROME_FLAGS, ...chromiumExtraArgs, '--new-window', url]
+      ? ['-profile', profile, '-no-remote', ...(this.platform === 'win32' ? ['-wait-for-browser'] : []), url]
+      : [
+          `--user-data-dir=${profile}`,
+          ...CHROME_FLAGS,
+          ...chromiumExtraArgs,
+          ...(liveDebugPort !== null ? [`--remote-debugging-port=${liveDebugPort}`] : []),
+          '--new-window',
+          url,
+        ]
     const child = this.spawn(executable, args, {
       shell: false, detached: this.platform !== 'win32', windowsHide: false, stdio: 'ignore',
     })
-    try { await this.waitForLoginWindow(child, signal) }
-    finally { await this.killTree(child) }
+    let capturedCookies: BrowserCookie[] | null = null
+    try {
+      if (liveYoutube && browser !== 'firefox' && liveDebugPort !== null) {
+        const outcome = await this.waitForLiveChromiumLogin(child, liveDebugPort, browser, platform, signal)
+        if (outcome.kind === 'captured') capturedCookies = outcome.cookies
+        else if (!outcome.exited) await this.waitForLoginWindow(child, signal)
+      } else if (liveYoutube && browser === 'firefox') {
+        const outcome = await this.waitForLiveFirefoxLogin(child, profile, platform, signal)
+        if (outcome.kind === 'captured') capturedCookies = outcome.cookies
+        else if (!outcome.exited) await this.waitForLoginWindow(child, signal, true)
+      } else {
+        await this.waitForLoginWindow(child, signal, browser === 'firefox')
+      }
+    } finally {
+      await this.killTree(child)
+    }
+    if (capturedCookies) return capturedCookies
     await delay(this.options.releaseDelayMs ?? 1_500, signal)
     return browser === 'firefox'
       ? await this.readFirefoxCookies(profile, platform, signal)

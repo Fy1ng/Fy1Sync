@@ -364,7 +364,13 @@ function StudioView({ settingsAt, setSettingsAt, giftOpen, setGiftOpen, giftBusy
   const isMainEmptyLive = useCallback((): boolean => {
     if (mainLoadClaimRef.current) return false
     const role = session.snapshot.mainRole
-    return session.snapshot.media[role].status === 'empty' && !loaderRef.current.state[role].busy
+    const load = loaderRef.current.state[role]
+    return session.snapshot.media[role].status === 'empty'
+      && !load.busy
+      && !load.loggingIn
+      && !load.updatingTool
+      && load.login === null
+      && load.problem === null
   }, [session])
   const loadIntoMainRole = useCallback(async (
     input: string,
