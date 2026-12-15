@@ -1,9 +1,9 @@
 import { expect, test } from './electron'
 
-test('添加直播间显示一键选择赛程文案, 基础错误隐藏原始错误且疑难错误按钮保持单行横向排列', async ({ electronApp, page }) => {
+test('添加直播间显示简洁的赛程入口, 基础错误隐藏原始错误且疑难错误按钮保持单行横向排列', async ({ electronApp, page }) => {
   const intake = page.getByRole('dialog', { name: '添加直播间', exact: true })
   await expect(intake).toBeVisible()
-  await expect(intake.getByRole('button', { name: /^CS2 赛程/ })).toContainText('支持一键选择直播间')
+  await expect(intake.getByRole('button', { name: 'CS2 赛程', exact: true })).toBeVisible()
 
   await intake.getByRole('radio', { name: /画面/ }).click()
   const field = intake.getByRole('textbox', { name: '直播间链接' })

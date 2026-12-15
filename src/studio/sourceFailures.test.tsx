@@ -111,7 +111,7 @@ describe('source failure explanations', () => {
         </SourceLoaderProvider>
       </SessionProvider>,
     )
-    expect(screen.getByText('支持一键选择直播间')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'CS2 赛程' })).toBeInTheDocument()
     fireEvent.click(screen.getByRole('radio', { name: /画面/ }))
     const field = screen.getByLabelText('直播间链接')
     fireEvent.change(field, { target: { value: 'https://www.youtube.com/watch?v=abcdefghijk' } })
