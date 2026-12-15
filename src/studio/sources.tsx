@@ -39,7 +39,7 @@ import { bufferStatusText } from '../ui/bufferStatus'
 import { refreshLoginStatus } from './login/status'
 import { BrowserImportButton } from './login/BrowserLoginImport'
 import type { SettingsTarget } from './SettingsSheet'
-import { deriveToolUpdateProgress, ToolUpdateProgressCard, useLiveYtdlpUpdateState } from './ToolUpdateProgress'
+import { deriveToolUpdateProgress, ToolUpdateProgressCollapse, useLiveYtdlpUpdateState } from './ToolUpdateProgress'
 
 export interface RoleProblem {
   message: string
@@ -1450,11 +1450,13 @@ export function SourceIssue({ role, className }: { role: SourceRole; className?:
   if (!problem && !mediaError && showToolProgress) {
     return (
       <div className="source-issue">
-        <ToolUpdateProgressCard
+        <ToolUpdateProgressCollapse
+          open
           update={liveToolUpdate}
           cancelling={cancellingToolUpdate}
           onCancel={() => void cancelToolUpdate()}
           compact
+          spaced={false}
         />
       </div>
     )
@@ -1500,63 +1502,64 @@ export function SourceIssue({ role, className }: { role: SourceRole; className?:
   return (
     <div className={className ? `source-issue ${className}` : 'source-issue'} role="alert">
       <p className="source-issue-text">{text}</p>
-      <ErrorActionRow error={rawError} summary={text}>
-        {actions.canLoginRetry && load.login && (
-          <>
-            <button type="button" className="btn-solid small" disabled={busy} onClick={() => void loader.login(role)}>
-              {load.signedIn ? `重新登录${loginName}并重试` : `登录${loginName}并重试`}
+      <div className="tool-update-slot">
+        <ErrorActionRow error={rawError} summary={text}>
+          {actions.canLoginRetry && load.login && (
+            <>
+              <button type="button" className="btn-solid small" disabled={busy} onClick={() => void loader.login(role)}>
+                {load.signedIn ? `重新登录${loginName}并重试` : `登录${loginName}并重试`}
+              </button>
+              <BrowserImportButton platform={load.login} disabled={busy} hideWhenUnavailable />
+            </>
+          )}
+          {actions.canUpdateYtDlp && (
+            <button
+              type="button"
+              className={`btn-solid small${showToolProgress ? ' btn-tool-updating' : ''}`}
+              disabled={busy}
+              onClick={() => void loader.updateToolAndRetry(role)}
+            >
+              {showToolProgress && (
+                <span
+                  className={`btn-tool-progress-fill${toolProgress.determinate ? '' : ' is-indeterminate'}`}
+                  aria-hidden="true"
+                  style={toolProgress.percent !== undefined ? { width: `${toolProgress.percent}%` } : undefined}
+                />
+              )}
+              <span className="btn-tool-label">
+                {showToolProgress ? toolProgress.buttonLabel : load.updatingTool ? '正在重试…' : '更新 yt-dlp 并重试'}
+              </span>
             </button>
-            <BrowserImportButton platform={load.login} disabled={busy} hideWhenUnavailable />
-          </>
-        )}
-        {actions.canUpdateYtDlp && (
-          <button
-            type="button"
-            className={`btn-solid small${showToolProgress ? ' btn-tool-updating' : ''}`}
-            disabled={busy}
-            onClick={() => void loader.updateToolAndRetry(role)}
-          >
-            {showToolProgress && (
-              <span
-                className={`btn-tool-progress-fill${toolProgress.determinate ? '' : ' is-indeterminate'}`}
-                aria-hidden="true"
-                style={toolProgress.percent !== undefined ? { width: `${toolProgress.percent}%` } : undefined}
-              />
-            )}
-            <span className="btn-tool-label">
-              {showToolProgress ? toolProgress.buttonLabel : load.updatingTool ? '正在重试…' : '更新 yt-dlp 并重试'}
-            </span>
-          </button>
-        )}
-        {actions.canOpenNetwork && (
-          <button type="button" className="btn-quiet small" onClick={() => loader.openSettings?.({ section: 'general', general: 'network' })}>
-            网络设置
-          </button>
-        )}
-        {actions.canOpenDecoding && (
-          <button type="button" className="btn-quiet small" onClick={() => loader.openSettings?.({ section: 'general', general: 'decoding' })}>
-            解码设置
-          </button>
-        )}
-        {actions.canRetryPlain && (
-          <button type="button" className="btn-quiet small" disabled={busy} onClick={() => void loader.retry(role)}>
-            重试
-          </button>
-        )}
-        {canReport && (
-          <button type="button" className="btn-quiet small" onClick={() => openFeedback?.({ summary: text, detail: rawError })}>
-            反馈问题
-          </button>
-        )}
-      </ErrorActionRow>
-      {showToolProgress && (
-        <ToolUpdateProgressCard
+          )}
+          {actions.canOpenNetwork && (
+            <button type="button" className="btn-quiet small" onClick={() => loader.openSettings?.({ section: 'general', general: 'network' })}>
+              网络设置
+            </button>
+          )}
+          {actions.canOpenDecoding && (
+            <button type="button" className="btn-quiet small" onClick={() => loader.openSettings?.({ section: 'general', general: 'decoding' })}>
+              解码设置
+            </button>
+          )}
+          {actions.canRetryPlain && (
+            <button type="button" className="btn-quiet small" disabled={busy} onClick={() => void loader.retry(role)}>
+              重试
+            </button>
+          )}
+          {canReport && (
+            <button type="button" className="btn-quiet small" onClick={() => openFeedback?.({ summary: text, detail: rawError })}>
+              反馈问题
+            </button>
+          )}
+        </ErrorActionRow>
+        <ToolUpdateProgressCollapse
+          open={showToolProgress}
           update={liveToolUpdate}
           cancelling={cancellingToolUpdate}
           onCancel={() => void cancelToolUpdate()}
           compact
         />
-      )}
+      </div>
       {browserLoginHint && <p className="muted" role="status">{browserLoginHint}</p>}
     </div>
   )

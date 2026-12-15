@@ -6819,6 +6819,65 @@ html[data-titlebar='custom']:not(:has(:fullscreen)) .notice-center {
   border-radius: var(--r-sm);
 }
 
+.studio .tool-update-slot {
+  display: flex;
+  flex-direction: column;
+}
+
+.studio .tool-update-collapse {
+  display: grid;
+  grid-template-rows: 0fr;
+  margin-top: 0;
+  transition:
+    grid-template-rows 200ms var(--ease),
+    margin-top 200ms var(--ease);
+}
+
+.studio .tool-update-collapse[data-open='true'] {
+  grid-template-rows: 1fr;
+  transition:
+    grid-template-rows 260ms var(--ease),
+    margin-top 260ms var(--ease);
+}
+
+.studio .tool-update-collapse.has-space[data-open='true'] {
+  margin-top: var(--tool-collapse-gap, 8px);
+}
+
+.studio .group .tool-update-collapse.has-space[data-open='true'] {
+  --tool-collapse-gap: 12px;
+}
+
+.studio .tool-update-collapse-inner {
+  min-height: 0;
+  overflow: hidden;
+  opacity: 0;
+  transform: translateY(-6px);
+  transition:
+    opacity 150ms var(--ease-exit),
+    transform 180ms var(--ease-exit);
+}
+
+.studio .tool-update-collapse[data-open='true'] > .tool-update-collapse-inner {
+  opacity: 1;
+  transform: translateY(0);
+  transition:
+    opacity 220ms var(--ease) 40ms,
+    transform 240ms var(--ease);
+}
+
+@starting-style {
+  .studio .tool-update-collapse[data-open='true'] {
+    grid-template-rows: 0fr;
+    margin-top: 0;
+  }
+
+  .studio .tool-update-collapse[data-open='true'] > .tool-update-collapse-inner {
+    opacity: 0;
+    transform: translateY(-6px);
+  }
+}
+
 .studio .tool-update-card {
   display: flex;
   flex-direction: column;
@@ -6833,7 +6892,7 @@ html[data-titlebar='custom']:not(:has(:fullscreen)) .notice-center {
 
 .studio .tool-update-card.is-compact {
   gap: 6px;
-  padding: 10px 12px;
+  padding: 9px 12px;
 }
 
 .studio .btn-tool-updating {
@@ -6852,7 +6911,13 @@ html[data-titlebar='custom']:not(:has(:fullscreen)) .notice-center {
   inset: auto auto 0 0;
   height: 3px;
   background: color-mix(in srgb, var(--lock) 85%, white);
-  transition: width 240ms var(--ease);
+  transition: width 240ms var(--ease), opacity 180ms var(--ease);
+}
+
+@starting-style {
+  .studio .btn-tool-progress-fill {
+    opacity: 0;
+  }
 }
 
 .studio .btn-tool-progress-fill.is-indeterminate {
@@ -6932,8 +6997,14 @@ html[data-titlebar='custom']:not(:has(:fullscreen)) .notice-center {
   opacity: 0.82;
 }
 
-.studio .tool-update-foot > button {
+.studio .tool-update-foot > button,
+.studio .tool-update-foot > .btn-quiet {
   flex-shrink: 0;
+  border-radius: var(--r-sm);
+}
+
+.studio .tool-update-foot > span.btn-quiet[data-disabled='true'] {
+  opacity: 0.38;
 }
 
 /* Extreme performance mode: drop real-time backdrop-filter blur passes over multi-stream video

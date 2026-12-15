@@ -1,6 +1,7 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { apiClient } from '../app/apiClient'
 import type { ToolUpdateState } from '../../electron/toolUpdater'
+import { supportsMotion } from './motion'
 
 export function formatToolBytes(bytes: number): string {
   if (bytes < 1_048_576) return `${Math.max(0, Math.round(bytes / 1024))} KB`
@@ -97,26 +98,30 @@ export function ToolUpdateProgressCard({
   cancelling = false,
   onCancel,
   compact = false,
+  decorative = false,
+  showCancelPlaceholder = false,
 }: {
   update?: ToolUpdateState | null
   cancelling?: boolean
   onCancel?: () => void
   compact?: boolean
+  decorative?: boolean
+  showCancelPlaceholder?: boolean
 }): React.ReactNode {
   const { determinate, percent, title } = deriveToolUpdateProgress(update)
   return (
     <div className={`tool-update-card${compact ? ' is-compact' : ''}`}>
       <div className="tool-update-head">
-        <span className="tool-update-title" role="status">{title}</span>
+        <span className="tool-update-title" role={decorative ? undefined : 'status'}>{title}</span>
         {percent !== undefined && <span className="tool-update-pct num">{percent}%</span>}
       </div>
       <div
         className={`tool-progress-track${determinate ? '' : ' is-indeterminate'}`}
-        role="progressbar"
-        aria-label="yt-dlp 更新进度"
-        aria-valuemin={0}
-        aria-valuemax={100}
-        aria-valuenow={percent}
+        role={decorative ? undefined : 'progressbar'}
+        aria-label={decorative ? undefined : 'yt-dlp 更新进度'}
+        aria-valuemin={decorative ? undefined : 0}
+        aria-valuemax={decorative ? undefined : 100}
+        aria-valuenow={decorative ? undefined : percent}
       >
         <div className="tool-progress-fill" style={percent !== undefined ? { width: `${percent}%` } : undefined} />
       </div>
@@ -129,11 +134,109 @@ export function ToolUpdateProgressCard({
             </>
           ) : update?.phase === 'verifying' ? '校验 SHA256 与可执行版本' : '正在连接 GitHub 官方发布源'}
         </span>
-        {onCancel && (
+        {!decorative && onCancel ? (
           <button type="button" className="btn-quiet small" disabled={cancelling} onClick={onCancel}>
             {cancelling ? '正在取消…' : '取消'}
           </button>
-        )}
+        ) : decorative && showCancelPlaceholder ? (
+          <span className="btn-quiet small" data-disabled={cancelling || undefined}>{cancelling ? '正在取消…' : '取消'}</span>
+        ) : null}
+      </div>
+    </div>
+  )
+}
+
+interface LeavingProgressSnapshot {
+  update: ToolUpdateState | null
+  compact: boolean
+  hasCancel: boolean
+  cancelling: boolean
+}
+
+/**
+ * Animated collapsible host for `ToolUpdateProgressCard`.
+ * Unfolds smoothly via CSS grid row interpolation (`0fr <-> 1fr`) and keeps an inert,
+ * non-semantic visual ghost during collapse so interactive roles disappear immediately
+ * without snapping the surrounding centered layout.
+ */
+export function ToolUpdateProgressCollapse({
+  open,
+  update,
+  cancelling = false,
+  onCancel,
+  compact = false,
+  spaced = true,
+}: {
+  open: boolean
+  update?: ToolUpdateState | null
+  cancelling?: boolean
+  onCancel?: () => void
+  compact?: boolean
+  spaced?: boolean
+}): React.ReactNode {
+  const [collapse, setCollapse] = useState<{
+    prevOpen: boolean
+    leaving: LeavingProgressSnapshot | null
+  }>({ prevOpen: open, leaving: null })
+  const lastSnapshotRef = useRef<LeavingProgressSnapshot | null>(null)
+  if (open) {
+    lastSnapshotRef.current = {
+      update: update ?? null,
+      compact,
+      hasCancel: Boolean(onCancel),
+      cancelling,
+    }
+  }
+  let leaving = collapse.leaving
+  if (open !== collapse.prevOpen) {
+    if (open) {
+      leaving = null
+    } else if (collapse.prevOpen && supportsMotion() && lastSnapshotRef.current) {
+      leaving = lastSnapshotRef.current
+    } else {
+      leaving = null
+    }
+    setCollapse({ prevOpen: open, leaving })
+  }
+  useEffect(() => {
+    if (!leaving) return
+    const timer = setTimeout(() => {
+      setCollapse(current => (current.leaving ? { ...current, leaving: null } : current))
+    }, 280)
+    return () => clearTimeout(timer)
+  }, [leaving])
+
+  return (
+    <div
+      className={`tool-update-collapse${spaced ? ' has-space' : ''}`}
+      data-open={open ? 'true' : 'false'}
+      onTransitionEnd={(event) => {
+        if (!open && leaving && event.target === event.currentTarget && event.propertyName === 'grid-template-rows') {
+          setCollapse(current => (current.leaving ? { ...current, leaving: null } : current))
+        }
+      }}
+    >
+      <div
+        className="tool-update-collapse-inner"
+        aria-hidden={!open || undefined}
+        inert={!open || undefined}
+      >
+        {open ? (
+          <ToolUpdateProgressCard
+            update={update}
+            cancelling={cancelling}
+            onCancel={onCancel}
+            compact={compact}
+          />
+        ) : leaving ? (
+          <ToolUpdateProgressCard
+            update={leaving.update}
+            cancelling={leaving.cancelling}
+            compact={leaving.compact}
+            decorative
+            showCancelPlaceholder={leaving.hasCancel}
+          />
+        ) : null}
       </div>
     </div>
   )

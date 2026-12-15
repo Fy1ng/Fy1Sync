@@ -33,7 +33,7 @@ import { PipSettings } from './pip/PipSettings'
 import { remember, useRemembered } from '../app/remembered'
 import { MatchMethodSelect } from './sync'
 import { FrameHashSettings } from './FrameHashSettings'
-import { ToolUpdateProgressCard } from './ToolUpdateProgress'
+import { ToolUpdateProgressCollapse } from './ToolUpdateProgress'
 import { isReadOnlyDanmakuRoom } from '../../server/danmaku/types'
 import { PlatformAccount } from './login/PlatformAccount'
 import { refreshLoginStatus } from './login/status'
@@ -2178,18 +2178,24 @@ export function Tools({ onOpenNetwork }: { onOpenNetwork?: () => void } = {}): R
         <p className={egress.problem ? 'note-warn' : 'muted'}>{egress.detail}</p>
       )}
       {rollbackSummary && <p className="muted">{rollbackSummary}</p>}
-      <div className="row-end">
-        <button type="button" className="btn-quiet small" disabled={running || !update?.previousVersion}
-          title={update?.previousVersion ? `恢复至上一版本 ${update.previousVersion}` : undefined}
-          onClick={() => void act('previous')}>恢复上一版本</button>
-        <button type="button" className="btn-quiet small" disabled={running || !update?.activeVersion || status?.canRestoreBundled === false}
-          title={status?.bundledYtdlpVersion ? `恢复至内置版本 ${status.bundledYtdlpVersion}` : undefined}
-          onClick={() => void act('bundled')}>恢复内置版本</button>
-        <button type="button" className="btn-solid small" disabled={running || !status} onClick={() => void act()}>更新 yt-dlp</button>
+      <div className="tool-update-slot">
+        <div className="row-end">
+          <button type="button" className="btn-quiet small" disabled={running || !update?.previousVersion}
+            title={update?.previousVersion ? `恢复至上一版本 ${update.previousVersion}` : undefined}
+            onClick={() => void act('previous')}>恢复上一版本</button>
+          <button type="button" className="btn-quiet small" disabled={running || !update?.activeVersion || status?.canRestoreBundled === false}
+            title={status?.bundledYtdlpVersion ? `恢复至内置版本 ${status.bundledYtdlpVersion}` : undefined}
+            onClick={() => void act('bundled')}>恢复内置版本</button>
+          <button type="button" className="btn-solid small" disabled={running || !status} onClick={() => void act()}>更新 yt-dlp</button>
+        </div>
+        <ToolUpdateProgressCollapse
+          open={updating}
+          update={update}
+          cancelling={cancelling}
+          onCancel={() => void cancel()}
+        />
       </div>
-      {updating ? (
-        <ToolUpdateProgressCard update={update} cancelling={cancelling} onCancel={() => void cancel()} />
-      ) : update && update.phase === 'error' ? (
+      {updating ? null : update && update.phase === 'error' ? (
         <div className="tool-update-card">
           <p className="form-error" role="status">
             <ErrorText error={update.errorDetail ?? { message: update.message }} message={update.message} />

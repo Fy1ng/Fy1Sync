@@ -6,6 +6,7 @@ import { Session } from '../app/session'
 import { SessionProvider } from '../app/SessionContext'
 import { Intake } from './Intake'
 import { deriveProblemActions, SourceIssue, SourceLoaderProvider, useSourceLoader } from './sources'
+import { ToolUpdateProgressCollapse } from './ToolUpdateProgress'
 import { FeedbackEntryProvider } from '../ui/feedbackEntry'
 import { translateHlsError } from '../media/hlsController'
 
@@ -367,5 +368,58 @@ describe('source failure explanations', () => {
     finishUpdate()
     await waitFor(() => expect(resolve).toHaveBeenCalledTimes(2))
     await waitFor(() => expect(screen.queryByRole('progressbar', { name: 'yt-dlp 更新进度' })).toBeNull())
+  })
+
+  it('keeps an inert non-semantic ghost while collapsing with motion enabled and cleans up on transitionend', () => {
+    const origAnimate = HTMLElement.prototype.animate
+    Object.defineProperty(HTMLElement.prototype, 'animate', {
+      configurable: true,
+      writable: true,
+      value: vi.fn(),
+    })
+    try {
+      const update = {
+        phase: 'downloading' as const,
+        downloadedBytes: 5_242_880,
+        totalBytes: 10_485_760,
+        bytesPerSecond: 1_048_576,
+        downloadedVersion: '2026.12.12',
+        message: '正在下载…',
+      }
+      const { container, rerender } = render(
+        <ToolUpdateProgressCollapse open={false} update={null} compact />,
+      )
+      const collapse = container.querySelector('.tool-update-collapse') as HTMLElement
+      expect(collapse).toHaveAttribute('data-open', 'false')
+      expect(collapse.querySelector('.tool-update-card')).toBeNull()
+
+      rerender(<ToolUpdateProgressCollapse open update={update} onCancel={() => {}} compact />)
+      expect(collapse).toHaveAttribute('data-open', 'true')
+      expect(screen.getByRole('progressbar', { name: 'yt-dlp 更新进度' })).toHaveAttribute('aria-valuenow', '50')
+      expect(screen.getByRole('button', { name: '取消' })).toBeEnabled()
+
+      rerender(<ToolUpdateProgressCollapse open={false} update={update} onCancel={() => {}} compact />)
+      expect(collapse).toHaveAttribute('data-open', 'false')
+      // Interactive roles disappear immediately, while the inert decorative card holds height during collapse.
+      expect(screen.queryByRole('progressbar', { name: 'yt-dlp 更新进度' })).toBeNull()
+      expect(screen.queryByRole('button', { name: /取消/ })).toBeNull()
+      expect(collapse.querySelector('.tool-update-card')).not.toBeNull()
+      expect(collapse.querySelector('.tool-update-collapse-inner')).toHaveAttribute('aria-hidden', 'true')
+
+      const transitionEnd = new Event('transitionend', { bubbles: true })
+      Object.defineProperty(transitionEnd, 'propertyName', { value: 'grid-template-rows' })
+      fireEvent(collapse, transitionEnd)
+      expect(collapse.querySelector('.tool-update-card')).toBeNull()
+    } finally {
+      if (origAnimate === undefined) {
+        Reflect.deleteProperty(HTMLElement.prototype, 'animate')
+      } else {
+        Object.defineProperty(HTMLElement.prototype, 'animate', {
+          configurable: true,
+          writable: true,
+          value: origAnimate,
+        })
+      }
+    }
   })
 })
