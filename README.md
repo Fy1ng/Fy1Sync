@@ -381,9 +381,9 @@ npm run dev
 
 ### 参与
 
-发现问题或有想法, 欢迎提 [Issue](https://github.com/Fy1ng/Fy1Sync/issues) (反馈 Bug 可在 **设置 → 通用 → 关于 → 反馈问题** 一键带出脱敏诊断信息).
+发现问题或有想法, 欢迎直接提 [Issue](https://github.com/Fy1ng/Fy1Sync/issues) (反馈 Bug 可在 **设置 → 通用 → 关于 → 反馈问题** 一键带出脱敏诊断信息). 被采纳的建议与问题定位会在更新日志中公开致谢.
 
-**所有 Pull Request 必须先提交 Issue 与作者讨论并达成一致后再提交代码**, 详见 [CONTRIBUTING.md](CONTRIBUTING.md). 提交代码前请先跑一遍 `npm run typecheck` 和 `npm test`.
+**所有 Pull Request 必须先提交 Issue 与我讨论并达成一致后再提交代码**, 详见 [CONTRIBUTING.md](CONTRIBUTING.md). 常规功能和小范围修复通常由我直接按主线架构实现, 避免浪费你的时间和 AI 额度; 非常欢迎像音频对齐这类高技术壁垒的独立深度贡献. 提交代码前请先跑一遍 `npm run typecheck` 和 `npm test`.
 
 ## 许可
 
