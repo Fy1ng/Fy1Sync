@@ -1,0 +1,186 @@
+name: Warm build caches
+
+on:
+  push:
+    branches: ['main']
+    paths:
+      - 'package-lock.json'
+      - 'Cargo.lock'
+      - 'crates/browser-credentials/Cargo.lock'
+      - 'packaging/**'
+      - 'scripts/prepare-tools.mjs'
+      - 'scripts/build-ffmpeg*.mjs'
+      - 'scripts/packaging-platform.mjs'
+      - 'scripts/prepare-electron.mjs'
+      - 'scripts/prepare-team-logos.mjs'
+      - 'scripts/build-wasm.mjs'
+      - '.github/workflows/cache-warmup.yml'
+      - '.github/workflows/release.yml'
+  schedule:
+    # Refresh last_accessed_at on main caches every 5 days to prevent GitHub's 7-day TTL eviction.
+    - cron: '17 3 */5 * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cache-warmup-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  shared-assets:
+    name: Warm shared team logos cache
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        id: setup-node
+        with:
+          node-version: '24.15.0'
+          cache: npm
+      - uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+        id: logos-cache
+        with:
+          path: .packaging/team-logos
+          key: team-logos-${{ hashFiles('packaging/team-logos.json') }}
+      - if: steps.setup-node.outputs.cache-hit != 'true' || steps.logos-cache.outputs.cache-hit != 'true'
+        run: npm ci
+      - if: steps.logos-cache.outputs.cache-hit != 'true'
+        run: node scripts/prepare-team-logos.mjs
+      - if: steps.logos-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: .packaging/team-logos
+          key: team-logos-${{ hashFiles('packaging/team-logos.json') }}
+
+  native-caches:
+    name: Warm ${{ matrix.target }} caches
+    if: github.ref == 'refs/heads/main'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-2025
+            target: win-x64
+          - runner: macos-15-intel
+            target: mac-x64
+          - runner: macos-15
+            target: mac-arm64
+          - runner: ubuntu-22.04
+            target: linux-x64
+          - runner: ubuntu-22.04-arm
+            target: linux-arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        id: setup-node
+        with:
+          node-version: '24.15.0'
+          cache: npm
+      - uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+        id: wasm-cache
+        with:
+          path: |
+            .tools/wasm-bindgen
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: wasm-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'crates/browser-credentials/Cargo.lock', 'packaging/wasm-bindgen-lock.json', 'scripts/build-wasm.mjs') }}
+      - uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+        id: native-cache
+        with:
+          path: |
+            .packaging/downloads
+            .packaging/ffmpeg-build
+            .packaging/npm-cache
+          key: native-tools-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('packaging/ffmpeg/**', 'packaging/tools-lock.json', 'packaging/tools-mac-lock.json', 'packaging/tools-linux-lock.json', 'scripts/build-ffmpeg*.mjs', 'scripts/packaging-platform.mjs') }}-${{ hashFiles('Cargo.lock', 'packaging/provider-dependency-patches.json', 'packaging/provider-package-lock.json', 'scripts/prepare-tools.mjs') }}
+          restore-keys: |
+            native-tools-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('packaging/ffmpeg/**', 'packaging/tools-lock.json', 'packaging/tools-mac-lock.json', 'packaging/tools-linux-lock.json', 'scripts/build-ffmpeg*.mjs', 'scripts/packaging-platform.mjs') }}-
+      - uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+        id: electron-cache
+        with:
+          path: .packaging/electron-cache
+          key: electron-cache-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('package-lock.json', 'scripts/prepare-electron.mjs') }}
+          restore-keys: |
+            electron-cache-v1-${{ runner.os }}-${{ runner.arch }}-
+      - uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+        if: runner.os == 'Windows'
+        id: fixture-ffmpeg-cache
+        with:
+          path: .tools/fixture-ffmpeg
+          key: fixture-ffmpeg-windows-x64-8.0-647e467caf82b9fa200a562769b5ff4d736aaf725804ed2c64ea9752106fa569
+      - name: Install Linux native FFmpeg build dependencies
+        if: runner.os == 'Linux' && steps.native-cache.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libgnutls28-dev patchelf
+      - name: Install npm dependencies when any cache missed
+        if: steps.setup-node.outputs.cache-hit != 'true' || steps.native-cache.outputs.cache-hit != 'true' || steps.electron-cache.outputs.cache-hit != 'true'
+        run: npm ci
+      - name: Warm verified native tools and FFmpeg build
+        if: steps.native-cache.outputs.cache-hit != 'true'
+        run: node scripts/prepare-tools.mjs
+      - name: Warm verified Electron binary cache
+        if: steps.electron-cache.outputs.cache-hit != 'true'
+        run: node scripts/prepare-electron.mjs --require-cache
+      - name: Warm verified WASM toolchain and Cargo crates
+        if: steps.wasm-cache.outputs.cache-hit != 'true'
+        run: |
+          rustup target add wasm32-unknown-unknown
+          npm run build:wasm
+          cargo fetch --locked
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            cargo fetch --manifest-path crates/browser-credentials/Cargo.toml --locked
+          fi
+      - name: Warm independently verified Windows fixture encoder
+        if: runner.os == 'Windows' && steps.fixture-ffmpeg-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $fixtureRoot = Join-Path $env:GITHUB_WORKSPACE '.tools/fixture-ffmpeg'
+          New-Item -ItemType Directory -Path $fixtureRoot -Force | Out-Null
+          $fixtureZip = Join-Path $fixtureRoot 'ffmpeg-8.0-essentials_build.zip'
+          if (!(Test-Path -LiteralPath $fixtureZip)) {
+            Invoke-WebRequest -Uri 'https://github.com/GyanD/codexffmpeg/releases/download/8.0/ffmpeg-8.0-essentials_build.zip' -OutFile $fixtureZip
+          }
+          if ((Get-Item -LiteralPath $fixtureZip).Length -ne 105748282 -or (Get-FileHash -LiteralPath $fixtureZip -Algorithm SHA256).Hash.ToLowerInvariant() -ne '647e467caf82b9fa200a562769b5ff4d736aaf725804ed2c64ea9752106fa569') { throw 'Fixture encoder checksum mismatch' }
+      - name: Save verified WASM build tooling cache
+        if: steps.wasm-cache.outputs.cache-hit != 'true' && hashFiles('.tools/wasm-bindgen/bin/wasm-bindgen*') != ''
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: |
+            .tools/wasm-bindgen
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: wasm-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'crates/browser-credentials/Cargo.lock', 'packaging/wasm-bindgen-lock.json', 'scripts/build-wasm.mjs') }}
+      - name: Save verified native tool builds cache
+        if: steps.native-cache.outputs.cache-hit != 'true' && ((runner.os == 'Windows' && hashFiles('.packaging/downloads/build-manifest.json') != '') || (runner.os != 'Windows' && hashFiles('.packaging/ffmpeg-build/out/**/build-manifest.json') != ''))
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: |
+            .packaging/downloads
+            .packaging/ffmpeg-build
+            .packaging/npm-cache
+          key: native-tools-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('packaging/ffmpeg/**', 'packaging/tools-lock.json', 'packaging/tools-mac-lock.json', 'packaging/tools-linux-lock.json', 'scripts/build-ffmpeg*.mjs', 'scripts/packaging-platform.mjs') }}-${{ hashFiles('Cargo.lock', 'packaging/provider-dependency-patches.json', 'packaging/provider-package-lock.json', 'scripts/prepare-tools.mjs') }}
+      - name: Save verified Electron binary cache
+        if: steps.electron-cache.outputs.cache-hit != 'true' && hashFiles('.packaging/electron-cache/**') != ''
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: .packaging/electron-cache
+          key: electron-cache-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('package-lock.json', 'scripts/prepare-electron.mjs') }}
+      - name: Save verified Windows fixture encoder cache
+        if: runner.os == 'Windows' && steps.fixture-ffmpeg-cache.outputs.cache-hit != 'true' && hashFiles('.tools/fixture-ffmpeg/ffmpeg-8.0-essentials_build.zip') != ''
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: .tools/fixture-ffmpeg
+          key: fixture-ffmpeg-windows-x64-8.0-647e467caf82b9fa200a562769b5ff4d736aaf725804ed2c64ea9752106fa569

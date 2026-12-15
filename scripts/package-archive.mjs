@@ -251,3 +251,122 @@ export async function verifyPackageArchive(archive, expected, options = {}) {
     await handle.close()
   }
 }
+
+async function readBoundedBuffer(input, limit, inflate = false) {
+  const chunks = []
+  let size = 0, checksum = 0
+  const output = new Writable({ write(chunk, _encoding, callback) {
+    size += chunk.length
+    if (size > limit) { callback(new Error('Archive member exceeds its verified size')); return }
+    chunks.push(Buffer.from(chunk))
+    checksum = crc32(chunk, checksum)
+    callback()
+  } })
+  try {
+    await pipeline(input, ...(inflate ? [createInflateRaw()] : []), output)
+    return { buffer: Buffer.concat(chunks, size), size, crc32: checksum }
+  } finally { input.destroy() }
+}
+
+/**
+ * Extract only the exact requested regular files from a verified ZIP archive into memory,
+ * without extracting to disk or decompressing unrelated members.
+ */
+export async function readArchiveMembers(archive, requestedPaths, options = {}) {
+  if (!Array.isArray(requestedPaths) || requestedPaths.length === 0) {
+    throw new Error('At least one requested archive path is required')
+  }
+  const limits = limitsFor(options)
+  const maxMemberBytes = options.maxMemberBytes ?? 64 * 1024 * 1024
+  if (!Number.isSafeInteger(maxMemberBytes) || maxMemberBytes <= 0 || maxMemberBytes > limits.maxFileBytes) {
+    throw new Error('Invalid maxMemberBytes limit')
+  }
+  const wanted = new Map()
+  for (const rawPath of requestedPaths) {
+    const checked = memberPath(rawPath, options.forbiddenPath)
+    if (checked.directory) throw new Error(`Requested archive member must be a file: ${rawPath}`)
+    wanted.set(checked.relative, rawPath)
+  }
+
+  const info = await lstat(archive)
+  if (!info.isFile() || info.isSymbolicLink()) throw new Error('ZIP archive must be a regular file')
+  const handle = await open(archive, 'r'), streams = new Set()
+  let rejectRead
+  const failedRead = new Promise((_resolve, reject) => { rejectRead = reject })
+  const source = {
+    size: async () => info.size,
+    stream(offset, length = info.size - offset) {
+      if (!Number.isSafeInteger(offset) || !Number.isSafeInteger(length) || offset < 0 || length <= 0 || offset + length > info.size) throw new Error('ZIP read exceeds its bounds')
+      const stream = Readable.from((async function* () {
+        let position = offset, remaining = length
+        while (remaining > 0) {
+          const chunk = Buffer.allocUnsafe(Math.min(64 * 1024, remaining))
+          const { bytesRead } = await handle.read(chunk, 0, chunk.length, position)
+          if (!bytesRead) throw new Error('Truncated ZIP data')
+          position += bytesRead
+          remaining -= bytesRead
+          yield chunk.subarray(0, bytesRead)
+        }
+      })(), { objectMode: false })
+      streams.add(stream)
+      stream.on('error', error => rejectRead(error))
+      stream.once('close', () => streams.delete(stream))
+      return stream
+    },
+  }
+  try {
+    const layout = await preflight(handle, info.size, limits)
+    const directory = await Promise.race([unzipper.Open.custom(source, { tailSize: info.size - layout.endOffset }), failedRead])
+    if (directory.files.length !== layout.count) throw new Error('ZIP member count disagrees')
+    const members = [], keys = new Set()
+    let bytes = 0
+    for (const entry of directory.files) {
+      const checked = memberPath(entry.path, options.forbiddenPath)
+      if (!Buffer.from(entry.path, 'utf8').equals(entry.pathBuffer) || (!(entry.flags & 0x800) && entry.pathBuffer.some(byte => byte > 0x7f))) throw new Error('Ambiguous ZIP filename encoding')
+      if (keys.has(checked.key)) throw new Error('Duplicate ZIP member path')
+      keys.add(checked.key)
+      const mode = (entry.externalFileAttributes >>> 16) & 0xf000
+      if (entry.signature !== 0x02014b50 || entry.diskNumber !== 0 || (entry.flags & ~0x080e) || ![0, 8].includes(entry.compressionMethod)
+        || (mode && mode !== (checked.directory ? 0x4000 : 0x8000)) || (entry.externalFileAttributes & 0x400)
+        || (!checked.directory && (entry.externalFileAttributes & 0x10))) throw new Error('Unsupported or non-regular ZIP member')
+      if (!Number.isSafeInteger(entry.compressedSize) || !Number.isSafeInteger(entry.uncompressedSize) || entry.compressedSize < 0 || entry.uncompressedSize < 0
+        || entry.uncompressedSize > limits.maxFileBytes || bytes + entry.uncompressedSize > limits.maxTotalBytes) throw new Error('ZIP member size limit exceeded')
+      const record = await localRecord(handle, entry, layout.directoryOffset)
+      if (!checked.directory) bytes += entry.uncompressedSize
+      members.push({ ...record, entry, checked })
+    }
+    members.sort((left, right) => left.offset - right.offset)
+    let end = 0
+    for (const member of members) {
+      if (member.offset !== end) throw new Error('ZIP local records overlap or contain unlisted data')
+      end = member.end
+    }
+    if (end !== layout.directoryOffset) throw new Error('ZIP contains unlisted local data')
+
+    const extracted = new Map()
+    for (const { entry, checked, start } of members) {
+      if (checked.directory || !wanted.has(checked.relative)) continue
+      if (entry.uncompressedSize > maxMemberBytes) {
+        throw new Error(`Requested ZIP member exceeds maxMemberBytes: ${checked.relative}`)
+      }
+      const actual = entry.compressedSize
+        ? await readBoundedBuffer(source.stream(start, entry.compressedSize), entry.uncompressedSize, entry.compressionMethod === 8)
+        : { buffer: Buffer.alloc(0), size: 0, crc32: 0 }
+      if (actual.size !== entry.uncompressedSize || actual.crc32 !== entry.crc32) {
+        throw new Error('ZIP member content failed CRC/size verification: ' + checked.relative)
+      }
+      extracted.set(checked.relative, actual.buffer)
+    }
+    for (const relative of wanted.keys()) {
+      if (!extracted.has(relative)) throw new Error('Missing required archive member: ' + relative)
+    }
+    return extracted
+  } finally {
+    await Promise.allSettled([...streams].map(async stream => {
+      const closed = finished(stream, { cleanup: true })
+      stream.destroy()
+      await closed
+    }))
+    await handle.close()
+  }
+}

@@ -43,6 +43,15 @@ export type OptionalMediaBooleanKey = (typeof OPTIONAL_MEDIA_BOOLEAN_KEYS)[numbe
 export const PROXY_URL_KEYS = ['proxyUrl', 'youtubeProxyUrl', 'twitchProxyUrl'] as const
 export type ProxyUrlKey = (typeof PROXY_URL_KEYS)[number]
 
+/** Scope of encrypted media credentials that could not be decrypted on load. */
+export interface UnavailableMediaCredentials {
+  readonly all: boolean
+  readonly proxyKeys: readonly ProxyUrlKey[]
+  readonly headerOrigins: readonly string[]
+}
+
+const FORBIDDEN_HEADER_NAMES = new Set(['__proto__', 'prototype', 'constructor'])
+
 /** Unambiguous display sentinel (contains space, which validMediaProxyUrl strictly forbids). */
 export const MASKED_PROXY_PREFIX = '[已保存凭据] '
 
@@ -156,8 +165,9 @@ export function validMediaSourceRule(value: unknown): value is MediaSourceRule {
   } catch { return false }
   const names = new Set<string>()
   for (const [name, content] of Object.entries(rule.headers)) {
-    if (!/^[!#$%&'*+.^_`|~0-9a-z-]+$/i.test(name) || typeof content !== 'string' || /[\r\n\0]/.test(content) || names.has(name.toLowerCase())) return false
-    names.add(name.toLowerCase())
+    const lower = name.toLowerCase()
+    if (FORBIDDEN_HEADER_NAMES.has(lower) || !/^[!#$%&'*+.^_`|~0-9a-z-]+$/i.test(name) || typeof content !== 'string' || /[\r\n\0]/.test(content) || names.has(lower)) return false
+    names.add(lower)
   }
   return JSON.stringify(rule.headers).length <= 65_536
 }

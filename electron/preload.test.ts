@@ -29,12 +29,20 @@ describe('window controls preload boundary', () => {
     expect(bridge).not.toHaveProperty('subscribeYtBrowseState')
     expect(bridge).not.toHaveProperty('subscribeYtImportProgress')
   })
-  it('permits the fixed Liquipedia handoff through the existing feature channel', async () => {
+  it('permits the fixed Liquipedia and curated feedback handoffs through the existing feature channel', async () => {
     const bridge = await loadBridge()
     await bridge.invoke('openLiquipediaVerification', undefined)
-    expect(electron.ipcRenderer.invoke).toHaveBeenCalledExactlyOnceWith('stream-syncer:invoke', 'openLiquipediaVerification', undefined)
+    await bridge.invoke('getFeedbackContext', undefined)
+    await bridge.invoke('openFeedbackIssue', { report: '## 环境' })
+    await bridge.invoke('openFeedbackLogFolder', undefined)
+    expect(electron.ipcRenderer.invoke.mock.calls).toEqual([
+      ['stream-syncer:invoke', 'openLiquipediaVerification', undefined],
+      ['stream-syncer:invoke', 'getFeedbackContext', undefined],
+      ['stream-syncer:invoke', 'openFeedbackIssue', { report: '## 环境' }],
+      ['stream-syncer:invoke', 'openFeedbackLogFolder', undefined],
+    ])
     await expect(bridge.invoke('openExternal' as DesktopMethod, undefined)).resolves.toMatchObject({ ok: false, code: 'unknown-method' })
-    expect(electron.ipcRenderer.invoke).toHaveBeenCalledTimes(1)
+    expect(electron.ipcRenderer.invoke).toHaveBeenCalledTimes(4)
   })
 
   it('exposes only the typed local Douyin, Huya and Bilibili send methods', async () => {

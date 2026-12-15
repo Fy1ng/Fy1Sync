@@ -14,11 +14,27 @@
  */
 
 import { compileDanmakuFilter, type CompiledDanmakuFilter } from '../core/danmakuFilter'
-import { DanmakuTimeline, LiveEdgeClock, scheduleTimeFor, type DanmakuMessage } from '../core/danmakuTimeline'
+import {
+  DanmakuTimeline,
+  danmakuTimelineCapacityForRetention,
+  LiveEdgeClock,
+  scheduleTimeFor,
+  type DanmakuMessage,
+} from '../core/danmakuTimeline'
 import { isCommercialBreakActive } from '../core/commercialBreak'
 import type { MediaDescriptor } from '../core/types'
 import { sourceDanmakuRoom } from '../core/sourceDanmaku'
-import { MAX_OFFSET_SECONDS, NO_REWIND, SOURCE_ROLES, type AppliedRewind, type SourceRole } from '../core/types'
+import {
+  autoAlignMaxOffsetForRetention,
+  DEFAULT_BUFFER_RETENTION_SECONDS,
+  NO_REWIND,
+  normalizeBufferRetentionSeconds,
+  offsetLimitForDirection,
+  offsetOvershoot,
+  SOURCE_ROLES,
+  type AppliedRewind,
+  type SourceRole,
+} from '../core/types'
 import {
   clampOffset,
   offsetFromRewind,
@@ -60,8 +76,11 @@ import {
 import type { HashFrame, HashMatch, SceneRelation, SceneRelationStatus } from '../sync/frameHashCore.mjs'
 import {
   AutoSwitchCommentaryController,
+  normalizeAutoSwitchSensitivity,
   RESET_COOLDOWN_MS,
+  resolveAutoSwitchSensitivity,
   type AutoSwitchAction,
+  type AutoSwitchSensitivitySettings,
   type RealignOutcome,
 } from '../sync/autoSwitchCommentary'
 import type { RoiRect } from '../core/profileSchema'
@@ -294,11 +313,12 @@ interface DroppedSelfCandidate {
   at: number
 }
 
-export type AppSettingsPatch = Partial<Omit<AppSettings, 'volume' | 'muted' | 'shortcuts' | 'frameHashRegions' | 'danmaku'>> & {
+export type AppSettingsPatch = Partial<Omit<AppSettings, 'volume' | 'muted' | 'shortcuts' | 'frameHashRegions' | 'danmaku' | 'autoSwitchSensitivity'>> & {
   volume?: Partial<AppSettings['volume']>
   muted?: Partial<AppSettings['muted']>
   shortcuts?: Partial<ShortcutBindings>
   frameHashRegions?: Partial<AppSettings['frameHashRegions']>
+  autoSwitchSensitivity?: Partial<AutoSwitchSensitivitySettings>
   danmaku?: Partial<Omit<DanmakuSettings, 'filter'>> & {
     filter?: Partial<DanmakuSettings['filter']>
   }
@@ -352,6 +372,9 @@ function applySettingsPatch(base: AppSettings, patch: AppSettingsPatch): AppSett
     muted: patch.muted ? { ...base.muted, ...patch.muted } : base.muted,
     shortcuts,
     frameHashRegions: patch.frameHashRegions ? { ...base.frameHashRegions, ...patch.frameHashRegions } : base.frameHashRegions,
+    autoSwitchSensitivity: patch.autoSwitchSensitivity
+      ? normalizeAutoSwitchSensitivity({ ...base.autoSwitchSensitivity, ...patch.autoSwitchSensitivity })
+      : base.autoSwitchSensitivity,
     danmaku: patch.danmaku ? {
       ...base.danmaku,
       ...patch.danmaku,
@@ -422,6 +445,7 @@ export type PlaybackRecovery =
       reason: 'offset-out-of-range' | 'buffer-limit' | 'no-match' | 'align-failed'
       gapSeconds: number | null
       behindSeconds: number
+      limitSeconds?: number
     }
 
 export type MainRoleOwner = 'default' | 'manual' | 'quick-switch' | 'auto-switch' | 'empty-fallback'
@@ -443,6 +467,10 @@ export interface SessionSnapshot {
   offsetSeconds: number
   /** Offset the slider is showing, which may be ahead of what was achieved. */
   requestedOffsetSeconds: number
+  /** Active per-direction manual alignment offset limits (seconds), following each stream's DVR retention. */
+  offsetLimits: Record<SourceRole, number>
+  /** Active per-direction automatic frame-hash alignment offset limits (seconds, capped at 180 s). */
+  autoAlignLimits: Record<SourceRole, number>
   lastPlan: OffsetPlan | null
   autoSync: {
     /** Playback can start before both sources have enough data for synchronization. */
@@ -540,7 +568,7 @@ export interface SessionOptions {
   /** Optional deterministic scene-comparison seam for unit tests without a Web Worker. */
   checkScene?: (
     appliedOffsetSeconds: number,
-    options?: { minCapturedAt?: number; requireVerifiedMapping?: boolean },
+    options?: { minCapturedAt?: number; requireVerifiedMapping?: boolean; sensitivity?: number },
   ) => Promise<SceneCheckResult | SceneRelation | SceneRelationStatus>
   now?: () => number
   /** Monotonic millisecond clock used for manual/auto rate-nudge and settle deadlines; defaults to `performance.now()`. */
@@ -551,8 +579,8 @@ export interface SessionOptions {
 
 const MAX_NOTICES = 6
 const FRAME_MATCH_WINDOW_SECONDS = 9
-/** Extended matching window matching the worker's 75 s frame history horizon after live-edge jumps. */
-const POST_LIVE_SYNC_MATCH_WINDOW_SECONDS = 75
+/** Minimum post-live-sync matching window (seconds); actual window scales with active auto-align horizon. */
+const MIN_POST_LIVE_SYNC_MATCH_WINDOW_SECONDS = 45
 const PROXY_INSTABILITY_WINDOW_MS = 120_000
 const PROXY_INSTABILITY_THRESHOLD = 2
 const BUFFER_REVIVAL_COOLDOWN_MS = 2_500
@@ -770,6 +798,8 @@ export class Session {
   private releaseStorageSync: (() => void) | undefined
   private releaseLiveSeal: (() => void) | undefined
   private releaseRecovered: (() => void) | undefined
+  private releaseMediaReset: (() => void) | undefined
+  private readonly pendingMediaResetReconcile = new Map<SourceRole, 'awaiting-recovery' | 'awaiting-settle'>()
   private releaseReadinessDrop: (() => void) | undefined
   private releasePresentable: (() => void) | undefined
   private releaseCameraCropChanges: (() => void) | undefined
@@ -918,6 +948,7 @@ export class Session {
     this.now = options.now ?? (() => Date.now())
     this.monotonicNow = options.monotonicNow ?? (() => performance.now())
     this.settingsValue = loadSettings(this.storage)
+    this.syncDanmakuTimelineCapacity()
     this.filter = compileDanmakuFilter(this.settingsValue.danmaku.filter)
     this.measureFramesOverride = options.measureFrames
     this.checkSceneOverride = options.checkScene
@@ -933,6 +964,13 @@ export class Session {
             samples: { official: 0, commentary: 0 }, message: '画面匹配尚未就绪，请保持两路视频播放',
           })
         },
+        beginFreshPreCapture: () => {
+          if (this.measureFramesOverride) return null
+          return this.frameSampler?.beginFreshPreCapture() ?? null
+        },
+        endFreshPreCapture: () => {
+          this.frameSampler?.endFreshPreCapture()
+        },
         sample: async () => {},
         snapshot: (role) => this.engine.snapshot(role),
         canStart: () => !this.manualNudge && !this.reconnectCatchupActive
@@ -944,6 +982,7 @@ export class Session {
         canAbsorbLiveLag: role => !this.isRoleInCommercialBreak(role)
           && !(this.peerSyncActive && role === this.peerReferenceRole()),
         liveLagFloor: role => this.intentionalExtraLag[role],
+        maxOffsetSeconds: () => this.autoAlignLimits(),
         hasProfile: () => true,
         seek: (role, target, meta) => this.seekAutomaticallyDetailed(role, target, false, meta).then(o => o.ok),
         seekManual: (role, target, meta) => this.seekAutomaticallyDetailed(role, target, true, meta).then(o => o.ok),
@@ -994,6 +1033,14 @@ export class Session {
         void this.maybeCatchupArmedReconnectRole(role)
       }
     })
+    this.releaseMediaReset = this.engine.onMediaReset(role => {
+      if (this.disposed) return
+      this.pendingMediaResetReconcile.set(role, 'awaiting-recovery')
+      // A MediaSource detach/reattach invalidates any in-flight auto-sync run so it can never
+      // write pre-reset `appliedRewind` back over the reconciled post-recovery position.
+      ++this.autoRequestRevision
+      this.autoSync.cancel(false)
+    })
     this.releaseRecovered = this.engine.onRecovered(role => {
       if (this.disposed) return
       const video = this.engine.element(role)
@@ -1001,6 +1048,12 @@ export class Session {
         void video.play().catch(() => {})
       } else if (!this.playingValue && this.playbackIntentRevision > 0 && !video.paused) {
         try { video.pause() } catch { /* ignore */ }
+      }
+      if (this.pendingMediaResetReconcile.has(role)) {
+        this.pendingMediaResetReconcile.set(role, 'awaiting-settle')
+        if (this.tryReconcileMediaReset(role)) {
+          this.notify()
+        }
       }
     })
     this.releaseReadinessDrop = this.engine.onReadinessDrop(role => {
@@ -1029,7 +1082,12 @@ export class Session {
       } else {
         this.clearRoleErrorRecovery('commentary')
       }
-      for (const role of SOURCE_ROLES) this.maybeReviveLocalBuffer(role)
+      for (const role of SOURCE_ROLES) {
+        if (this.pendingMediaResetReconcile.get(role) === 'awaiting-settle') {
+          this.tryReconcileMediaReset(role)
+        }
+        this.maybeReviveLocalBuffer(role)
+      }
       this.reconcileEmptySlotMainRole()
       this.reconcileAutoSwitchMute()
       this.syncRateArbiterLocalNudgeBounds()
@@ -1074,6 +1132,7 @@ export class Session {
         this.notice('warn', formatYoutubeFallbackNotice(notice))
       }
       this.bufferStates = { ...this.bufferStates, [state.role]: state }
+      if (state.role === 'commentary') this.syncDanmakuTimelineCapacity()
       const isActiveLocalBuffer = Boolean(currentDescriptor?.url.includes('/buffer/'))
       const sameBufferUrl = !state.url || !state.url.includes('/buffer/') || currentDescriptor?.url === state.url
       const codecMatches = !meta || (meta.videoCodec === currentDescriptor?.videoCodec && meta.audioCodec === currentDescriptor?.audioCodec)
@@ -1314,6 +1373,8 @@ export class Session {
       appliedRewind: { ...this.applied },
       offsetSeconds: offsetFromRewind(this.applied),
       requestedOffsetSeconds: this.requestedOffset,
+      offsetLimits: this.manualOffsetLimits(),
+      autoAlignLimits: this.autoAlignLimits(),
       lastPlan: this.planValue,
       autoSync: {
         ready: SOURCE_ROLES.every(role => this.isSyncReady(role)),
@@ -1535,6 +1596,7 @@ export class Session {
         const {
           observationRevision,
           generation,
+          mediaResetRevision,
           discontinuities,
           continuityRevision,
           seekRevision,
@@ -1544,6 +1606,7 @@ export class Session {
         return {
           sourceGeneration: this.sourceGeneration[role],
           attachmentGeneration: generation,
+          mediaResetRevision,
           observationRevision,
           continuity: `${generation}:${discontinuities}:${continuityRevision}`,
           seekRevision,
@@ -1562,6 +1625,8 @@ export class Session {
         regions: this.settingsValue.frameHashRegions,
         masks: this.settingsValue.frameHashMasks,
         commentaryCameraCrop: this.settingsValue.autoSwitchCommentary ? this.readActiveCommentaryCameraCrop() : null,
+        sceneSensitivity: resolveAutoSwitchSensitivity(this.settingsValue.autoSwitchSensitivity).visual,
+        maxOffsetSeconds: this.autoAlignLimits(),
       }),
       monotonicNow: this.monotonicNow,
       paused: (role, measuring) => {
@@ -1712,6 +1777,7 @@ export class Session {
     if (this.reconcileAutoSwitchMute()) this.notify()
     this.bufferReloadRequired.delete(role)
     this.bufferReconnectPending.delete(role)
+    this.pendingMediaResetReconcile.delete(role)
     this.clearReconnectCatchup(role)
     this.abortReconnectCatchupWait()
     this.pauseLagBaseline[role] = null
@@ -1876,6 +1942,7 @@ export class Session {
     const metadataChanged = Boolean(meta && (
       meta.quality !== currentDesc.sourceQuality
       || (meta.bufferGeneration !== undefined && meta.bufferGeneration !== currentDesc.bufferGeneration)
+      || (meta.bufferRetainSeconds !== undefined && meta.bufferRetainSeconds !== currentDesc.bufferRetainSeconds)
       || (meta.producerId !== undefined && meta.producerId !== currentDesc.producerId)
       || (meta.qualities !== undefined && JSON.stringify(meta.qualities) !== JSON.stringify(currentDesc.sourceQualities))
       || (meta.notes !== undefined && JSON.stringify(meta.notes) !== JSON.stringify(currentDesc.sourceNotes ?? []))
@@ -1887,6 +1954,7 @@ export class Session {
         audioCodec: meta.audioCodec,
         ...(meta.qualities !== undefined ? { sourceQualities: structuredClone(meta.qualities) } : {}),
         ...(meta.bufferGeneration !== undefined ? { bufferGeneration: meta.bufferGeneration } : {}),
+        ...(meta.bufferRetainSeconds !== undefined ? { bufferRetainSeconds: meta.bufferRetainSeconds } : {}),
         ...(meta.producerId !== undefined ? { producerId: meta.producerId } : {}),
         ...(meta.lowLatency !== undefined ? { lowLatency: meta.lowLatency } : {}),
         ...(meta.notes !== undefined ? { sourceNotes: [...meta.notes] } : {}),
@@ -2053,14 +2121,21 @@ export class Session {
       || next.seekThresholdSeconds !== previous.seekThresholdSeconds
     const autoSwitchDisabled = previous.autoSwitchCommentary && !next.autoSwitchCommentary
     const autoSwitchEnabled = !previous.autoSwitchCommentary && next.autoSwitchCommentary
+    const autoSwitchVisualChanged = resolveAutoSwitchSensitivity(next.autoSwitchSensitivity).visual
+      !== resolveAutoSwitchSensitivity(previous.autoSwitchSensitivity).visual
     const liveDriftDisabled = previous.liveAutoDriftCatchup && !next.liveAutoDriftCatchup
     this.settingsValue = next
+    this.syncDanmakuTimelineCapacity()
     if (liveDriftDisabled) this.suspendLiveDrift(0, false)
     if (filterChanged) this.filter = compileDanmakuFilter(next.danmaku.filter)
     if (autoSwitchDisabled) {
       this.onAutoSwitchDisabled()
     } else if (autoSwitchEnabled && this.isAutoSwitchBaselineAlignedFromSync()) {
       this.autoSwitch.markAligned({ clearCooldown: true })
+    } else if (!regionsChanged && autoSwitchVisualChanged && next.autoSwitchCommentary) {
+      // Visual thresholds changed: discard in-flight scene replies and reset transient timers
+      // while preserving alignedBaseline, verifiedMapping, and active auto-switch ownership.
+      this.bumpAutoSwitchObservationEpoch()
     }
     if (audioChanged) this.applyAudioSettings()
     this.reconcileAutoSwitchMute()
@@ -2086,8 +2161,80 @@ export class Session {
       this.frameSampler = null
     }
     this.persistSettingsPatch(patch)
+    this.syncDanmakuTimelineCapacity()
     this.refreshFrameCapture()
     this.notify()
+  }
+
+  private bufferMatchesDescriptor(state: BufferState | null, descriptor: MediaDescriptor | null): boolean {
+    if (!state || !descriptor || !descriptor.url.includes('/buffer/')) return false
+    if (state.state === 'stopped') return false
+    const meta = state.stream
+    let matchedIdentity = false
+    if (meta?.producerId !== undefined && descriptor.producerId !== undefined) {
+      if (meta.producerId !== descriptor.producerId) return false
+      matchedIdentity = true
+    }
+    if (meta?.bufferGeneration !== undefined && descriptor.bufferGeneration !== undefined) {
+      if (meta.bufferGeneration !== descriptor.bufferGeneration) return false
+      matchedIdentity = true
+    }
+    if (state.url && state.url.includes('/buffer/')) {
+      if (state.url !== descriptor.url) return false
+      matchedIdentity = true
+    }
+    if (!matchedIdentity && (
+      descriptor.bufferRetainSeconds !== undefined
+      || descriptor.producerId !== undefined
+      || descriptor.bufferGeneration !== undefined
+    )) {
+      return false
+    }
+    return true
+  }
+
+  /** Effective DVR retention (seconds) bound to the mounted stream instance (or configured preference when unbuffered). */
+  effectiveRoleRetentionSeconds(role: SourceRole): number {
+    const descriptor = this.engine.getState()[role].descriptor
+    if (descriptor?.url.includes('/buffer/')) {
+      const buffer = this.bufferStates[role]
+      if (this.bufferMatchesDescriptor(buffer, descriptor)
+        && typeof buffer?.retainSeconds === 'number'
+        && Number.isFinite(buffer.retainSeconds)
+        && buffer.retainSeconds > 0) {
+        return normalizeBufferRetentionSeconds(buffer.retainSeconds)
+      }
+      if (typeof descriptor.bufferRetainSeconds === 'number'
+        && Number.isFinite(descriptor.bufferRetainSeconds)
+        && descriptor.bufferRetainSeconds > 0) {
+        return normalizeBufferRetentionSeconds(descriptor.bufferRetainSeconds)
+      }
+    }
+    return normalizeBufferRetentionSeconds(this.settingsValue.bufferRetentionSeconds)
+  }
+
+  manualOffsetLimits(): Record<SourceRole, number> {
+    return {
+      official: this.effectiveRoleRetentionSeconds('official'),
+      commentary: this.effectiveRoleRetentionSeconds('commentary'),
+    }
+  }
+
+  autoAlignLimits(): Record<SourceRole, number> {
+    const manual = this.manualOffsetLimits()
+    return {
+      official: autoAlignMaxOffsetForRetention(manual.official),
+      commentary: autoAlignMaxOffsetForRetention(manual.commentary),
+    }
+  }
+
+  private postLiveSyncMatchWindowSeconds(): number {
+    const limits = this.autoAlignLimits()
+    return Math.max(MIN_POST_LIVE_SYNC_MATCH_WINDOW_SECONDS, Math.max(limits.official, limits.commentary) + 15)
+  }
+
+  private syncDanmakuTimelineCapacity(): void {
+    this.timeline.setCapacity(danmakuTimelineCapacityForRetention(this.effectiveRoleRetentionSeconds('commentary')))
   }
 
   updateDanmakuSettings(patch: Partial<Omit<DanmakuSettings, 'filter'>> & { filter?: Partial<DanmakuSettings['filter']> }): void {
@@ -2440,6 +2587,7 @@ export class Session {
       }
       await this.engine.load(role, descriptor)
       if (generation !== this.sourceGeneration[role] || this.disposed) return
+      if (role === 'commentary') this.syncDanmakuTimelineCapacity()
       this.reconcileEmptySlotMainRole()
       const state = this.engine.getState()[role]
       const canVerifyYoutubeCodec = !options?.skipYoutubeCodecRecovery
@@ -2627,15 +2775,31 @@ export class Session {
             bufferGeneration: activeDesc.bufferGeneration,
           }
           const target = youtubeFallbackQualityTarget(activeDesc, this.settingsValue)
-          const resolved = await apiClient.resolve(
-            activeDesc.input,
-            'youtube',
-            role,
-            target.quality,
-            target.preferAdaptive,
-            undefined,
-            [...excluded],
-          )
+          const preservedRetain = activeDesc.bufferRetainSeconds !== undefined
+            && activeDesc.bufferRetainSeconds !== DEFAULT_BUFFER_RETENTION_SECONDS
+            ? activeDesc.bufferRetainSeconds
+            : undefined
+          const resolved = preservedRetain !== undefined
+            ? await apiClient.resolve(
+                activeDesc.input,
+                'youtube',
+                role,
+                target.quality,
+                target.preferAdaptive,
+                undefined,
+                [...excluded],
+                undefined,
+                preservedRetain,
+              )
+            : await apiClient.resolve(
+                activeDesc.input,
+                'youtube',
+                role,
+                target.quality,
+                target.preferAdaptive,
+                undefined,
+                [...excluded],
+              )
           if (!stillOwnsRole()) return
           if (!resolved.ok || !resolved.value.ok) {
             if (!stillCurrent()) return
@@ -2670,6 +2834,7 @@ export class Session {
             videoCodec: nextStream.videoCodec,
             audioCodec: nextStream.audioCodec,
             bufferGeneration: nextStream.bufferGeneration,
+            ...(nextStream.bufferRetainSeconds !== undefined ? { bufferRetainSeconds: nextStream.bufferRetainSeconds } : {}),
             producerId: nextStream.producerId,
             ...(nextStream.lowLatency ? { lowLatency: true } : { lowLatency: undefined }),
             sourceRoom: nextStream.sourceRoom ?? activeDesc.sourceRoom,
@@ -2823,6 +2988,7 @@ export class Session {
             videoCodec: nextStream.videoCodec,
             audioCodec: nextStream.audioCodec,
             bufferGeneration: nextStream.bufferGeneration,
+            ...(nextStream.bufferRetainSeconds !== undefined ? { bufferRetainSeconds: nextStream.bufferRetainSeconds } : {}),
             producerId: nextStream.producerId,
             ...(nextStream.lowLatency ? { lowLatency: true } : { lowLatency: undefined }),
             sourceRoom: nextStream.sourceRoom ?? activeDesc.sourceRoom,
@@ -2890,6 +3056,7 @@ export class Session {
     this.liveSealAt[role] = null
     this.bufferReloadRequired.delete(role)
     this.bufferReconnectPending.delete(role)
+    this.pendingMediaResetReconcile.delete(role)
     this.clearReconnectCatchup(role)
     this.intentionalExtraLag[role] = 0
     this.pauseLagBaseline[role] = null
@@ -2912,6 +3079,7 @@ export class Session {
     }
     this.reconcileEmptySlotMainRole()
     if (reevaluateDanmaku) this.syncAutoDanmaku()
+    if (role === 'commentary') this.syncDanmakuTimelineCapacity()
     this.applied = { ...this.applied, [role]: 0 }
     this.requestedOffset = offsetFromRewind(this.applied)
     this.notify()
@@ -2947,7 +3115,14 @@ export class Session {
       this.releaseQualityBusy(role, opId, true)
     }
     try {
-      const response = await apiClient.switchQuality(role, quality)
+      const desiredRetain = normalizeBufferRetentionSeconds(this.settingsValue.bufferRetentionSeconds)
+      const currentRetain = descriptor.bufferRetainSeconds
+      const nextSwitchRetain = currentRetain !== undefined
+        ? (desiredRetain !== currentRetain ? desiredRetain : undefined)
+        : (desiredRetain !== DEFAULT_BUFFER_RETENTION_SECONDS ? desiredRetain : undefined)
+      const response = nextSwitchRetain !== undefined
+        ? await apiClient.switchQuality(role, quality, nextSwitchRetain)
+        : await apiClient.switchQuality(role, quality)
       if (initialGeneration !== this.sourceGeneration[role] || this.qualityOp[role] !== opId || this.disposed) return
       if (!response.ok) { this.notice('warn', response.message, response); return }
       if (!response.value.ok) {
@@ -2980,6 +3155,7 @@ export class Session {
           videoCodec: stream.videoCodec,
           audioCodec: stream.audioCodec,
           bufferGeneration: stream.bufferGeneration,
+          ...(stream.bufferRetainSeconds !== undefined ? { bufferRetainSeconds: stream.bufferRetainSeconds } : {}),
           producerId: stream.producerId,
           lowLatency: stream.lowLatency,
         })
@@ -3009,6 +3185,7 @@ export class Session {
           videoCodec: source.videoCodec,
           audioCodec: source.audioCodec,
           bufferGeneration: source.bufferGeneration,
+          ...(source.bufferRetainSeconds !== undefined ? { bufferRetainSeconds: source.bufferRetainSeconds } : {}),
           producerId: source.producerId,
           lowLatency: source.lowLatency,
           sourceRoom: source.sourceRoom ?? descriptor.sourceRoom,
@@ -3175,15 +3352,31 @@ export class Session {
           }
           const currentDesc = this.engine.getState()[role].descriptor ?? descriptor
           const target = youtubeFallbackQualityTarget(currentDesc, this.settingsValue)
-          const recovered = await apiClient.resolve(
-            descriptor.input,
-            'youtube',
-            role,
-            target.quality,
-            target.preferAdaptive,
-            undefined,
-            [...excludedYoutube],
-          )
+          const preservedRetain = (activeStream.bufferRetainSeconds ?? currentDesc.bufferRetainSeconds) !== undefined
+            && (activeStream.bufferRetainSeconds ?? currentDesc.bufferRetainSeconds) !== DEFAULT_BUFFER_RETENTION_SECONDS
+            ? (activeStream.bufferRetainSeconds ?? currentDesc.bufferRetainSeconds)
+            : undefined
+          const recovered = preservedRetain !== undefined
+            ? await apiClient.resolve(
+                descriptor.input,
+                'youtube',
+                role,
+                target.quality,
+                target.preferAdaptive,
+                undefined,
+                [...excludedYoutube],
+                undefined,
+                preservedRetain,
+              )
+            : await apiClient.resolve(
+                descriptor.input,
+                'youtube',
+                role,
+                target.quality,
+                target.preferAdaptive,
+                undefined,
+                [...excludedYoutube],
+              )
           if (!current()) return
           if (!recovered.ok || !recovered.value.ok) {
             this.markAutoSwitchRecoveryExhausted(role, false)
@@ -3941,6 +4134,8 @@ export class Session {
               }
             }
             this.requestedOffset = offsetFromRewind(this.applied)
+          } else {
+            this.reconcileImpossibleLiveRewind(candidateRoles, 2)
           }
           this.notify()
           return { synced: false, unclean: false }
@@ -4029,8 +4224,11 @@ export class Session {
         }
         this.requestedOffset = offsetFromRewind(this.applied)
         this.notify()
-      } else if (hadLiveDrift || hadManualNudge) {
-        this.notify()
+      } else {
+        const reconciled = this.reconcileImpossibleLiveRewind(candidateRoles, 2)
+        if (reconciled || hadLiveDrift || hadManualNudge) {
+          this.notify()
+        }
       }
       return Promise.resolve({ synced: false, unclean: false })
     }
@@ -4494,7 +4692,7 @@ export class Session {
       const finalC = resumedSnapped ? postResumeC : afterC
       const drift = (finalC - beforeC) - (finalO - beforeO)
       if (Math.abs(drift) >= 0.05) {
-        const nextOffset = clampOffset(priorOffset + drift)
+        const nextOffset = clampOffset(priorOffset + drift, this.manualOffsetLimits())
         this.applied = rewindForOffset(nextOffset)
       }
       return { committed: true, clean: cachedClean }
@@ -4811,6 +5009,10 @@ export class Session {
           this.requestedOffset = offsetFromRewind(this.applied)
           this.notify()
         }
+      } else if (unmoved.length > 0 && !stale()) {
+        if (this.reconcileImpossibleLiveRewind(unmoved, 2)) {
+          this.notify()
+        }
       }
       return { synced: false, unclean: false, plannedCount: 0 }
     }
@@ -5065,7 +5267,7 @@ export class Session {
   get offsetBusy(): boolean { return this.offsetDrain !== null }
 
   applyOffset(nextOffset: number, options: { fromAuto?: boolean; reset?: boolean } = {}): Promise<OffsetPlan> {
-    nextOffset = clampOffset(nextOffset)
+    nextOffset = clampOffset(nextOffset, this.manualOffsetLimits())
     const isReset = Boolean(options.reset)
     ++this.manualOffsetRevision
     this.suspendLiveDrift(LIVE_DRIFT_COMPLETE_COOLDOWN_MS, false)
@@ -5171,6 +5373,7 @@ export class Session {
     return planOffsetChange({
       nextOffset: target,
       applied: this.applied,
+      maxOffsetSeconds: this.manualOffsetLimits(),
       snapshots: this.disposed ? {} : {
         official: this.engine.snapshot('official') ?? undefined,
         commentary: this.engine.snapshot('commentary') ?? undefined,
@@ -6618,6 +6821,9 @@ export class Session {
         if (item.status === 'fulfilled' && item.value.moved) movedRoles.push(item.value.role)
       }
       if (!this.disposed && movedRoles.length > 0) {
+        for (const role of movedRoles) {
+          this.frameSampler?.resetRole(role)
+        }
         if (movedRoles.includes('commentary')) {
           const commentary = this.engine.snapshot('commentary')
           if (commentary) this.timeline.handleSeek(commentary.currentTime)
@@ -7135,8 +7341,8 @@ export class Session {
       this.syncingLiveForAlign = false
       this.notify()
       // Jumping to live resets post-seek frame history; allow the detection window to cover the full
-      // worker history horizon (FrameHashSampler exits immediately as soon as common frames overlap).
-      const syncPromise = this.executeSync(true, synced ? { detectWindowSeconds: POST_LIVE_SYNC_MATCH_WINDOW_SECONDS } : undefined)
+      // active worker history horizon (FrameHashSampler exits immediately as soon as common frames overlap).
+      const syncPromise = this.executeSync(true, synced ? { detectWindowSeconds: this.postLiveSyncMatchWindowSeconds() } : undefined)
       const alignRevision = this.autoRequestRevision
       const result = await syncPromise
       const postAlignValid = !this.disposed
@@ -7169,7 +7375,20 @@ export class Session {
               ? (matchFailure?.measuredOffsetSeconds !== undefined && Number.isFinite(matchFailure.measuredOffsetSeconds)
                   ? Math.abs(matchFailure.measuredOffsetSeconds) : null)
               : null
-          this.playbackRecovery = { kind: 'align-live-lag', reason, gapSeconds, behindSeconds: 0 }
+          const autoLimits = this.autoAlignLimits()
+          const limitSeconds = reason === 'offset-out-of-range'
+            ? (matchFailure?.limitSeconds
+              ?? (matchFailure?.measuredOffsetSeconds !== undefined && Number.isFinite(matchFailure.measuredOffsetSeconds)
+                ? offsetLimitForDirection(matchFailure.measuredOffsetSeconds, autoLimits)
+                : Math.max(autoLimits.official, autoLimits.commentary)))
+            : undefined
+          this.playbackRecovery = {
+            kind: 'align-live-lag',
+            reason,
+            gapSeconds,
+            behindSeconds: 0,
+            ...(limitSeconds !== undefined ? { limitSeconds } : {}),
+          }
         } else {
           this.playbackRecovery = previousRecovery
         }
@@ -7237,6 +7456,7 @@ export class Session {
     // A live role resets applied rewind to 0 after syncing to live; a VOD role keeps its applied rewind.
     const retainedAppliedOffset = (behindO === null ? applied.official : 0) - (behindC === null ? applied.commentary : 0)
 
+    const autoLimits = this.autoAlignLimits()
     if (
       failure.kind === 'frame-match'
       || (failure.kind === 'verify-failed' && (failure.reason === 'offset-out-of-range' || failure.reason === 'no-match'))
@@ -7244,14 +7464,22 @@ export class Session {
       if (failure.reason === 'offset-out-of-range') {
         const residual = failure.measuredResidualSeconds
         const total = failure.measuredOffsetSeconds
+        const limitSeconds = failure.limitSeconds
+          ?? (total !== undefined && Number.isFinite(total)
+            ? offsetLimitForDirection(total, autoLimits)
+            : Math.max(autoLimits.official, autoLimits.commentary))
         if (residual !== undefined && total !== undefined && Number.isFinite(residual) && Number.isFinite(total)) {
           const afterSyncResidual = residual + rawO - rawC
           const afterSyncTotal = retainedAppliedOffset + afterSyncResidual
           const gapReduction = Math.abs(total) - Math.abs(afterSyncTotal)
+          const beforeOvershoot = offsetOvershoot(total, autoLimits)
+          const afterTotalOvershoot = offsetOvershoot(afterSyncTotal, autoLimits)
+          const afterResidualOvershoot = offsetOvershoot(afterSyncResidual, autoLimits)
+          const resolvesDirectionalOvershoot = beforeOvershoot > 0 && afterTotalOvershoot === 0 && afterResidualOvershoot === 0
           if (
-            Math.abs(afterSyncTotal) > MAX_OFFSET_SECONDS
-            || Math.abs(afterSyncResidual) > MAX_OFFSET_SECONDS
-            || gapReduction < LIVE_EDGE_TOLERANCE_SECONDS
+            afterTotalOvershoot > 0
+            || afterResidualOvershoot > 0
+            || (gapReduction < LIVE_EDGE_TOLERANCE_SECONDS && !resolvesDirectionalOvershoot)
             || maxUnapplied < LIVE_EDGE_TOLERANCE_SECONDS
           ) return null
           const trailingLag = total > 0 ? unappliedC : unappliedO
@@ -7260,6 +7488,7 @@ export class Session {
             reason: 'offset-out-of-range',
             gapSeconds: Math.abs(total),
             behindSeconds: Math.max(trailingLag, LIVE_EDGE_TOLERANCE_SECONDS),
+            limitSeconds,
           }
         }
         if (maxUnapplied < LIVE_EDGE_TOLERANCE_SECONDS) return null
@@ -7268,6 +7497,7 @@ export class Session {
           reason: 'offset-out-of-range',
           gapSeconds: total !== undefined && Number.isFinite(total) ? Math.abs(total) : null,
           behindSeconds: maxUnapplied,
+          limitSeconds,
         }
       }
       if (failure.reason === 'no-match') {
@@ -7297,8 +7527,8 @@ export class Session {
       const afterSyncResidual = remaining !== null ? remaining + rawO - rawC : null
       const afterSyncTotal = afterSyncResidual !== null ? retainedAppliedOffset + afterSyncResidual : null
       if (
-        (afterSyncTotal !== null && Math.abs(afterSyncTotal) > MAX_OFFSET_SECONDS)
-        || (afterSyncResidual !== null && Math.abs(afterSyncResidual) > MAX_OFFSET_SECONDS)
+        (afterSyncTotal !== null && offsetOvershoot(afterSyncTotal, autoLimits) > 0)
+        || (afterSyncResidual !== null && offsetOvershoot(afterSyncResidual, autoLimits) > 0)
       ) return null
       const rewindingClamp = clampedSeek
         ? clampedSeek.requested < clampedSeek.from
@@ -7363,7 +7593,16 @@ export class Session {
     }
     // Re-cancel any residual nudge or post-seek settle watch started while awaiting offsetDrain.
     this.cancelManualNudge(false)
-    if (authorize) this.autoSync.authorize()
+    if (authorize) {
+      this.refreshFrameCapture()
+      if (this.frameSampler?.hasFatalError) {
+        this.frameSampler.recoverWorker()
+      }
+      if (this.reconcileImpossibleLiveRewind(SOURCE_ROLES, 5)) {
+        this.notify()
+      }
+      this.autoSync.authorize()
+    }
     const result = runOptions
       ? await this.autoSync.run(this.applied, authorize ? 'manual' : 'silent', runOptions)
       : await this.autoSync.run(this.applied, authorize ? 'manual' : 'silent')
@@ -7429,6 +7668,48 @@ export class Session {
     this.autoSync.configure({ seekThresholdSeconds: threshold })
   }
 
+  private tryReconcileMediaReset(role: SourceRole): boolean {
+    if (this.pendingMediaResetReconcile.get(role) !== 'awaiting-settle') return false
+    const snap = this.engine.snapshot(role)
+    const video = this.engine.element(role)
+    if (!snap?.ready || video.seeking || !Number.isFinite(snap.currentTime)) return false
+    this.pendingMediaResetReconcile.delete(role)
+    const reconciled = snap.timebase.kind === 'live'
+      ? this.reconcileImpossibleLiveRewind([role], 0.5)
+      : false
+    this.clampIntentionalExtraLag(role)
+    if (reconciled) {
+      ++this.autoRequestRevision
+      this.autoSync.cancel(false)
+    }
+    return reconciled
+  }
+
+  private reconcileImpossibleLiveRewind(
+    roles: readonly SourceRole[] = SOURCE_ROLES,
+    toleranceSeconds = 5,
+  ): boolean {
+    let changed = false
+    const nextApplied: AppliedRewind = { ...this.applied }
+    for (const role of roles) {
+      if (nextApplied[role] <= 0) continue
+      const snap = this.engine.snapshot(role)
+      const video = this.engine.element(role)
+      if (!snap?.ready || snap.timebase.kind !== 'live' || video.seeking || !Number.isFinite(snap.currentTime)) continue
+      const maxPossible = Math.max(0, snap.timebase.seekableEnd - snap.currentTime)
+      if (nextApplied[role] > maxPossible + toleranceSeconds) {
+        const clamped = Math.round(maxPossible * 1000) / 1000
+        nextApplied[role] = clamped < 0.05 ? 0 : clamped
+        changed = true
+      }
+    }
+    if (changed) {
+      this.applied = nextApplied
+      this.requestedOffset = offsetFromRewind(this.applied)
+    }
+    return changed
+  }
+
   private invalidateAutomaticWork(
     role: SourceRole,
     options?: { preserveAutoSwitchOwnership?: boolean; preserveNewerThanGen?: number },
@@ -7456,6 +7737,7 @@ export class Session {
     this.continuity[role] = 0
     this.lastObservedDiscontinuities[role] = 0
     this.bufferReconnectPending.delete(role)
+    this.pendingMediaResetReconcile.delete(role)
     this.clearReconnectCatchup(role)
     this.abortReconnectCatchupWait()
     this.intentionalExtraLag[role] = 0
@@ -8033,7 +8315,7 @@ export class Session {
 
   private async runSceneCheckWithTimeout(
     appliedOffsetSeconds: number,
-    options: { minCapturedAt?: number; requireVerifiedMapping?: boolean },
+    options: { minCapturedAt?: number; requireVerifiedMapping?: boolean; sensitivity?: number },
   ): Promise<SceneCheckResult> {
     const invoke = (): Promise<SceneCheckResult> => {
       if (this.checkSceneOverride) {
@@ -8043,7 +8325,13 @@ export class Session {
       }
       this.refreshFrameCapture()
       if (!this.frameSampler) return Promise.resolve({ status: 'insufficient' })
-      return this.frameSampler.checkScene(appliedOffsetSeconds, { ...options, deferMappingCommit: true })
+      // Omit `sensitivity` override so FrameHashSampler reads live `config().sceneSensitivity`
+      // before and after worker execution to discard replies if sensitivity changes mid-flight.
+      return this.frameSampler.checkScene(appliedOffsetSeconds, {
+        ...(options.minCapturedAt !== undefined ? { minCapturedAt: options.minCapturedAt } : {}),
+        ...(options.requireVerifiedMapping ? { requireVerifiedMapping: true } : {}),
+        deferMappingCommit: true,
+      })
     }
 
     let timer: ReturnType<typeof setTimeout> | null = null
@@ -8065,6 +8353,7 @@ export class Session {
     if (this.sceneCheckInFlight || !this.canCheckAutoSwitchScene()) return
     const seq = ++this.activeSceneCheckSeq
     const before = this.captureSceneGuardSnapshot()
+    const beforeSensitivity = resolveAutoSwitchSensitivity(this.settingsValue.autoSwitchSensitivity)
     const minCapturedAt = Number.isFinite(this.sceneEvidenceNotBeforeWall)
       ? this.sceneEvidenceNotBeforeWall
       : undefined
@@ -8074,6 +8363,7 @@ export class Session {
       result = await this.runSceneCheckWithTimeout(before.appliedOffset, {
         ...(minCapturedAt !== undefined ? { minCapturedAt } : {}),
         requireVerifiedMapping: true,
+        sensitivity: beforeSensitivity.visual,
       })
     } finally {
       if (seq === this.activeSceneCheckSeq) {
@@ -8103,6 +8393,7 @@ export class Session {
       result.commitVerifiedMapping?.()
     }
 
+    const activeSensitivity = resolveAutoSwitchSensitivity(this.settingsValue.autoSwitchSensitivity)
     const wasAutoSwitched = this.autoSwitch.autoSwitched
     const action = this.autoSwitch.step({
       at: this.monotonicNow(),
@@ -8114,6 +8405,12 @@ export class Session {
       playable: true,
       canAutoRealign: this.canAutoSwitchRealign(),
       suppressed: this.isAutoSwitchSuppressed(),
+      timing: {
+        divergeSwitchMs: activeSensitivity.divergeSwitchMs,
+        recoverSwitchMs: activeSensitivity.recoverSwitchMs,
+        minDwellMs: activeSensitivity.minDwellMs,
+        reswitchHysteresisMs: activeSensitivity.reswitchHysteresisMs,
+      },
     })
     if (wasAutoSwitched && !this.autoSwitch.autoSwitched && action.type === 'none') {
       // `autoSwitchBackToOfficial === false` relinquished ownership after recovery: shift only auto-switch to manual.
@@ -8590,11 +8887,16 @@ export class Session {
   }
 
   private trimChatLog(list: DanmakuMessage[]): DanmakuMessage[] {
+    if (list.length <= CHAT_HISTORY_LIMIT) return list
     // Keep temporary optimistic items outside the real-history quota so a failed send never evicts a real row.
-    let realCount = 0
-    for (const item of list) if (!isOptimisticMessage(item)) realCount++
+    let optimisticCount = 0
+    for (let index = 0; index < list.length; index++) {
+      if (isOptimisticMessage(list[index]!)) optimisticCount++
+    }
+    const realCount = list.length - optimisticCount
     if (realCount <= CHAT_HISTORY_LIMIT) return list
     let drop = realCount - CHAT_HISTORY_LIMIT
+    if (optimisticCount === 0) return list.slice(drop)
     return list.filter(item => {
       if (!isOptimisticMessage(item) && drop > 0) {
         drop--
@@ -9954,7 +10256,9 @@ export class Session {
         pending.state = 'awaiting-echo'
         pending.failureMessage = value.message || UNCERTAIN_SEND_MESSAGE
         pending.failureDetail = errorDetails(value.detail ?? value)
-        input.onUncertain?.(pending.failureMessage)
+        // Stay silent while waiting for DeliveryTracker to observe the room echo; surfacing
+        // `onUncertain` here flashes "未确认发送结果" on normal Douyu sends whose gateway
+        // closes right after dispatch. Terminal non-observation/timeout alerts via `failPendingDouyuSend`.
         this.pruneObservedDouyuDeliveries()
         const observed = this.observedDouyuDeliveries.get(pending.deliveryId)?.evidence
         if (observed) {
@@ -10728,6 +11032,7 @@ export class Session {
             pending.settled = true
             this.clearPendingDouyuTimers(pending)
             this.pendingDouyuSends.delete(pending.localId)
+            pending.onUncertainResolved?.()
             this.commitOptimisticWithReal(pending.localId, pending.overlaySpawned, candidate, finalizedKey, activeRoom)
             return null
           }
@@ -11029,7 +11334,7 @@ export class Session {
     const released = useWallClock ? this.timeline.releaseAll() : this.timeline.advance(mediaTime)
     const overlayOut: DanmakuMessage[] = this.pendingImmediateOverlay.splice(0, this.pendingImmediateOverlay.length)
     const visibleForChat: DanmakuMessage[] = []
-    let merged = false
+    let mergeUpdates: Map<string, number> | null = null
     let chatMutated = false
     for (const message of released) {
       if (message.superChat && message.room?.startsWith('bilibili:')) {
@@ -11044,12 +11349,9 @@ export class Session {
       }
       const result = this.danmakuProcessor.process(message, mediaTime)
       if (result.kind === 'hide' || result.kind === 'merge') {
-        if (result.kind === 'merge') {
-          const update = (value: DanmakuMessage) => value.duplicateGroupId === result.groupId ? { ...value, duplicateCount: result.count } : value
-          for (let i = 0; i < visibleForChat.length; i++) visibleForChat[i] = update(visibleForChat[i]!)
-          for (let i = 0; i < overlayOut.length; i++) overlayOut[i] = update(overlayOut[i]!)
-          this.chatLog = this.chatLog.map(update)
-          merged = true
+        if (result.kind === 'merge' && result.groupId) {
+          mergeUpdates ??= new Map<string, number>()
+          mergeUpdates.set(result.groupId, result.count)
         }
         const activeRoom = this.danmakuState.room
         if (!message.selfSent && activeRoom) {
@@ -11117,8 +11419,46 @@ export class Session {
       visibleForChat.push(finalMessage)
       overlayOut.push(finalMessage)
     }
-    if (visibleForChat.length > 0) this.recordChat(visibleForChat)
-    else if (merged || chatMutated) for (const listener of this.chatListeners) listener()
+    let mergedLog: DanmakuMessage[] | null = null
+    if (mergeUpdates && mergeUpdates.size > 0) {
+      for (let i = 0; i < visibleForChat.length; i++) {
+        const item = visibleForChat[i]!
+        const nextCount = item.duplicateGroupId ? mergeUpdates.get(item.duplicateGroupId) : undefined
+        if (nextCount !== undefined && item.duplicateCount !== nextCount) {
+          visibleForChat[i] = { ...item, duplicateCount: nextCount }
+        }
+      }
+      for (let i = 0; i < overlayOut.length; i++) {
+        const item = overlayOut[i]!
+        const nextCount = item.duplicateGroupId ? mergeUpdates.get(item.duplicateGroupId) : undefined
+        if (nextCount !== undefined && item.duplicateCount !== nextCount) {
+          overlayOut[i] = { ...item, duplicateCount: nextCount }
+        }
+      }
+      for (let i = 0; i < this.chatLog.length; i++) {
+        const item = this.chatLog[i]!
+        const nextCount = item.duplicateGroupId ? mergeUpdates.get(item.duplicateGroupId) : undefined
+        if (nextCount !== undefined && item.duplicateCount !== nextCount) {
+          mergedLog ??= this.chatLog.slice()
+          mergedLog[i] = { ...item, duplicateCount: nextCount }
+        }
+      }
+    }
+    if (visibleForChat.length > 0) {
+      if (mergedLog) {
+        mergedLog.push(...visibleForChat)
+        this.chatLog = this.trimChatLog(mergedLog)
+        this.chatTotal += visibleForChat.length
+        for (const listener of this.chatListeners) listener()
+      } else {
+        this.recordChat(visibleForChat)
+      }
+    } else if (mergedLog) {
+      this.chatLog = mergedLog
+      for (const listener of this.chatListeners) listener()
+    } else if ((mergeUpdates && mergeUpdates.size > 0) || chatMutated) {
+      for (const listener of this.chatListeners) listener()
+    }
     return overlayOut
   }
 
@@ -11219,6 +11559,7 @@ export class Session {
     this.releaseLoginEvents?.()
     this.releaseDouyinLoginEvent?.()
     this.releaseLiveSeal?.()
+    this.releaseMediaReset?.()
     this.releaseRecovered?.()
     this.releaseReadinessDrop?.()
     this.releasePresentable?.()
@@ -11272,6 +11613,7 @@ function mergeBufferStreamMeta(base: MediaDescriptor, meta?: BufferStreamMetadat
     audioCodec: meta.audioCodec,
     ...(meta.qualities !== undefined ? { sourceQualities: structuredClone(meta.qualities) } : {}),
     ...(meta.bufferGeneration !== undefined ? { bufferGeneration: meta.bufferGeneration } : {}),
+    ...(meta.bufferRetainSeconds !== undefined ? { bufferRetainSeconds: meta.bufferRetainSeconds } : {}),
     ...(meta.producerId !== undefined ? { producerId: meta.producerId } : {}),
     lowLatency: meta.lowLatency,
     ...(meta.notes !== undefined ? { sourceNotes: [...meta.notes] } : {}),

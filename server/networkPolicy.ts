@@ -1,6 +1,6 @@
 import { StreamFailureError } from './networkFailure'
 import type { PlatformKind } from './platforms/types'
-import { DEFAULT_MEDIA_NETWORK, validMediaProxyUrl, type MediaNetworkOptions } from './mediaNetworkOptions'
+import { DEFAULT_MEDIA_NETWORK, validMediaProxyUrl, type MediaNetworkOptions, type UnavailableMediaCredentials } from './mediaNetworkOptions'
 import { SCHEDULE_RELAY_HOST, SYNC_RELAY_HOST } from './config'
 import type { HlsResourceKind } from './hlsRewrite'
 
@@ -107,17 +107,20 @@ export class NetworkPolicy {
   private readonly cache = new Map<string, { expires: number; value: Promise<NetworkRoute> }>()
   constructor(private readonly resolveProxy: (url: string) => Promise<string>, private readonly mode: () => DomesticRouting,
     private readonly now = Date.now, private readonly ttlMs = 15_000, private readonly proxyMode?: () => Promise<'PAC' | undefined>,
-    private readonly mediaOptions: () => Readonly<MediaNetworkOptions> = () => DEFAULT_MEDIA_NETWORK) {}
+    private readonly mediaOptions: () => Readonly<MediaNetworkOptions> = () => DEFAULT_MEDIA_NETWORK,
+    private readonly unavailableCredentials?: () => Readonly<UnavailableMediaCredentials>) {}
   invalidate(): void { this.cache.clear() }
-  private system(url: string): Promise<NetworkRoute> {
-    const old = this.cache.get(url)
-    if (old && old.expires > this.now()) return old.value
+  private system(url: string, bypassCache = false): Promise<NetworkRoute> {
+    if (!bypassCache) {
+      const old = this.cache.get(url)
+      if (old && old.expires > this.now()) return old.value
+    }
     let timer: ReturnType<typeof setTimeout>
     const lookup = Promise.race([this.resolveProxy(url), new Promise<never>((_yes, no) => {
       timer = setTimeout(() => no(new Error('Proxy resolution timeout')), 15_000)
     })])
     const value = lookup.then(parseProxyResult).catch(() => { throw new StreamFailureError({ stage: 'proxy', code: 'proxy-resolution-failed', message: '无法取得系统代理决策，请检查系统代理设置' }) }).finally(() => clearTimeout(timer))
-    if (this.cache.size >= 256) this.cache.delete(this.cache.keys().next().value!)
+    if (!this.cache.has(url) && this.cache.size >= 256) this.cache.delete(this.cache.keys().next().value!)
     this.cache.set(url, { expires: this.now() + this.ttlMs, value })
     void value.catch(() => { if (this.cache.get(url)?.value === value) this.cache.delete(url) })
     return value
@@ -143,7 +146,7 @@ export class NetworkPolicy {
     } }
   }
   async summary(): Promise<ProxySummary> {
-    const values = await Promise.all(['https://www.youtube.com/', 'https://gql.twitch.tv/', 'https://www.douyu.com/'].map(url => this.system(url)))
+    const values = await Promise.all(['https://www.youtube.com/', 'https://gql.twitch.tv/', 'https://www.douyu.com/'].map(url => this.system(url, true)))
     const routes = values.flatMap(value => routeCandidates(value))
     const types = new Set<ProxySummary['type']>(routes.map(route => route.kind === 'socks5' || route.reason === 'socks4-unsupported' ? 'SOCKS'
       : route.kind === 'http' ? 'HTTP' : route.kind === 'direct' ? 'direct' : 'PAC'))
@@ -161,6 +164,49 @@ export class NetworkPolicy {
         ? error
         : new StreamFailureError({ stage: 'proxy', code: 'proxy-type-unsupported', message: '网络配置文件安全校验失败，已阻止网络连接' })
       return { media: STRICT_FAIL_CLOSED_MEDIA, route: async () => { throw failure } }
+    }
+    let unavailable: Readonly<UnavailableMediaCredentials> | undefined
+    try { unavailable = this.unavailableCredentials?.() }
+    catch {
+      unavailable = { all: true, proxyKeys: ['proxyUrl', 'youtubeProxyUrl', 'twitchProxyUrl'], headerOrigins: [] }
+    }
+    const credentialFailureFor = (url: string): StreamFailureError | null => {
+      if (!unavailable || (!unavailable.all && unavailable.proxyKeys.length === 0 && unavailable.headerOrigins.length === 0)) return null
+      if (media.routing === 'custom' && (unavailable.all || unavailable.proxyKeys.includes('proxyUrl'))) {
+        return new StreamFailureError({
+          stage: 'proxy',
+          code: 'network-credentials-unavailable',
+          message: '自定义代理凭据当前无法解密，请在网络设置中重新填写或清除',
+          nonRetryable: true,
+        })
+      }
+      if (media.routing === 'platform' && platform === 'youtube' && (unavailable.all || unavailable.proxyKeys.includes('youtubeProxyUrl'))) {
+        return new StreamFailureError({
+          stage: 'proxy',
+          code: 'network-credentials-unavailable',
+          message: 'YouTube 专用代理凭据当前无法解密，请在网络设置中重新填写或清除',
+          nonRetryable: true,
+        })
+      }
+      if (media.routing === 'platform' && platform === 'twitch' && (unavailable.all || unavailable.proxyKeys.includes('twitchProxyUrl'))) {
+        return new StreamFailureError({
+          stage: 'proxy',
+          code: 'network-credentials-unavailable',
+          message: 'Twitch 专用代理凭据当前无法解密，请在网络设置中重新填写或清除',
+          nonRetryable: true,
+        })
+      }
+      const targetOrigin = URL.parse(url)?.origin
+      if (targetOrigin && (unavailable.headerOrigins.includes(targetOrigin)
+        || (unavailable.all && media.sourceRules?.some(rule => rule.origin === targetOrigin)))) {
+        return new StreamFailureError({
+          stage: 'proxy',
+          code: 'network-credentials-unavailable',
+          message: '该来源的自定义请求头凭据当前无法解密，请在网络设置中重新填写或清除',
+          nonRetryable: true,
+        })
+      }
+      return null
     }
     const platformNetwork = this.context(platform)
     const memo = new Map<string, Promise<NetworkRoute>>()
@@ -188,6 +234,8 @@ export class NetworkPolicy {
       return route
     }
     return { media, route: (url, options) => {
+      const credentialFailure = credentialFailureFor(url)
+      if (credentialFailure) return Promise.reject(credentialFailure)
       const base = baseRouteFor(url)
       if (platform !== 'twitch' || !media.twitchDirectSegments || options?.resourceKind !== 'segment' || !twitchDirectSegmentTarget(url)) return base
       const hostname = new URL(url).hostname.toLowerCase()

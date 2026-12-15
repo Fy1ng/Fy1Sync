@@ -1,6 +1,5 @@
-import { createHash, randomUUID } from 'node:crypto'
-import { readdir, rm } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
+import { createHash } from 'node:crypto'
+import { lstat, readdir, rm } from 'node:fs/promises'
 import { cleanProxyEnvironment, networkContext, routeCandidates, type NetworkContext, type NetworkRoute } from '../server/networkPolicy'
 import { credentialedHttpsProxy, mediaTlsPolicy, proxyUrlHasCredentials, type MediaNetworkOptions } from '../server/mediaNetworkOptions'
 import { StreamFailureError, classifyFfmpegStderr, classifyNetworkFailure } from '../server/networkFailure'
@@ -13,39 +12,25 @@ import { parseYouTubeUrl, youtubeAdaptiveFormats, youtubeFormats, youtubeSeparat
 import { prepareScriptOnlyPotPlugin, type PrivatePotPlugin } from './potPlugin'
 import { DIAGNOSTIC_CODES, type DiagnosticCode, type DiagnosticEvent, type DiagnosticFormatSummary } from './diagnosticContracts'
 import { isProxyConnectFailure, markProxyConnectFailure } from '../server/proxyDispatcher'
-import { ensurePrivateDirectory, writePrivateFileAtomic } from './privateStorage'
 
 // Keep the fields consumed by the selectors, without huge fragment/subtitle histories.
 // yt-dlp's dictionary projection runs before the data reaches the bounded parent pipe.
 export const YOUTUBE_METADATA_TEMPLATE = '{"metadata":%(.{id,is_live,live_status})j,"formats":%(formats.:.{format_id,url,protocol,height,fps,tbr,vcodec,acodec,ext,source_preference,language_preference})j}'
 const MAX_METADATA_BYTES = 16 * 1_048_576
-const CONFIG_CLEANUP_RETRY_MS = [25, 50, 100] as const
-const TRANSIENT_RM_CODES = new Set(['EBUSY', 'EPERM', 'EACCES'])
 
+/** Best-effort cleanup of legacy `fy1sync-ytdlp-*.conf` files left by earlier versions. */
 export async function cleanupStaleYtDlpConfigs(configDir: string): Promise<void> {
+  const stat = await lstat(configDir).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === 'ENOENT') return null
+    throw error
+  })
+  if (!stat || stat.isSymbolicLink() || !stat.isDirectory()) return
   const entries = await readdir(configDir, { withFileTypes: true }).catch((error: NodeJS.ErrnoException) => {
     if (error.code === 'ENOENT') return []
     throw error
   })
-  await Promise.all(entries.filter(entry => entry.isFile() && entry.name.startsWith('fy1sync-ytdlp-') && entry.name.endsWith('.conf'))
+  await Promise.all(entries.filter(entry => entry.isFile() && !entry.isSymbolicLink() && entry.name.startsWith('fy1sync-ytdlp-') && entry.name.endsWith('.conf'))
     .map(entry => rm(path.join(configDir, entry.name), { force: true })))
-}
-
-async function removeConfigFileBestEffort(configPath: string): Promise<void> {
-  for (let attempt = 0; ; attempt += 1) {
-    try {
-      await rm(configPath, { force: true })
-      return
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException)?.code
-      const delay = CONFIG_CLEANUP_RETRY_MS[attempt]
-      if (delay !== undefined && code !== undefined && TRANSIENT_RM_CODES.has(code)) {
-        await new Promise<void>(resolve => setTimeout(resolve, delay))
-        continue
-      }
-      return
-    }
-  }
 }
 
 /** yt-dlp uses socks5h to keep destination DNS at the proxy. */
@@ -84,6 +69,7 @@ export interface YoutubeCookieControls {
   sync(): { hadAuth: boolean; hasAuth: boolean; stale?: boolean }
   reset?(): void
   checkpoint?(): (options?: { keep?: boolean; allowAuthLoss?: boolean }) => void
+  setAllowAuthLoss?(allowed: boolean): void
   signal?: AbortSignal
 }
 
@@ -149,6 +135,7 @@ export function classifyYtDlpTarget(rawUrl: string): YtDlpPlatform | null {
 }
 
 function destroyChildStdio(child: ChildProcess): void {
+  try { (child.stdin as { destroy?: () => void } | null)?.destroy?.() } catch { /* Ignore mock streams. */ }
   try { (child.stdout as { destroy?: () => void } | null)?.destroy?.() } catch { /* Ignore mock streams. */ }
   try { (child.stderr as { destroy?: () => void } | null)?.destroy?.() } catch { /* Ignore mock streams. */ }
 }
@@ -226,6 +213,15 @@ function isCookiesInvalidatedError(error: unknown): boolean {
 const NON_AUTH_YOUTUBE_CODES = new Set<DiagnosticCode>([
   'not-live',
   'geo-restricted',
+  'private',
+])
+
+const AUTH_REFUSAL_YOUTUBE_CODES = new Set<DiagnosticCode>([
+  'cookies-invalidated',
+  'bot-check',
+  'sign-in',
+  'members-only',
+  'age-restricted',
 ])
 
 const NON_FALLBACK_CODES = new Set<DiagnosticCode>([
@@ -297,7 +293,6 @@ export class YtDlpRunner {
   private readonly pending = new Set<Promise<unknown>>()
   private readonly terminations = new WeakMap<ChildProcess, Promise<void>>()
   private readonly disposeController = new AbortController()
-  private fallbackConfigDir?: Promise<string>
   private extractionSequence = 0
   private disposed = false
   constructor(private readonly options: {
@@ -311,10 +306,6 @@ export class YtDlpRunner {
     timeoutMs?: number
     killTree?: (child: ChildProcess) => Promise<void>
     diagnostic?: (event: YtDlpDiagnostic) => void
-    privateStorage?: {
-      ensureDirectory?: typeof ensurePrivateDirectory
-      writeFileAtomic?: typeof writePrivateFileAtomic
-    }
   }) {}
 
   async resolve(url: string, adaptive = true, network?: NetworkContext, diagnostic?: (event: YtDlpDiagnostic) => void): Promise<unknown> {
@@ -419,7 +410,17 @@ export class YtDlpRunner {
         }
         if (this.disposed) throw new Error('取流服务已关闭')
         if (context.signal?.aborted) throw Object.assign(new Error('yt-dlp 超时或已取消'), { code: 'cancelled' })
-        const primaryCheckpoint = controls?.checkpoint?.()
+        // Fail closed against accidental auth loss: only an explicit primary auth refusal may strip LOGIN_INFO.
+        controls?.setAllowAuthLoss?.(false)
+        let primarySucceeded = false
+        let primaryCheckpoint = controls?.checkpoint?.()
+        const protectPrimaryAuthAfterSuccess = () => {
+          primarySucceeded = true
+          // If yt-dlp exited 0 after stripping LOGIN_INFO from the temp file, restore pre-run auth
+          // before entering supplementary clients or committing on exit.
+          primaryCheckpoint?.({ keep: true, allowAuthLoss: false })
+          primaryCheckpoint = controls?.checkpoint?.()
+        }
         const args = [
           '--ignore-config', '--no-cache-dir', '--no-playlist', '--no-progress',
           '--socket-timeout', '20', '--retries', '1', '--extractor-retries', '1',
@@ -464,10 +465,12 @@ export class YtDlpRunner {
                 if (this.disposed || context.signal?.aborted) throw Object.assign(new Error('yt-dlp 超时或已取消'), { code: 'cancelled' })
                 // Rebuild temporary cookies in case the failed/killed run left them truncated.
                 controls?.reset?.()
+                primaryCheckpoint = controls?.checkpoint?.()
                 // A broken provider must not disable the plain, cookie-aware HLS path.
                 providerFailed = true
                 info = await this.runChild(executable, args, 'hls', proxyUrl, context)
               }
+              protectPrimaryAuthAfterSuccess()
               if (!providerFailed && isLiveMetadata(info) && !youtubeAdaptiveFormats(info, 0).length) {
                 if (this.disposed || context.signal?.aborted) throw Object.assign(new Error('yt-dlp 超时或已取消'), { code: 'cancelled' })
                 const hasPlayableHls = youtubeFormats(info).length > 0 || youtubeSeparatedHlsFormats(info, 0).length > 0
@@ -502,12 +505,21 @@ export class YtDlpRunner {
           }
           if (this.disposed || context.signal?.aborted) throw Object.assign(new Error('yt-dlp 超时或已取消'), { code: 'cancelled' })
           context.emit({ stage: 'adaptive', status: 'skipped', client: 'web', providerConfigured: false, providerOutcome: 'not-requested' })
-          const recovered = await this.recoverHls(executable, args, await this.runChild(executable, args, 'hls', proxyUrl, context), proxyUrl, adaptive, context, undefined, controls)
+          const primaryInfo = await this.runChild(executable, args, 'hls', proxyUrl, context)
+          protectPrimaryAuthAfterSuccess()
+          const recovered = await this.recoverHls(executable, args, primaryInfo, proxyUrl, adaptive, context, undefined, controls)
           return bindResult(recovered, false)
         } catch (error) {
           const failureCode = errorCode(error, 'extractor-failed')
-          // Single-stream non-auth errors or transport/cancellation failures must never overwrite persisted auth cookies.
-          if (NON_AUTH_YOUTUBE_CODES.has(failureCode) || failureCode === 'cancelled' || failureCode === 'timeout' || error instanceof StreamFailureError) {
+          const isPrimaryAuthRefusal = !primarySucceeded
+            && !(error instanceof StreamFailureError)
+            && AUTH_REFUSAL_YOUTUBE_CODES.has(failureCode)
+          // Only an explicit primary auth refusal may overwrite persisted LOGIN_INFO;
+          // single-stream non-auth errors, transport/rate-limit failures, and post-success supplementary errors never strip auth.
+          if (isPrimaryAuthRefusal) {
+            controls?.setAllowAuthLoss?.(true)
+          } else {
+            controls?.setAllowAuthLoss?.(false)
             primaryCheckpoint?.({ keep: false })
           }
           if (cookiePath && controls) {
@@ -519,7 +531,7 @@ export class YtDlpRunner {
                   ...(error && typeof error === 'object' && 'detail' in error ? { detail: (error as { detail?: unknown }).detail } : {}),
                 })
               }
-            } else if (!synced.stale && synced.hadAuth && !synced.hasAuth && error instanceof Error
+            } else if (!primarySucceeded && !synced.stale && synced.hadAuth && !synced.hasAuth && error instanceof Error
               && /^YouTube (?:bot check|sign in required|members only|age restricted)$/.test(error.message)) {
               throw Object.assign(new Error('YouTube cookies invalidated'), {
                 code: 'cookies-invalidated',
@@ -572,31 +584,6 @@ export class YtDlpRunner {
       // Retain the original live metadata so the resolver can classify its format limitation.
       return info
     } finally { await plugin?.dispose().catch(() => {}) }
-  }
-
-  private async ensureConfigDirectory(): Promise<string> {
-    const ensureDirectory = this.options.privateStorage?.ensureDirectory ?? ensurePrivateDirectory
-    const configured = this.options.toolContext?.ytdlpConfigDir
-    if (configured === null) {
-      throw Object.assign(new Error('无法创建私有取流配置文件'), { code: 'spawn-failed' })
-    }
-    if (configured !== undefined) {
-      await ensureDirectory(configured)
-      return configured
-    }
-    if (!this.fallbackConfigDir) {
-      const candidate = path.join(tmpdir(), `fy1sync-ytdlp-${randomUUID()}`)
-      const pending = ensureDirectory(candidate).then(() => candidate).catch(async error => {
-        if (this.fallbackConfigDir === pending) this.fallbackConfigDir = undefined
-        await rm(candidate, { recursive: true, force: true }).catch(() => {})
-        throw error
-      })
-      this.fallbackConfigDir = pending
-      return await pending
-    }
-    const directory = await this.fallbackConfigDir
-    await ensureDirectory(directory)
-    return directory
   }
 
   private async runChild(executable: string, args: string[], stage: ChildStage, proxyUrl: string, context: DiagnosticContext): Promise<unknown> {
@@ -652,39 +639,20 @@ export class YtDlpRunner {
     if (!proxyUrlHasCredentials(proxyUrl)) {
       return this.spawnChild(executable, ['--proxy', proxyUrl, ...args], stage, proxyUrl, context, env, event, providerConfigured)
     }
-    let configPath: string | undefined
-    let spawned = false
-    try {
-      const configDir = await this.ensureConfigDirectory()
-      if (this.disposed || context.signal?.aborted) {
-        event({ status: 'cancelled', code: 'cancelled', stopReason: 'cancelled', stopped: true })
-        throw Object.assign(new Error('yt-dlp 超时或已取消'), { code: 'cancelled' })
-      }
-      const writeAtomic = this.options.privateStorage?.writeFileAtomic ?? writePrivateFileAtomic
-      const candidate = path.join(configDir, `fy1sync-ytdlp-${randomUUID()}.conf`)
-      // Keep credentialed proxy URLs in a private config file so process argv never exposes secrets.
-      const quoted = `'${proxyUrl.replaceAll("'", `'"'"'`)}'`
-      await writeAtomic(candidate, `--proxy ${quoted}\n`)
-      configPath = candidate
-      if (this.disposed || context.signal?.aborted) {
-        event({ status: 'cancelled', code: 'cancelled', stopReason: 'cancelled', stopped: true })
-        throw Object.assign(new Error('yt-dlp 超时或已取消'), { code: 'cancelled' })
-      }
-      spawned = true
-      return await this.spawnChild(executable, ['--config-locations', configPath, ...args], stage, proxyUrl, context, env, event, providerConfigured)
-    } catch (error) {
-      if (!spawned && !(error && typeof error === 'object' && 'code' in error && (error as { code?: unknown }).code === 'cancelled')) {
-        if (this.disposed || context.signal?.aborted) {
-          event({ status: 'cancelled', code: 'cancelled', stopReason: 'cancelled', stopped: true })
-          throw Object.assign(new Error('yt-dlp 超时或已取消'), { code: 'cancelled' })
-        }
-        event({ status: 'failed', code: 'spawn-failed' })
-        throw Object.assign(new Error('无法创建私有取流配置文件'), { code: 'spawn-failed', detail: diagnosticDetails(error) })
-      }
-      throw error
-    } finally {
-      if (configPath) await removeConfigFileBestEffort(configPath)
-    }
+    // Keep credentialed proxy URLs off process argv and disk by piping a one-shot config on stdin.
+    const quoted = `'${proxyUrl.replaceAll("'", `'"'"'`)}'`
+    const argsWithoutIgnoreConfig = args.filter(arg => arg !== '--ignore-config')
+    return this.spawnChild(
+      executable,
+      ['--ignore-config', '--config-locations', '-', ...argsWithoutIgnoreConfig],
+      stage,
+      proxyUrl,
+      context,
+      env,
+      event,
+      providerConfigured,
+      `--proxy ${quoted}\n`,
+    )
   }
 
   private spawnChild(
@@ -696,6 +664,7 @@ export class YtDlpRunner {
     env: NodeJS.ProcessEnv,
     event: (value: Omit<YtDlpDiagnostic, 'stage' | 'client' | 'extractionId'>) => void,
     providerConfigured: boolean,
+    stdinConfig?: string,
   ): Promise<unknown> {
     return new Promise((resolve, reject) => {
       let stdout = ''
@@ -708,12 +677,18 @@ export class YtDlpRunner {
       let child: ChildProcess
       try {
         child = (this.options.spawn ?? spawn)(executable, childArgs, {
-          env, shell: false, windowsHide: true, detached: process.platform !== 'win32', stdio: ['ignore', 'pipe', 'pipe'],
+          env, shell: false, windowsHide: true, detached: process.platform !== 'win32',
+          stdio: [stdinConfig !== undefined ? 'pipe' : 'ignore', 'pipe', 'pipe'],
         })
       } catch (error) {
         event({ status: 'failed', code: 'spawn-failed' })
         reject(Object.assign(new Error('无法启动 yt-dlp，请检查工具路径'), { code: 'spawn-failed', detail: diagnosticDetails(error) }))
         return
+      }
+      if (stdinConfig !== undefined) {
+        // Attach a no-op error guard immediately so delayed EMFILE/ENFILE errors on child
+        // can never surface as an uncaught exception if failStdin settles early.
+        child.on('error', () => {})
       }
       this.children.add(child)
       const finish = () => {
@@ -722,6 +697,23 @@ export class YtDlpRunner {
         context.signal?.removeEventListener('abort', abort)
         this.children.delete(child)
         this.activeStops.delete(child)
+      }
+      const failStdin = (error?: unknown) => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        clearTimeout(exitGraceTimer)
+        context.signal?.removeEventListener('abort', abort)
+        this.activeStops.delete(child)
+        destroyChildStdio(child)
+        void this.terminate(child).finally(() => {
+          this.children.delete(child)
+        })
+        event({ status: 'failed', code: 'spawn-failed' })
+        reject(Object.assign(new Error('无法向 yt-dlp 传递代理配置'), {
+          code: 'spawn-failed',
+          ...(error === undefined ? {} : { detail: diagnosticDetails(error) }),
+        }))
       }
       const complete = (code: number | null) => {
         if (settled) return
@@ -752,14 +744,30 @@ export class YtDlpRunner {
             event({ ...completed, status: 'failed', code: fixedCode(failure.code, 'extractor-failed'), stopped: false })
             reject(new StreamFailureError(failure)); return
           }
-          // Single-stream non-auth failures (offline, geo-restricted) take precedence over cookie rotation
+          // Single-stream non-auth failures (offline, geo-restricted, private) take precedence over cookie rotation
           // warnings so an unrelated stream error never strips persisted YouTube LOGIN_INFO credentials.
           if (stage !== 'huya' && NON_AUTH_YOUTUBE_CODES.has(ytCode)) {
             event({ ...completed, status: 'failed', code: ytCode, stopped: false })
             reject(Object.assign(new Error(youtubeFailureLabel(fatal)), { code: ytCode, detail: diagnosticDetails({ exitCode: code, stderr }) }))
             return
           }
-          if (stage !== 'huya' && context.credentialed && (youtubeCookiesInvalidated(stderr) || context.cookiesInvalidated?.())) {
+          // Non-auth transport, rate-limit (429), and upstream 5xx failures take precedence over
+          // non-fatal cookie rotation warnings when YouTube did not return a specific auth refusal.
+          if (stage !== 'huya' && ytCode === 'extractor-failed' && classified
+            && (classified.stage === 'connect' || classified.code === 'http-429' || /^http-5\d{2}$/.test(classified.code))) {
+            const failure = proxyUrl ? classifyNetworkFailure(new Error(fatal), 'proxy') : classified
+            event({ ...completed, status: 'failed', code: fixedCode(failure.code, 'extractor-failed'), stopped: false })
+            reject(new StreamFailureError(failure))
+            return
+          }
+          // Only treat a cookie-invalidation warning as credential loss when corroborated by an auth refusal,
+          // HTTP 401/403, or an explicit fatal invalidation error; generic extractor errors (e.g. unavailable
+          // formats) must never strip an otherwise valid persisted LOGIN_INFO.
+          const authFailureCorroborated = AUTH_REFUSAL_YOUTUBE_CODES.has(ytCode)
+            || classified?.code === 'http-401'
+            || classified?.code === 'http-403'
+            || youtubeCookiesInvalidated(fatal)
+          if (stage !== 'huya' && context.credentialed && authFailureCorroborated && (youtubeCookiesInvalidated(stderr) || context.cookiesInvalidated?.())) {
             context.onCookiesInvalidated?.(true)
             event({ ...completed, status: 'failed', code: 'cookies-invalidated', stopped: false })
             reject(Object.assign(new Error('YouTube cookies invalidated'), {
@@ -859,6 +867,22 @@ export class YtDlpRunner {
         }
       })
       child.once('close', (code) => complete(code))
+      if (stdinConfig !== undefined && !settled && !stopReason) {
+        if (!child.stdin) {
+          failStdin()
+          return
+        }
+        child.stdin.on('error', (error: NodeJS.ErrnoException) => {
+          const code = error?.code
+          if (code === 'EPIPE' || code === 'ERR_STREAM_DESTROYED') return
+          failStdin(error)
+        })
+        try {
+          child.stdin.end(stdinConfig, 'utf8')
+        } catch (error) {
+          failStdin(error)
+        }
+      }
     })
   }
 
@@ -879,12 +903,6 @@ export class YtDlpRunner {
     for (const stopChild of [...this.activeStops.values()]) stopChild()
     await Promise.allSettled([...this.children].map((child) => this.terminate(child)))
     await Promise.allSettled([...this.pending])
-    const fallbackDir = this.fallbackConfigDir
-    this.fallbackConfigDir = undefined
-    if (fallbackDir) {
-      const directory = await fallbackDir.catch(() => undefined)
-      if (directory) await rm(directory, { recursive: true, force: true }).catch(() => {})
-    }
   }
 }
 

@@ -39,6 +39,65 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  verify-checks:
+    name: Verify typecheck, packaging & logic tests
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24.15.0'
+          cache: npm
+      - uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: |
+            .tools/wasm-bindgen
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: wasm-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'crates/browser-credentials/Cargo.lock', 'packaging/wasm-bindgen-lock.json', 'scripts/build-wasm.mjs') }}
+      - run: npm ci
+      - run: rustup target add wasm32-unknown-unknown
+      - run: npm run build:wasm
+      - run: npm run typecheck
+      - run: npm run test:packaging
+      - name: Run pure logic unit tests
+        env:
+          STREAM_SYNC_SKIP_FIXTURE_PARITY: '1'
+        run: npx vitest run --project logic --configLoader runner --no-cache --maxWorkers=4 --testTimeout=30000 --hookTimeout=30000
+
+  verify-web:
+    name: Verify web tests (${{ matrix.shard }}/2)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24.15.0'
+          cache: npm
+      - uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: |
+            .tools/wasm-bindgen
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: wasm-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'crates/browser-credentials/Cargo.lock', 'packaging/wasm-bindgen-lock.json', 'scripts/build-wasm.mjs') }}
+      - run: npm ci
+      - run: rustup target add wasm32-unknown-unknown
+      - name: Run sharded web UI and DOM tests
+        env:
+          STREAM_SYNC_SKIP_FIXTURE_PARITY: '1'
+        run: npx vitest run --project web --shard=${{ matrix.shard }}/2 --configLoader runner --no-cache --exclude src/wasm/replay.parity.test.ts --maxWorkers=4 --testTimeout=30000 --hookTimeout=30000
+
   build:
     name: Build ${{ matrix.target }}
     needs: assets
@@ -65,6 +124,7 @@ jobs:
     timeout-minutes: 90
     env:
       STREAM_SYNC_PACKAGE_EVIDENCE: .runtime-cache/release-ci
+      STREAM_SYNC_SKIP_TYPECHECK: '1'
       CSC_IDENTITY_AUTO_DISCOVERY: 'false'
     defaults:
       run:
@@ -91,14 +151,24 @@ jobs:
             .tools/wasm-bindgen
             ~/.cargo/registry
             ~/.cargo/git
-          key: wasm-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'crates/browser-credentials/Cargo.lock', 'scripts/build-wasm.mjs') }}
+          key: wasm-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'crates/browser-credentials/Cargo.lock', 'packaging/wasm-bindgen-lock.json', 'scripts/build-wasm.mjs') }}
       - uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
         id: native-cache
         with:
           path: |
             .packaging/downloads
             .packaging/ffmpeg-build
-          key: native-tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'packaging/*lock.json', 'packaging/provider-dependency-patches.json', 'packaging/ffmpeg/**', 'scripts/prepare-tools.mjs', 'scripts/build-ffmpeg*.mjs', 'scripts/packaging-platform.mjs') }}
+            .packaging/npm-cache
+          key: native-tools-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('packaging/ffmpeg/**', 'packaging/tools-lock.json', 'packaging/tools-mac-lock.json', 'packaging/tools-linux-lock.json', 'scripts/build-ffmpeg*.mjs', 'scripts/packaging-platform.mjs') }}-${{ hashFiles('Cargo.lock', 'packaging/provider-dependency-patches.json', 'packaging/provider-package-lock.json', 'scripts/prepare-tools.mjs') }}
+          restore-keys: |
+            native-tools-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('packaging/ffmpeg/**', 'packaging/tools-lock.json', 'packaging/tools-mac-lock.json', 'packaging/tools-linux-lock.json', 'scripts/build-ffmpeg*.mjs', 'scripts/packaging-platform.mjs') }}-
+      - uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+        id: electron-cache
+        with:
+          path: .packaging/electron-cache
+          key: electron-cache-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('package-lock.json', 'scripts/prepare-electron.mjs') }}
+          restore-keys: |
+            electron-cache-v1-${{ runner.os }}-${{ runner.arch }}-
       - run: npm ci
       - run: rustup target add wasm32-unknown-unknown
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
@@ -147,18 +217,19 @@ jobs:
       - name: Prepare canonical test environment
         if: runner.os == 'Windows'
         run: node scripts/prepare-ci-test-env.mjs
-      - name: Run core unit and Rust tests (macOS and Linux)
+      - name: Run native Node/Electron and Rust tests (macOS and Linux)
         if: runner.os != 'Windows'
         env:
           STREAM_SYNC_SKIP_FIXTURE_PARITY: '1'
         run: |
-          npx vitest run --configLoader runner --no-cache --exclude src/wasm/replay.parity.test.ts --maxWorkers=4 --testTimeout=30000 --hookTimeout=30000
+          npx vitest run --project server --configLoader runner --no-cache --maxWorkers=4 --testTimeout=30000 --hookTimeout=30000
           cargo test --workspace --locked
-      - name: Run unit and Rust tests
+      - name: Run native Windows, fixture parity, and Rust tests
         if: runner.os == 'Windows'
         run: |
           node --test scripts/prepare-team-logos.test.mjs
-          npm test -- --configLoader runner --no-cache --maxWorkers=4 --testTimeout=30000 --hookTimeout=30000
+          npx vitest run --project server --configLoader runner --no-cache --maxWorkers=4 --testTimeout=30000 --hookTimeout=30000
+          npx vitest run --project web src/wasm/replay.parity.test.ts src/recognition/fixtureFrames.test.ts --configLoader runner --no-cache --testTimeout=30000 --hookTimeout=30000
           cargo test --workspace --locked
           cargo test --manifest-path crates/browser-credentials/Cargo.toml --locked
       - name: Start packaged desktop application
@@ -178,6 +249,7 @@ jobs:
           name: packages-${{ matrix.target }}
           path: |
             .release/Fy1Sync-*.exe
+            .release/Fy1Sync-*.bin
             .release/Fy1Sync-*.zip
             .release/Fy1Sync-*.dmg
             .release/Fy1Sync-*.deb
@@ -204,19 +276,26 @@ jobs:
             .tools/wasm-bindgen
             ~/.cargo/registry
             ~/.cargo/git
-          key: wasm-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'crates/browser-credentials/Cargo.lock', 'scripts/build-wasm.mjs') }}
+          key: wasm-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'crates/browser-credentials/Cargo.lock', 'packaging/wasm-bindgen-lock.json', 'scripts/build-wasm.mjs') }}
       - name: Cache verified native tool builds
-        if: always() && steps.native-cache.outputs.cache-hit != 'true' && hashFiles('.packaging/ffmpeg-build/out/**/build-manifest.json') != ''
+        if: always() && steps.native-cache.outputs.cache-hit != 'true' && ((runner.os == 'Windows' && hashFiles('.packaging/downloads/build-manifest.json') != '') || (runner.os != 'Windows' && hashFiles('.packaging/ffmpeg-build/out/**/build-manifest.json') != ''))
         uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: |
             .packaging/downloads
             .packaging/ffmpeg-build
-          key: native-tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'packaging/*lock.json', 'packaging/provider-dependency-patches.json', 'packaging/ffmpeg/**', 'scripts/prepare-tools.mjs', 'scripts/build-ffmpeg*.mjs', 'scripts/packaging-platform.mjs') }}
+            .packaging/npm-cache
+          key: native-tools-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('packaging/ffmpeg/**', 'packaging/tools-lock.json', 'packaging/tools-mac-lock.json', 'packaging/tools-linux-lock.json', 'scripts/build-ffmpeg*.mjs', 'scripts/packaging-platform.mjs') }}-${{ hashFiles('Cargo.lock', 'packaging/provider-dependency-patches.json', 'packaging/provider-package-lock.json', 'scripts/prepare-tools.mjs') }}
+      - name: Cache verified Electron binary archive
+        if: always() && steps.electron-cache.outputs.cache-hit != 'true' && hashFiles('.packaging/electron-cache/**') != ''
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: .packaging/electron-cache
+          key: electron-cache-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('package-lock.json', 'scripts/prepare-electron.mjs') }}
 
   release:
     name: Publish complete desktop release
-    needs: build
+    needs: [verify-checks, verify-web, build]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-22.04
     timeout-minutes: 30
@@ -279,14 +358,16 @@ jobs:
           branch_dir="$(mktemp -d)"
           gh_askpass="$(mktemp)"
           gc_askpass="$(mktemp)"
-          key_file="$(mktemp)"
+          key_dir="$(mktemp -d)"
+          key_file="$key_dir/private-key.pem"
           cleanup_update_publish() {
             shred -u "$key_file" 2>/dev/null || rm -f "$key_file"
-            rm -rf "$branch_dir" "$gh_askpass" "$gc_askpass"
+            rm -rf "$key_dir" "$branch_dir" "$gh_askpass" "$gc_askpass"
           }
           trap cleanup_update_publish EXIT
+          chmod 700 "$key_dir" "$gh_askpass" "$gc_askpass"
+          touch "$key_file"
           chmod 600 "$key_file"
-          chmod 700 "$gh_askpass" "$gc_askpass"
           printf '%s\n' "$ONLINE_UPDATE_PRIVATE_KEY" > "$key_file"
           unset ONLINE_UPDATE_PRIVATE_KEY
           cat <<'EOF' > "$gh_askpass"
@@ -328,12 +409,14 @@ jobs:
           node scripts/publish-app-update.mjs \
             --branch-dir "$branch_dir" \
             --installer ".release-final/Fy1Sync-${version}-win-x64-nsis.exe" \
+            --core ".release-final/Fy1Sync-${version}-win-x64-core.bin" \
+            --portable ".release-final/Fy1Sync-${version}-win-x64-portable.zip" \
             --version "$version" \
             --notes-file "packaging/releases/${version}.md" \
             --source "packaging/online-update-source.json" \
             --key "$key_file" \
             "${extra_flags[@]}"
-          git -C "$branch_dir" add manifest.json manifest.txt history README.md
+          git -C "$branch_dir" add manifest.json manifest.txt manifest-v2.txt history history-v2 README.md
           if ! git -C "$branch_dir" diff --cached --quiet; then
             git -C "$branch_dir" commit -m "release: publish signed app update manifest for v${version}"
           fi

@@ -412,4 +412,129 @@ describe('ComboRestoreCoordinator concurrency guarantees', () => {
     expect(assignExtraToSlot).toHaveBeenCalledWith('slot-1', S1)
     expect(assignExtraToSlot).toHaveBeenCalledTimes(1)
   })
+
+  it('caps concurrent extra-stream opens to 2 and prevents launching queued opens after supersession', async () => {
+    const coordinator = new ComboRestoreCoordinator()
+    const live = new Map<string, StreamSessionView>()
+    let inFlight = 0
+    let maxInFlight = 0
+    const startedInputs: string[] = []
+    const resolvers: Array<() => void> = []
+
+    const deps: ComboRestoreDeps = {
+      getCurrentSyncedDescriptor: () => null,
+      getCurrentMainRole: () => 'official',
+      supersedeSyncedRole: vi.fn(),
+      unloadSyncedRole: vi.fn(),
+      loadSyncedRole: vi.fn(async () => true),
+      swapSyncedRoles: vi.fn(),
+      setSyncedAudio: vi.fn(),
+      fetchLiveExtraSessions: vi.fn(async () => [...live.values()]),
+      getExtraSourceIntent: () => undefined,
+      rememberExtraSourceIntent: vi.fn(),
+      closeExtraSession: vi.fn(async (id: string) => { live.delete(id) }),
+      openExtraSession: vi.fn(async (source: SanitizedComboSource) => {
+        startedInputs.push(source.input)
+        inFlight += 1
+        maxInFlight = Math.max(maxInFlight, inFlight)
+        await new Promise<void>((resolve) => { resolvers.push(resolve) })
+        inFlight -= 1
+        const suffix = source.input.slice(-3)
+        const id = `stream-${suffix.padEnd(32, '0')}` as StreamSessionView['id']
+        const view = makeSession(id, 'douyu', suffix, source.input)
+        live.set(id, view)
+        return { ok: true as const, view }
+      }),
+      switchExtraQuality: vi.fn(async () => {}),
+      applyExtraAudio: vi.fn(),
+      applyWorkspaceLayout: vi.fn(),
+      assignExtraToSlot: vi.fn(),
+    }
+
+    const restoreOld = coordinator.restore(
+      comboFixture({
+        id: 'old-4',
+        extraInputs: [
+          'https://www.douyu.com/101',
+          'https://www.douyu.com/102',
+          'https://www.douyu.com/103',
+          'https://www.douyu.com/104',
+        ],
+      }),
+      deps,
+    )
+
+    while (resolvers.length < 2) {
+      await Promise.resolve()
+    }
+    expect(maxInFlight).toBe(2)
+    expect(startedInputs).toEqual([
+      'https://www.douyu.com/101',
+      'https://www.douyu.com/102',
+    ])
+
+    // Supersede while 2 opens are in flight: 103 & 104 must never start.
+    const restoreNew = coordinator.restore(
+      comboFixture({ id: 'new-1', extraInputs: ['https://www.douyu.com/999'] }),
+      deps,
+    )
+
+    resolvers.splice(0, 2).forEach((fn) => fn())
+    while (resolvers.length < 1) {
+      await Promise.resolve()
+    }
+    resolvers.splice(0).forEach((fn) => fn())
+
+    const [resOld, resNew] = await Promise.all([restoreOld, restoreNew])
+    expect(resOld.status).toBe('cancelled')
+    expect(resNew.status).toBe('completed')
+    expect(startedInputs).not.toContain('https://www.douyu.com/103')
+    expect(startedInputs).not.toContain('https://www.douyu.com/104')
+    expect(startedInputs).toContain('https://www.douyu.com/999')
+    expect([...live.values()].map(s => s.input)).toEqual(['https://www.douyu.com/999'])
+  })
+
+  it('continues opening queued streams when openExtraSession rejects on an earlier room', async () => {
+    const coordinator = new ComboRestoreCoordinator()
+    const assignExtraToSlot = vi.fn()
+    const deps: ComboRestoreDeps = {
+      getCurrentSyncedDescriptor: () => null,
+      getCurrentMainRole: () => 'official',
+      supersedeSyncedRole: vi.fn(),
+      unloadSyncedRole: vi.fn(),
+      loadSyncedRole: vi.fn(async () => true),
+      swapSyncedRoles: vi.fn(),
+      setSyncedAudio: vi.fn(),
+      fetchLiveExtraSessions: vi.fn(async () => []),
+      getExtraSourceIntent: () => undefined,
+      rememberExtraSourceIntent: vi.fn(),
+      closeExtraSession: vi.fn(async () => {}),
+      openExtraSession: vi.fn(async (source: SanitizedComboSource) => {
+        if (source.input.includes('101') || source.input.includes('102')) {
+          throw new Error('IPC rejected')
+        }
+        const suffix = source.input.slice(-3)
+        return { ok: true as const, view: makeSession(`stream-${suffix.padEnd(32, '0')}` as StreamSessionView['id'], 'douyu', suffix, source.input) }
+      }),
+      switchExtraQuality: vi.fn(async () => {}),
+      applyExtraAudio: vi.fn(),
+      applyWorkspaceLayout: vi.fn(),
+      assignExtraToSlot,
+    }
+
+    const res = await coordinator.restore(
+      comboFixture({
+        id: 'reject-resilience',
+        extraInputs: [
+          'https://www.douyu.com/101',
+          'https://www.douyu.com/102',
+          'https://www.douyu.com/103',
+        ],
+      }),
+      deps,
+    )
+    expect(res.status).toBe('completed')
+    expect(res.failures).toHaveLength(2)
+    expect(assignExtraToSlot).toHaveBeenCalledTimes(1)
+  })
 })

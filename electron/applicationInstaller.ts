@@ -16,8 +16,27 @@ export function supportsApplicationInstall(options: { packaged: boolean; platfor
   } catch { return false }
 }
 
+export class InstallerAuthorizationRevokedError extends Error {
+  constructor(message = '检测到更新状态已变更或撤回，已取消启动安装向导') {
+    super(message)
+    this.name = 'InstallerAuthorizationRevokedError'
+  }
+}
+
+export interface LaunchApplicationInstallerOptions {
+  /** Synchronous authorization check executed right after final hashing and immediately before `spawn`. */
+  verifyBeforeSpawn?: () => boolean
+  /** Optional install-mutex wrapper serializing the final authorization check and `spawn` (never held during hashing). */
+  runWithInstallLock?: <T>(fn: () => T) => T
+}
+
 /** Called only after native confirmation and a fresh signature/hash verification by the service. */
-export async function launchApplicationInstaller(userDataDir: string, installer: string, launch: typeof spawn = spawn): Promise<void> {
+export async function launchApplicationInstaller(
+  userDataDir: string,
+  installer: string,
+  launch: typeof spawn = spawn,
+  options?: LaunchApplicationInstallerOptions,
+): Promise<void> {
   const directory = containedPath(userDataDir, path.join(userDataDir, 'online-updates', 'installers'))
   const file = containedPath(directory, installer)
   if (path.dirname(file) !== directory || !/^[a-f0-9]{64}\.exe$/.test(path.basename(file))) throw new Error('安装包路径无效')
@@ -42,9 +61,15 @@ export async function launchApplicationInstaller(userDataDir: string, installer:
     if (total !== before.size || after.mtimeMs !== before.mtimeMs || current.ino !== after.ino || current.size !== total
       || hash.digest('hex') !== path.basename(file, '.exe')) throw new Error('安装包未通过执行前校验')
   } finally { await handle.close() }
-  await new Promise<void>((resolve, reject) => {
+  const startChild = () => {
+    if (options?.verifyBeforeSpawn && !options.verifyBeforeSpawn()) {
+      throw new InstallerAuthorizationRevokedError()
+    }
     // No shell, silent-install flags, URL arguments, or elevation. NSIS owns its visible wizard.
-    const child = launch(file, ['--updated', '/CURRENTUSER'], { shell: false, detached: true, windowsHide: false, stdio: 'ignore' })
+    return launch(file, ['--updated', '/CURRENTUSER'], { shell: false, detached: true, windowsHide: false, stdio: 'ignore' })
+  }
+  const child = options?.runWithInstallLock ? options.runWithInstallLock(startChild) : startChild()
+  await new Promise<void>((resolve, reject) => {
     child.once('error', () => reject(new Error('安装向导未能启动，没有安装更新')))
     child.once('spawn', () => { child.unref(); resolve() })
   })

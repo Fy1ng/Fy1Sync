@@ -1,0 +1,45 @@
+name: 功能建议 / PR 讨论
+description: 提出新想法，或在提交 Pull Request 前先与作者讨论方案
+labels:
+  - enhancement
+body:
+  - type: markdown
+    attributes:
+      value: |
+        欢迎交流真实观赛场景下的痛点与改进思路。
+
+        **提交前请留意两点**：
+        - **所有 PR 必须先提交 Issue 与作者讨论并达成一致**，再开始写代码或发起 Pull Request，避免方向不一致导致白费精力。
+        - Fy1Sync 希望保持克制与简洁：**暂不考虑插件系统，也不会为每个低频边缘偏好都新增设置开关**；新能力会优先通过合理默认值和自然交互来解决。
+
+  - type: dropdown
+    id: kind
+    attributes:
+      label: 讨论类型
+      options:
+        - 功能建议 / 体验改进
+        - PR 方案预讨论（我打算在达成一致后提交 PR）
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: 想解决什么具体场景或痛点
+      description: 相比“加一个某某开关”，更希望了解你在什么观赛场景下遇到了什么不便。
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 你的思路或拟改动方案
+      description: 如果你计划提交 PR，请简述预期行为、涉及模块以及是否影响现有默认行为或安全边界。
+
+  - type: checkboxes
+    id: ack
+    attributes:
+      label: 协作确认
+      options:
+        - label: 我了解 Fy1Sync 保持功能与设置克制，且所有 PR 需先在此讨论确认后再提交。
+          required: true

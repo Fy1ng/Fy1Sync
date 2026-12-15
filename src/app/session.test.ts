@@ -563,10 +563,20 @@ describe('Session snapshot', () => {
 
 describe('Session offset bookkeeping', () => {
   it('keeps the requested value within the same manual range as the applied plan', async () => {
-    const { session, engine } = await harness()
-    const plan = await session.applyOffset(65)
-    expect(plan).toMatchObject({ requestedOffset: 60, effectiveOffset: 60, limited: false })
-    expect(timeOf(engine, 'official')).toBe(40)
+    const { session, engine } = await harness({ official: 250, commentary: 250 })
+    // Default bufferRetentionSeconds is 180 s: offsets above 180 s clamp to 180 s.
+    const planDefault = await session.applyOffset(195)
+    expect(planDefault).toMatchObject({ requestedOffset: 180, effectiveOffset: 180, limited: false })
+    expect(timeOf(engine, 'official')).toBe(70)
+    expect(session.flush()).toMatchObject({ requestedOffsetSeconds: 180, offsetSeconds: 180 })
+    await session.nudgeOffset(5)
+    expect(session.flush()).toMatchObject({ requestedOffsetSeconds: 180, offsetSeconds: 180 })
+
+    // Lowering bufferRetentionSeconds to 60 s clamps manual offsets at 60 s on unbuffered VOD sources.
+    session.updateSettings({ bufferRetentionSeconds: 60 })
+    const plan60 = await session.applyOffset(65)
+    expect(plan60).toMatchObject({ requestedOffset: 60, effectiveOffset: 60, limited: false })
+    expect(timeOf(engine, 'official')).toBe(190)
     expect(session.flush()).toMatchObject({ requestedOffsetSeconds: 60, offsetSeconds: 60 })
     await session.nudgeOffset(5)
     expect(session.flush()).toMatchObject({ requestedOffsetSeconds: 60, offsetSeconds: 60 })
@@ -1066,5 +1076,83 @@ describe('a loaded source that never shows a picture', () => {
     } finally {
       vi.useRealTimers()
     }
+  })
+})
+
+describe('danmaku batch merge and history trimming', () => {
+  it('applies same-frame and cross-frame duplicate merges consistently to both overlayOut and chatHistory in one commit', async () => {
+    const engine = new MediaEngine()
+    const session = new Session({ engine, storage: memoryStorage(), createSampler: () => null })
+    sessions.push(session)
+    await session.loadSource('commentary', descriptor({ label: '解说' }))
+    primeMediaElement(engine.element('commentary'), { duration: 600, currentTime: 10 })
+    session.configureDanmakuProcessing({ duplicateMode: 'combo' })
+
+    const chatNotifications = vi.fn()
+    session.subscribeChat(chatNotifications)
+
+    // Enqueue 4 duplicate messages due in the same frame.
+    const timeline = (session as unknown as { timeline: { push: (msg: Record<string, unknown>) => void } }).timeline
+    for (let i = 1; i <= 4; i++) {
+      timeline.push({
+        id: `m-${i}`,
+        text: '666',
+        user: `u${i}`,
+        color: '#fff',
+        scheduleTime: 10,
+        receivedAt: 1_000 + i,
+      })
+    }
+
+    const firstOverlay = session.drainDanmaku()
+    expect(firstOverlay).toHaveLength(1)
+    expect(firstOverlay[0]?.duplicateCount).toBe(4)
+    expect(session.chatHistory()).toHaveLength(1)
+    expect(session.chatHistory()[0]?.duplicateCount).toBe(4)
+    expect(chatNotifications).toHaveBeenCalledTimes(1)
+
+    // Cross-frame burst of 3 more duplicates updates existing chatHistory in a single notification.
+    chatNotifications.mockClear()
+    for (let i = 5; i <= 7; i++) {
+      timeline.push({
+        id: `m-${i}`,
+        text: '666',
+        user: `u${i}`,
+        color: '#fff',
+        scheduleTime: 10,
+        receivedAt: 2_000 + i,
+      })
+    }
+    const secondOverlay = session.drainDanmaku()
+    expect(secondOverlay).toHaveLength(0)
+    expect(session.chatHistory()).toHaveLength(1)
+    expect(session.chatHistory()[0]?.duplicateCount).toBe(7)
+    expect(chatNotifications).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps temporary optimistic rows from evicting real rows at the 2000-message chat history cap', () => {
+    const session = new Session({ storage: memoryStorage(), createSampler: () => null })
+    sessions.push(session)
+    const internal = session as unknown as {
+      trimChatLog: (list: Array<Record<string, unknown>>) => Array<Record<string, unknown>>
+    }
+    const items: Array<Record<string, unknown>> = []
+    for (let i = 0; i < 2000; i++) {
+      items.push({ id: `real-${i}`, text: 'hi', user: 'u', color: '#fff', scheduleTime: i, receivedAt: i })
+    }
+    items.push({ id: 'opt-1', text: 'mine', user: 'me', color: '#fff', scheduleTime: 2001, receivedAt: 2001, optimistic: true })
+    const kept = internal.trimChatLog(items)
+    expect(kept).toHaveLength(2001)
+    expect(kept[0]?.id).toBe('real-0')
+    expect(kept.at(-1)?.id).toBe('opt-1')
+
+    // Adding one more real row evicts only the oldest real row, keeping 2000 real + 1 optimistic.
+    const next = internal.trimChatLog([
+      ...kept,
+      { id: 'real-2000', text: 'hi', user: 'u', color: '#fff', scheduleTime: 2002, receivedAt: 2002 },
+    ])
+    expect(next).toHaveLength(2001)
+    expect(next[0]?.id).toBe('real-1')
+    expect(next.some(item => item.id === 'opt-1')).toBe(true)
   })
 })

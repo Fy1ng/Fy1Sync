@@ -12,9 +12,8 @@ export interface OverloadObservation {
 
 const TIER_RANK: Record<UpscaleTier, number> = { off: 0, performance: 1, quality: 2 }
 
-/** Both sustained overload and the recent ratio must agree before lowering a tier. */
+/** Both sustained recent overload and the full window ratio must agree before lowering a tier. */
 export class DegradeController {
-  private consecutive = 0
   private recent: boolean[] = []
   private current: UpscaleTier
 
@@ -24,11 +23,15 @@ export class DegradeController {
 
   get tier(): UpscaleTier { return this.current }
 
+  /** Clear historical overload samples on source reset without ever upgrading the active tier. */
+  resetWindow(): void {
+    this.recent = []
+  }
+
   /** Step down immediately (e.g. optional SPAN model unavailable) without ever upgrading. */
   force(tier: UpscaleTier): boolean {
     if (TIER_RANK[tier] >= TIER_RANK[this.current]) return false
     this.current = tier
-    this.consecutive = 0
     this.recent = []
     return true
   }
@@ -46,15 +49,25 @@ export class DegradeController {
         || (options.droppedFrame === true && milliseconds > droppedThreshold)
         || ((options.queueDepth ?? 0) >= 3 && milliseconds > backlogThreshold)
     } else {
+      // GPU pass alone exceeding the frame budget — or consuming >85% of it while frames are actively dropping —
+      // leaves insufficient headroom for dual-video decode and desktop composition.
       overloaded = milliseconds > frameInterval
+        || (options?.droppedFrame === true && milliseconds > frameInterval * 0.85)
     }
-    this.consecutive = overloaded ? this.consecutive + 1 : 0
     this.recent.push(overloaded)
     if (this.recent.length > this.window) this.recent.shift()
-    if (this.consecutive < this.sustained || this.recent.length < this.window
-      || this.recent.filter(Boolean).length / this.window < this.ratio) return null
+    if (!overloaded || this.recent.length < this.window) return null
+    const tailLength = Math.min(this.sustained, this.recent.length)
+    let totalOverloaded = 0
+    let tailOverloaded = 0
+    const tailStart = this.recent.length - tailLength
+    for (let i = 0; i < this.recent.length; i++) {
+      if (!this.recent[i]) continue
+      totalOverloaded++
+      if (i >= tailStart) tailOverloaded++
+    }
+    if (tailOverloaded / tailLength < this.ratio || totalOverloaded / this.window < this.ratio) return null
     this.current = this.current === 'quality' ? 'performance' : 'off'
-    this.consecutive = 0
     this.recent = []
     return this.current
   }

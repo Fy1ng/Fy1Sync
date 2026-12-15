@@ -95,6 +95,32 @@ describe('local color camera sampling', () => {
     vi.unstubAllGlobals()
   })
 
+  it('cancels fallback rAF while rVFC is healthy (zero 360-720Hz idle spin) and re-arms via watchdog when rVFC stalls', () => {
+    const rafSpy = vi.fn((_next: FrameRequestCallback) => 42)
+    const cancelSpy = vi.fn()
+    vi.stubGlobal('requestAnimationFrame', rafSpy)
+    vi.stubGlobal('cancelAnimationFrame', cancelSpy)
+    const receive = vi.fn()
+    const stop = watchCameraFrames(video, receive, { previewFallback: true })
+    expect(rafSpy).toHaveBeenCalledTimes(1)
+
+    // Healthy rVFC fires every 16ms: cancels fallback rAF immediately and never re-arms while fresh.
+    for (let i = 1; i <= 10; i += 1) {
+      vi.advanceTimersByTime(16)
+      time = i / 60
+      callback?.(performance.now(), { mediaTime: time } as VideoFrameCallbackMetadata)
+    }
+    expect(cancelSpy).toHaveBeenCalledWith(42)
+    expect(rafSpy).toHaveBeenCalledTimes(1)
+
+    // Once rVFC stops for >= 60ms, watchdog re-arms fallback rAF automatically.
+    vi.advanceTimersByTime(120)
+    expect(rafSpy).toHaveBeenCalledTimes(2)
+
+    stop()
+    vi.unstubAllGlobals()
+  })
+
   it('keeps analysis on decoded callbacks instead of adopting the preview-only recovery path', () => {
     const animation = vi.fn()
     vi.stubGlobal('requestAnimationFrame', animation)

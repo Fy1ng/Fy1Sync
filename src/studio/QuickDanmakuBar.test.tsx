@@ -1168,6 +1168,92 @@ describe('QuickDanmakuBar & launch/boomerang orchestration', () => {
     await oldSend
     expect(session.bilibiliNextAllowedAt).toBeNull()
   })
+  it('does not flash unconfirmed notice or break auto-collapse while Douyu send awaits room echo, and still shows refill on terminal non-observation', async () => {
+    let echoState: 'pending' | 'observed' | 'not-observed' = 'pending'
+    let currentDeliveryId = 'del-echo-1'
+    invokeHandlers.sendComposedDouyuMessage = () => ({
+      ok: true,
+      value: {
+        status: 'waiting-user',
+        message: '发送结果未确认，请到斗鱼核对',
+        nextAllowedAt: null,
+        deliveryId: currentDeliveryId,
+        detail: { awaitingRoomEcho: true, reason: 'gateway-closed-after-dispatch' },
+      } satisfies DouyuMessageOutcome,
+    })
+    invokeHandlers.getDouyuDelivery = () => ({
+      ok: true,
+      value: {
+        id: currentDeliveryId,
+        accountId: 'acc-1',
+        room: '288016',
+        sentAt: Date.now(),
+        deadlineAt: Date.now() + 15_000,
+        gateway: 'unknown',
+        roomEcho: echoState,
+        observedAt: echoState === 'observed' ? Date.now() : null,
+        messageId: echoState === 'observed' ? 'dy-echo-1' : null,
+      },
+    })
+
+    const { session } = mountStudio({ room: '288016', sidebarVisible: false })
+    fireEvent.click(screen.getByRole('button', { name: '快捷发弹幕' }))
+    const input = await screen.findByRole('textbox', { name: '快捷斗鱼弹幕内容' })
+    await waitFor(() => expect(input).toBeEnabled())
+
+    vi.useFakeTimers()
+    try {
+      fireEvent.change(input, { target: { value: '等待回显不闪烁' } })
+      await act(async () => {
+        fireEvent.keyDown(input, { key: 'Enter', code: 'Enter' })
+        for (let i = 0; i < 8; i += 1) await Promise.resolve()
+      })
+      // While awaiting room echo, must NOT flash "未确认发送结果"!
+      expect(screen.queryByText(/未确认发送结果/)).toBeNull()
+      expect(session.chatHistory()).toMatchObject([{ text: '等待回显不闪烁', optimistic: true }])
+
+      // Echo confirms on poll and real broadcast message arrives: still no unconfirmed banner, and auto-collapse remains armed.
+      echoState = 'observed'
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2_600)
+        emitDanmaku('danmaku', {
+          id: 'dy-echo-1',
+          room: '288016',
+          platform: 'douyu',
+          text: '等待回显不闪烁',
+          username: '斗鱼大号',
+          color: 0,
+          receivedAt: Date.now(),
+        })
+        for (let i = 0; i < 8; i += 1) await Promise.resolve()
+      })
+      expect(screen.queryByText(/未确认发送结果/)).toBeNull()
+      expect(session.chatHistory()[0]?.optimistic).toBeUndefined()
+
+      // Auto-collapse fires cleanly after the remaining idle grace without being broken by a transient uncertain state.
+      expect(screen.getByRole('textbox', { name: '快捷斗鱼弹幕内容' })).toBeInTheDocument()
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(QUICK_DANMAKU_IDLE_MS)
+      })
+      expect(screen.queryByRole('textbox', { name: '快捷斗鱼弹幕内容' })).toBeNull()
+
+      // Terminal non-observation MUST still surface manual refill banner and reopen the bar.
+      fireEvent.click(screen.getByRole('button', { name: '快捷发弹幕' }))
+      const input2 = screen.getByRole('textbox', { name: '快捷斗鱼弹幕内容' })
+      currentDeliveryId = 'del-echo-2'
+      echoState = 'not-observed'
+      fireEvent.change(input2, { target: { value: '最终未收到回显' } })
+      await act(async () => {
+        fireEvent.keyDown(input2, { key: 'Enter', code: 'Enter' })
+        for (let i = 0; i < 12; i += 1) await Promise.resolve()
+      })
+      expect(screen.getByText(/未确认发送结果（原文：最终未收到回显）/)).toBeInTheDocument()
+      fireEvent.click(screen.getByRole('button', { name: '重填原文' }))
+      expect(input2).toHaveValue('最终未收到回显')
+    } finally {
+      vi.useRealTimers()
+    }
+  })
 
   it('morphs directly between small tab and big panel on open/collapse without shell fade, cancels on reopen, and skips ghost on unmount', async () => {
     const { container, unmount } = mountStudio({ room: 'bilibili:600001', sidebarVisible: false })

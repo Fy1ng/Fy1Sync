@@ -7,12 +7,14 @@ import type { AsyncGrabResult } from '../recognition/frameGrabber'
 let frameCallbackOfficial: ((media: number) => void) | null = null
 let frameCallbackCommentary: ((media: number) => void) | null = null
 const grabScaledAsync = vi.hoisted(() => vi.fn<(video?: HTMLVideoElement) => Promise<AsyncGrabResult>>())
+const grabScaled = vi.hoisted(() => vi.fn<(video?: HTMLVideoElement) => AsyncGrabResult>())
 
 vi.mock('../recognition/frameGrabber', () => ({
   FULL_FRAME_ROI: { x: 0, y: 0, w: 1, h: 1 },
   FrameGrabber: class {
     busy = false
     grabScaledAsync = grabScaledAsync
+    grabScaled = grabScaled
     cancel = vi.fn()
     dispose = vi.fn()
   },
@@ -82,6 +84,7 @@ describe('FrameHashSampler guidance messages', () => {
     frameCallbackOfficial = null
     frameCallbackCommentary = null
     grabScaledAsync.mockReset().mockResolvedValue({ ok: false, reason: 'no-video-frame' })
+    grabScaled.mockReset().mockReturnValue({ ok: false, reason: 'no-video-frame' })
     workerInstances = []
     vi.stubGlobal('Worker', class {
       constructor() {
@@ -398,8 +401,243 @@ describe('FrameHashSampler guidance messages', () => {
     }
     // Initial worker + 5 bounded restarts = 6 total workers, then permanently gives up.
     expect(workerInstances).toHaveLength(6)
+    expect(sampler.hasFatalError).toBe(true)
     const result = await sampler.measure({ windowMs: 1000, appliedOffsetSeconds: 0, fresh: false, signal: { aborted: false } })
     expect(result.message).toBe('画面匹配失败，请重新载入后重试')
+
+    // Explicit manual recovery revives a fresh worker without requiring a stream reload.
+    expect(sampler.recoverWorker()).toBe(true)
+    expect(sampler.hasFatalError).toBe(false)
+    expect(workerInstances).toHaveLength(7)
+    const pairs = Array.from({ length: 24 }, (_, i) => ({ a: 100 + i * 0.2, b: 100 + i * 0.2, cost: 0.01 }))
+    workerInstance!.nextResponse = {
+      match: { status: 'ok', offset: 0, residual: 0.01, span: 4.6, pairs, confidence: 0.96 },
+      counts: { official: 60, commentary: 60 },
+      historySpan: { official: 12, commentary: 12 },
+      coarse: false,
+    }
+    const recoveredPending = sampler.measure({ windowMs: 2000, appliedOffsetSeconds: 0, fresh: false, signal: { aborted: false } })
+    await vi.advanceTimersByTimeAsync(450)
+    frameCallbackOfficial?.(120)
+    frameCallbackCommentary?.(120)
+    await vi.advanceTimersByTimeAsync(100)
+    expect((await recoveredPending).estimate?.status).toBe('ok')
+    sampler.dispose()
+  })
+
+  it('caps constructor failures after recoverWorker even when the previous worker ran >30s ago', async () => {
+    let throwOnConstruct = false
+    vi.stubGlobal('Worker', class {
+      constructor() {
+        if (throwOnConstruct) throw new Error('worker spawn failed')
+        workerInstance = new FakeWorker()
+        workerInstances.push(workerInstance)
+        return workerInstance
+      }
+    })
+    const { sampler } = mount()
+    // Let the initial worker stay alive past WORKER_STABILITY_MS (30 s), then crash to fatalError.
+    await vi.advanceTimersByTimeAsync(35_000)
+    throwOnConstruct = true
+    workerInstance!.onerror?.()
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(sampler.hasFatalError).toBe(true)
+
+    // Manual recoverWorker() while constructor keeps throwing MUST still cap at MAX_WORKER_RESTARTS
+    // rather than resetting restartCount on stale workerStartedAt and looping forever at 250 ms.
+    await vi.advanceTimersByTimeAsync(35_000)
+    expect(sampler.recoverWorker()).toBe(false)
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(sampler.hasFatalError).toBe(true)
+    sampler.dispose()
+  })
+
+  it('falls back to bounded synchronous grabScaled after sustained async backpressure and clears history on mediaResetRevision', async () => {
+    const videos = { official: makeVideo('official', 100), commentary: makeVideo('commentary', 40) }
+    const rev = {
+      sourceGeneration: 1,
+      attachmentGeneration: 1,
+      mediaResetRevision: 0,
+      observationRevision: 0,
+      continuity: '1:0:0',
+      seekRevision: 0,
+      nativeSeekRevision: 0,
+    }
+    const sampler = new FrameHashSampler({
+      video: role => videos[role],
+      revision: () => rev,
+      activeRoles: () => ['official'],
+      config: () => ({ regions: { official: { x: 0, y: 0, w: 1, h: 1 }, commentary: { x: 0, y: 0, w: 1, h: 1 } }, masks: [] }),
+      onStatus: () => {},
+    })
+    try {
+      const worker = workerInstance!
+      grabScaledAsync.mockResolvedValue({ ok: false, skipped: true, reason: 'backpressure' })
+      grabScaled.mockImplementation(() => ({
+        ok: true,
+        frame: { width: 2, height: 2, pixels: new Uint8ClampedArray(16), mediaTime: videos.official.currentTime, wallTime: performance.now() },
+      }))
+
+      // 3 consecutive async backpressure failures arm the bounded synchronous fallback.
+      for (let i = 0; i < 3; i += 1) {
+        await vi.advanceTimersByTimeAsync(200)
+        Object.defineProperty(videos.official, 'currentTime', { configurable: true, value: 100 + i * 0.2 })
+        frameCallbackOfficial!(100 + i * 0.2)
+        await vi.advanceTimersByTimeAsync(0)
+      }
+      expect(worker.posted.filter(m => m.type === 'frame')).toHaveLength(0)
+
+      // 4th frame uses sync grabScaled and posts to worker cleanly.
+      await vi.advanceTimersByTimeAsync(200)
+      Object.defineProperty(videos.official, 'currentTime', { configurable: true, value: 100.8 })
+      frameCallbackOfficial!(100.8)
+      await vi.advanceTimersByTimeAsync(0)
+      expect(grabScaled).toHaveBeenCalledTimes(1)
+      expect(worker.posted.filter(m => m.type === 'frame')).toHaveLength(1)
+
+      // After cooldown expires and async recovers, async capture resumes without calling grabScaled again.
+      grabScaledAsync.mockResolvedValue({
+        ok: true,
+        frame: { width: 2, height: 2, pixels: new Uint8ClampedArray(16), mediaTime: 111.0, wallTime: performance.now() },
+      })
+      await vi.advanceTimersByTimeAsync(10_200)
+      Object.defineProperty(videos.official, 'currentTime', { configurable: true, value: 111.0 })
+      frameCallbackOfficial!(111.0)
+      await vi.advanceTimersByTimeAsync(0)
+      expect(grabScaled).toHaveBeenCalledTimes(1)
+      expect(worker.posted.filter(m => m.type === 'frame')).toHaveLength(2)
+
+      // A single transient failure after cooldown expiry must NOT immediately re-enter sync fallback.
+      grabScaledAsync.mockResolvedValueOnce({ ok: false, skipped: true, reason: 'backpressure' })
+      await vi.advanceTimersByTimeAsync(200)
+      Object.defineProperty(videos.official, 'currentTime', { configurable: true, value: 111.2 })
+      frameCallbackOfficial!(111.2)
+      await vi.advanceTimersByTimeAsync(0)
+      await vi.advanceTimersByTimeAsync(200)
+      Object.defineProperty(videos.official, 'currentTime', { configurable: true, value: 111.4 })
+      frameCallbackOfficial!(111.4)
+      await vi.advanceTimersByTimeAsync(0)
+      expect(grabScaled).toHaveBeenCalledTimes(1)
+
+      // mediaResetRevision bump (from hls.recoverMediaError) resets full role history immediately.
+      rev.mediaResetRevision += 1
+      await vi.advanceTimersByTimeAsync(200)
+      Object.defineProperty(videos.official, 'currentTime', { configurable: true, value: 111.6 })
+      frameCallbackOfficial!(111.6)
+      await vi.advanceTimersByTimeAsync(0)
+      expect(worker.posted).toContainEqual({ type: 'reset', role: 'official' })
+    } finally {
+      sampler.dispose()
+    }
+  })
+
+  it('queries immediately when anchors are fresh and caps active 60fps capture to ~30fps', async () => {
+    const { sampler, videos } = mount()
+    grabScaledAsync.mockImplementation(async () => ({
+      ok: true,
+      frame: { width: 2, height: 2, pixels: new Uint8ClampedArray(16), mediaTime: videos.official.currentTime, wallTime: performance.now() },
+    }))
+    // 1. Prime fresh anchors before measure() -> first non-fresh query fires without waiting 500ms.
+    Object.defineProperty(videos.commentary, 'currentTime', { configurable: true, value: 110 })
+    frameCallbackOfficial?.(120)
+    frameCallbackCommentary?.(110)
+    await vi.advanceTimersByTimeAsync(0)
+    const pairs = Array.from({ length: 24 }, (_, i) => ({ a: 100 + i * 0.2, b: 100 + i * 0.2, cost: 0.01 }))
+    workerInstance!.nextResponse = {
+      match: { status: 'ok', offset: 0, residual: 0.01, span: 4.6, pairs, confidence: 0.96 },
+      counts: { official: 60, commentary: 60 },
+      historySpan: { official: 20, commentary: 20 },
+      coarse: false,
+    }
+    const t0 = performance.now()
+    const immediate = await sampler.measure({ windowMs: 2000, appliedOffsetSeconds: 0, fresh: false, signal: { aborted: false } })
+    expect(immediate.estimate?.status).toBe('ok')
+    expect(immediate.estimate?.residualSeconds).toBeCloseTo(10, 1)
+    expect(performance.now() - t0).toBeLessThan(50)
+
+    // 2. While active, 60fps rVFC ticks (16.67ms) are capped cleanly to every other frame (~30fps).
+    workerInstance!.nextResponse = {
+      match: { status: 'rejected', reason: 'no-candidates' },
+      counts: { official: 10, commentary: 10 },
+      historySpan: { official: 10, commentary: 10 },
+      coarse: false,
+    }
+    const ac = new AbortController()
+    const activeRun = sampler.measure({ windowMs: 2000, appliedOffsetSeconds: 0, fresh: true, signal: ac.signal })
+    let officialPts = 120
+    let commentaryPts = 110
+    const stepBoth = async (ms: number) => {
+      await vi.advanceTimersByTimeAsync(ms)
+      officialPts += ms / 1000
+      commentaryPts += ms / 1000
+      Object.defineProperty(videos.official, 'currentTime', { configurable: true, value: officialPts })
+      Object.defineProperty(videos.commentary, 'currentTime', { configurable: true, value: commentaryPts })
+    }
+    grabScaledAsync.mockClear()
+    for (let i = 1; i <= 10; i += 1) {
+      await stepBoth(1000 / 60)
+      frameCallbackOfficial?.(officialPts)
+      await vi.advanceTimersByTimeAsync(0)
+    }
+    // 10 frames at 60fps (~167ms) yield 5 captured frames at ~30fps instead of 10.
+    expect(grabScaledAsync).toHaveBeenCalledTimes(5)
+
+    // 3. After sustained no-candidates (>= 20 samples and >= 1.25s elapsed), commentary lifts to
+    // full 60fps for a bounded burst to break odd-frame 60fps phase aliasing, followed by official
+    // if still unmatched 1.5s later, then commentary returns to ~30fps once its 3s burst expires.
+    workerInstance!.nextResponse = {
+      match: { status: 'rejected', reason: 'no-candidates' },
+      counts: { official: 24, commentary: 24 },
+      historySpan: { official: 10, commentary: 10 },
+      coarse: false,
+    }
+    for (let step = 0; step < 5; step += 1) {
+      await stepBoth(250)
+      frameCallbackOfficial?.(officialPts)
+      frameCallbackCommentary?.(commentaryPts)
+      await vi.advanceTimersByTimeAsync(0)
+    }
+    grabScaledAsync.mockClear()
+    for (let i = 1; i <= 6; i += 1) {
+      await stepBoth(1000 / 60)
+      frameCallbackCommentary?.(commentaryPts)
+      await vi.advanceTimersByTimeAsync(0)
+    }
+    expect(grabScaledAsync).toHaveBeenCalledTimes(6)
+
+    // 1.5s later with continued no-candidates, official also enters its bounded full-rate burst.
+    for (let step = 0; step < 7; step += 1) {
+      await stepBoth(250)
+      frameCallbackOfficial?.(officialPts)
+      frameCallbackCommentary?.(commentaryPts)
+      await vi.advanceTimersByTimeAsync(0)
+    }
+    grabScaledAsync.mockClear()
+    for (let i = 1; i <= 6; i += 1) {
+      await stepBoth(1000 / 60)
+      frameCallbackOfficial?.(officialPts)
+      await vi.advanceTimersByTimeAsync(0)
+    }
+    expect(grabScaledAsync).toHaveBeenCalledTimes(6)
+
+    // Once commentary's 3s burst expires, commentary returns to the ~30fps active cap.
+    for (let step = 0; step < 6; step += 1) {
+      await stepBoth(250)
+      frameCallbackOfficial?.(officialPts)
+      frameCallbackCommentary?.(commentaryPts)
+      await vi.advanceTimersByTimeAsync(0)
+    }
+    grabScaledAsync.mockClear()
+    for (let i = 1; i <= 10; i += 1) {
+      await stepBoth(1000 / 60)
+      frameCallbackCommentary?.(commentaryPts)
+      await vi.advanceTimersByTimeAsync(0)
+    }
+    expect(grabScaledAsync).toHaveBeenCalledTimes(5)
+    ac.abort()
+    await vi.advanceTimersByTimeAsync(300)
+    const activeOutcome = await activeRun
+    expect(activeOutcome.reason).toBe('cancelled')
     sampler.dispose()
   })
 
@@ -471,6 +709,7 @@ describe('FrameHashSampler split seekRevision/nativeSeekRevision and boundary co
     frameCallbackOfficial = null
     frameCallbackCommentary = null
     grabScaledAsync.mockReset().mockResolvedValue({ ok: false, reason: 'no-video-frame' })
+    grabScaled.mockReset().mockReturnValue({ ok: false, reason: 'no-video-frame' })
     workerInstances = []
     vi.stubGlobal('Worker', class {
       constructor() {
@@ -706,6 +945,7 @@ describe('FrameHashSampler scene checks & real-worker invariants', () => {
     frameCallbackOfficial = null
     frameCallbackCommentary = null
     grabScaledAsync.mockReset().mockResolvedValue({ ok: false, reason: 'no-video-frame' })
+    grabScaled.mockReset().mockReturnValue({ ok: false, reason: 'no-video-frame' })
     workerInstances = []
     vi.stubGlobal('Worker', class {
       constructor() {
@@ -1159,5 +1399,441 @@ describe('FrameHashSampler scene checks & real-worker invariants', () => {
       sampler.dispose()
       self.onmessage = origOnMessage
     }
+  })
+
+  it('breaks odd-frame 60fps phase aliasing on fast-panning high-detail frames for both fresh and non-fresh measure()', async () => {
+    let monoClock = 10_000
+    const videos = { official: makeVideo('official', 10), commentary: makeVideo('commentary', 10) }
+    const revisions = {
+      official: { sourceGeneration: 1, attachmentGeneration: 1, observationRevision: 0, continuity: '1:0:0', seekRevision: 0, nativeSeekRevision: 0, readinessDropRevision: 0 },
+      commentary: { sourceGeneration: 1, attachmentGeneration: 1, observationRevision: 0, continuity: '1:0:0', seekRevision: 0, nativeSeekRevision: 0, readinessDropRevision: 0 },
+    }
+    const sampler = new FrameHashSampler({
+      video: role => videos[role],
+      revision: role => revisions[role],
+      monotonicNow: () => monoClock,
+      config: () => ({
+        regions: { official: { x: 0, y: 0, w: 1, h: 1 }, commentary: { x: 0, y: 0, w: 1, h: 1 } },
+        masks: [],
+      }),
+      onStatus: () => {},
+    })
+    const origOnMessage = self.onmessage
+    const worker = workerInstance!
+    vi.stubGlobal('postMessage', (data: HashResponse) => worker.onmessage?.(new MessageEvent('message', { data })))
+    vi.resetModules()
+    await import('./frameHash.worker')
+    worker.handleWorkerRequest = self.onmessage
+
+    // High-frequency panning texture where adjacent 60fps frames differ by > 0.20 (well above maxDetail 0.055),
+    // so lockstep even/odd 30fps sampling would permanently miss without adaptive full-rate recovery.
+    const renderFastPan = (frameIndex: number): Uint8ClampedArray => {
+      const out = new Uint8ClampedArray(128 * 72 * 4)
+      for (let y = 0; y < 72; y++) {
+        for (let x = 0; x < 128; x++) {
+          const sx = x + frameIndex * 5
+          const sy = y + frameIndex * 3
+          const v = Math.max(0, Math.min(255, Math.round(
+            128 + 110 * Math.sin(sx * 0.55) * Math.cos(sy * 0.45),
+          )))
+          const idx = (y * 128 + x) * 4
+          out[idx] = v; out[idx + 1] = v; out[idx + 2] = v; out[idx + 3] = 255
+        }
+      }
+      return out
+    }
+
+    let nextO = renderFastPan(0)
+    let nextC = renderFastPan(1)
+    grabScaledAsync.mockImplementation(async (video?: HTMLVideoElement) => ({
+      ok: true,
+      frame: {
+        width: 128,
+        height: 72,
+        pixels: (video?.dataset.role === 'official' ? nextO : nextC).slice(),
+        mediaTime: video?.currentTime ?? 0,
+        wallTime: performance.now(),
+      },
+    }))
+
+    const dtMs = 1000 / 60
+    let frameNum = 0
+    const stepFrame = async () => {
+      frameNum += 1
+      monoClock += dtMs
+      await vi.advanceTimersByTimeAsync(dtMs)
+      const pts = 10 + frameNum / 60
+      // Official renders content frame N; commentary renders content frame N+1 (1-frame odd parity shift).
+      nextO = renderFastPan(frameNum)
+      nextC = renderFastPan(frameNum + 1)
+      Object.defineProperty(videos.official, 'currentTime', { configurable: true, value: pts })
+      Object.defineProperty(videos.commentary, 'currentTime', { configurable: true, value: pts })
+      frameCallbackOfficial!(pts)
+      frameCallbackCommentary!(pts)
+      await vi.advanceTimersByTimeAsync(0)
+    }
+
+    try {
+      // 1. Fresh post-seek verification with 1-frame odd parity shift must succeed well within 6s.
+      const freshStart = performance.now()
+      const freshAc = new AbortController()
+      const freshPromise = sampler.measure({ windowMs: 2500, appliedOffsetSeconds: 0, fresh: true, signal: freshAc.signal })
+      let freshDone = false
+      void freshPromise.finally(() => { freshDone = true })
+      for (let i = 0; i < 360 && !freshDone; i++) await stepFrame()
+      const freshRes = await freshPromise
+      expect(freshRes.estimate?.status, JSON.stringify(freshRes)).toBe('ok')
+      expect(Math.abs((freshRes.estimate?.residualSeconds ?? 99) + 1 / 60)).toBeLessThan(0.03)
+      expect(performance.now() - freshStart).toBeLessThan(4_500)
+
+      // 2. Non-fresh initial alignment from clean history with 1-frame odd parity shift must succeed well within 9s.
+      revisions.official.sourceGeneration += 1
+      revisions.commentary.sourceGeneration += 1
+      await stepFrame()
+      const nonFreshStart = performance.now()
+      const nonFreshAc = new AbortController()
+      const nonFreshPromise = sampler.measure({ windowMs: 2500, appliedOffsetSeconds: 0, fresh: false, signal: nonFreshAc.signal })
+      let nonFreshDone = false
+      void nonFreshPromise.finally(() => { nonFreshDone = true })
+      for (let i = 0; i < 420 && !nonFreshDone; i++) await stepFrame()
+      const nonFreshRes = await nonFreshPromise
+      expect(nonFreshRes.estimate?.status, JSON.stringify(nonFreshRes)).toBe('ok')
+      expect(Math.abs((nonFreshRes.estimate?.residualSeconds ?? 99) + 1 / 60)).toBeLessThan(0.03)
+      expect(performance.now() - nonFreshStart).toBeLessThan(4_500)
+    } finally {
+      sampler.dispose()
+      self.onmessage = origOnMessage
+    }
+  })
+
+  it('reuses clean settle pre-capture frames and wakes immediately on strict accepted ACKs while deduplicating repeated status updates', async () => {
+    let monoClock = 20_000
+    const videos = { official: makeVideo('official', 30), commentary: makeVideo('commentary', 30) }
+    const revisions = {
+      official: { sourceGeneration: 1, attachmentGeneration: 1, observationRevision: 0, continuity: '1:0:0', seekRevision: 0, nativeSeekRevision: 0, readinessDropRevision: 0 },
+      commentary: { sourceGeneration: 1, attachmentGeneration: 1, observationRevision: 0, continuity: '1:0:0', seekRevision: 0, nativeSeekRevision: 0, readinessDropRevision: 0 },
+    }
+    const statusLog: string[] = []
+    const sampler = new FrameHashSampler({
+      video: role => videos[role],
+      revision: role => revisions[role],
+      monotonicNow: () => monoClock,
+      config: () => ({
+        regions: { official: { x: 0, y: 0, w: 1, h: 1 }, commentary: { x: 0, y: 0, w: 1, h: 1 } },
+        masks: [],
+      }),
+      onStatus: msg => { statusLog.push(msg) },
+    })
+    const origOnMessage = self.onmessage
+    const worker = workerInstance!
+    vi.stubGlobal('postMessage', (data: HashResponse) => worker.onmessage?.(new MessageEvent('message', { data })))
+    vi.resetModules()
+    await import('./frameHash.worker')
+    worker.handleWorkerRequest = self.onmessage
+
+    let currentImg = renderPatternRgba(30, false, false)
+    grabScaledAsync.mockImplementation(async (video?: HTMLVideoElement) => ({
+      ok: true,
+      frame: {
+        width: 128,
+        height: 72,
+        pixels: currentImg.slice(),
+        mediaTime: video?.currentTime ?? 0,
+        wallTime: performance.now(),
+      },
+    }))
+
+    let pts = 30
+    const step30 = async () => {
+      const dtMs = 1000 / 30
+      monoClock += dtMs
+      await vi.advanceTimersByTimeAsync(dtMs)
+      pts += dtMs / 1000
+      currentImg = renderPatternRgba(pts, false, false)
+      Object.defineProperty(videos.official, 'currentTime', { configurable: true, value: pts })
+      Object.defineProperty(videos.commentary, 'currentTime', { configurable: true, value: pts })
+      frameCallbackOfficial!(pts)
+      frameCallbackCommentary!(pts)
+      await vi.advanceTimersByTimeAsync(0)
+    }
+
+    try {
+      // Prime observations before settle begins.
+      await step30()
+      const boundary = sampler.beginFreshPreCapture()
+      expect(boundary).not.toBeNull()
+      // Collect ~400 ms (12 frames @ 30fps) during clean post-seek settle.
+      for (let i = 0; i < 12; i += 1) await step30()
+
+      // Formal fresh verification reuses those ~400 ms of frames and wakes right as 1.25 s span completes (~900 ms).
+      const measureStart = performance.now()
+      const ac = new AbortController()
+      const pending = sampler.measure({
+        windowMs: 2500,
+        appliedOffsetSeconds: 0,
+        fresh: true,
+        freshBoundary: boundary,
+        signal: ac.signal,
+      })
+      let settled = false
+      void pending.finally(() => { settled = true })
+      for (let i = 0; i < 60 && !settled; i += 1) await step30()
+      const measured = await pending
+      expect(measured.estimate?.status, JSON.stringify(measured)).toBe('ok')
+      expect(Math.abs(measured.estimate?.residualSeconds ?? 99)).toBeLessThan(0.05)
+      // Reusing ~400 ms from settle + event-driven wakeup completes well below the 1.25 s standalone fresh floor!
+      expect(performance.now() - measureStart).toBeLessThan(1_050)
+
+      // Invalidating pre-capture (via seekRevision bump before measure) safely falls back to formal start time.
+      const staleBoundary = sampler.beginFreshPreCapture()
+      expect(staleBoundary).not.toBeNull()
+      for (let i = 0; i < 12; i += 1) await step30()
+      revisions.official.seekRevision += 1
+      await step30()
+      const fallbackStart = performance.now()
+      const fallbackPromise = sampler.measure({
+        windowMs: 2500,
+        appliedOffsetSeconds: 0,
+        fresh: true,
+        freshBoundary: staleBoundary,
+        signal: new AbortController().signal,
+      })
+      let fallbackDone = false
+      void fallbackPromise.finally(() => { fallbackDone = true })
+      for (let i = 0; i < 70 && !fallbackDone; i += 1) await step30()
+      const fallbackRes = await fallbackPromise
+      expect(fallbackRes.estimate?.status).toBe('ok')
+      // Because staleBoundary was rejected, it had to collect the full >= 1.25 s fresh window after fallbackStart.
+      expect(performance.now() - fallbackStart).toBeGreaterThanOrEqual(1_200)
+
+      // Repeated identical rejection statuses during polling are deduplicated.
+      statusLog.length = 0
+      worker.handleWorkerRequest = null
+      worker.nextResponse = {
+        match: { status: 'rejected', reason: 'no-candidates' },
+        counts: { official: 10, commentary: 10 },
+        historySpan: { official: 10, commentary: 10 },
+        coarse: false,
+      }
+      const dedupAc = new AbortController()
+      const dedupRun = sampler.measure({ windowMs: 2000, appliedOffsetSeconds: 0, fresh: false, signal: dedupAc.signal })
+      await vi.advanceTimersByTimeAsync(900)
+      dedupAc.abort()
+      await vi.advanceTimersByTimeAsync(50)
+      await dedupRun
+      const repeatedRejections = statusLog.filter(msg => msg.includes('暂未对上'))
+      expect(repeatedRejections).toHaveLength(1)
+
+      // Non-fatal worker soft error messages must respect the full 500ms cooldown (never bypass via
+      // early wakeups, 250ms clamping, or mid-wait soft errors) and resume cleanly after cooldown expires.
+      const matchTimes: number[] = []
+      const origPost = worker.postMessage.bind(worker)
+      worker.postMessage = (msg: HashRequest) => {
+        if (msg.type === 'match') matchTimes.push(performance.now())
+        origPost(msg)
+      }
+      const errAc = new AbortController()
+      const errRun = sampler.measure({ windowMs: 2000, appliedOffsetSeconds: 0, fresh: false, signal: errAc.signal })
+      await vi.advanceTimersByTimeAsync(260)
+      let lastErrorAt = 0
+      for (let i = 0; i < 4; i += 1) {
+        await vi.advanceTimersByTimeAsync(10)
+        lastErrorAt = performance.now()
+        worker.onmessage?.({ data: { type: 'error', message: '忽略区域过大，请至少保留四分之一画面' } } as MessageEvent<HashResponse>)
+      }
+      const countAtLastError = matchTimes.length
+      // Advance 450ms (< 500ms cooldown): ZERO match queries may be dispatched during cooldown.
+      await vi.advanceTimersByTimeAsync(450)
+      expect(matchTimes.length).toBe(countAtLastError)
+      // Advance another 100ms (past 500ms cooldown): querying resumes cleanly and respects cooldown.
+      await vi.advanceTimersByTimeAsync(100)
+      expect(matchTimes.length).toBeGreaterThan(countAtLastError)
+      expect(matchTimes[countAtLastError]! - lastErrorAt).toBeGreaterThanOrEqual(500)
+      errAc.abort()
+      await vi.advanceTimersByTimeAsync(50)
+      await errRun
+      for (let i = 1; i < matchTimes.length; i += 1) {
+        expect(matchTimes[i]! - matchTimes[i - 1]!).toBeGreaterThanOrEqual(110)
+      }
+    } finally {
+      sampler.dispose()
+      self.onmessage = origOnMessage
+    }
+  })
+
+  it('forwards sceneSensitivity to the worker, discards stale replies on mid-flight sensitivity change, and preserves verifiedMapping', async () => {
+    let monoClock = 10_000
+    let sceneSensitivity = 50
+    const videos = { official: makeVideo('official', 0), commentary: makeVideo('commentary', 0) }
+
+    const sampler = new FrameHashSampler({
+      video: role => videos[role],
+      revision: () => ({
+        sourceGeneration: 1,
+        attachmentGeneration: 1,
+        mediaResetRevision: 0,
+        observationRevision: 0,
+        continuity: '1:0:0',
+        seekRevision: 0,
+        nativeSeekRevision: 0,
+        readinessDropRevision: 0,
+      }),
+      config: () => ({
+        regions: { official: { x: 0, y: 0, w: 1, h: 1 }, commentary: { x: 0, y: 0, w: 1, h: 1 } },
+        masks: [],
+        sceneSensitivity,
+      }),
+      monotonicNow: () => monoClock,
+      onStatus: () => {},
+    })
+
+    const worker = workerInstance!
+    const origOnMessage = self.onmessage
+    const seenRequests: HashRequest[] = []
+    let heldReply: Extract<HashResponse, { type: 'scene' }> | null = null
+    let holdNextSceneReply = false
+    vi.stubGlobal('postMessage', (data: HashResponse) => {
+      if (data.type === 'scene' && holdNextSceneReply) {
+        holdNextSceneReply = false
+        heldReply = data
+        return
+      }
+      worker.onmessage?.(new MessageEvent('message', { data }))
+    })
+    vi.resetModules()
+    await import('./frameHash.worker')
+    const realHandler = self.onmessage
+    worker.handleWorkerRequest = (event: MessageEvent<HashRequest>) => {
+      seenRequests.push(event.data)
+      realHandler?.call(self, event)
+    }
+
+    let nextO = renderPatternRgba(0)
+    let nextC = renderPatternRgba(0)
+    grabScaledAsync.mockImplementation(async (video?: HTMLVideoElement) => ({
+      ok: true,
+      frame: {
+        width: 128,
+        height: 72,
+        pixels: (video?.dataset.role === 'official' ? nextO : nextC).slice(),
+        mediaTime: video?.currentTime ?? 0,
+        wallTime: performance.now(),
+      },
+    }))
+
+    const feed = async (pts: number, differentC = false) => {
+      monoClock += 200
+      await vi.advanceTimersByTimeAsync(200)
+      nextO = renderPatternRgba(pts, false, false)
+      nextC = renderPatternRgba(pts, differentC, false)
+      Object.defineProperty(videos.official, 'currentTime', { configurable: true, value: pts })
+      Object.defineProperty(videos.commentary, 'currentTime', { configurable: true, value: pts })
+      frameCallbackOfficial!(pts)
+      frameCallbackCommentary!(pts)
+      await vi.advanceTimersByTimeAsync(0)
+    }
+
+    try {
+      for (let i = 0; i < 12; i++) await feed(10 + i * 0.2, false)
+      const matched = await sampler.checkScene(0, { requireVerifiedMapping: true })
+      expect(matched.status).toBe('matched')
+      const firstSceneReq = seenRequests.filter((m): m is Extract<HashRequest, { type: 'scene' }> => m.type === 'scene').at(-1)!
+      expect(firstSceneReq.sensitivity).toBeUndefined()
+
+      // Switch sensitivity to 80 and start an in-flight scene check on diverged frames; mutate sensitivity mid-flight -> discarded!
+      sceneSensitivity = 80
+      for (let i = 0; i < 8; i++) await feed(12.4 + i * 0.2, true)
+      holdNextSceneReply = true
+      const stalePromise = sampler.checkScene(0, { requireVerifiedMapping: true })
+      await Promise.resolve()
+      expect(heldReply).not.toBeNull()
+      const secondSceneReq = seenRequests.filter((m): m is Extract<HashRequest, { type: 'scene' }> => m.type === 'scene').at(-1)!
+      expect(secondSceneReq.sensitivity).toBe(80)
+
+      sceneSensitivity = 25
+      worker.onmessage?.(new MessageEvent('message', { data: heldReply! }))
+      expect((await stalePromise).status).toBe('insufficient')
+
+      // Next check with fresh frames under sensitivity 25 succeeds immediately using the preserved verifiedMapping!
+      await feed(14.2, true)
+      const accepted = await sampler.checkScene(0, { requireVerifiedMapping: true })
+      expect(accepted.status).toBe('diverged')
+      const thirdSceneReq = seenRequests.filter((m): m is Extract<HashRequest, { type: 'scene' }> => m.type === 'scene').at(-1)!
+      expect(thirdSceneReq.sensitivity).toBe(25)
+    } finally {
+      sampler.dispose()
+      self.onmessage = origOnMessage
+    }
+  })
+
+  it('sends configure on spawn, updates worker maxHistorySeconds on dynamic limit change and worker restart, and uses directional limits in rejection messages', async () => {
+    const videos = { official: makeVideo('official', 200), commentary: makeVideo('commentary', 100) }
+    let maxOffsetSeconds: { official: number; commentary: number } = { official: 180, commentary: 180 }
+    const sampler = new FrameHashSampler({
+      video: role => videos[role],
+      revision: () => ({ sourceGeneration: 1, observationRevision: 0, continuity: '1:0', seekRevision: 0 }),
+      config: () => ({
+        regions: { official: { x: 0, y: 0, w: 1, h: 1 }, commentary: { x: 0, y: 0, w: 1, h: 1 } },
+        masks: [],
+        maxOffsetSeconds,
+      }),
+      onStatus: () => {},
+    })
+
+    // 1. Initial spawn posts configure with max(180, 180) + 15 = 195 s.
+    const firstWorker = workerInstance!
+    expect(firstWorker.posted).toContainEqual({ type: 'configure', maxHistorySeconds: 195 })
+
+    // 2. Measuring a 120 s offset succeeds under 180 s limit (anchor diff 200 - 100 = 100, + appliedOffset 20 = 120).
+    const pairs = Array.from({ length: 24 }, (_, i) => ({ a: 100 + i * 0.2, b: 100 + i * 0.2, cost: 0.01 }))
+    firstWorker.nextResponse = {
+      match: { status: 'ok', offset: 0, residual: 0.01, span: 4.6, pairs, confidence: 0.95 },
+      counts: { official: 120, commentary: 120 },
+      historySpan: { official: 160, commentary: 160 },
+      coarse: true,
+    }
+    const okPending = sampler.measure({ windowMs: 1000, appliedOffsetSeconds: 20, fresh: false, signal: { aborted: false } })
+    await vi.advanceTimersByTimeAsync(450)
+    frameCallbackOfficial?.(200)
+    frameCallbackCommentary?.(100)
+    await vi.advanceTimersByTimeAsync(200)
+    const okRun = await okPending
+    expect(okRun.estimate?.status).toBe('ok')
+    expect(okRun.estimate?.totalOffsetSeconds).toBeCloseTo(120, 1)
+
+    // 3. Asymmetric limit { official: 30, commentary: 180 } rejects +120 s with limitSeconds=30.
+    maxOffsetSeconds = { official: 30, commentary: 180 }
+    const outPending = sampler.measure({ windowMs: 1000, appliedOffsetSeconds: 20, fresh: false, signal: { aborted: false } })
+    await vi.advanceTimersByTimeAsync(450)
+    frameCallbackOfficial?.(200)
+    frameCallbackCommentary?.(100)
+    await vi.advanceTimersByTimeAsync(200)
+    const outRun = await outPending
+    expect(outRun.reason).toBe('offset-out-of-range')
+    expect(outRun.limitSeconds).toBe(30)
+    expect(outRun.message).toContain('最多支持 30 秒')
+
+    // 4. Lowering both sides to 60 s triggers a new configure message (75 s) and uses 60 s in no-match guidance.
+    maxOffsetSeconds = { official: 60, commentary: 60 }
+    firstWorker.nextResponse = {
+      match: { status: 'rejected', reason: 'no-candidates' },
+      counts: { official: 120, commentary: 120 },
+      historySpan: { official: 62, commentary: 62 },
+      coarse: false,
+    }
+    const noMatchPending = sampler.measure({ windowMs: 1000, appliedOffsetSeconds: 0, fresh: false, signal: { aborted: false } })
+    await vi.advanceTimersByTimeAsync(10_000)
+    const noMatch = await noMatchPending
+    expect(firstWorker.posted).toContainEqual({ type: 'configure', maxHistorySeconds: 75 })
+    expect(noMatch.message).toContain('差值不超过 60 秒')
+
+    // 5. Worker crash-restart automatically re-applies configure with current maxHistorySeconds.
+    maxOffsetSeconds = { official: 120, commentary: 120 }
+    firstWorker.onerror?.()
+    await vi.advanceTimersByTimeAsync(2000)
+    const restartedWorker = workerInstances.at(-1)!
+    expect(restartedWorker).not.toBe(firstWorker)
+    expect(restartedWorker.posted).toContainEqual({ type: 'configure', maxHistorySeconds: 135 })
+    sampler.dispose()
   })
 })

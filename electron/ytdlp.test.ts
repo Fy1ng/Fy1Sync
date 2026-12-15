@@ -1216,4 +1216,179 @@ describe('optional yt-dlp PO token script integration', () => {
     const lowMerged = await pLow as { formats: Array<{ format_id: string }> }
     expect(lowMerged.formats.map(f => f.format_id)).toEqual(expect.arrayContaining(['301', '399', '140', '616', '234']))
   })
+
+  it('preserves persisted YouTube LOGIN_INFO when code=0 strips temp cookies or supplementary web fails after primary succeeds', async () => {
+    vi.mocked(locateYouTubePotProvider).mockResolvedValue(provider)
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fy1sync-ytdlp-code0-'))
+    try {
+      const store = new CookieStore(dir)
+      const expires = Math.floor(Date.now() / 1000) + 3600
+      store.write('youtube', [
+        { name: 'LOGIN_INFO', value: 'keep-after-code0', domain: '.youtube.com', path: '/', secure: true, httpOnly: true, expirationDate: expires },
+        { name: 'SAPISID', value: 'keep-sapisid', domain: '.youtube.com', path: '/', secure: true, httpOnly: false, expirationDate: expires },
+      ], undefined, 'official')
+
+      let call = 0
+      const runner = new YtDlpRunner({
+        electronPath: '/fake/electron',
+        networkRuntimePath: '/fake/network-runtime.cjs',
+        cookies: store,
+        spawn: vi.fn((_exec, args) => {
+          call++
+          const child = Object.assign(new EventEmitter(), { stdout: new EventEmitter(), stderr: new EventEmitter(), kill: vi.fn() }) as unknown as ChildProcess
+          const cookieIdx = args.indexOf('--cookies')
+          const cookieFile = cookieIdx >= 0 ? args[cookieIdx + 1] : undefined
+          queueMicrotask(() => {
+            if (call === 1) {
+              // Primary exits 0 with live metadata (no playable HLS yet) after yt-dlp overwrote temp file without LOGIN_INFO.
+              if (cookieFile) fs.writeFileSync(cookieFile, '# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t0\tVISITOR_INFO1_LIVE\tabc\n', 'utf8')
+              child.stderr!.emit('data', Buffer.from('WARNING: [youtube] The provided YouTube account cookies are no longer valid.\n'))
+              child.stdout!.emit('data', metadataOutput({ id: 'abcdefghijk', is_live: true, live_status: 'is_live', formats: [] }))
+              child.emit('close', 0)
+            } else {
+              // Supplementary web run fails with members-only after primary already succeeded; persisted LOGIN_INFO must stay intact.
+              if (cookieFile) fs.writeFileSync(cookieFile, '# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t0\tVISITOR_INFO1_LIVE\tdef\n', 'utf8')
+              child.stderr!.emit('data', Buffer.from('ERROR: [youtube] abcdefghijk: Join this channel to get access to members-only content\n'))
+              child.emit('close', 1)
+            }
+          })
+          return child
+        }) as unknown as typeof spawn,
+      })
+
+      await expect(runner.resolve(url, true)).rejects.toMatchObject({ message: 'YouTube members only', code: 'members-only' })
+      expect((await store.status()).youtube).toMatchObject({ loggedIn: true, loginSource: 'official' })
+      const persisted = await store.withTemporaryCookies('youtube', async file => (file ? fs.readFileSync(file, 'utf8') : ''))
+      expect(persisted).toContain('keep-after-code0')
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it.each([
+    { label: 'HTTP 429', fatal: 'ERROR: [youtube] abcdefghijk: Unable to download webpage: HTTP Error 429: Too Many Requests', expectedCode: 'http-429' },
+    { label: 'HTTP 503', fatal: 'ERROR: [youtube] abcdefghijk: Unable to download API page: HTTP Error 503: Service Unavailable', expectedCode: 'http-503' },
+    { label: 'connection reset', fatal: 'ERROR: [youtube] abcdefghijk: Unable to download webpage: [Errno 104] Connection reset by peer', expectedCode: 'connection-failed' },
+    { label: 'private video', fatal: 'ERROR: [youtube] abcdefghijk: Private video. Sign in if you have been granted access to this video', expectedCode: 'private' },
+  ])('preserves persisted YouTube LOGIN_INFO on $label even with cookie rotation warning', async ({ fatal, expectedCode }) => {
+    vi.mocked(locateYouTubePotProvider).mockResolvedValue(undefined)
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fy1sync-ytdlp-preserve-'))
+    try {
+      const store = new CookieStore(dir)
+      const expires = Math.floor(Date.now() / 1000) + 3600
+      store.write('youtube', [
+        { name: 'LOGIN_INFO', value: 'preserve-me', domain: '.youtube.com', path: '/', secure: true, httpOnly: true, expirationDate: expires },
+        { name: 'SAPISID', value: 'preserve-sapisid', domain: '.youtube.com', path: '/', secure: true, httpOnly: false, expirationDate: expires },
+      ], undefined, 'official')
+      const runner = new YtDlpRunner({
+        electronPath: '/fake/electron',
+        networkRuntimePath: '/fake/network-runtime.cjs',
+        cookies: store,
+        spawn: vi.fn((_exec, args) => {
+          const child = Object.assign(new EventEmitter(), { stdout: new EventEmitter(), stderr: new EventEmitter(), kill: vi.fn() }) as unknown as ChildProcess
+          const cookieIdx = args.indexOf('--cookies')
+          const cookieFile = cookieIdx >= 0 ? args[cookieIdx + 1] : undefined
+          queueMicrotask(() => {
+            if (cookieFile) fs.writeFileSync(cookieFile, '# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t0\tVISITOR_INFO1_LIVE\tx\n', 'utf8')
+            child.stderr!.emit('data', Buffer.from(
+              'WARNING: [youtube] The provided YouTube account cookies are no longer valid. They have likely been rotated in the browser\n'
+              + `${fatal}\n`,
+            ))
+            child.emit('close', 1)
+          })
+          return child
+        }) as unknown as typeof spawn,
+      })
+
+      let caught: unknown
+      try { await runner.resolve(url, false) } catch (error) { caught = error }
+      const actualCode = caught && typeof caught === 'object' && 'failure' in caught
+        ? (caught as { failure: { code: string } }).failure.code
+        : (caught as { code?: string })?.code
+      expect(actualCode).toBe(expectedCode)
+      expect((await store.status()).youtube).toMatchObject({ loggedIn: true, loginSource: 'official' })
+      expect(await store.withTemporaryCookies('youtube', async file => (file ? fs.readFileSync(file, 'utf8') : ''))).toContain('preserve-me')
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('still invalidates cookies on WARNING + HTTP 403 while keeping standalone HTTP 403 as http-403', async () => {
+    vi.mocked(locateYouTubePotProvider).mockResolvedValue(undefined)
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fy1sync-ytdlp-403-'))
+    try {
+      const store = new CookieStore(dir)
+      const expires = Math.floor(Date.now() / 1000) + 3600
+      const seed = () => store.write('youtube', [
+        { name: 'LOGIN_INFO', value: 'auth-403-check', domain: '.youtube.com', path: '/', secure: true, httpOnly: true, expirationDate: expires },
+        { name: 'SAPISID', value: 'sapisid-403-check', domain: '.youtube.com', path: '/', secure: true, httpOnly: false, expirationDate: expires },
+      ], undefined, 'official')
+
+      // 1. Standalone HTTP 403 without cookie warning stays http-403 and preserves LOGIN_INFO.
+      seed()
+      const standaloneRunner = new YtDlpRunner({
+        electronPath: '/fake/electron',
+        networkRuntimePath: '/fake/network-runtime.cjs',
+        cookies: store,
+        spawn: vi.fn((_exec, args) => {
+          const child = Object.assign(new EventEmitter(), { stdout: new EventEmitter(), stderr: new EventEmitter(), kill: vi.fn() }) as unknown as ChildProcess
+          const cookieIdx = args.indexOf('--cookies')
+          const cookieFile = cookieIdx >= 0 ? args[cookieIdx + 1] : undefined
+          queueMicrotask(() => {
+            if (cookieFile) fs.writeFileSync(cookieFile, '# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t0\tVISITOR_INFO1_LIVE\tx\n', 'utf8')
+            child.stderr!.emit('data', Buffer.from('ERROR: [youtube] abcdefghijk: Unable to download webpage: HTTP Error 403: Forbidden\n'))
+            child.emit('close', 1)
+          })
+          return child
+        }) as unknown as typeof spawn,
+      })
+      await expect(standaloneRunner.resolve(url, false)).rejects.toMatchObject({ failure: { code: 'http-403' } })
+      expect((await store.status()).youtube.loggedIn).toBe(true)
+
+      // 2. WARNING: cookies are no longer valid + ERROR: HTTP 403 invalidates persisted cookies.
+      const invalidatedRunner = new YtDlpRunner({
+        electronPath: '/fake/electron',
+        networkRuntimePath: '/fake/network-runtime.cjs',
+        cookies: store,
+        spawn: vi.fn(() => {
+          const child = Object.assign(new EventEmitter(), { stdout: new EventEmitter(), stderr: new EventEmitter(), kill: vi.fn() }) as unknown as ChildProcess
+          queueMicrotask(() => {
+            child.stderr!.emit('data', Buffer.from(
+              'WARNING: [youtube] The provided YouTube account cookies are no longer valid.\n'
+              + 'ERROR: [youtube] abcdefghijk: Unable to download webpage: HTTP Error 403: Forbidden\n',
+            ))
+            child.emit('close', 1)
+          })
+          return child
+        }) as unknown as typeof spawn,
+      })
+      await expect(invalidatedRunner.resolve(url, false)).rejects.toMatchObject({ code: 'cookies-invalidated' })
+      expect((await store.status()).youtube.loggedIn).toBe(false)
+
+      // 3. WARNING: cookies are no longer valid + generic non-auth ERROR (e.g. Requested format is not available)
+      // with temp cookie file intact MUST NOT actively strip persisted LOGIN_INFO.
+      seed()
+      const formatErrorRunner = new YtDlpRunner({
+        electronPath: '/fake/electron',
+        networkRuntimePath: '/fake/network-runtime.cjs',
+        cookies: store,
+        spawn: vi.fn(() => {
+          const child = Object.assign(new EventEmitter(), { stdout: new EventEmitter(), stderr: new EventEmitter(), kill: vi.fn() }) as unknown as ChildProcess
+          queueMicrotask(() => {
+            child.stderr!.emit('data', Buffer.from(
+              'WARNING: [youtube] The provided YouTube account cookies are no longer valid. They have likely been rotated in the browser\n'
+              + 'ERROR: [youtube] abcdefghijk: Requested format is not available. Use --list-formats for a list of available formats\n',
+            ))
+            child.emit('close', 1)
+          })
+          return child
+        }) as unknown as typeof spawn,
+      })
+      await expect(formatErrorRunner.resolve(url, false)).rejects.toMatchObject({ code: 'extractor-failed' })
+      expect((await store.status()).youtube.loggedIn).toBe(true)
+      expect(await store.withTemporaryCookies('youtube', async file => (file ? fs.readFileSync(file, 'utf8') : ''))).toContain('auth-403-check')
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+  })
 })

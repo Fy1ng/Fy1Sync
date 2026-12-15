@@ -10,8 +10,48 @@ const OVERLAP_WINDOW_HALF_WIDTH_SEC = 0.35
 const COVERAGE_PAIR_HALF_WIDTH_SEC = 0.25
 const DEFAULT_MAX_SCENE_WORK_MS = 40
 const DEFAULT_MAX_COMPARE_CALLS = 12_000
+export const DEFAULT_SCENE_SENSITIVITY = 50
 const COS = Array.from({ length: 4 }, (_, k) =>
   Array.from({ length: 8 }, (_, x) => Math.cos(Math.PI * (2 * x + 1) * k / 16)))
+
+function lerpThreshold(low, mid, high, sensitivity) {
+  if (sensitivity <= 50) {
+    const t = sensitivity / 50
+    return low + (mid - low) * t
+  }
+  const t = (sensitivity - 50) / 50
+  return mid + (high - mid) * t
+}
+
+/**
+ * Map a 0..100 visual sensitivity score (0 = most conservative, 50 = standard, 100 = most sensitive)
+ * to monotonic scene comparison thresholds while preserving strict deadbands (`shifted < same < diverged`)
+ * and exact zero-false-negative pruning invariants across the entire range.
+ */
+export function resolveSceneThresholds(sensitivity = DEFAULT_SCENE_SENSITIVITY) {
+  const s = typeof sensitivity === 'number' && Number.isFinite(sensitivity)
+    ? Math.min(100, Math.max(0, sensitivity))
+    : DEFAULT_SCENE_SENSITIVITY
+  return {
+    sensitivity: s,
+    sameCoarse: lerpThreshold(0.32, 0.26, 0.20, s),
+    sameDetail: lerpThreshold(0.078, 0.058, 0.038, s),
+    sameLuma: lerpThreshold(0.26, 0.20, 0.14, s),
+    sameTightDetail: lerpThreshold(0.044, 0.032, 0.020, s),
+    sameTightLuma: lerpThreshold(0.13, 0.09, 0.06, s),
+    shiftedCoarse: lerpThreshold(0.28, 0.24, 0.19, s),
+    shiftedDetail: lerpThreshold(0.068, 0.052, 0.036, s),
+    shiftedLuma: lerpThreshold(0.23, 0.18, 0.13, s),
+    shiftedTightDetail: lerpThreshold(0.038, 0.028, 0.018, s),
+    shiftedTightLuma: lerpThreshold(0.10, 0.07, 0.05, s),
+    divergeCoarse: lerpThreshold(0.42, 0.33, 0.24, s),
+    divergeDetail: lerpThreshold(0.096, 0.068, 0.044, s),
+    divergeStrongDetail: lerpThreshold(0.135, 0.095, 0.061, s),
+    divergeLuma: lerpThreshold(0.36, 0.26, 0.17, s),
+  }
+}
+
+const DEFAULT_SCENE_THRESHOLDS = resolveSceneThresholds(DEFAULT_SCENE_SENSITIVITY)
 
 function maskWidth(r) { return Math.max(0, r.width ?? r.w ?? 0) }
 function maskHeight(r) { return Math.max(0, r.height ?? r.h ?? 0) }
@@ -74,7 +114,11 @@ export function fingerprint(gray, masks = []) {
   return { hashes, detail, valid, mean, luma }
 }
 
+const POPCOUNT8 = new Uint8Array(256)
+for (let i = 1; i < 256; i++) POPCOUNT8[i] = POPCOUNT8[i >> 1] + (i & 1)
+
 function popcount(bits) {
+  if ((bits & ~0xffff) === 0) return POPCOUNT8[bits & 255] + POPCOUNT8[bits >>> 8]
   let count = 0
   while (bits) { bits &= bits - 1; count++ }
   return count
@@ -101,8 +145,238 @@ export function detailDistance(a, b) {
   return count ? sum / count / 255 : Infinity
 }
 
+function packSingleFrame(frame) {
+  const fp = frame.fp
+  const srcHashes = fp.hashes
+  const hashLen = srcHashes.length
+  const hashes = new Int32Array(hashLen)
+  let hashMask = 0
+  let hashesIn16Bit = hashLen <= 30
+  for (let h = 0; h < hashLen; h++) {
+    const value = srcHashes[h]
+    if (value !== null) {
+      hashes[h] = value
+      if (h < 30) hashMask |= 1 << h
+      if ((value & ~0xffff) !== 0) hashesIn16Bit = false
+    }
+  }
+  const detail = fp.detail
+  const valid = fp.valid
+  let validCount = 0
+  for (let k = 0; k < detail.length; k++) {
+    if (valid[k]) validCount++
+  }
+  return {
+    pts: frame.pts,
+    fp,
+    hashes,
+    hashLen,
+    hashMask,
+    allHashesValid: hashesIn16Bit && hashMask === ((1 << hashLen) - 1),
+    hashesIn16Bit,
+    detail,
+    valid,
+    validCount,
+    allValid: validCount === detail.length,
+  }
+}
+
+function packMatchFrames(frames) {
+  const packed = new Array(frames.length)
+  for (let i = 0; i < frames.length; i++) {
+    packed[i] = packSingleFrame(frames[i])
+  }
+  return packed
+}
+
+/**
+ * Bounded, lazily-allocated pairwise distance cache for incremental fine matching.
+ *
+ * Stores ONLY pure pairwise distance outcomes (state + IEEE-754 Float64 cost) keyed by
+ * monotonic per-role `frameId` slots so repeated match polls skip already-evaluated pairs
+ * while preserving exact row-major traversal, float accumulation order, `refined` counts,
+ * DP tie-breaking, and bit-identical results with stateless `matchFrames()`.
+ */
+export class FramePairDistanceCache {
+  constructor(capacity = 720) {
+    this.capacity = Math.max(1, Math.floor(capacity))
+    this.maxCoarse = Number.NaN
+    this.maxDetail = Number.NaN
+    this.rowIds = new Float64Array(this.capacity)
+    this.colIds = new Float64Array(this.capacity)
+    this.rowPacked = new Array(this.capacity).fill(null)
+    this.colPacked = new Array(this.capacity).fill(null)
+    this.seenRowGen = new Uint32Array(this.capacity)
+    this.seenColGen = new Uint32Array(this.capacity)
+    this.gen = 0
+    this.stateMatrix = null
+    this.costMatrix = null
+  }
+
+  clear() {
+    this.rowIds.fill(0)
+    this.colIds.fill(0)
+    this.rowPacked.fill(null)
+    this.colPacked.fill(null)
+    if (this.stateMatrix) this.stateMatrix.fill(0)
+  }
+
+  clearRole(side) {
+    if (side === 'a' || side === 'official') {
+      this.rowIds.fill(0)
+      this.rowPacked.fill(null)
+    } else if (side === 'b' || side === 'commentary') {
+      this.colIds.fill(0)
+      this.colPacked.fill(null)
+    } else {
+      this.clear()
+    }
+  }
+
+  prepare(a, b, maxCoarse, maxDetail) {
+    const cap = this.capacity
+    if (a.length > cap || b.length > cap) return null
+    if (this.maxCoarse !== maxCoarse || this.maxDetail !== maxDetail) {
+      this.clear()
+      this.maxCoarse = maxCoarse
+      this.maxDetail = maxDetail
+    }
+    if (!this.stateMatrix || !this.costMatrix) {
+      this.stateMatrix = new Uint8Array(cap * cap)
+      this.costMatrix = new Float64Array(cap * cap)
+    }
+    this.gen += 1
+    if (this.gen >= 0xffffffff) {
+      this.seenRowGen.fill(0)
+      this.seenColGen.fill(0)
+      this.gen = 1
+    }
+    const gen = this.gen
+    const stateMatrix = this.stateMatrix
+    const rowIds = this.rowIds
+    const colIds = this.colIds
+    const rowPacked = this.rowPacked
+    const colPacked = this.colPacked
+    const seenRowGen = this.seenRowGen
+    const seenColGen = this.seenColGen
+
+    // Pre-validate IDs and modulo slot uniqueness before mutating cache rows/columns.
+    const slotsA = new Int32Array(a.length)
+    for (let i = 0; i < a.length; i++) {
+      const id = a[i].frameId
+      if (!Number.isSafeInteger(id) || id <= 0) return null
+      const slot = id % cap
+      if (seenRowGen[slot] === gen) return null
+      seenRowGen[slot] = gen
+      slotsA[i] = slot
+    }
+    const slotsB = new Int32Array(b.length)
+    for (let j = 0; j < b.length; j++) {
+      const id = b[j].frameId
+      if (!Number.isSafeInteger(id) || id <= 0) return null
+      const slot = id % cap
+      if (seenColGen[slot] === gen) return null
+      seenColGen[slot] = gen
+      slotsB[j] = slot
+    }
+
+    const packedA = new Array(a.length)
+    for (let i = 0; i < a.length; i++) {
+      const slot = slotsA[i]
+      const id = a[i].frameId
+      if (rowIds[slot] !== id) {
+        rowIds[slot] = id
+        rowPacked[slot] = packSingleFrame(a[i])
+        stateMatrix.fill(0, slot * cap, (slot + 1) * cap)
+      }
+      packedA[i] = rowPacked[slot]
+    }
+    const packedB = new Array(b.length)
+    for (let j = 0; j < b.length; j++) {
+      const slot = slotsB[j]
+      const id = b[j].frameId
+      if (colIds[slot] !== id) {
+        colIds[slot] = id
+        colPacked[slot] = packSingleFrame(b[j])
+        for (let r = 0; r < cap; r++) stateMatrix[r * cap + slot] = 0
+      }
+      packedB[j] = colPacked[slot]
+    }
+    return { cap, slotsA, slotsB, packedA, packedB, stateMatrix, costMatrix: this.costMatrix }
+  }
+}
+
+function coarseDistancePacked(pa, pb, maxCoarse) {
+  const len = pa.hashLen
+  if (len === 12 && pa.allHashesValid && pb.allHashesValid && pb.hashLen === 12) {
+    const ha = pa.hashes
+    const hb = pb.hashes
+    const maxBits = maxCoarse * 180 + 1e-9
+    let sum = 0
+    for (let h = 0; h < 12; h++) {
+      const diff = ha[h] ^ hb[h]
+      sum += POPCOUNT8[diff & 255] + POPCOUNT8[(diff >>> 8) & 255]
+    }
+    return sum > maxBits ? Infinity : sum / 180
+  }
+  if (!pa.hashesIn16Bit || !pb.hashesIn16Bit || pb.hashLen !== len) {
+    return coarseDistance(pa.fp, pb.fp)
+  }
+  const shared = pa.hashMask & pb.hashMask
+  if (shared === 0) return Infinity
+  let sum = 0
+  let count = 0
+  const ha = pa.hashes
+  const hb = pb.hashes
+  for (let h = 0; h < len; h++) {
+    if ((shared & (1 << h)) === 0) continue
+    const diff = ha[h] ^ hb[h]
+    sum += POPCOUNT8[diff & 255] + POPCOUNT8[(diff >>> 8) & 255]
+    count += 15
+  }
+  return count ? sum / count : Infinity
+}
+
+function detailDistanceBounded(pa, pb, maxDetail) {
+  const da = pa.detail
+  const db = pb.detail
+  const len = da.length
+  const maxCommon = pa.validCount < pb.validCount ? pa.validCount : pb.validCount
+  if (maxCommon === 0) return Infinity
+  const maxSum = Number.isFinite(maxDetail) ? maxDetail * 255 * maxCommon + 1e-6 : Infinity
+  let sum = 0
+  if (pa.allValid && pb.allValid && db.length >= len) {
+    for (let base = 0; base < len; base += 128) {
+      const end = base + 128 < len ? base + 128 : len
+      for (let k = base; k < end; k++) {
+        const diff = da[k] - db[k]
+        sum += diff < 0 ? -diff : diff
+      }
+      if (sum > maxSum) return Infinity
+    }
+    return sum / len / 255
+  }
+  const va = pa.valid
+  const vb = pb.valid
+  let count = 0
+  for (let base = 0; base < len; base += 128) {
+    const end = base + 128 < len ? base + 128 : len
+    for (let k = base; k < end; k++) {
+      if (va[k] && vb[k]) {
+        const diff = da[k] - db[k]
+        sum += diff < 0 ? -diff : diff
+        count++
+      }
+    }
+    if (sum > maxSum) return Infinity
+  }
+  return count ? sum / count / 255 : Infinity
+}
+
+const MAX_MATCH_FRAMES = 1200
+
 function validateFrames(frames) {
-  if (frames.length > 900) throw new Error('experiment window exceeds 900 frames')
+  if (frames.length > MAX_MATCH_FRAMES) throw new Error(`experiment window exceeds ${MAX_MATCH_FRAMES} frames`)
   for (let i = 0; i < frames.length; i++) {
     if (!Number.isFinite(frames[i].pts) || (i && frames[i].pts <= frames[i - 1].pts)) {
       throw new Error('timestamp discontinuity: split the generation before matching')
@@ -116,20 +390,78 @@ export function matchFrames(a, b, options = {}) {
   if (a.length < 8 || b.length < 8) return { status: 'rejected', reason: 'short-window' }
   const minSpan = options.minSpan ?? 0.8
   const stepTolerance = options.stepTolerance ?? 0.065
+  const maxCoarse = options.maxCoarse ?? 0.28
+  const maxDetail = options.maxDetail ?? 0.055
+  const maxGap = options.maxGap ?? 0.5
+  const maxCost = maxDetail + maxCoarse * 0.03
+  // Scale cost scoring with relaxed coarse thresholds so valid candidates stay strictly positive.
+  const costScale = maxDetail === 0.055 && maxCoarse === 0.28 ? 0.065 : Math.max(0.065, maxCost + 0.005)
+  const cached = options.pairCache?.prepare?.(a, b, maxCoarse, maxDetail) ?? null
   const candidates = []
   const buckets = new Map()
   let refined = 0
   // Offset hypotheses make the subsequent monotone alignment a narrow search.
-  for (let i = 0; i < a.length; i++) for (let j = 0; j < b.length; j++) {
-    const coarse = coarseDistance(a[i].fp, b[j].fp)
-    if (coarse > (options.maxCoarse ?? 0.28)) continue
-    refined++
-    const detail = detailDistance(a[i].fp, b[j].fp)
-    if (detail > (options.maxDetail ?? 0.055)) continue
-    const candidate = { i, j, offset: a[i].pts - b[j].pts, cost: detail + coarse * 0.03 }
-    candidates.push(candidate)
-    const bucket = Math.round(candidate.offset / stepTolerance)
-    buckets.set(bucket, (buckets.get(bucket) ?? 0) + Math.max(0, 1 - candidate.cost / 0.065))
+  if (cached) {
+    const { cap, slotsA, slotsB, packedA, packedB, stateMatrix, costMatrix } = cached
+    for (let i = 0; i < packedA.length; i++) {
+      const pa = packedA[i]
+      const rowBase = slotsA[i] * cap
+      for (let j = 0; j < packedB.length; j++) {
+        const cell = rowBase + slotsB[j]
+        const state = stateMatrix[cell]
+        if (state === 0) {
+          const pb = packedB[j]
+          const coarse = coarseDistancePacked(pa, pb, maxCoarse)
+          if (coarse > maxCoarse) {
+            stateMatrix[cell] = 1
+            continue
+          }
+          refined++
+          const detail = detailDistanceBounded(pa, pb, maxDetail)
+          if (detail > maxDetail) {
+            stateMatrix[cell] = 2
+            continue
+          }
+          const cost = detail + coarse * 0.03
+          costMatrix[cell] = cost
+          stateMatrix[cell] = 3
+          const candidate = { i, j, offset: pa.pts - pb.pts, cost }
+          candidates.push(candidate)
+          const bucket = Math.round(candidate.offset / stepTolerance)
+          buckets.set(bucket, (buckets.get(bucket) ?? 0) + Math.max(0, 1 - candidate.cost / costScale))
+        } else if (state === 1) {
+          continue
+        } else if (state === 2) {
+          refined++
+          continue
+        } else {
+          refined++
+          const cost = costMatrix[cell]
+          const candidate = { i, j, offset: pa.pts - packedB[j].pts, cost }
+          candidates.push(candidate)
+          const bucket = Math.round(candidate.offset / stepTolerance)
+          buckets.set(bucket, (buckets.get(bucket) ?? 0) + Math.max(0, 1 - candidate.cost / costScale))
+        }
+      }
+    }
+  } else {
+    const packedA = packMatchFrames(a)
+    const packedB = packMatchFrames(b)
+    for (let i = 0; i < packedA.length; i++) {
+      const pa = packedA[i]
+      for (let j = 0; j < packedB.length; j++) {
+        const pb = packedB[j]
+        const coarse = coarseDistancePacked(pa, pb, maxCoarse)
+        if (coarse > maxCoarse) continue
+        refined++
+        const detail = detailDistanceBounded(pa, pb, maxDetail)
+        if (detail > maxDetail) continue
+        const candidate = { i, j, offset: pa.pts - pb.pts, cost: detail + coarse * 0.03 }
+        candidates.push(candidate)
+        const bucket = Math.round(candidate.offset / stepTolerance)
+        buckets.set(bucket, (buckets.get(bucket) ?? 0) + Math.max(0, 1 - candidate.cost / costScale))
+      }
+    }
   }
   if (!candidates.length) return { status: 'rejected', reason: 'no-candidates', refined }
   const hypotheses = [...buckets].sort((x, y) => y[1] - x[1]).slice(0, 12)
@@ -142,14 +474,15 @@ export function matchFrames(a, b, options = {}) {
     // Bounded local dynamic programming. Skips allow unequal FPS and lost frames.
     for (let k = 0; k < local.length; k++) {
       const current = local[k]
-      current.score = 1 - current.cost / 0.065
+      current.score = 1 - current.cost / costScale
       current.previous = null
       for (let p = k - 1; p >= 0; p--) {
         const previous = local[p]
-        if (a[current.i].pts - a[previous.i].pts > 0.5) break
+        // `maxGap` bounds reference stream `a` directly; stream `b` is bounded within `maxGap + stepTolerance`.
+        if (a[current.i].pts - a[previous.i].pts > maxGap) break
         if (previous.i >= current.i || previous.j >= current.j) continue
         if (Math.abs(current.offset - previous.offset) > stepTolerance) continue
-        const score = previous.score + 1 - current.cost / 0.065
+        const score = previous.score + 1 - current.cost / costScale
         if (score > current.score) { current.score = score; current.previous = previous }
       }
       if (!best || current.score > best.score) best = current
@@ -315,14 +648,14 @@ function trimmedMeanFromScratch(buf, len) {
     }
     buf[j + 1] = v
   }
-  const trim = len > 4 ? Math.floor(len * 0.2) : 0
+  const drop = Math.min(3, Math.floor(len * 0.25))
+  const keep = Math.max(1, len - drop)
   let sum = 0
-  const end = len - trim
-  for (let i = trim; i < end; i++) sum += buf[i]
-  return sum / (end - trim)
+  for (let i = 0; i < keep; i++) sum += buf[i]
+  return sum / keep
 }
 
-function createSceneCompareContext(bitmap) {
+function createSceneCompareContext(bitmap, thresholds = DEFAULT_SCENE_THRESHOLDS) {
   const blockExtraCounts = new Int32Array(BLOCK_COUNT)
   if (bitmap) {
     for (let by = 0; by < GRID_Y; by++) {
@@ -345,6 +678,7 @@ function createSceneCompareContext(bitmap) {
   }
   return {
     bitmap,
+    thresholds,
     blockExtraCounts,
     validGroups: [],
     frameStats: new Map(),
@@ -733,6 +1067,7 @@ function canFastRejectPair(a, b, statsA, statsB, ctx) {
   const k = validBlocks.length
   if (group.commonCount < 96 * 4 || k < 4) return cacheFalse()
 
+  const t = ctx.thresholds
   const avgA = statsA.blockAvgGray
   const avgB = statsB.blockAvgGray
   const scratchLuma = ctx.scratchLuma
@@ -741,7 +1076,7 @@ function canFastRejectPair(a, b, statsA, statsB, ctx) {
     scratchLuma[i] = Math.abs(avgA[bi] - avgB[bi]) / 255
   }
   const luma = trimmedMeanFromScratch(scratchLuma, k)
-  if (luma > 0.18 + 1e-12) return cacheFalse()
+  if (luma > t.shiftedLuma + 1e-12) return cacheFalse()
 
   const sharedCoarseMask = statsA.usableCoarseMask & statsB.usableCoarseMask
   let hasCoarse = false
@@ -760,11 +1095,11 @@ function canFastRejectPair(a, b, statsA, statsB, ctx) {
     if (coarseCount > 0) {
       hasCoarse = true
       coarse = trimmedMeanFromScratch(scratchCoarse, coarseCount)
-      if (luma > 0.07 + 1e-12 && coarse > 0.24 + 1e-12) return cacheFalse()
+      if (luma > t.shiftedTightLuma + 1e-12 && coarse > t.shiftedCoarse + 1e-12) return cacheFalse()
     }
   }
 
-  const detailLimit = hasCoarse && coarse > 0.24 + 1e-12 ? 0.028 : 0.052
+  const detailLimit = hasCoarse && coarse > t.shiftedCoarse + 1e-12 ? t.shiftedTightDetail : t.shiftedDetail
   const subCenteredA = getSubCellCentered(a, statsA)
   const subCenteredB = getSubCellCentered(b, statsB)
   const blockLb = ctx.scratchDetail
@@ -830,6 +1165,7 @@ function isStrictShiftedPair(a, b, ctx) {
       const validBlocks = group.validBlocks
       const k = validBlocks.length
       if (group.commonCount >= 96 * 4 && k >= 4) {
+        const t = ctx.thresholds
         const avgA = statsA.blockAvgGray
         const avgB = statsB.blockAvgGray
         const scratchLuma = ctx.scratchLuma
@@ -838,7 +1174,7 @@ function isStrictShiftedPair(a, b, ctx) {
           scratchLuma[i] = Math.abs(avgA[bi] - avgB[bi]) / 255
         }
         const luma = trimmedMeanFromScratch(scratchLuma, k)
-        if (luma <= 0.18) {
+        if (luma <= t.shiftedLuma) {
           const sharedCoarseMask = statsA.usableCoarseMask & statsB.usableCoarseMask
           let hasCoarse = false
           let coarse = 0
@@ -858,8 +1194,8 @@ function isStrictShiftedPair(a, b, ctx) {
               coarse = trimmedMeanFromScratch(scratchCoarse, coarseCount)
             }
           }
-          if (!(luma > 0.07 && hasCoarse && coarse > 0.24)) {
-            const detailLimit = luma <= 0.07 && hasCoarse && coarse > 0.24 ? 0.028 : 0.052
+          if (!(luma > t.shiftedTightLuma && hasCoarse && coarse > t.shiftedCoarse)) {
+            const detailLimit = luma <= t.shiftedTightLuma && hasCoarse && coarse > t.shiftedCoarse ? t.shiftedTightDetail : t.shiftedDetail
             const deltaMean = (statsA.totalDetailSum - statsB.totalDetailSum) / group.commonCount
             // Exact triangle-inequality lower bound over zero-centered 4x4 sub-cells: sum(|sum_cell|) <= sum(|pixel|).
             const subCenteredA = getSubCellCentered(a, statsA)
@@ -877,9 +1213,9 @@ function isStrictShiftedPair(a, b, ctx) {
             if (trimmedMeanFromScratch(scratchDetail, k) <= detailLimit + 1e-12) {
               const detailA = a.detail
               const detailB = b.detail
-              const trim = k > 4 ? Math.floor(k * 0.2) : 0
-              const midLen = k - 2 * trim
-              const thresholdSum = detailLimit * midLen + 1e-12
+              const drop = Math.min(3, Math.floor(k * 0.25))
+              const keep = Math.max(1, k - drop)
+              const thresholdSum = detailLimit * keep + 1e-12
               const sorted = ctx.scratchSorted
               let aborted = false
               for (let m = 0; m < k; m++) {
@@ -899,12 +1235,10 @@ function isStrictShiftedPair(a, b, ctx) {
                 }
                 sorted[ins] = bd
                 const done = m + 1
-                const endC = done - trim - 1
+                const endC = done - drop - 1
                 if (endC >= 0) {
-                  const rem = k - done
-                  const startC = trim > rem ? trim - rem : 0
                   let minSum = 0
-                  for (let s = startC; s <= endC; s++) minSum += sorted[s]
+                  for (let s = 0; s <= endC; s++) minSum += sorted[s]
                   if (minSum > thresholdSum) {
                     aborted = true
                     break
@@ -912,11 +1246,11 @@ function isStrictShiftedPair(a, b, ctx) {
                 }
               }
               if (!aborted) {
-                let midSum = 0
-                for (let s = trim; s < k - trim; s++) midSum += sorted[s]
-                const detail = midSum / midLen
+                let keepSum = 0
+                for (let s = 0; s < keep; s++) keepSum += sorted[s]
+                const detail = keepSum / keep
                 const finalCoarse = hasCoarse ? coarse : Math.min(0.5, detail * 4.5)
-                matched = isStrictShiftedMetric({ coarse: finalCoarse, detail, luma })
+                matched = isStrictShiftedMetric({ coarse: finalCoarse, detail, luma }, t)
               }
             }
           }
@@ -924,7 +1258,7 @@ function isStrictShiftedPair(a, b, ctx) {
       }
     } else {
       const comp = comparePairWithBitmap(a, b, ctx.bitmap)
-      matched = Boolean(comp && isStrictShiftedMetric(comp))
+      matched = Boolean(comp && isStrictShiftedMetric(comp, ctx.thresholds))
     }
   }
   if (!row) {
@@ -941,14 +1275,14 @@ export function comparePair(a, b, extraMasks = []) {
   return comparePairWithBitmap(a, b, bitmap)
 }
 
-function isSameSceneMetric(comp) {
-  return (comp.coarse <= 0.26 && comp.detail <= 0.058 && comp.luma <= 0.20)
-    || (comp.detail <= 0.032 && comp.luma <= 0.09)
+function isSameSceneMetric(comp, t = DEFAULT_SCENE_THRESHOLDS) {
+  return (comp.coarse <= t.sameCoarse && comp.detail <= t.sameDetail && comp.luma <= t.sameLuma)
+    || (comp.detail <= t.sameTightDetail && comp.luma <= t.sameTightLuma)
 }
 
-function isStrictShiftedMetric(comp) {
-  return (comp.coarse <= 0.24 && comp.detail <= 0.052 && comp.luma <= 0.18)
-    || (comp.detail <= 0.028 && comp.luma <= 0.07)
+function isStrictShiftedMetric(comp, t = DEFAULT_SCENE_THRESHOLDS) {
+  return (comp.coarse <= t.shiftedCoarse && comp.detail <= t.shiftedDetail && comp.luma <= t.shiftedLuma)
+    || (comp.detail <= t.shiftedTightDetail && comp.luma <= t.shiftedTightLuma)
 }
 
 function selectTail(frames, nowWall, windowMs, maxCount) {
@@ -1307,7 +1641,7 @@ function buildPoolChunks(pool, liveSet, ctx, budget) {
     let radiusCoarse = null
     if (canChunk) {
       const k = group.validBlocks.length
-      const trim = k > 4 ? Math.floor(k * 0.2) : 0
+      const drop = Math.min(3, Math.floor(k * 0.25))
       const scratchJoin = ctx.scratchDetail
       while (end < pool.length && end - pi < SHIFTED_CHUNK_MAX_FRAMES) {
         const next = pool[end]
@@ -1317,7 +1651,7 @@ function buildPoolChunks(pool, liveSet, ctx, budget) {
         const nextStats = getFrameStats(next.fp, ctx)
         if (!nextStats.hasMean || nextStats.group !== group || nextStats.usableCoarseMask !== firstStats.usableCoarseMask) break
         measureBlockMetricsSameGroup(firstStats, nextStats, first.fp, next.fp, ctx, tmpLuma, tmpDetail, tmpCoarse)
-        // Allow up to `trim` flickering/HUD blocks to exceed the join threshold as long as the
+        // Allow up to `drop` flickering/HUD blocks to exceed the join threshold as long as the
         // trimmed block-radius mean stays tight; per-block exact radii preserve 0% false negatives.
         let exceedCount = 0
         for (let b = 0; b < k; b++) {
@@ -1325,7 +1659,7 @@ function buildPoolChunks(pool, liveSet, ctx, budget) {
           scratchJoin[b] = r
           if (r > SHIFTED_CHUNK_MAX_JOIN_DETAIL) exceedCount++
         }
-        if (exceedCount > trim || trimmedMeanFromScratch(scratchJoin, k) > SHIFTED_CHUNK_MAX_JOIN_DETAIL) break
+        if (exceedCount > drop || trimmedMeanFromScratch(scratchJoin, k) > SHIFTED_CHUNK_MAX_JOIN_DETAIL) break
         if (!radiusLuma) {
           radiusLuma = new Float64Array(k)
           radiusDetail = new Float64Array(k)
@@ -1401,8 +1735,9 @@ function canPruneChunkByPivot(ft, statsT, chunk, pool, tailIsOfficial, ctx) {
     const d = Math.abs(avgA[bi] - avgB[bi]) / 255 - radLuma[i]
     scratchLuma[i] = d > 0 ? d : 0
   }
+  const t = ctx.thresholds
   const minLuma = trimmedMeanFromScratch(scratchLuma, k)
-  if (minLuma > 0.18 + 1e-9) {
+  if (minLuma > t.shiftedLuma + 1e-9) {
     let row = ctx.strictCache.get(fpA)
     if (!row) { row = new Map(); ctx.strictCache.set(fpA, row) }
     row.set(fpB, false)
@@ -1428,7 +1763,7 @@ function canPruneChunkByPivot(ft, statsT, chunk, pool, tailIsOfficial, ctx) {
     if (coarseCount > 0) {
       hasCoarse = true
       minCoarse = trimmedMeanFromScratch(scratchCoarse, coarseCount)
-      if (minLuma > 0.07 + 1e-9 && minCoarse > 0.24 + 1e-9) {
+      if (minLuma > t.shiftedTightLuma + 1e-9 && minCoarse > t.shiftedCoarse + 1e-9) {
         let row = ctx.strictCache.get(fpA)
         if (!row) { row = new Map(); ctx.strictCache.set(fpA, row) }
         row.set(fpB, false)
@@ -1437,14 +1772,14 @@ function canPruneChunkByPivot(ft, statsT, chunk, pool, tailIsOfficial, ctx) {
     }
   }
 
-  const detailLimit = hasCoarse && minCoarse > 0.24 + 1e-9 ? 0.028 : 0.052
+  const detailLimit = hasCoarse && minCoarse > t.shiftedCoarse + 1e-9 ? t.shiftedTightDetail : t.shiftedDetail
   const deltaMean = (stA.totalDetailSum - stB.totalDetailSum) / group.commonCount
   const detailA = fpA.detail
   const detailB = fpB.detail
   const radDetail = chunk.radiusDetail
-  const trim = k > 4 ? Math.floor(k * 0.2) : 0
-  const midLen = k - 2 * trim
-  const thresholdSum = detailLimit * midLen + 1e-9
+  const drop = Math.min(3, Math.floor(k * 0.25))
+  const keep = Math.max(1, k - drop)
+  const thresholdSum = detailLimit * keep + 1e-9
   const sorted = ctx.scratchSorted
   for (let m = 0; m < k; m++) {
     const bi = validBlocks[m]
@@ -1464,12 +1799,10 @@ function canPruneChunkByPivot(ft, statsT, chunk, pool, tailIsOfficial, ctx) {
     }
     sorted[ins] = val
     const done = m + 1
-    const endC = done - trim - 1
+    const endC = done - drop - 1
     if (endC >= 0) {
-      const rem = k - done
-      const startC = trim > rem ? trim - rem : 0
       let minSum = 0
-      for (let s = startC; s <= endC; s++) minSum += sorted[s]
+      for (let s = 0; s <= endC; s++) minSum += sorted[s]
       if (minSum > thresholdSum) {
         let row = ctx.strictCache.get(fpA)
         if (!row) { row = new Map(); ctx.strictCache.set(fpA, row) }
@@ -1784,9 +2117,12 @@ export function evaluateSceneRelation(a, b, options = {}) {
   const recentB = selectTail(liveB, refWall, 850, 10)
   if (recentA.length < 3 || recentB.length < 3) return { status: 'insufficient' }
 
+  const thresholds = options.sensitivity !== undefined
+    ? resolveSceneThresholds(options.sensitivity)
+    : DEFAULT_SCENE_THRESHOLDS
   const activeMasks = normalizeSceneMasks(options.commentaryMasks ?? [])
   const bitmap = buildExtraMaskBitmap(activeMasks)
-  const ctx = createSceneCompareContext(bitmap)
+  const ctx = createSceneCompareContext(bitmap, thresholds)
   const monotonicNow = options.monotonicNow ?? (() => (typeof performance !== 'undefined' ? performance.now() : Date.now()))
   const maxCalls = options.maxCompareCalls ?? DEFAULT_MAX_COMPARE_CALLS
   const budget = {
@@ -1810,7 +2146,7 @@ export function evaluateSceneRelation(a, b, options = {}) {
   const detail = median(alignedPairs.map(p => p.comp.detail))
   const luma = median(alignedPairs.map(p => p.comp.luma))
 
-  if (isSameSceneMetric({ coarse, detail, luma })) {
+  if (isSameSceneMetric({ coarse, detail, luma }, thresholds)) {
     const verifiedMapping = extractVerifiedMappingFromMatched(alignedPairs, bitmap)
     return {
       status: 'matched',
@@ -1909,7 +2245,11 @@ export function evaluateSceneRelation(a, b, options = {}) {
     return { status: 'insufficient', coarse, detail, luma, ...(liveEvidence ? { liveEvidence } : {}) }
   }
 
-  if ((coarse >= 0.33 && detail >= 0.068) || detail >= 0.095 || luma >= 0.26) {
+  if (
+    (coarse >= thresholds.divergeCoarse && detail >= thresholds.divergeDetail)
+    || detail >= thresholds.divergeStrongDetail
+    || luma >= thresholds.divergeLuma
+  ) {
     return { status: 'diverged', coarse, detail, luma, ...(liveEvidence ? { liveEvidence } : {}) }
   }
   return { status: 'uncertain', coarse, detail, luma, ...(liveEvidence ? { liveEvidence } : {}) }

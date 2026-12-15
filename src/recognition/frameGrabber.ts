@@ -270,6 +270,8 @@ export class FrameGrabber {
         outputHeight,
       )
     } catch (error) {
+      // Recreate the 2D canvas after GPU context loss or transient draw errors.
+      this.target = null
       return {
         ok: false,
         reason: 'decode-failed',
@@ -281,6 +283,7 @@ export class FrameGrabber {
     try {
       image = target.context.getImageData(0, 0, outputWidth, outputHeight)
     } catch (error) {
+      this.target = null
       // Cross-origin media without CORS headers taints the canvas. This is the
       // single most common reason recognition cannot run, and it is fixable by
       // routing the source through the local proxy, so say so precisely.

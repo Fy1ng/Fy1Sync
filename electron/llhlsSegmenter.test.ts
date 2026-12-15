@@ -318,4 +318,144 @@ describe('LlhlsSegmenter & ISO BMFF metadata parser', () => {
     const entries = await readdir(dir)
     expect(entries.some(name => name.endsWith('.tmp'))).toBe(false)
   })
+
+  it('parses cross-chunk 8-byte and 16-byte extended headers without Buffer.concat corruption', async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'fy1-llhls-wide-'))
+    tempDirs.push(dir)
+    const moov = makeMoov([{ id: 1, kind: 'vide', timescale: 90_000, defaultFlags: 0x01010000 }])
+    const moof = box('moof', makeTraf({ trackId: 1, tfdt: 0, sampleDurations: Array(15).fill(3000), firstSampleFlags: 0x02000000 }))
+    // Construct a valid 64-bit extended-size mdat box (size field = 1, 8-byte uint64 length).
+    const payload = Buffer.alloc(64, 0x7b)
+    const wideHeader = Buffer.alloc(16)
+    wideHeader.writeUInt32BE(1, 0)
+    wideHeader.write('mdat', 4, 'ascii')
+    wideHeader.writeBigUInt64BE(BigInt(16 + payload.length), 8)
+    const wideMdat = Buffer.concat([wideHeader, payload])
+    const full = Buffer.concat([makeFtyp(), moov, moof, wideMdat])
+
+    const parts: LlhlsPublishedPart[] = []
+    const errors: string[] = []
+    const segmenter = new LlhlsSegmenter({
+      runId: 7,
+      directory: dir,
+      startSequence: 1,
+      callbacks: {
+        onPart: p => { parts.push(p) },
+        onError: r => { errors.push(r) },
+      },
+    })
+    // Feed 3 bytes at a time so every 8-byte and 16-byte box header spans multiple chunks.
+    for (let i = 0; i < full.length; i += 3) {
+      segmenter.push(full.subarray(i, Math.min(full.length, i + 3)))
+    }
+    await segmenter.finish(true)
+
+    expect(errors).toEqual([])
+    expect(parts).toHaveLength(1)
+    expect(Buffer.compare(Buffer.from(parts[0]!.bytes), Buffer.concat([moof, wideMdat]))).toBe(0)
+  })
+
+  it('triggers high/low backpressure watermarks once per transition and bounds abort() when disk write stalls', async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'fy1-llhls-bp-'))
+    tempDirs.push(dir)
+    const moov = makeMoov([{ id: 1, kind: 'vide', timescale: 90_000, defaultFlags: 0x01010000 }])
+    const k0 = makeFragment([makeTraf({ trackId: 1, tfdt: 0, sampleDurations: Array(15).fill(3000), firstSampleFlags: 0x02000000 })], 2048)
+    const p1 = makeFragment([makeTraf({ trackId: 1, tfdt: 45_000, sampleDurations: Array(15).fill(3000) })], 2048)
+    const p2 = makeFragment([makeTraf({ trackId: 1, tfdt: 90_000, sampleDurations: Array(15).fill(3000) })], 2048)
+
+    let releaseFirstPart!: () => void
+    const bpEvents: boolean[] = []
+    let writeProgressCalls = 0
+    let partsEmitted = 0
+    const segmenter = new LlhlsSegmenter({
+      runId: 9,
+      directory: dir,
+      startSequence: 1,
+      highWatermarkBytes: 3000,
+      lowWatermarkBytes: 1000,
+      callbacks: {
+        onBackpressureChange: paused => { bpEvents.push(paused) },
+        onWriteProgress: () => { writeProgressCalls++ },
+        onPart: async () => {
+          partsEmitted++
+          if (partsEmitted === 1) {
+            await new Promise<void>(resolve => { releaseFirstPart = resolve })
+          }
+        },
+      },
+    })
+
+    // Enqueue init + 3 parts (~6 KB queued while first part blocks on slow downstream write/callback).
+    segmenter.push(Buffer.concat([makeFtyp(), moov, k0, p1, p2]))
+    expect(bpEvents).toEqual([true])
+    expect(segmenter.isBackpressured).toBe(true)
+    expect(segmenter.pendingWriteBytes).toBeGreaterThanOrEqual(3000)
+
+    while (!releaseFirstPart) {
+      await new Promise(resolve => setTimeout(resolve, 5))
+    }
+    releaseFirstPart()
+    await segmenter.finish(true)
+
+    // Backpressure toggled high once and low once, and drained cleanly to 0 queued bytes.
+    expect(bpEvents).toEqual([true, false])
+    expect(segmenter.isBackpressured).toBe(false)
+    expect(segmenter.pendingWriteBytes).toBe(0)
+    expect(writeProgressCalls).toBeGreaterThanOrEqual(4)
+
+    // Verify abort(timeoutMs) never hangs if an in-flight write/callback wedges permanently,
+    // and a follow-up unbounded abort() (as in BufferManager.cleanup) also returns immediately.
+    const wedgedDir = await mkdtemp(path.join(os.tmpdir(), 'fy1-llhls-wedge-'))
+    tempDirs.push(wedgedDir)
+    const wedgedBp: boolean[] = []
+    let onInitEntered!: () => void
+    const initEnteredPromise = new Promise<void>(resolve => { onInitEntered = resolve })
+    const wedged = new LlhlsSegmenter({
+      runId: 10,
+      directory: wedgedDir,
+      startSequence: 1,
+      highWatermarkBytes: 1024,
+      lowWatermarkBytes: 512,
+      callbacks: {
+        onBackpressureChange: paused => { wedgedBp.push(paused) },
+        onInit: () => {
+          onInitEntered()
+          return new Promise<void>(() => {}) // Never resolves.
+        },
+      },
+    })
+    wedged.push(Buffer.concat([makeFtyp(), moov, k0]))
+    await initEnteredPromise
+    const started = Date.now()
+    await wedged.abort(40)
+    await wedged.abort()
+    expect(Date.now() - started).toBeLessThan(500)
+    expect(wedged.isBackpressured).toBe(false)
+    expect(wedgedBp.at(-1)).toBe(false)
+
+    // Verify finish(true, timeoutMs) timeout still closes/removes any open temp file once in-flight part unwinds.
+    const timeoutDir = await mkdtemp(path.join(os.tmpdir(), 'fy1-llhls-finish-timeout-'))
+    tempDirs.push(timeoutDir)
+    let releaseSlowPart!: () => void
+    let partEntered!: () => void
+    const partEnteredPromise = new Promise<void>(resolve => { partEntered = resolve })
+    const slowFinish = new LlhlsSegmenter({
+      runId: 11,
+      directory: timeoutDir,
+      startSequence: 1,
+      callbacks: {
+        onPart: async () => {
+          partEntered()
+          await new Promise<void>(resolve => { releaseSlowPart = resolve })
+        },
+      },
+    })
+    slowFinish.push(Buffer.concat([makeFtyp(), moov, k0]))
+    await partEnteredPromise
+    await slowFinish.finish(true, 30)
+    releaseSlowPart()
+    await new Promise(resolve => setTimeout(resolve, 40))
+    const leftover = await readdir(timeoutDir)
+    expect(leftover.some(name => name.endsWith('.tmp'))).toBe(false)
+  })
 })

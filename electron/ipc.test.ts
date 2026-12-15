@@ -1184,6 +1184,76 @@ describe('Huya dynamic Player IPC authorization and H2 navigation lock', () => {
       relay.closeAll()
     }
   })
+  it('batches ordinary relay danmaku on a 16ms / 64-item bound, flushes before control events, and discards on unsubscribe or revoked grant', async () => {
+    vi.useFakeTimers()
+    try {
+      let allowExtra = true
+      const extra = windowFixture(2)
+      const f = fixture({ extraContents: [extra], allowRoom: (id, room) => id === 2 && room === '200' && allowExtra })
+      await f.call('subscribe', '100', '1')
+      await f.callFrom(extra, 'subscribe', '200', '1')
+      const mainWrite = f.subscribe.mock.calls[0]![1].write as (event: string, data: unknown) => boolean
+      const extraWrite = f.subscribe.mock.calls[1]![1].write as (event: string, data: unknown) => boolean
+      vi.mocked(f.contents.send).mockClear()
+      vi.mocked(extra.send).mockClear()
+
+      // 1) Multiple ordinary danmaku within 16ms coalesce into ONE danmaku-batch IPC call.
+      expect(mainWrite('danmaku', { text: 'a' })).toBe(true)
+      expect(mainWrite('danmaku', { text: 'b' })).toBe(true)
+      expect(mainWrite('danmaku', { text: 'c' })).toBe(true)
+      expect(f.contents.send).not.toHaveBeenCalled()
+      vi.advanceTimersByTime(16)
+      expect(f.contents.send).toHaveBeenCalledTimes(1)
+      expect(f.contents.send).toHaveBeenCalledWith('stream-syncer:danmaku-batch', {
+        subscriptionId: '1',
+        items: [
+          { event: 'danmaku', data: { text: 'a' } },
+          { event: 'danmaku', data: { text: 'b' } },
+          { event: 'danmaku', data: { text: 'c' } },
+        ],
+      })
+      expect(extra.send).not.toHaveBeenCalled()
+
+      // 2) 64-item cap flushes immediately without waiting 16ms.
+      vi.mocked(f.contents.send).mockClear()
+      for (let i = 0; i < 63; i++) mainWrite('danmaku', { i })
+      expect(f.contents.send).not.toHaveBeenCalled()
+      mainWrite('danmaku', { i: 63 })
+      expect(f.contents.send).toHaveBeenCalledTimes(1)
+      expect(vi.mocked(f.contents.send).mock.calls[0]![0]).toBe('stream-syncer:danmaku-batch')
+      expect((vi.mocked(f.contents.send).mock.calls[0]![1] as { items: unknown[] }).items).toHaveLength(64)
+
+      // 3) Control event flushes pending batch first to keep strict FIFO ordering.
+      vi.mocked(f.contents.send).mockClear()
+      mainWrite('danmaku', { text: 'before-state-1' })
+      mainWrite('danmaku', { text: 'before-state-2' })
+      mainWrite('state', { room: '100', state: 'reconnecting' })
+      expect(f.contents.send).toHaveBeenCalledTimes(2)
+      expect(vi.mocked(f.contents.send).mock.calls[0]![0]).toBe('stream-syncer:danmaku-batch')
+      expect(vi.mocked(f.contents.send).mock.calls[1]).toEqual([
+        'stream-syncer:danmaku',
+        { subscriptionId: '1', event: 'state', data: { room: '100', state: 'reconnecting' } },
+      ])
+
+      // 4) Permission revoked before flush drops queued items on extra window.
+      extraWrite('danmaku', { text: 'secret-1' })
+      extraWrite('danmaku', { text: 'secret-2' })
+      allowExtra = false
+      vi.advanceTimersByTime(16)
+      expect(extra.send).not.toHaveBeenCalled()
+
+      // 5) Unsubscribe mid-batch discards queued items with zero trailing sends.
+      vi.mocked(f.contents.send).mockClear()
+      mainWrite('danmaku', { text: 'stale-after-unsub' })
+      await f.call('unsubscribe', '1')
+      vi.advanceTimersByTime(50)
+      expect(f.contents.send).not.toHaveBeenCalled()
+
+      f.installed.dispose()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
 
   it('enforces strict Player-only, subscribed/connected room guards, and color forwarding for danmaku color IPC methods', async () => {
     const playerWin = windowFixture(1)

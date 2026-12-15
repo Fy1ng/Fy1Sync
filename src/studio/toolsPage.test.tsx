@@ -2,7 +2,6 @@
  * 取流工具 warns only when ffmpeg is not the bundled build, whose certificate checks are known.
  */
 
-import { Blob as NodeBlob } from 'node:buffer'
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { StreamSyncerBridge } from '../../electron/contracts'
@@ -10,12 +9,10 @@ import { Tools } from './SettingsSheet'
 import { forgetAll } from '../app/remembered'
 import type { SessionSnapshot } from '../app/session'
 
-const { exportPlaybackDiagnostics, playbackDiagnostics } = vi.hoisted(() => ({
-  exportPlaybackDiagnostics: vi.fn(),
+const { playbackDiagnostics } = vi.hoisted(() => ({
   playbackDiagnostics: { official: null, commentary: null } as SessionSnapshot['playbackDiagnostics'],
 }))
 vi.mock('../app/SessionContext', () => ({
-  useSession: () => ({ exportPlaybackDiagnostics }),
   useSessionSnapshot: () => ({ playbackDiagnostics }),
 }))
 
@@ -38,30 +35,17 @@ beforeEach(() => {
   forgetAll()
   playbackDiagnostics.official = null
   playbackDiagnostics.commentary = null
-  exportPlaybackDiagnostics.mockReset().mockReturnValue({
-    version: 1, official: { samples: [], lastStall: null }, commentary: { samples: [], lastStall: null },
-  })
 })
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); vi.restoreAllMocks() })
 
-function download() {
-  vi.stubGlobal('Blob', NodeBlob)
-  const create = vi.fn((_blob: Blob) => 'blob:feedback')
-  const revoke = vi.fn()
-  vi.stubGlobal('URL', class extends URL { static override createObjectURL = create; static override revokeObjectURL = revoke })
-  const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {})
-  return { create, revoke, click }
-}
-
 describe('取流工具', () => {
-  it('shows no stall text or separate playback export before a stall exists', async () => {
+  it('shows no stall text and no legacy export buttons after diagnostics moved to About feedback', async () => {
     stub('bundled')
     render(<Tools />)
     await screen.findByText('内置', { exact: false })
     expect(screen.queryByText(/最近卡顿|暂未记录到卡顿/)).toBeNull()
     expect(screen.queryByRole('button', { name: '导出播放诊断' })).toBeNull()
-    expect(screen.getAllByRole('button', { name: '导出诊断报告' })).toHaveLength(1)
-    expect(exportPlaybackDiagnostics).not.toHaveBeenCalled()
+    expect(screen.queryByRole('button', { name: '导出诊断报告' })).toBeNull()
   })
 
   it.each(['official', 'commentary'] as const)('shows only the %s stall when the other source has no record', async role => {
@@ -136,146 +120,7 @@ describe('取流工具', () => {
     expect(await screen.findByText(/外部 ffmpeg/)).toBeInTheDocument()
   })
 
-  it('exports an empty diagnostics report before a video exists even when tools status fails', async () => {
-    const invoke = stub('bundled')
-    invoke.mockImplementation(async method => method === 'getToolsStatus'
-      ? { ok: false, code: 'unavailable', message: '工具管理不可用' }
-      : { ok: true, value: { schemaVersion: 1, attempts: [], Cookie: 'PRIVATE' } })
-    const { create, revoke, click } = download()
-    render(<Tools />)
-    expect(await screen.findByText('工具管理不可用')).toBeInTheDocument()
-    const button = screen.getByRole('button', { name: '导出诊断报告' })
-    expect(button).toBeEnabled()
-    fireEvent.click(button)
-    expect(await screen.findByText('诊断报告已导出')).toBeInTheDocument()
-    expect(invoke).toHaveBeenCalledWith('getAcquisitionDiagnostics', undefined)
-    expect(invoke.mock.calls.filter(([method]) => method === 'getAcquisitionDiagnostics')).toHaveLength(1)
-    expect(invoke.mock.calls.some(([method]) => ['resolve', 'updateYtdlp', 'login'].includes(method))).toBe(false)
-    expect(exportPlaybackDiagnostics).toHaveBeenCalledOnce()
-    const blob = create.mock.calls[0]![0] as unknown as Blob
-    expect(blob.type).toBe('application/json')
-    const report = JSON.parse(await blob.text())
-    expect(report).toMatchObject({ schemaVersion: 1, acquisition: { attempts: [] },
-      playback: { official: { sampleCount: 0, latest: null, lastStall: null } } })
-    expect(JSON.stringify(report)).not.toContain('PRIVATE')
-    expect(click.mock.instances[0]).toHaveProperty('download', 'Fy1Sync-diagnostics.json')
-    expect(revoke).toHaveBeenCalledExactlyOnceWith('blob:feedback')
-  })
-
-  it('keeps export independent of an update and rejects duplicate clicks while its report is pending', async () => {
-    let finish!: (value: { ok: true; value: object }) => void
-    const invoke = stub('bundled')
-    invoke.mockImplementation(async method => method === 'getAcquisitionDiagnostics'
-      ? new Promise<{ ok: true; value: object }>(resolve => { finish = resolve })
-      : { ok: true, value: { ...tools(), update: { phase: 'downloading', message: '下载中', downloadedBytes: 1, totalBytes: 10 } } })
-    download()
-    render(<Tools />)
-    await screen.findByText(/下载中/)
-    expect(screen.getByRole('button', { name: '更新 yt-dlp' })).toBeDisabled()
-    const button = screen.getByRole('button', { name: '导出诊断报告' })
-    expect(button).toBeEnabled()
-    fireEvent.click(button)
-    fireEvent.click(button)
-    expect(screen.getByRole('button', { name: '正在导出' })).toBeDisabled()
-    expect(invoke.mock.calls.filter(([method]) => method === 'getAcquisitionDiagnostics')).toHaveLength(1)
-    await act(async () => finish({ ok: true, value: { attempts: [] } }))
-    expect(screen.getByRole('button', { name: '导出诊断报告' })).toBeEnabled()
-  })
-
-  it('exports both sources latest playback samples and stalls through the existing report button', async () => {
-    stub('bundled')
-    exportPlaybackDiagnostics.mockReturnValue({ version: 1,
-      official: { samples: [{ at: 1000, currentTime: 20, readyState: 2, paused: false, seeking: false,
-        bufferAhead: 0.1, droppedFramesDelta: 3, timerLateMs: 100 }],
-        lastStall: { durationMs: 2500, category: 'fetch', ongoing: false, hint: 'PRIVATE_STALL_HINT' } },
-      commentary: { samples: [{ at: 2000, currentTime: 21, readyState: 4, paused: false, seeking: false,
-        bufferAhead: 4, droppedFramesDelta: 0, timerLateMs: 0 }],
-        lastStall: { durationMs: 4100, category: 'playback', ongoing: true, hint: 'PRIVATE_STALL_HINT' } },
-    })
-    const { create } = download()
-    render(<Tools />)
-    fireEvent.click(screen.getByRole('button', { name: '导出诊断报告' }))
-    await screen.findByText('诊断报告已导出')
-    expect(exportPlaybackDiagnostics).toHaveBeenCalledOnce()
-    const blob = create.mock.calls[0]![0] as unknown as Blob
-    const report = JSON.parse(await blob.text())
-    expect(report.playback).toMatchObject({
-      official: { sampleCount: 1, latest: { at: 1000, currentTime: 20, bufferAhead: 0.1 },
-        lastStall: { durationMs: 2500, category: 'fetch', ongoing: false } },
-      commentary: { sampleCount: 1, latest: { at: 2000, currentTime: 21, bufferAhead: 4 },
-        lastStall: { durationMs: 4100, category: 'playback', ongoing: true } },
-    })
-    expect(JSON.stringify(report)).not.toContain('PRIVATE_STALL_HINT')
-    expect(screen.queryByRole('button', { name: '导出播放诊断' })).toBeNull()
-  })
-
-  it('downloads a failed pre-playback attempt without needing a loaded media source', async () => {
-    const invoke = stub('bundled')
-    invoke.mockImplementation(async method => method === 'getAcquisitionDiagnostics'
-      ? { ok: true, value: { generatedAt: 120, attempts: [{ id: 1, startedAt: 100, endedAt: 110,
-        role: 'official', operation: 'open', status: 'failed', droppedEvents: 0,
-        events: [{ at: 110, stage: 'complete', status: 'failed', code: 'youtube-hls-missing', url: 'MEDIA_SECRET' }] }] } }
-      : { ok: true, value: tools() })
-    const { create } = download()
-    render(<Tools />)
-    fireEvent.click(screen.getByRole('button', { name: '导出诊断报告' }))
-    await screen.findByText('诊断报告已导出')
-    const blob = create.mock.calls[0]![0] as unknown as Blob
-    const report = JSON.parse(await blob.text())
-    expect(report.acquisition.attempts).toMatchObject([{ status: 'failed', events: [{ code: 'youtube-hls-missing' }] }])
-    expect(report.playback.official.sampleCount).toBe(0)
-    expect(JSON.stringify(report)).not.toContain('MEDIA_SECRET')
-  })
-
-  it('allows retry after an IPC failure and never downloads an error payload', async () => {
-    let failed = true
-    const invoke = stub('bundled')
-    invoke.mockImplementation(async method => method === 'getAcquisitionDiagnostics'
-      ? failed ? { ok: false, code: 'missing', message: 'PRIVATE' } : { ok: true, value: { attempts: [] } }
-      : { ok: true, value: tools() })
-    const { create } = download()
-    render(<Tools />)
-    fireEvent.click(screen.getByRole('button', { name: '导出诊断报告' }))
-    await screen.findByText('诊断报告暂时无法生成，请重试')
-    expect(create).not.toHaveBeenCalled()
-    expect(screen.queryByText('PRIVATE')).toBeNull()
-    failed = false
-    fireEvent.click(screen.getByRole('button', { name: '导出诊断报告' }))
-    await screen.findByText('诊断报告已导出')
-    expect(screen.queryByText('诊断报告暂时无法生成，请重试')).toBeNull()
-    expect(create).toHaveBeenCalledOnce()
-  })
-
-  it('releases the object URL when a download fails, then lets the user retry', async () => {
-    stub('bundled')
-    const { create, revoke, click } = download()
-    click.mockImplementationOnce(() => { throw new Error('download failed PRIVATE') })
-    render(<Tools />)
-    fireEvent.click(screen.getByRole('button', { name: '导出诊断报告' }))
-    await screen.findByText('诊断报告导出失败，请重试')
-    expect(revoke).toHaveBeenCalledExactlyOnceWith('blob:feedback')
-    fireEvent.click(screen.getByRole('button', { name: '导出诊断报告' }))
-    await screen.findByText('诊断报告已导出')
-    expect(create).toHaveBeenCalledTimes(2)
-    expect(revoke).toHaveBeenCalledTimes(2)
-    expect(screen.queryByText(/PRIVATE/)).toBeNull()
-  })
-
-  it('does not start a download when its pending report resolves after the page closed', async () => {
-    let finish!: (value: { ok: true; value: object }) => void
-    const invoke = stub('bundled')
-    invoke.mockImplementation(async method => method === 'getAcquisitionDiagnostics'
-      ? new Promise<{ ok: true; value: object }>(resolve => { finish = resolve }) : { ok: true, value: tools() })
-    const { create } = download()
-    const view = render(<Tools />)
-    fireEvent.click(screen.getByRole('button', { name: '导出诊断报告' }))
-    view.unmount()
-    await act(async () => finish({ ok: true, value: { attempts: [] } }))
-    expect(create).not.toHaveBeenCalled()
-    expect(exportPlaybackDiagnostics).not.toHaveBeenCalled()
-  })
-
-  it('preserves tool update and restore actions alongside diagnostics', async () => {
+  it('preserves tool update and restore actions', async () => {
     const invoke = stub('bundled')
     invoke.mockImplementation(async () => ({ ok: true, value: { ...tools(),
       update: { phase: 'idle', message: '', downloadedBytes: 0, totalBytes: 0, activeVersion: '2026.10.26', previousVersion: '2026.10.21' } } }))
@@ -289,7 +134,6 @@ describe('取流工具', () => {
     await waitFor(() => expect(screen.getByRole('button', { name: '更新 yt-dlp' })).toBeEnabled())
     fireEvent.click(screen.getByRole('button', { name: '更新 yt-dlp' }))
     await waitFor(() => expect(invoke).toHaveBeenCalledWith('updateYtdlp', undefined))
-    expect(screen.getByRole('button', { name: '导出诊断报告' })).toBeEnabled()
   })
 
   it('shows progress bar, size, speed and cancel button while downloading yt-dlp', async () => {

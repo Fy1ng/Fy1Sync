@@ -327,9 +327,10 @@ export function Segmented<T extends string | number>({ value, options, onChange,
   return (
     <div
       ref={containerRef}
-      className="seg"
+      className={`seg ${disabled ? 'is-disabled' : ''}`.trim()}
       role="radiogroup"
       aria-label={label}
+      aria-disabled={disabled || undefined}
       data-sliding={box ? 'true' : undefined}
     >
       {box && (
@@ -370,7 +371,7 @@ export function Range({ label, value, min, max, step, unit = '', format, onChang
   disabled?: boolean
 }): React.ReactNode {
   return (
-    <label className="range">
+    <label className={`range ${disabled ? 'is-disabled' : ''}`.trim()}>
       <span className="range-head">
         <span>{label}</span>
         <span className="num">{format ? format(value) : `${value}${unit}`}</span>

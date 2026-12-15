@@ -117,7 +117,7 @@ const BASIC_ERROR_CODES = new Set([
   'not-live', 'room-not-found', 'unsupported-url', 'missing-input', 'invalid-arguments',
   'too-large', 'invalid-url', 'bad-scheme', 'login-required',
   // Explicit proxy/LAN toggles (A10, A11)
-  'socks4-unsupported', 'proxy-type-unsupported', 'media-network-boundary',
+  'socks4-unsupported', 'proxy-type-unsupported', 'network-credentials-unavailable', 'media-network-boundary',
   // Cancellation, busy & context transitions (A13)
   'cancelled', 'login-cancelled', 'login-busy', 'login-incomplete',
   'account-busy', 'account-changed', 'no-active-account', 'room-changed', 'busy',

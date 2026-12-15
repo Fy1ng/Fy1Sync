@@ -3752,6 +3752,8 @@ describe('audit regressions: signal isolation, release hygiene, YouTube fallback
       networkRuntimePath: path.resolve('electron/networkRuntime.cjs'),
       spawn: (() => {
         runnerCalls++
+        // Simulate mid-extraction freshness cookie rotation adding a cookie while auth identity stays unchanged.
+        if (runnerCalls === 1) youtubeStatus = { ...youtubeStatus, cookieCount: youtubeStatus.cookieCount + 1 }
         const child = Object.assign(new EventEmitter(), { stdout: new EventEmitter(), stderr: new EventEmitter(), kill: vi.fn() })
         queueMicrotask(() => {
           child.stdout.emit('data', Buffer.from(JSON.stringify({
@@ -3795,6 +3797,12 @@ describe('audit regressions: signal isolation, release hygiene, YouTube fallback
 
       // Same account + same effective egress -> cache HIT!
       expect((await h.acquisition.switchQuality('official', '300')).ok).toBe(true)
+      expect(runnerCalls).toBe(1)
+
+      // 0. Freshness cookie rotation that changes cookieCount mid-extraction and between quality switches
+      // without bumping youtubeAuthRevision MUST NOT discard extraction or invalidate cache.
+      youtubeStatus = { ...youtubeStatus, cookieCount: youtubeStatus.cookieCount + 2 }
+      expect((await h.acquisition.switchQuality('official', '301')).ok).toBe(true)
       expect(runnerCalls).toBe(1)
 
       // 1. Account logout invalidates cache immediately even if loginStatus stub did not change yet.
@@ -5434,6 +5442,58 @@ describe('audit regressions: signal isolation, release hygiene, YouTube fallback
 
       // Plain `{ role }` call without optional fields remains backwards-compatible!
       expect(await service.invoke('stopBuffer', { role: 'commentary' })).toMatchObject({ ok: true })
+    } finally {
+      service.dispose()
+      h.acquisition.dispose()
+    }
+  })
+
+  it('forwards retainSeconds with compactStream clamping and validates retainSeconds at the desktop service boundary', async () => {
+    const h = harness()
+    const service = createDesktopService({ dataDir: '.', proxy: h.proxy, registerMedia: () => '', acquisition: h.acquisition })
+    try {
+      // 1. Desktop service strictly rejects out-of-range or non-integer retainSeconds on resolve/switchQuality.
+      for (const bad of [29, 601, 120.5, '180', null]) {
+        expect(await service.invoke('resolve', { input: 'https://8.8.8.8/live.flv', platform: 'direct', role: 'official', retainSeconds: bad }))
+          .toMatchObject({ ok: false, code: 'invalid-arguments' })
+        expect(await service.invoke('switchQuality', { role: 'official', quality: 'auto', retainSeconds: bad }))
+          .toMatchObject({ ok: false, code: 'invalid-arguments' })
+      }
+
+      // 2. Valid retainSeconds (300 s) reaches buffer.start and populates stream.bufferRetainSeconds.
+      const resolved = await service.invoke('resolve', {
+        input: 'https://8.8.8.8/live.flv',
+        platform: 'direct',
+        role: 'official',
+        retainSeconds: 300,
+      })
+      expect(resolved).toMatchObject({ ok: true, value: { ok: true, stream: { bufferRetainSeconds: 300 } } })
+      expect(h.buffer.start).toHaveBeenLastCalledWith('official', expect.any(Function), expect.objectContaining({ retainSeconds: 300 }))
+
+      // 3. compactStream clamps retention to min(retainSeconds, 45) for extra streams (300 -> 45, 30 -> 30) while leaving commentary unaffected.
+      const extraId = 'stream-00000000000000000000000000000001' as const
+      const compactLarge = await h.acquisition.resolve(
+        'https://8.8.8.8/live.flv', 'direct', extraId, undefined, undefined, undefined, undefined, undefined, undefined, true, 300,
+      )
+      expect(compactLarge).toMatchObject({ ok: true, stream: { bufferRetainSeconds: 45 } })
+      expect(h.buffer.start).toHaveBeenLastCalledWith(extraId, expect.any(Function), expect.objectContaining({ retainSeconds: 45 }))
+
+      const compactSmall = await h.acquisition.resolve(
+        'https://8.8.8.8/live.flv', 'direct', extraId, undefined, undefined, undefined, undefined, undefined, undefined, true, 30,
+      )
+      expect(compactSmall).toMatchObject({ ok: true, stream: { bufferRetainSeconds: 30 } })
+      expect(h.buffer.start).toHaveBeenLastCalledWith(extraId, expect.any(Function), expect.objectContaining({ retainSeconds: 30 }))
+
+      const commentaryNotCompacted = await h.acquisition.resolve(
+        'https://8.8.8.8/live.flv', 'direct', 'commentary', undefined, undefined, undefined, undefined, undefined, undefined, true, 300,
+      )
+      expect(commentaryNotCompacted).toMatchObject({ ok: true, stream: { bufferRetainSeconds: 300 } })
+      expect(h.buffer.start).toHaveBeenLastCalledWith('commentary', expect.any(Function), expect.objectContaining({ retainSeconds: 300 }))
+
+      // 4. restart with a new retainSeconds overrides the stored retention for that role.
+      const restarted = await h.acquisition.restart('official', { retainSeconds: 600 })
+      expect(restarted).toMatchObject({ ok: true, stream: { bufferRetainSeconds: 600 } })
+      expect(h.buffer.start).toHaveBeenLastCalledWith('official', expect.any(Function), expect.objectContaining({ retainSeconds: 600 }))
     } finally {
       service.dispose()
       h.acquisition.dispose()

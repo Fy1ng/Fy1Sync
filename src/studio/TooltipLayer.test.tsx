@@ -499,4 +499,50 @@ describe('TooltipLayer', () => {
     fireEvent.pointerMove(document.body, { pointerType: 'mouse', buttons: 0, clientX: 5, clientY: 5 })
     expect(button.getAttribute('title')).toBe('按 Esc 取消')
   })
+
+  it('skips document.elementFromPoint during pressed-button pointermove drags and syncs drop-target suppression once on pointerup', () => {
+    const { getByRole } = render(
+      <div>
+        <button type="button" title="拖动可移动">小窗</button>
+        <button type="button" title="落点控件">落点</button>
+        <TooltipLayer />
+      </div>,
+    )
+    const button = getByRole('button', { name: '小窗' })
+    const dropTarget = getByRole('button', { name: '落点' })
+    const tip = getByRole('tooltip', { hidden: true })
+    setBox(button, { left: 100, top: 100, width: 120, height: 80 })
+    setBox(dropTarget, { left: 300, top: 100, width: 80, height: 40 })
+
+    const origEfp = document.elementFromPoint
+    const efpSpy = vi.fn((x: number) => (x < 220 ? button : x >= 300 ? dropTarget : document.body))
+    document.elementFromPoint = efpSpy
+    try {
+      fireEvent.pointerOver(button, { pointerType: 'mouse', buttons: 0, clientX: 140, clientY: 140 })
+      act(() => { vi.advanceTimersByTime(340) })
+      expect(tip.dataset.visible).toBe('true')
+      expect(button.getAttribute('title')).toBe('')
+
+      fireEvent.pointerDown(button, { pointerType: 'mouse', buttons: 1, clientX: 140, clientY: 140 })
+      efpSpy.mockClear()
+
+      for (let i = 0; i < 10; i++) {
+        fireEvent.pointerMove(document.body, { pointerType: 'mouse', buttons: 1, clientX: 150 + i * 10, clientY: 140 })
+      }
+      expect(efpSpy).not.toHaveBeenCalled()
+      expect(tip.dataset.visible).toBeUndefined()
+      expect(button.getAttribute('title')).toBe('')
+
+      // Releasing over another titled control (even with pointer capture targeting `button`) suppresses dropTarget and restores `button`.
+      fireEvent.pointerUp(button, { pointerType: 'mouse', buttons: 0, clientX: 320, clientY: 120 })
+      expect(button.getAttribute('title')).toBe('拖动可移动')
+      expect(dropTarget.getAttribute('title')).toBe('')
+
+      // Releasing over blank space restores dropTarget cleanly.
+      fireEvent.pointerUp(document.body, { pointerType: 'mouse', buttons: 0, clientX: 250, clientY: 140 })
+      expect(dropTarget.getAttribute('title')).toBe('落点控件')
+    } finally {
+      document.elementFromPoint = origEfp
+    }
+  })
 })

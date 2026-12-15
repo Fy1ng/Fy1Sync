@@ -215,20 +215,66 @@ pub fn estimate_offset(official: &[Value], commentary: &[Value], options: &Value
     }
     let residual = (median(&ca) - median(&oa)) / 1000.0;
     let total = n(options, "appliedOffsetSeconds", 0.0) + residual;
-    let max_offset = n(options, "maxOffsetSeconds", 60.0);
-    if !residual.is_finite() || !total.is_finite() || max_offset.is_nan() || total.abs() > max_offset
-    {
+    let (official_max, commentary_max) =
+        resolve_offset_limits(options.get("maxOffsetSeconds").unwrap_or(&Value::Null));
+    let directional_max = if total >= 0.0 {
+        official_max
+    } else {
+        commentary_max
+    };
+    if !residual.is_finite() || !total.is_finite() || total.abs() > directional_max {
         return reject("out-of-range");
     }
     let deadband = n(options, "deadbandSeconds", 0.1);
     let aligned = deadband.is_finite() && total.abs() <= deadband;
     json!({"status":"ok","residualSeconds":round(residual),"totalOffsetSeconds":round(total),"direction":if aligned{"none"}else if total>0.0{"official"}else{"commentary"},"rewindSeconds":if aligned{0.0}else{round(total.abs())},"confidence":round(conf),"officialAnchorSpread":round(os),"commentaryAnchorSpread":round(cs),"officialEvents":official.len(),"commentaryEvents":commentary.len()})
 }
+pub fn resolve_offset_limits(limit: &Value) -> (f64, f64) {
+    if limit.is_null() {
+        return (60.0, 60.0);
+    }
+    if limit.is_object() && limit.get("$number").is_none() {
+        let official = number(&limit["official"]);
+        let commentary = number(&limit["commentary"]);
+        return (
+            if official.is_finite() && official > 0.0 {
+                official
+            } else {
+                60.0
+            },
+            if commentary.is_finite() && commentary > 0.0 {
+                commentary
+            } else {
+                60.0
+            },
+        );
+    }
+    let scalar = number(limit);
+    let safe = if scalar.is_finite() && scalar > 0.0 {
+        scalar
+    } else {
+        60.0
+    };
+    (safe, safe)
+}
+pub fn clamp_offset_with_limit(offset: f64, limit: &Value) -> f64 {
+    if !offset.is_finite() {
+        0.0
+    } else {
+        let (official, commentary) = resolve_offset_limits(limit);
+        js_min(official, js_max(-commentary, offset))
+    }
+}
 pub fn clamp_offset(offset: f64, max: f64) -> f64 {
     if !offset.is_finite() {
         0.0
     } else {
-        js_min(max, js_max(-max, offset))
+        let safe = if max.is_finite() && max > 0.0 {
+            max
+        } else {
+            60.0
+        };
+        js_min(safe, js_max(-safe, offset))
     }
 }
 pub fn rewind_for_offset(offset: f64) -> Value {
@@ -305,7 +351,8 @@ fn differential_unplanned_live_lag(input: &Value) -> [f64; 2] {
 
 pub fn plan_offset_change(input: &Value) -> Value {
     let epsilon = n(input, "epsilon", 0.001);
-    let raw_requested = clamp_offset(number(&input["nextOffset"]), 60.0);
+    let max_offset = input.get("maxOffsetSeconds").unwrap_or(&Value::Null);
+    let raw_requested = clamp_offset_with_limit(number(&input["nextOffset"]), max_offset);
     let mut requested = raw_requested;
     let mut absorb_role: Option<&str> = None;
     let mut absorb_amount = 0.0;
@@ -333,7 +380,8 @@ pub fn plan_offset_change(input: &Value) -> Value {
             if available >= min_absorb && available > epsilon {
                 let raw_absorb = js_min(delta.abs(), available);
                 let direction = if delta > 0.0 { 1.0 } else { -1.0 };
-                let next_requested = clamp_offset(raw_requested - direction * raw_absorb, 60.0);
+                let next_requested =
+                    clamp_offset_with_limit(raw_requested - direction * raw_absorb, max_offset);
                 let actual_shift = (raw_requested - next_requested).abs();
                 if actual_shift > epsilon && round(actual_shift) > 0.0 {
                     requested = next_requested;
@@ -437,12 +485,15 @@ pub fn plan_is_complete(plan: &Value, tolerance: f64) -> bool {
 pub fn is_aligned(offset: f64, deadband: f64) -> bool {
     offset.abs() <= deadband
 }
-pub fn snap_offset(value: f64, step: f64) -> f64 {
+pub fn snap_offset_with_limit(value: f64, step: f64, limit: &Value) -> f64 {
     if !value.is_finite() || step <= 0.0 {
         0.0
     } else {
-        round(clamp_offset(js_round(value / step) * step, 60.0))
+        round(clamp_offset_with_limit(js_round(value / step) * step, limit))
     }
+}
+pub fn snap_offset(value: f64, step: f64) -> f64 {
+    snap_offset_with_limit(value, step, &Value::Null)
 }
 pub fn describe_offset(offset: f64, deadband: f64) -> String {
     if is_aligned(offset, deadband) {

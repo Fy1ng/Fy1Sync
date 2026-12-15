@@ -51,14 +51,16 @@ require(${JSON.stringify(path.join(root, 'dist/electron/main.cjs'))});
     await page.evaluate(() => {
       const original = HTMLAnchorElement.prototype.click
       HTMLAnchorElement.prototype.click = function () {
-        if (this.download === 'Fy1Sync-diagnostics.json') {
-          const captured = window as typeof window & { __exportedReport?: unknown }
-          void fetch(this.href).then(response => response.json()).then(report => { captured.__exportedReport = report })
+        if (this.download === 'Fy1Sync-feedback.txt') {
+          const captured = window as typeof window & { __exportedReportText?: string }
+          void fetch(this.href).then(response => response.text()).then(text => { captured.__exportedReportText = text })
           return
         }
         original.call(this)
       }
     })
+    const skipTour = page.getByRole('button', { name: '跳过引导', exact: true })
+    if (await skipTour.isVisible()) await skipTour.click()
     const skip = page.getByRole('button', { name: '跳过', exact: true })
     if (await skip.isVisible()) await skip.click()
     await page.getByRole('button', { name: '设置', exact: true }).click()
@@ -67,23 +69,25 @@ require(${JSON.stringify(path.join(root, 'dist/electron/main.cjs'))});
     await settings.getByRole('tab', { name: '取流工具', exact: true }).click()
     await expect(settings.getByText(/最近卡顿|暂未记录到卡顿/)).toHaveCount(0)
     await expect(settings.getByRole('button', { name: '导出播放诊断', exact: true })).toHaveCount(0)
-    const exportButton = settings.getByRole('button', { name: '导出诊断报告', exact: true })
-    await expect(exportButton).toHaveCount(1)
-    await expect(exportButton).toBeEnabled()
-    await exportButton.click()
-    await expect(settings).toContainText('诊断报告已导出')
-    await expect.poll(() => page.evaluate(() => Boolean((window as typeof window & { __exportedReport?: unknown }).__exportedReport))).toBe(true)
-    const report = await page.evaluate(() => (window as typeof window & { __exportedReport?: unknown }).__exportedReport)
-    expect(report).toMatchObject({ schemaVersion: 1, acquisition: { app: { packaged: false },
-      attempts: [{ id: 1, role: 'official', status: 'failed', events: expect.arrayContaining([
-        expect.objectContaining({ stage: 'resolve', status: 'failed', code: 'tool-not-executable' }),
-      ]) }] }, playback: {
-        official: { sampleCount: expect.any(Number), lastStall: null },
-        commentary: { sampleCount: expect.any(Number), lastStall: null },
-      } })
-    const text = JSON.stringify(report)
-    expect(text).not.toMatch(/PRIVATE_PATH|abcdefghijk|Cookie|userData|https:\/\/|proxyUrl|stderr/)
-    expect(text).not.toContain(directory)
+    await expect(settings.getByRole('button', { name: '导出诊断报告', exact: true })).toHaveCount(0)
+
+    await settings.getByRole('tab', { name: '关于', exact: true }).click()
+    const preview = settings.getByLabel('反馈内容预览')
+    await expect(preview).toBeVisible()
+    await expect(preview).toContainText('tool-not-executable')
+    const previewText = (await preview.textContent()) ?? ''
+
+    const saveButton = settings.getByRole('button', { name: '保存为文本文件', exact: true })
+    await expect(saveButton).toBeEnabled()
+    await saveButton.click()
+    await expect(settings).toContainText('反馈内容已保存为文本文件')
+    await expect.poll(() => page.evaluate(() => typeof (window as typeof window & { __exportedReportText?: string }).__exportedReportText === 'string')).toBe(true)
+    const exportedText = await page.evaluate(() => (window as typeof window & { __exportedReportText?: string }).__exportedReportText ?? '')
+    expect(exportedText).toBe(previewText)
+    expect(exportedText).toContain('## 环境')
+    expect(exportedText).toContain('tool-not-executable')
+    expect(exportedText).not.toMatch(/PRIVATE_PATH|abcdefghijk|Cookie|userData|https:\/\/|proxyUrl|stderr/)
+    expect(exportedText).not.toContain(directory)
   } finally {
     await application.close()
     if (path.dirname(directory) !== dataRoot || !path.basename(directory).startsWith('diagnostics-')) throw new Error('Invalid diagnostic test cleanup path')

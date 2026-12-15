@@ -1,0 +1,51 @@
+{
+  "schema": 1,
+  "version": "0.2.105",
+  "targets": {
+    "win32-x64": {
+      "url": "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/0.2.105/wasm-bindgen-0.2.105-x86_64-pc-windows-msvc.tar.gz",
+      "archiveSize": 7278855,
+      "archiveSha256": "f70f9439437b0bb856367d70ac747e42116cb5a6f8a603656ccc93ce02c40bf8",
+      "archiveDir": "wasm-bindgen-0.2.105-x86_64-pc-windows-msvc",
+      "binaryName": "wasm-bindgen.exe",
+      "binarySize": 5702656,
+      "binarySha256": "b61e7d6c04a095171edf9fd346d2a2ca199366e666867522ac42d93de2057137"
+    },
+    "darwin-x64": {
+      "url": "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/0.2.105/wasm-bindgen-0.2.105-x86_64-apple-darwin.tar.gz",
+      "archiveSize": 8215239,
+      "archiveSha256": "b2a465b4538f0bf11685e296ac181c92deb45434cfc849c87a4b418c79214ac6",
+      "archiveDir": "wasm-bindgen-0.2.105-x86_64-apple-darwin",
+      "binaryName": "wasm-bindgen",
+      "binarySize": 6603664,
+      "binarySha256": "781967fb7c37f28bb924ea16520e20895976177422d022744241a10ca740393d"
+    },
+    "darwin-arm64": {
+      "url": "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/0.2.105/wasm-bindgen-0.2.105-aarch64-apple-darwin.tar.gz",
+      "archiveSize": 7792381,
+      "archiveSha256": "2011b2027c3dc68616c3d3265be95f37e12fef8ef21e2dcf0011275da58d19bb",
+      "archiveDir": "wasm-bindgen-0.2.105-aarch64-apple-darwin",
+      "binaryName": "wasm-bindgen",
+      "binarySize": 6272576,
+      "binarySha256": "89ab87a7b720bb0c083da51ae6c2f4de6c754d30c63d80a9b3d3808d3d0f8de8"
+    },
+    "linux-x64": {
+      "url": "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/0.2.105/wasm-bindgen-0.2.105-x86_64-unknown-linux-musl.tar.gz",
+      "archiveSize": 8815954,
+      "archiveSha256": "b391448c4926ac4b11425a6752484d85164e72489d97804461d5e868c643b88a",
+      "archiveDir": "wasm-bindgen-0.2.105-x86_64-unknown-linux-musl",
+      "binaryName": "wasm-bindgen",
+      "binarySize": 7401992,
+      "binarySha256": "9deaf07387ad50e9166d69c46247a5a7c4bdf315bc45e95a5990ce85ef5a9741"
+    },
+    "linux-arm64": {
+      "url": "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/0.2.105/wasm-bindgen-0.2.105-aarch64-unknown-linux-musl.tar.gz",
+      "archiveSize": 8426510,
+      "archiveSha256": "26bec5b1e7ba80e0fd65e5d9f4c88c304f04d9c08d2a4da32ab31af8e2fee8eb",
+      "archiveDir": "wasm-bindgen-0.2.105-aarch64-unknown-linux-musl",
+      "binaryName": "wasm-bindgen",
+      "binarySize": 7298080,
+      "binarySha256": "84227f485d0cf8a290c0a36be18229b85cd21b0e5442bddd4d94bb8b12e62405"
+    }
+  }
+}

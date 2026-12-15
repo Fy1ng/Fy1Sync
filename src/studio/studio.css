@@ -545,6 +545,62 @@ button {
   outline-offset: 1px;
 }
 
+.studio .seg.is-disabled {
+  opacity: 0.45;
+}
+
+.studio .seg.is-disabled label {
+  cursor: default;
+}
+
+.studio .seg.is-disabled label:hover {
+  color: var(--ash);
+}
+
+.studio .seg.is-disabled label.is-on:hover {
+  color: var(--chalk);
+}
+
+.studio .auto-switch-custom {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin-top: 4px;
+  padding: 12px 14px;
+  border-radius: var(--r-sm);
+  background: rgb(255 255 255 / 3%);
+  border: 1px solid var(--line-2);
+}
+
+.studio .auto-switch-custom.is-disabled {
+  opacity: 0.6;
+}
+
+.studio .auto-switch-custom-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.studio .buffer-retention-input-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.studio .buffer-retention-input {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.studio .buffer-retention-input .text-input {
+  width: 96px;
+}
+
 /* ---------- popovers ---------- */
 
 /* Native popovers in the top layer, placed against their trigger (anchor positioning) and
@@ -727,7 +783,8 @@ button {
 }
 
 /* Drop idle backdrop-filter passes and blinking dots while chrome is hidden above fullscreen video. */
-.studio:fullscreen .theater[data-chrome='off']:not(:has(.pop[data-open])) :is(.topbar, .dock) :is(.btn-glass, .icon-btn.glass, .chip, .chip-swap) {
+.studio:fullscreen .theater[data-chrome='off']:not(:has(.pop[data-open])) :is(.topbar, .dock) :is(.btn-glass, .icon-btn.glass, .chip, .chip-swap, .capsule, .prompt),
+.studio:fullscreen .theater[data-chrome='off']:not(:has(.pop[data-open])) .quick-say[data-open='false']:not([data-dragging='true']) .quick-say-tab {
   backdrop-filter: none;
 }
 
@@ -2796,6 +2853,21 @@ button {
   width: 300px;
 }
 
+.studio .align-sensitivity {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.studio .align-sensitivity-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--ash);
+}
+
 /* Peer synchronization dock pill & popover */
 .studio .peer-sync {
   position: relative;
@@ -4112,6 +4184,14 @@ html[data-titlebar='custom']:not(:has(:fullscreen)) .notice-center {
   border-radius: 50%;
   background: var(--chalk);
   box-shadow: 0 1px 4px rgb(0 0 0 / 50%);
+}
+
+.studio .range.is-disabled {
+  opacity: 0.45;
+}
+
+.studio .range.is-disabled input {
+  cursor: default;
 }
 
 .studio .chips {
@@ -6259,12 +6339,41 @@ html[data-titlebar='custom']:not(:has(:fullscreen)) .notice-center {
   overflow: hidden;
 }
 
+.studio .settings-header-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 0 20px;
+  border-bottom: 1px solid var(--line);
+}
+
 .studio .settings-tabs {
   position: relative;
   display: flex;
   gap: 2px;
-  padding: 0 20px;
-  border-bottom: 1px solid var(--line);
+  min-width: 0;
+}
+
+.studio .settings-feedback-jump {
+  flex: none;
+  height: 28px;
+  padding: 0 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  background: rgb(255 255 255 / 4%);
+  color: var(--ash);
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: color 140ms var(--ease), border-color 140ms var(--ease), background 140ms var(--ease);
+}
+
+.studio .settings-feedback-jump:hover {
+  color: var(--chalk);
+  border-color: var(--line-2);
+  background: rgb(255 255 255 / 8%);
 }
 
 .studio .settings-tab-indicator {
@@ -6785,4 +6894,24 @@ html[data-titlebar='custom']:not(:has(:fullscreen)) .notice-center {
 
 .studio .tool-update-foot > button {
   flex-shrink: 0;
+}
+
+/* Extreme performance mode: drop real-time backdrop-filter blur passes over multi-stream video
+   and high-FPS danmaku, substituting higher-opacity solid-ish dark chrome for legibility. */
+:root[data-perf-mode='on'] .studio {
+  --smoke: rgb(20 20 24 / 92%);
+  --smoke-deep: rgb(16 16 20 / 96%);
+}
+
+:root[data-perf-mode='on'] *,
+:root[data-perf-mode='on'] *::backdrop {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+:root[data-perf-mode='on'] .studio .stats-hud,
+:root[data-perf-mode='on'] .studio .quick-say-tab,
+:root[data-perf-mode='on'] .studio .quick-say-panel,
+:root[data-perf-mode='on'] .studio .dm-menu {
+  background: rgb(18 18 22 / 94%);
 }

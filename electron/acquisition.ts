@@ -12,10 +12,11 @@ import { isYouTubeRefusal, YOUTUBE_REFUSALS, youtubeAdaptiveFormats, youtubeForm
 import { isHuyaRestrictedQuality, normalizeHuyaEndpoint, orderHuyaFallbackQualities } from '../server/platforms/huya'
 import { hasExplicitDirectHeaders, type DirectStreamOptions } from '../src/core/directStream'
 import { isRtmpScheme, parseRtmpUrl } from '../src/core/rtmpUrl'
+import { isValidBufferRetentionSeconds } from '../src/core/types'
 import { checkUrlSyntax, ProxyError, type Resolver } from '../server/safeFetch'
 import { directNetwork, networkContext, parseCustomProxyRoute, type NetworkContext } from '../server/networkPolicy'
 import { StreamFailureError, classifyNetworkFailure, sanitizeRefusalDetail, streamFailureForCode, type StreamFailure } from '../server/networkFailure'
-import { isStreamId, type StreamId } from './streamIdentity'
+import { isExtraStreamId, isStreamId, type StreamId } from './streamIdentity'
 import { isPostPublishQualityFallbackFailure, type BufferInput, type BufferManager, type BufferResolveOptions, type BufferStartOptions, type BufferState, type BufferStreamMetadata, type StagedBuffer } from './bufferManager'
 import { createRtmpRedirectState, type RtmpRedirectState } from './rtmpClient'
 import type { LoginManager } from './login'
@@ -29,6 +30,8 @@ type Selection = {
   quality?: string
   preferAdaptive?: boolean
   preferHighestQuality?: boolean
+  compactStream?: boolean
+  retainSeconds?: number
   excludeVideoCodecs?: readonly YouTubeLowBitrateCodec[]
   direct?: DirectStreamOptions
   stream: ResolvedStream
@@ -78,6 +81,8 @@ type ResolveOptions = {
   excludeFormats?: Set<'fmp4' | 'ts' | 'flv'>
   excludeVideoCodecs?: readonly YouTubeLowBitrateCodec[]
   preferHighestQuality?: boolean
+  compactStream?: boolean
+  retainSeconds?: number
 }
 
 type YouTubeAuthProof = {
@@ -133,6 +138,8 @@ const DETERMINISTIC_REFUSAL_CODES = new Set([
 const MAX_HUYA_AUTH_FALLBACKS = 5
 const MAX_HUYA_PRE_SEGMENT_CDNS = 3
 const MAX_BILIBILI_CODEC_FALLBACKS = 4
+/** Compact DVR retention window (seconds) for extra split-screen streams in extreme performance mode. */
+const COMPACT_EXTRA_RETAIN_SECONDS = 45
 
 /** Only main-produced, checked inputs can reach the buffer's ffmpeg spawner. */
 export class Acquisition implements AcquisitionService {
@@ -190,7 +197,13 @@ export class Acquisition implements AcquisitionService {
     confirmedRoom?: string,
     excludeVideoCodecs?: readonly YouTubeLowBitrateCodec[],
     preferHighestQuality?: boolean,
+    compactStream?: boolean,
+    retainSeconds?: number,
   ): Promise<ResolveResult> {
+    const effectiveCompact = compactStream && isExtraStreamId(role) ? true : undefined
+    const validRetainSeconds = retainSeconds !== undefined && isValidBufferRetentionSeconds(retainSeconds)
+      ? retainSeconds
+      : undefined
     const diagnostic = detectPlatform(input, platform) === 'youtube' ? this.deps.diagnostics?.begin(role) : undefined
     try {
       const result = stripInternalFailure(await this.resolveAttempt(
@@ -205,6 +218,8 @@ export class Acquisition implements AcquisitionService {
         {
           ...(excludeVideoCodecs?.length ? { excludeVideoCodecs } : {}),
           ...(preferHighestQuality !== undefined ? { preferHighestQuality } : {}),
+          ...(effectiveCompact ? { compactStream: true } : {}),
+          ...(validRetainSeconds !== undefined ? { retainSeconds: validRetainSeconds } : {}),
         },
       ))
       diagnostic?.finish(result.ok ? 'resolved' : 'failed', result.ok
@@ -266,6 +281,7 @@ export class Acquisition implements AcquisitionService {
           quality,
           preferAdaptive,
           ...(options.preferHighestQuality !== undefined ? { preferHighestQuality: options.preferHighestQuality } : {}),
+          ...(options.compactStream !== undefined ? { compactStream: options.compactStream } : {}),
           ...(direct ? { direct } : {}),
           stream,
         },
@@ -378,6 +394,7 @@ export class Acquisition implements AcquisitionService {
               excludeFormats: options.excludeFormats,
               preferHardwareCodecs,
               preferHighestQuality: options.preferHighestQuality,
+              compactStream: options.compactStream,
               excludeVideoCodecs: options.excludeVideoCodecs,
               youtubeMetadata: { info: cachedEntry.info },
             })
@@ -462,6 +479,7 @@ export class Acquisition implements AcquisitionService {
               excludeFormats: options.excludeFormats,
               preferHardwareCodecs,
               preferHighestQuality: options.preferHighestQuality,
+              compactStream: options.compactStream,
               excludeVideoCodecs: options.excludeVideoCodecs,
               ...(detected === 'youtube' ? { youtubeAdaptive: usedAdaptiveExtraction } : {}),
               youtubeMetadata: { onInfo: info => { capturedInfo = info } },
@@ -480,6 +498,7 @@ export class Acquisition implements AcquisitionService {
                 excludeFormats: options.excludeFormats,
                 preferHardwareCodecs,
                 preferHighestQuality: options.preferHighestQuality,
+                compactStream: options.compactStream,
                 excludeVideoCodecs: options.excludeVideoCodecs,
                 youtubeAdaptive: true,
                 youtubeMetadata: { onInfo: info => { capturedInfo = info } },
@@ -694,7 +713,7 @@ export class Acquisition implements AcquisitionService {
         && (!currentQuality || currentQuality === 'auto')
         && Boolean(attemptFirst.stream.quality)
       const pinnedDouyuAuto = attemptFirst.stream.platform === 'douyu'
-        && options.preferHighestQuality === true
+        && (options.preferHighestQuality === true || options.compactStream === true)
         && (!currentQuality || currentQuality === 'auto')
         && Boolean(attemptFirst.stream.quality)
       const pinnedAutoTier = (attemptFirst.stream.platform === 'huya' || pinnedDouyinAuto || pinnedDouyuAuto)
@@ -739,12 +758,19 @@ export class Acquisition implements AcquisitionService {
       let latestPublishedRouteGen: string | undefined
       let lastResolvedStream: ResolvedStream = attemptFirst.stream
       let activeRunAuthProof: YouTubeAuthProof | undefined = candidateAuthProof
+      const effectiveRetainSeconds = options.compactStream && isExtraStreamId(role)
+        ? (options.retainSeconds !== undefined
+          ? Math.min(options.retainSeconds, COMPACT_EXTRA_RETAIN_SECONDS)
+          : COMPACT_EXTRA_RETAIN_SECONDS)
+        : options.retainSeconds
       const selection: Selection = {
         input,
         platform,
         quality: attemptQuality,
         preferAdaptive,
         ...(options.preferHighestQuality !== undefined ? { preferHighestQuality: options.preferHighestQuality } : {}),
+        ...(options.compactStream !== undefined ? { compactStream: options.compactStream } : {}),
+        ...(options.retainSeconds !== undefined ? { retainSeconds: options.retainSeconds } : {}),
         ...(options.excludeVideoCodecs?.length ? { excludeVideoCodecs: [...options.excludeVideoCodecs] } : {}),
         ...(direct ? { direct } : {}),
         stream: retainAdaptiveQualities(sameSource, attemptFirst.stream),
@@ -911,6 +937,7 @@ export class Acquisition implements AcquisitionService {
                     excludeFormats: biliExcludeFormats,
                     preferHardwareCodecs,
                     preferHighestQuality: options.preferHighestQuality,
+                    compactStream: options.compactStream,
                     excludeVideoCodecs: options.excludeVideoCodecs,
                     ...(detected === 'youtube' && forcedHlsOnly && failedFormatIds.size > 0
                       ? { excludeFormatIds: failedFormatIds }
@@ -948,12 +975,14 @@ export class Acquisition implements AcquisitionService {
               const candidateSource = (!resolved.ok && resolved.failure.code === 'unsupported-url' && resolved.failure.availableQualities)
                 ? resolved.failure.availableQualities
                 : (huyaQualityCandidates ?? [])
+              const compactReconnectFallback = Boolean(options.compactStream && (!quality || quality === 'auto'))
               let fallbackCandidates = orderHuyaFallbackQualities(
                 candidateSource,
                 triedHuyaQualities,
                 false,
                 false,
                 options.preferHighestQuality === true,
+                compactReconnectFallback,
               )
               let stepped = false
               const fromLabel = huyaPendingFallback?.fromLabel ?? qualityLabel(lastResolvedStream, targetQuality)
@@ -967,6 +996,7 @@ export class Acquisition implements AcquisitionService {
                   this.resolveInput(reconnectInput, platform, candidate.id, preferAdaptive, false, selection.stream.sourceRoom, guardedNetwork, reconnect ?? diagnostic, selection.direct, 0, {
                     preferHardwareCodecs,
                     preferHighestQuality: options.preferHighestQuality,
+                    compactStream: options.compactStream,
                   }),
                 )
                 if (!stillOwned()) break
@@ -995,6 +1025,7 @@ export class Acquisition implements AcquisitionService {
                       false,
                       false,
                       options.preferHighestQuality === true,
+                      compactReconnectFallback,
                     )
                   }
                   continue
@@ -1040,6 +1071,7 @@ export class Acquisition implements AcquisitionService {
               const fallbackResolved = await this.runWithExtractionGuard(network, false, guardedNetwork =>
                 this.resolveInput(reconnectInput, platform, 'auto', false, false, selection.stream.sourceRoom, guardedNetwork, reconnect ?? diagnostic, selection.direct, attemptIndex, {
                   preferHighestQuality: false,
+                  compactStream: options.compactStream,
                 }),
               )
               if (fallbackResolved.ok) {
@@ -1065,6 +1097,7 @@ export class Acquisition implements AcquisitionService {
               const fallbackResolved = await this.runWithExtractionGuard(network, false, guardedNetwork =>
                 this.resolveInput(reconnectInput, platform, 'auto', false, false, selection.stream.sourceRoom, guardedNetwork, reconnect ?? diagnostic, selection.direct, attemptIndex, {
                   preferHighestQuality: options.preferHighestQuality,
+                  compactStream: options.compactStream,
                 }),
               )
               if (fallbackResolved.ok) {
@@ -1420,6 +1453,9 @@ export class Acquisition implements AcquisitionService {
           const nextNotes = runNotes.length > 0
             ? runNotes
             : (prev.quality !== selection.stream.quality ? [] : sanitizeStreamNotes(prev.notes))
+          const nextRetainSeconds = this.deps.buffer.stateOf?.(role)?.retainSeconds
+            ?? prev.bufferRetainSeconds
+            ?? effectiveRetainSeconds
           const nextPublic = toPublicStream(
             selection.stream,
             publishedUrl,
@@ -1427,10 +1463,12 @@ export class Acquisition implements AcquisitionService {
             nextNotes,
             active.generation,
             nextLowLatency,
+            nextRetainSeconds,
           )
           const changed = rotated
             || codecChanged
             || prev.quality !== nextPublic.quality
+            || prev.bufferRetainSeconds !== nextPublic.bufferRetainSeconds
             || JSON.stringify(prev.qualities) !== JSON.stringify(nextPublic.qualities)
             || JSON.stringify(prev.notes ?? []) !== JSON.stringify(nextPublic.notes ?? [])
           active.publicStream = nextPublic
@@ -1534,6 +1572,7 @@ export class Acquisition implements AcquisitionService {
               },
             },
             fmp4: true,
+            ...(options.compactStream && isExtraStreamId(role) ? { lowLatency: false } : {}),
             aacAdtsToAsc: false,
             network: runNetwork,
             proxyUrl: '',
@@ -1566,6 +1605,7 @@ export class Acquisition implements AcquisitionService {
           headers: media ? undefined : runResolvedStream.headers
             ?? (!media && runResolvedStream.platform === 'bilibili' ? { Referer: 'https://live.bilibili.com/' } : undefined),
           ...(runResolvedStream.platform === 'direct' || runResolvedStream.platform === 'twitch' || runResolvedStream.audioUrl ? { fmp4: true } : {}),
+          ...(options.compactStream && isExtraStreamId(role) ? { lowLatency: false } : {}),
           ...(directNonAac ? { aacAdtsToAsc: false } : {}),
           ...(runResolvedStream.adaptive ? { adaptive: runResolvedStream.adaptive, refreshAdaptive } : {}),
           ...(videoCodec ? { videoCodec } : {}),
@@ -1639,7 +1679,10 @@ export class Acquisition implements AcquisitionService {
           const preallocatedStageGen = randomUUID()
           let stageAbandoned = false
           readiness.activate()
-          const stagePromise = this.deps.buffer.stage!(role, prepare, readiness.onState, { generation: preallocatedStageGen })
+          const stagePromise = this.deps.buffer.stage!(role, prepare, readiness.onState, {
+            generation: preallocatedStageGen,
+            ...(effectiveRetainSeconds !== undefined ? { retainSeconds: effectiveRetainSeconds } : {}),
+          })
           void stagePromise.then(
             lateStaged => {
               if (stageAbandoned || !attemptActive || generation !== this.latestGenerations.get(role) || this.disposed) {
@@ -1710,7 +1753,10 @@ export class Acquisition implements AcquisitionService {
           this.directBufferStartedGeneration.set(role, generation)
           pending.discard = () => this.stopUncommittedDirect(role, generation)
           readiness.activate()
-          const startPromise = this.deps.buffer.start(role, prepare, { generation: preallocatedRouteGen })
+          const startPromise = this.deps.buffer.start(role, prepare, {
+            generation: preallocatedRouteGen,
+            ...(effectiveRetainSeconds !== undefined ? { retainSeconds: effectiveRetainSeconds } : {}),
+          })
           void startPromise.then(
             lateStarted => {
               if (startAbandoned || !attemptActive || generation !== this.latestGenerations.get(role) || this.disposed) {
@@ -1797,8 +1843,10 @@ export class Acquisition implements AcquisitionService {
         selection.quality = selection.stream.quality ?? attemptQuality
         selection.stream = { ...selection.stream, notes }
         const bufferGeneration = ++this.bufferGenerationSequence
-        const liveLowLatency = Boolean(this.deps.buffer.stateOf?.(role)?.lowLatency)
-        const publicSelection = toPublicStream(selection.stream, localUrl, bufferGeneration, notes, generation, liveLowLatency)
+        const liveBufferState = this.deps.buffer.stateOf?.(role)
+        const liveLowLatency = Boolean(liveBufferState?.lowLatency)
+        const liveRetainSeconds = liveBufferState?.retainSeconds ?? effectiveRetainSeconds
+        const publicSelection = toPublicStream(selection.stream, localUrl, bufferGeneration, notes, generation, liveLowLatency, liveRetainSeconds)
         this.activeSlots.set(role, {
           generation,
           bufferGeneration,
@@ -1878,7 +1926,15 @@ export class Acquisition implements AcquisitionService {
           if (lastResolvedStream.quality !== undefined) triedHuyaQualities.add(lastResolvedStream.quality)
           if (attemptQuality && attemptQuality !== 'auto') triedHuyaQualities.add(attemptQuality)
           const latestQualities = lastResolvedStream.qualities ?? attemptFirst.stream.qualities ?? []
-          let nextCandidates = orderHuyaFallbackQualities(latestQualities, triedHuyaQualities, false, false, options.preferHighestQuality === true)
+          const compactAutoFallback = Boolean(options.compactStream && (!quality || quality === 'auto'))
+          let nextCandidates = orderHuyaFallbackQualities(
+            latestQualities,
+            triedHuyaQualities,
+            false,
+            false,
+            options.preferHighestQuality === true,
+            compactAutoFallback,
+          )
           if (nextCandidates.length > 0) {
             deniedHuyaLabel ??= qualityLabel(lastResolvedStream, attemptQuality)
             deniedHuyaReason = huyaAuthDenied ? 'auth' : (deniedHuyaReason ?? 'unavailable')
@@ -1917,7 +1973,14 @@ export class Acquisition implements AcquisitionService {
               if (resolvedCandidate.failure.code === 'unsupported-url') {
                 // Prune all disappeared tiers in one shot from the refreshed room menu.
                 if (resolvedCandidate.failure.availableQualities) {
-                  nextCandidates = orderHuyaFallbackQualities(resolvedCandidate.failure.availableQualities, triedHuyaQualities, false, false, options.preferHighestQuality === true)
+                  nextCandidates = orderHuyaFallbackQualities(
+                    resolvedCandidate.failure.availableQualities,
+                    triedHuyaQualities,
+                    false,
+                    false,
+                    options.preferHighestQuality === true,
+                    compactAutoFallback,
+                  )
                 }
                 continue
               }
@@ -2218,13 +2281,16 @@ export class Acquisition implements AcquisitionService {
     return { ok: true, stream: structuredClone(updated) }
   }
 
-  async switchQuality(role: StreamId, quality: string): Promise<ResolveResult> {
+  async switchQuality(role: StreamId, quality: string, retainSeconds?: number): Promise<ResolveResult> {
     const activeSlot = this.activeSlots.get(role)
     const selected = activeSlot?.selection ?? this.pendingAttempts.get(role)?.selection
     const option = selected?.stream.qualities?.find(item => item.id === quality)
     if (!selected || !option) {
       return { ok: false, failure: { code: 'unsupported-url', message: '该片源没有此画质', hint: '请重新载入片源' } }
     }
+    const nextRetainSeconds = retainSeconds !== undefined && isValidBufferRetentionSeconds(retainSeconds)
+      ? retainSeconds
+      : selected.retainSeconds
     const platform = selected.stream.platform
     if (selected.stream.quality === quality || (platform !== 'huya' && platform !== 'bilibili')) {
       const diagnostic = platform === 'youtube' ? this.deps.diagnostics?.begin(role) : undefined
@@ -2235,6 +2301,8 @@ export class Acquisition implements AcquisitionService {
             preserveActive: true,
             reuseYoutubeCache: platform === 'youtube',
             ...(selected.preferHighestQuality !== undefined ? { preferHighestQuality: selected.preferHighestQuality } : {}),
+            ...(selected.compactStream !== undefined ? { compactStream: selected.compactStream } : {}),
+            ...(nextRetainSeconds !== undefined ? { retainSeconds: nextRetainSeconds } : {}),
             ...(selected.excludeVideoCodecs?.length ? { excludeVideoCodecs: selected.excludeVideoCodecs } : {}),
           },
         ))
@@ -2261,6 +2329,8 @@ export class Acquisition implements AcquisitionService {
         excludedHuyaQualities: triedHuya,
         huyaFallbackBudget: huyaBudget,
         ...(selected.preferHighestQuality !== undefined ? { preferHighestQuality: selected.preferHighestQuality } : {}),
+        ...(selected.compactStream !== undefined ? { compactStream: selected.compactStream } : {}),
+        ...(nextRetainSeconds !== undefined ? { retainSeconds: nextRetainSeconds } : {}),
       },
     )
     const generation = this.latestGenerations.get(role)
@@ -2298,6 +2368,8 @@ export class Acquisition implements AcquisitionService {
           allowHuyaAuthFallback: false,
           allowBilibiliCodecFallback: true,
           ...(selected.preferHighestQuality !== undefined ? { preferHighestQuality: selected.preferHighestQuality } : {}),
+          ...(selected.compactStream !== undefined ? { compactStream: selected.compactStream } : {}),
+          ...(selected.retainSeconds !== undefined ? { retainSeconds: selected.retainSeconds } : {}),
         },
       )
       const restoreGeneration = this.latestGenerations.get(role)
@@ -2344,6 +2416,8 @@ export class Acquisition implements AcquisitionService {
           huyaFallbackBudget: huyaBudget,
           deniedHuyaLabel: option.label,
           ...(selected.preferHighestQuality !== undefined ? { preferHighestQuality: selected.preferHighestQuality } : {}),
+          ...(selected.compactStream !== undefined ? { compactStream: selected.compactStream } : {}),
+          ...(nextRetainSeconds !== undefined ? { retainSeconds: nextRetainSeconds } : {}),
         },
       )
       const fallbackGeneration = this.latestGenerations.get(role)
@@ -2565,10 +2639,16 @@ export class Acquisition implements AcquisitionService {
     }
   }
 
-  async restart(role: StreamId, options?: { excludeVideoCodecs?: readonly YouTubeLowBitrateCodec[] }): Promise<ResolveResult> {
+  async restart(
+    role: StreamId,
+    options?: { excludeVideoCodecs?: readonly YouTubeLowBitrateCodec[]; retainSeconds?: number },
+  ): Promise<ResolveResult> {
     const selected = this.activeSlots.get(role)?.selection
     if (!selected) return refusal('播放会话尚未就绪')
     const excludeVideoCodecs = mergeExcludeVideoCodecs(selected.excludeVideoCodecs, options?.excludeVideoCodecs)
+    const nextRetainSeconds = options?.retainSeconds !== undefined && isValidBufferRetentionSeconds(options.retainSeconds)
+      ? options.retainSeconds
+      : selected.retainSeconds
     let targetQuality = selected.quality
     if (selected.stream.platform === 'youtube' && excludeVideoCodecs?.length) {
       const excludedSet = new Set<string>(excludeVideoCodecs)
@@ -2589,6 +2669,8 @@ export class Acquisition implements AcquisitionService {
       selected.stream.sourceRoom,
       excludeVideoCodecs,
       selected.preferHighestQuality,
+      selected.compactStream,
+      nextRetainSeconds,
     )
   }
 
@@ -2636,7 +2718,6 @@ export class Acquisition implements AcquisitionService {
             loginSource: yt.loginSource ?? null,
             nickname: yt.nickname ?? null,
             expiresAt: yt.expiresAt ?? null,
-            cookieCount: yt.cookieCount,
             hasSessionCookies: Boolean(yt.hasSessionCookies),
             authKeysPresent: [...(yt.authKeysPresent ?? [])].sort(),
           }
@@ -2879,6 +2960,7 @@ export class Acquisition implements AcquisitionService {
       excludeEndpoints?: ReadonlySet<string>
       preferHardwareCodecs?: boolean
       preferHighestQuality?: boolean
+      compactStream?: boolean
       excludeVideoCodecs?: readonly YouTubeLowBitrateCodec[]
       excludeFormatIds?: ReadonlySet<string>
       youtubeAdaptive?: boolean
@@ -2895,6 +2977,7 @@ export class Acquisition implements AcquisitionService {
     const result = await resolveStream(input, {
       ...resolver, quality, preferAdaptive, hlsOnly,
       ...(extra.preferHighestQuality !== undefined ? { preferHighestQuality: extra.preferHighestQuality } : {}),
+      ...(extra.compactStream ? { compactStream: true } : {}),
       ...(preferLowBitrateCodec ? { preferLowBitrateCodec: true } : {}),
       ...(extra.preferHardwareCodecs === false ? { preferHardwareCodecs: false } : {}),
       ...(extra.excludeVideoCodecs?.length ? { excludeVideoCodecs: extra.excludeVideoCodecs } : {}),
@@ -3155,6 +3238,7 @@ function bufferStreamMetadata(stream: ResolvedStream): BufferStreamMetadata {
     ...(stream.audioCodec ? { audioCodec: stream.audioCodec } : {}),
     ...(stream.qualities ? { qualities: structuredClone(stream.qualities) } : {}),
     ...(stream.bufferGeneration !== undefined ? { bufferGeneration: stream.bufferGeneration } : {}),
+    ...(stream.bufferRetainSeconds !== undefined ? { bufferRetainSeconds: stream.bufferRetainSeconds } : {}),
     ...(stream.producerId !== undefined ? { producerId: stream.producerId } : {}),
     ...(stream.lowLatency ? { lowLatency: true } : {}),
     ...(stream.notes !== undefined ? { notes: sanitizeStreamNotes(stream.notes) } : {}),
@@ -3168,6 +3252,7 @@ function toPublicStream(
   notes: string[],
   producerId: number,
   lowLatency?: boolean,
+  bufferRetainSeconds?: number,
 ): ResolvedStream {
   const {
     headers: _headers,
@@ -3185,6 +3270,7 @@ function toPublicStream(
     kind: 'hls',
     requiresProxy: false,
     bufferGeneration,
+    ...(bufferRetainSeconds !== undefined ? { bufferRetainSeconds } : {}),
     producerId,
     ...(lowLatency ? { lowLatency: true } : {}),
     notes,

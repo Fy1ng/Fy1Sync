@@ -5,7 +5,7 @@ import { EventEmitter } from 'node:events'
 import { createHash } from 'node:crypto'
 import type { spawn } from 'node:child_process'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { launchApplicationInstaller, supportsApplicationInstall } from './applicationInstaller'
+import { InstallerAuthorizationRevokedError, launchApplicationInstaller, supportsApplicationInstall } from './applicationInstaller'
 
 const roots: string[] = []
 afterEach(() => {
@@ -64,5 +64,41 @@ describe('explicit full application installer launch', () => {
     expect(supportsApplicationInstall({ ...options, packaged: false })).toBe(false)
     expect(supportsApplicationInstall({ ...options, platform: 'darwin' })).toBe(false)
     expect(supportsApplicationInstall({ ...options, arch: 'arm64' })).toBe(false)
+  })
+  it('serializes post-hash authorization check with spawn inside runWithInstallLock and aborts on revocation', async () => {
+    const f = fixture()
+    const order: string[] = []
+    const launch = vi.fn(() => {
+      order.push('spawn')
+      const child = Object.assign(new EventEmitter(), { unref: vi.fn() })
+      queueMicrotask(() => child.emit('spawn'))
+      return child
+    })
+    await expect(launchApplicationInstaller(f.root, f.installer, launch as unknown as typeof spawn, {
+      runWithInstallLock: fn => {
+        order.push('lock-enter')
+        try { return fn() } finally { order.push('lock-exit') }
+      },
+      verifyBeforeSpawn: () => {
+        order.push('verify')
+        return false
+      },
+    })).rejects.toBeInstanceOf(InstallerAuthorizationRevokedError)
+    expect(launch).not.toHaveBeenCalled()
+    expect(order).toEqual(['lock-enter', 'verify', 'lock-exit'])
+
+    order.length = 0
+    await launchApplicationInstaller(f.root, f.installer, launch as unknown as typeof spawn, {
+      runWithInstallLock: fn => {
+        order.push('lock-enter')
+        try { return fn() } finally { order.push('lock-exit') }
+      },
+      verifyBeforeSpawn: () => {
+        order.push('verify')
+        return true
+      },
+    })
+    expect(launch).toHaveBeenCalledOnce()
+    expect(order).toEqual(['lock-enter', 'verify', 'spawn', 'lock-exit'])
   })
 })

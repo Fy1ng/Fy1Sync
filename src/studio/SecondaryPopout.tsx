@@ -45,9 +45,36 @@ export const SECONDARY_POPOUT_READY_EVENT = 'fy1sync:secondary-popout-ready'
 
 const RVFC_STALE_FALLBACK_MS = 120
 const MIN_TIME_ONLY_INTERVAL_MS = 15
-const BACKUP_TICK_INTERVAL_MS = 33
-const BACKUP_TICK_STALE_MS = 45
+const BACKUP_TICK_INTERVAL_MS = 250
+const BACKUP_TICK_STALE_MS = 220
 const FULLSCREEN_BAR_IDLE_MS = 2_000
+
+/**
+ * Cap the popout mirror canvas backing store to the actual displayed size × DPR (never exceeding
+ * the source video resolution) so small popout windows avoid full-4K/1080p per-frame GPU blits.
+ * Falls back to full source resolution when display dimensions are not yet measured (e.g. jsdom).
+ */
+export function computePopoutCanvasSize(
+  videoWidth: number,
+  videoHeight: number,
+  displayWidth: number,
+  displayHeight: number,
+  dpr: number,
+): { width: number; height: number } {
+  const safeVideoW = Math.max(1, Math.round(videoWidth))
+  const safeVideoH = Math.max(1, Math.round(videoHeight))
+  if (!(displayWidth > 0) || !(displayHeight > 0)) {
+    return { width: safeVideoW, height: safeVideoH }
+  }
+  const safeDpr = Number.isFinite(dpr) && dpr > 0 ? Math.min(4, dpr) : 1
+  const targetMaxW = Math.max(64, Math.ceil(displayWidth * safeDpr))
+  const targetMaxH = Math.max(64, Math.ceil(displayHeight * safeDpr))
+  const scale = Math.min(1, targetMaxW / safeVideoW, targetMaxH / safeVideoH)
+  return {
+    width: Math.max(1, Math.round(safeVideoW * scale)),
+    height: Math.max(1, Math.round(safeVideoH * scale)),
+  }
+}
 
 const SHIFT_MODIFIER_ACTIONS: ReadonlySet<ShortcutAction> = new Set([
   'seekBack',
@@ -1027,8 +1054,13 @@ function PopoutContent({
         return
       }
       const now = performance.now()
-      const width = video.videoWidth
-      const height = video.videoHeight
+      const { width, height } = computePopoutCanvasSize(
+        video.videoWidth,
+        video.videoHeight,
+        canvas.clientWidth,
+        canvas.clientHeight,
+        childWindow.devicePixelRatio || 1,
+      )
       const mediaTime = video.currentTime
       const frameCount = explicitFrameCount ?? readVideoFrameCount()
       const dimensionsChanged = lastBlank || width !== lastWidth || height !== lastHeight
@@ -1068,14 +1100,63 @@ function PopoutContent({
       } catch { /* Transient decode/teardown states must not terminate the mirror loop. */ }
     }
 
+    let staleTimer: ReturnType<typeof setTimeout> | null = null
+    let lastRvfcRegisterMs = -Infinity
+    const hasRvfc = (): boolean => typeof video.requestVideoFrameCallback === 'function'
+    const isRvfcFresh = (now = performance.now()): boolean =>
+      hasRvfc() && lastRvfcMs > 0 && now - lastRvfcMs < RVFC_STALE_FALLBACK_MS
+    const cancelRaf = (): void => {
+      if (rafId !== null) {
+        try { childWindow.cancelAnimationFrame(rafId) } catch { /* Window may be closed. */ }
+        rafId = null
+      }
+    }
+    const clearStaleTimer = (): void => {
+      if (staleTimer !== null) {
+        clearTimeout(staleTimer)
+        staleTimer = null
+      }
+    }
+    const reregisterRvfc = (): void => {
+      if (cancelled || !hasRvfc()) return
+      if (rvfcId !== null && typeof video.cancelVideoFrameCallback === 'function') {
+        try { video.cancelVideoFrameCallback(rvfcId) } catch { /* Ignore detached element. */ }
+        rvfcId = null
+      }
+      scheduleFrame()
+    }
+    const armRvfcStaleDeadline = (): void => {
+      clearStaleTimer()
+      if (cancelled || !hasRvfc()) return
+      staleTimer = setTimeout(() => {
+        staleTimer = null
+        if (cancelled) return
+        try {
+          if (childWindow.closed || childWindow.document.visibilityState === 'hidden') return
+        } catch {
+          return
+        }
+        if (!isRvfcFresh()) {
+          // If the browser silently dropped the pending rVFC handle while playing, re-arm it alongside rAF fallback.
+          if (!video.paused) reregisterRvfc()
+          pollFallback()
+          if (!video.paused) scheduleRaf()
+        }
+      }, RVFC_STALE_FALLBACK_MS)
+    }
+
     const scheduleFrame = (): void => {
       if (cancelled || rvfcId !== null) return
       if (typeof video.requestVideoFrameCallback === 'function') {
         try {
+          lastRvfcRegisterMs = performance.now()
           rvfcId = video.requestVideoFrameCallback((_now, metadata) => {
             rvfcId = null
             if (cancelled) return
             lastRvfcMs = performance.now()
+            // Once healthy rVFC takes over after initial mount, cancel fallback rAF so 360-720Hz displays do not spin idly.
+            if (lastTickWallMs > 0) cancelRaf()
+            armRvfcStaleDeadline()
             const presented = typeof metadata?.presentedFrames === 'number' ? metadata.presentedFrames : undefined
             draw(true, presented)
             scheduleFrame()
@@ -1086,20 +1167,19 @@ function PopoutContent({
       }
     }
 
-    const pollFallback = (): void => {
-      if (cancelled) return
+    const pollFallback = (): boolean => {
+      if (cancelled) return false
       const now = performance.now()
       lastTickWallMs = now
-      const hasRvfc = typeof video.requestVideoFrameCallback === 'function'
-      const rvfcFresh = hasRvfc && lastRvfcMs > 0 && now - lastRvfcMs < RVFC_STALE_FALLBACK_MS
+      const rvfcFresh = isRvfcFresh(now)
       if (!rvfcFresh) {
         draw(false)
       }
+      return rvfcFresh
     }
 
-    const tick = (): void => {
-      if (cancelled) return
-      pollFallback()
+    const scheduleRaf = (): void => {
+      if (cancelled || rafId !== null) return
       try {
         rafId = childWindow.requestAnimationFrame(tick)
       } catch {
@@ -1107,24 +1187,49 @@ function PopoutContent({
       }
     }
 
-    const onVideoUpdate = (event: Event): void => {
-      // Reloading a stream during quality switch or reconnect can cancel a pending rVFC handle.
-      if ((event.type === 'loadeddata' || event.type === 'canplay' || event.type === 'playing') && rvfcId === null) {
-        scheduleFrame()
+    const tick = (): void => {
+      rafId = null
+      if (cancelled) return
+      const rvfcFresh = pollFallback()
+      if (rvfcFresh) {
+        armRvfcStaleDeadline()
+        return
       }
+      if (!video.paused) scheduleRaf()
+    }
+
+    const onVideoUpdate = (event: Event): void => {
+      // Reloading a stream or resuming from pause can leave a silently dropped pending rVFC handle.
+      if (event.type === 'loadeddata' || event.type === 'canplay' || event.type === 'playing') {
+        const now = performance.now()
+        if (rvfcId === null) {
+          scheduleFrame()
+          if (!video.paused) armRvfcStaleDeadline()
+        } else if (!video.paused && !isRvfcFresh(now) && now - lastRvfcRegisterMs >= RVFC_STALE_FALLBACK_MS) {
+          reregisterRvfc()
+          armRvfcStaleDeadline()
+        }
+        if (!video.paused && !isRvfcFresh(now)) {
+          scheduleRaf()
+        }
+      }
+      draw(true)
+    }
+    const onPopoutResize = (): void => {
       draw(true)
     }
     const events = ['loadedmetadata', 'loadeddata', 'canplay', 'resize', 'seeked', 'playing', 'pause', 'emptied'] as const
     for (const name of events) video.addEventListener(name, onVideoUpdate)
+    const resizeObserver = typeof ResizeObserver === 'function' ? new ResizeObserver(onPopoutResize) : null
+    resizeObserver?.observe(canvas)
+    try { childWindow.addEventListener('resize', onPopoutResize) } catch { /* Ignore closed window. */ }
 
     draw(true)
     scheduleFrame()
-    try {
-      rafId = childWindow.requestAnimationFrame(tick)
-    } catch {
-      rafId = null
-    }
-    // Backup timer continues polling decoded frames if shared-process rAF pauses transiently.
+    if (!video.paused) armRvfcStaleDeadline()
+    scheduleRaf()
+    // Low-frequency watchdog re-registers stale rVFC handles even while rAF fallback is running,
+    // and continues polling decoded frames if both rVFC and shared-process rAF pause transiently.
     backupTimer = setInterval(() => {
       if (cancelled) return
       try {
@@ -1132,18 +1237,26 @@ function PopoutContent({
       } catch {
         return
       }
-      if (performance.now() - lastTickWallMs >= BACKUP_TICK_STALE_MS) {
+      const now = performance.now()
+      if (isRvfcFresh(now)) return
+      if (!video.paused && now - lastRvfcRegisterMs >= 1_000) {
+        reregisterRvfc()
+      }
+      if (now - lastTickWallMs >= BACKUP_TICK_STALE_MS) {
+        if (!video.paused && now - lastRvfcRegisterMs >= RVFC_STALE_FALLBACK_MS) reregisterRvfc()
         pollFallback()
+        if (!video.paused) scheduleRaf()
       }
     }, BACKUP_TICK_INTERVAL_MS)
 
     return () => {
       cancelled = true
       for (const name of events) video.removeEventListener(name, onVideoUpdate)
+      resizeObserver?.disconnect()
+      try { childWindow.removeEventListener('resize', onPopoutResize) } catch { /* Ignore closed window. */ }
+      clearStaleTimer()
       if (backupTimer !== null) clearInterval(backupTimer)
-      if (rafId !== null) {
-        try { childWindow.cancelAnimationFrame(rafId) } catch { /* Window may be closed. */ }
-      }
+      cancelRaf()
       if (rvfcId !== null && typeof video.cancelVideoFrameCallback === 'function') {
         try { video.cancelVideoFrameCallback(rvfcId) } catch { /* Ignore detached element. */ }
       }

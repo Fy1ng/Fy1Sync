@@ -108,6 +108,7 @@ async function startMockRtmpServer(options: MockRtmpServerOptions = {}) {
   const handleConnection = (socket: Socket) => {
     seen.connections++
     activeSockets.add(socket)
+    socket.on('error', () => {})
     socket.once('close', () => activeSockets.delete(socket))
     const parser = new RtmpChunkParser()
     let raw = Buffer.alloc(0)
@@ -1003,6 +1004,7 @@ describe('RTMP / RTMPS pull client protocol, ending semantics, redirects and sec
     const connectTargets: string[] = []
     const proxy = createTcpServer(client => {
       activeSockets.add(client)
+      client.on('error', () => {})
       client.once('close', () => activeSockets.delete(client))
       let buf = Buffer.alloc(0)
       client.on('data', function onHeader(chunk) {

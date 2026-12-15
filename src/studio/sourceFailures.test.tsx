@@ -5,7 +5,8 @@ import { apiClient } from '../app/apiClient'
 import { Session } from '../app/session'
 import { SessionProvider } from '../app/SessionContext'
 import { Intake } from './Intake'
-import { deriveProblemActions, SourceLoaderProvider } from './sources'
+import { deriveProblemActions, SourceIssue, SourceLoaderProvider, useSourceLoader } from './sources'
+import { FeedbackEntryProvider } from '../ui/feedbackEntry'
 import { translateHlsError } from '../media/hlsController'
 
 const sessions: Session[] = []
@@ -190,5 +191,48 @@ describe('source failure explanations', () => {
 
     const decodeError = translateHlsError(fakeHls, { fatal: true, type: 'mediaError', details: 'bufferAppendError' })
     expect(deriveProblemActions(null, decodeError, idleLoad)).toMatchObject({ canOpenDecoding: true, canRetryPlain: true })
+  })
+
+  it('shows 反馈问题 on SourceIssue only for technical failures and hides it for self-explanatory not-live outcomes', async () => {
+    const onOpenFeedback = vi.fn()
+    const invoke = vi.fn()
+      .mockResolvedValueOnce({ ok: true, value: { ok: false, failure: { code: 'not-live', message: '直播当前未开始' } } })
+      .mockResolvedValueOnce({ ok: true, value: { ok: false, failure: { code: 'upstream-error', message: '解析服务返回异常', detail: { status: 502 } } } })
+    vi.stubGlobal('streamSyncer', {
+      invoke: invoke as unknown as StreamSyncerBridge['invoke'],
+      subscribeDanmaku: () => () => {},
+    } satisfies StreamSyncerBridge)
+    const session = new Session({ createSampler: () => null })
+    sessions.push(session)
+
+    function Trigger() {
+      const loader = useSourceLoader()
+      return <>
+        <button type="button" onClick={() => void loader.loadInput('official', 'https://live.bilibili.com/6')}>载入</button>
+        <SourceIssue role="official" />
+      </>
+    }
+
+    render(
+      <SessionProvider session={session}>
+        <FeedbackEntryProvider onOpenFeedback={onOpenFeedback}>
+          <SourceLoaderProvider>
+            <Trigger />
+          </SourceLoaderProvider>
+        </FeedbackEntryProvider>
+      </SessionProvider>,
+    )
+
+    fireEvent.click(screen.getByRole('button', { name: '载入' }))
+    expect(await screen.findByText('直播当前未开始')).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: '反馈问题' })).toBeNull()
+
+    fireEvent.click(screen.getByRole('button', { name: '载入' }))
+    expect(await screen.findByText('解析服务返回异常')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: '反馈问题' }))
+    expect(onOpenFeedback).toHaveBeenCalledExactlyOnceWith({
+      summary: '解析服务返回异常',
+      detail: expect.objectContaining({ code: 'upstream-error', detail: expect.objectContaining({ detail: { status: 502 } }) }),
+    })
   })
 })

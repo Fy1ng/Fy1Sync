@@ -572,8 +572,25 @@ describe('auto-align live-lag recovery prompt and one-click retry', () => {
     expect(session.flush().appliedRewind).toEqual({ official: 10, commentary: 0 })
   })
 
-  it('rejects align-live-lag on forward VOD clamp, unrecoverable >60 s gaps, mixed VOD residual >60 s, insufficient peer lag, or equal no-match lag', async () => {
-    // 1. >60 s with only 5 s live lag -> post-sync gap still 70 s (> 60 s): no prompt.
+  it('rejects align-live-lag on forward VOD clamp, unrecoverable >limit gaps, mixed VOD residual >limit, insufficient peer lag, or equal no-match lag', async () => {
+    // 1. Default 180 s retention: >180 s gap with only 5 s live lag -> post-sync gap still 190 s (> 180 s): no prompt.
+    await liveHarness({
+      official: { start: 100, end: 400, current: 397 },
+      commentary: { start: 50, end: 350, current: 342 },
+      measureFrames: async () => ({
+        samples: { official: 120, commentary: 120 },
+        reason: 'offset-out-of-range',
+        measuredResidualSeconds: 195,
+        measuredOffsetSeconds: 195,
+        limitSeconds: 180,
+        message: '两路相差约 195 秒（最多支持 180 秒），请确认是同一局或先追新',
+      }),
+    })
+    await session.syncNow()
+    expect(session.flush().playbackRecovery).toBeNull()
+    session.dispose()
+
+    // 1b. Configured 60 s retention: 75 s gap with only 5 s live lag -> post-sync gap still 70 s (> 60 s): no prompt.
     await liveHarness({
       official: { start: 100, end: 200, current: 197 },
       commentary: { start: 50, end: 150, current: 142 },
@@ -582,47 +599,51 @@ describe('auto-align live-lag recovery prompt and one-click retry', () => {
         reason: 'offset-out-of-range',
         measuredResidualSeconds: 75,
         measuredOffsetSeconds: 75,
+        limitSeconds: 60,
         message: '两路相差约 75 秒（最多支持 60 秒），请确认是同一局或先追新',
       }),
     })
+    session.updateSettings({ bufferRetentionSeconds: 60 })
     await session.syncNow()
     expect(session.flush().playbackRecovery).toBeNull()
     session.dispose()
 
-    // 2. Mixed VOD (official rewound 20 s) + live commentary lagging 10 s, residual 65 s -> post-sync total 75 s (> 60 s): no prompt.
+    // 2. Mixed VOD (official rewound 20 s) + live commentary lagging 10 s, residual 185 s -> post-sync total 195 s (> 180 s): no prompt.
     session = new Session({
       measureFrames: async () => ({
         samples: { official: 120, commentary: 120 },
         reason: 'offset-out-of-range',
-        measuredResidualSeconds: 65,
-        measuredOffsetSeconds: 85,
-        message: '两路相差约 85 秒（最多支持 60 秒），请确认是同一局或先追新',
+        measuredResidualSeconds: 185,
+        measuredOffsetSeconds: 205,
+        limitSeconds: 180,
+        message: '两路相差约 205 秒（最多支持 180 秒），请确认是同一局或先追新',
       }),
     })
     await session.loadSource('official', source)
     await session.loadSource('commentary', source)
     primeMediaElement(session.engine.element('official'), { duration: 600, currentTime: 100 })
-    primeMediaElement(session.engine.element('commentary'), { duration: Infinity, seekableStart: 0, seekableEnd: 150, currentTime: 137 })
+    primeMediaElement(session.engine.element('commentary'), { duration: Infinity, seekableStart: 0, seekableEnd: 350, currentTime: 337 })
     await session.setPlaying(true)
     await session.applyOffset(20)
     await session.syncNow()
     expect(session.flush().playbackRecovery).toBeNull()
     session.dispose()
 
-    // 2b. Mixed VOD (commentary VOD rewound 30 s) + live official lagging 15 s, residual 65 s ->
-    // post-sync total is 50 s (<= 60 s) BUT post-sync playhead residual is 80 s (> 60 s): no prompt.
+    // 2b. Mixed VOD (commentary VOD rewound 30 s) + live official lagging 15 s, residual 185 s ->
+    // post-sync total is 170 s (<= 180 s) BUT post-sync playhead residual is 200 s (> 180 s): no prompt.
     session = new Session({
       measureFrames: async () => ({
         samples: { official: 120, commentary: 120 },
         reason: 'offset-out-of-range',
-        measuredResidualSeconds: 65,
-        measuredOffsetSeconds: 35,
-        message: '两路相差约 65 秒（最多支持 60 秒），请确认是同一局或先追新',
+        measuredResidualSeconds: 185,
+        measuredOffsetSeconds: 155,
+        limitSeconds: 180,
+        message: '两路相差约 185 秒（最多支持 180 秒），请确认是同一局或先追新',
       }),
     })
     await session.loadSource('official', source)
     await session.loadSource('commentary', source)
-    primeMediaElement(session.engine.element('official'), { duration: Infinity, seekableStart: 0, seekableEnd: 200, currentTime: 182 })
+    primeMediaElement(session.engine.element('official'), { duration: Infinity, seekableStart: 0, seekableEnd: 400, currentTime: 382 })
     primeMediaElement(session.engine.element('commentary'), { duration: 600, currentTime: 100 })
     await session.setPlaying(true)
     await session.applyOffset(-30)
@@ -2952,5 +2973,451 @@ describe('manual sub-GOP smooth fine-tuning and keyframe-snap residual recovery'
     await stepPlayback(10_000)
     expect(session.flush().manualNudging).toBe(false)
     expect(Math.abs(session.flush().offsetSeconds - 1.5)).toBeLessThanOrEqual(0.05)
+  })
+
+  it('reconciles physically impossible live appliedRewind before manual syncNow and on normal live-edge sync', async () => {
+    vi.useFakeTimers()
+    let clock = 10_000
+    const observedAppliedOffsets: number[] = []
+    const measureFrames = vi.fn(async (request: FrameMeasureRequest): Promise<FrameMeasurement> => {
+      observedAppliedOffsets.push(request.appliedOffsetSeconds)
+      return {
+        samples: { official: 40, commentary: 40 },
+        estimate: {
+          status: 'ok',
+          residualSeconds: 0,
+          totalOffsetSeconds: request.appliedOffsetSeconds,
+          direction: 'none',
+          rewindSeconds: 0,
+          confidence: 0.96,
+          officialAnchorSpread: 0.01,
+          commentaryAnchorSpread: 0.01,
+          officialEvents: 40,
+          commentaryEvents: 40,
+        },
+      }
+    })
+    session = new Session({
+      createSampler: () => null,
+      measureFrames,
+      now: () => clock,
+      monotonicNow: () => clock,
+    })
+    await session.loadSource('official', source)
+    await session.loadSource('commentary', source)
+    const official = session.engine.element('official')
+    const commentary = session.engine.element('commentary')
+    primeMediaElement(official, { duration: Infinity, seekableStart: 100, seekableEnd: 200, currentTime: 197 })
+    primeMediaElement(commentary, { duration: Infinity, seekableStart: 50, seekableEnd: 160, currentTime: 157 })
+    await session.setPlaying(true)
+
+    // Rewind official by 40 s (197 -> 157), then simulate an unrecorded live-edge snap back to 197
+    // (only 3 s behind seekableEnd=200, making applied.official=40 physically impossible).
+    await session.applyOffset(40)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(session.flush().appliedRewind.official).toBe(40)
+    primeMediaElement(official, { duration: Infinity, seekableStart: 100, seekableEnd: 200, currentTime: 197 })
+
+    // Manual syncNow() MUST reconcile applied.official down to <= 3 s before calling measureFrames,
+    // preventing stale applied=40 + real residual=30 from falsely failing >60s offset-out-of-range!
+    const running = session.syncNow()
+    for (let i = 0; i < 20; i += 1) {
+      clock += 100
+      primeMediaElement(official, { duration: Infinity, seekableStart: 100, seekableEnd: 200 + i * 0.1, currentTime: official.currentTime + 0.1 })
+      primeMediaElement(commentary, { duration: Infinity, seekableStart: 50, seekableEnd: 160 + i * 0.1, currentTime: commentary.currentTime + 0.1 })
+      await vi.advanceTimersByTimeAsync(100)
+    }
+    const result = await running
+    expect(result.phase).toBe('done')
+    expect(observedAppliedOffsets[0]).toBeLessThanOrEqual(3)
+    expect(session.flush().appliedRewind.official).toBeLessThanOrEqual(3)
+
+    // Repeated alignment-preserving normal syncPlaybackToLive when official's live tail stalls at
+    // currentTime MUST preserve alignment and never strip applied rewind to desync the pair!
+    primeMediaElement(official, { duration: Infinity, seekableStart: 100, seekableEnd: 210, currentTime: 207 })
+    primeMediaElement(commentary, { duration: Infinity, seekableStart: 50, seekableEnd: 170, currentTime: 167 })
+    await session.applyOffset(20)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(session.flush().appliedRewind.official).toBe(20)
+    // Simulate official's tail stalling at 190 while commentary keeps advancing to 180 (both remain aligned).
+    primeMediaElement(official, { duration: Infinity, seekableStart: 100, seekableEnd: 190, currentTime: 187 })
+    primeMediaElement(commentary, { duration: Infinity, seekableStart: 50, seekableEnd: 190, currentTime: 167 })
+    const commentaryBefore = commentary.currentTime
+    await session.syncPlaybackToLive('official', { immediate: true })
+    await session.syncPlaybackToLive('official', { immediate: true })
+    expect(session.flush().appliedRewind.official).toBe(20)
+    expect(commentary.currentTime).toBeCloseTo(commentaryBefore, 2)
+
+    // Independent live sync explicitly clears impossible stale rewind when already at live edge.
+    primeMediaElement(official, { duration: Infinity, seekableStart: 100, seekableEnd: 210, currentTime: 207 })
+    primeMediaElement(commentary, { duration: Infinity, seekableStart: 50, seekableEnd: 170, currentTime: 167 })
+    await session.syncPlaybackToLive('official', { immediate: true, independent: true })
+    expect(session.flush().appliedRewind.official).toBe(0)
+  })
+
+  it('cancels an in-flight auto-sync on onMediaReset so stale pre-reset appliedRewind cannot overwrite post-recovery reconciliation', async () => {
+    vi.useFakeTimers()
+    const { hlsLoader } = await import('../media/hlsController')
+    const originalLoad = hlsLoader.load
+    const fakeInstances: Array<{
+      handlers: Map<string, (...args: unknown[]) => void>
+      recoverMediaError: ReturnType<typeof vi.fn>
+    }> = []
+    class FakeHls {
+      static isSupported = () => true
+      static Events = {
+        MANIFEST_PARSED: 'manifestParsed',
+        LEVEL_LOADED: 'levelLoaded',
+        LEVEL_SWITCHING: 'levelSwitching',
+        LEVEL_SWITCHED: 'levelSwitched',
+        FRAG_CHANGED: 'fragChanged',
+        ERROR: 'error',
+      }
+      static ErrorTypes = { NETWORK_ERROR: 'networkError', MEDIA_ERROR: 'mediaError' }
+      handlers = new Map<string, (...args: unknown[]) => void>()
+      levels: unknown[] = []
+      media: HTMLVideoElement | null = null
+      currentLevel = -1
+      nextLevel = -1
+      liveSyncPosition: number | null = null
+      recoverMediaError = vi.fn()
+      destroy = vi.fn()
+      constructor() { fakeInstances.push(this) }
+      on(event: string, handler: (...args: unknown[]) => void) { this.handlers.set(event, handler) }
+      loadSource() {}
+      attachMedia(video: HTMLVideoElement) { this.media = video; video.src = 'blob:fake-hls' }
+    }
+    hlsLoader.load = async () => ({ default: FakeHls } as unknown as Awaited<ReturnType<typeof hlsLoader.load>>)
+    let clock = 10_000
+    let releaseVerify!: () => void
+    let measureCount = 0
+    const measureFrames = vi.fn(async (request: FrameMeasureRequest): Promise<FrameMeasurement> => {
+      measureCount += 1
+      if (measureCount === 1) {
+        return {
+          samples: { official: 40, commentary: 40 },
+          estimate: {
+            status: 'ok',
+            residualSeconds: 15,
+            totalOffsetSeconds: request.appliedOffsetSeconds + 15,
+            direction: 'official',
+            rewindSeconds: Math.abs(request.appliedOffsetSeconds + 15),
+            confidence: 0.96,
+            officialAnchorSpread: 0.01,
+            commentaryAnchorSpread: 0.01,
+            officialEvents: 40,
+            commentaryEvents: 40,
+          },
+        }
+      }
+      await new Promise<void>(resolve => { releaseVerify = resolve })
+      return { samples: { official: 0, commentary: 0 }, reason: 'interrupted', message: 'interrupted' }
+    })
+    try {
+      session = new Session({
+        createSampler: () => null,
+        measureFrames,
+        now: () => clock,
+        monotonicNow: () => clock,
+      })
+      const hlsSource = { ...source, kind: 'hls' as const, url: 'https://example.test/live.m3u8' }
+      await session.loadSource('official', hlsSource)
+      await session.loadSource('commentary', source)
+      const official = session.engine.element('official')
+      const commentary = session.engine.element('commentary')
+      primeMediaElement(official, { duration: Infinity, seekableStart: 100, seekableEnd: 200, currentTime: 197 })
+      primeMediaElement(commentary, { duration: Infinity, seekableStart: 50, seekableEnd: 160, currentTime: 157 })
+      await session.setPlaying(true)
+
+      const run = session.syncNow()
+      for (let i = 0; i < 12 && measureCount < 2; i += 1) {
+        clock += 100
+        primeMediaElement(official, { duration: Infinity, seekableStart: 100, seekableEnd: 200 + i * 0.1, currentTime: official.currentTime + 0.1 })
+        primeMediaElement(commentary, { duration: Infinity, seekableStart: 50, seekableEnd: 160 + i * 0.1, currentTime: commentary.currentTime + 0.1 })
+        await vi.advanceTimersByTimeAsync(100)
+      }
+      expect(measureCount).toBe(2)
+      expect(session.flush().appliedRewind.official).toBeCloseTo(15, 0)
+
+      // Fatal MEDIA_ERROR triggers onMediaReset (cancels in-flight syncNow) and recovers at live edge (199 of 202).
+      fakeInstances[0]!.handlers.get('error')?.('error', { type: 'mediaError', fatal: true, details: 'fragParsingError' })
+      primeMediaElement(official, { duration: Infinity, seekableStart: 100, seekableEnd: 202, currentTime: 199 })
+      official.dispatchEvent(new Event('playing'))
+      releaseVerify()
+      const res = await run
+      expect(res.failure?.kind).toBe('cancelled')
+      // Reconciled post-recovery rewind (<= 3 s) must NOT be overwritten back to pre-reset 15 s!
+      expect(session.flush().appliedRewind.official).toBeLessThanOrEqual(3)
+    } finally {
+      hlsLoader.load = originalLoad
+    }
+  })
+
+  it('defers media-reset live rewind reconciliation until seeked when onRecovered fires while seeking', async () => {
+    const { hlsLoader } = await import('../media/hlsController')
+    const originalLoad = hlsLoader.load
+    const fakeInstances: Array<{
+      handlers: Map<string, (...args: unknown[]) => void>
+      recoverMediaError: ReturnType<typeof vi.fn>
+    }> = []
+    class FakeHls {
+      static isSupported = () => true
+      static Events = {
+        MANIFEST_PARSED: 'manifestParsed',
+        LEVEL_LOADED: 'levelLoaded',
+        LEVEL_SWITCHING: 'levelSwitching',
+        LEVEL_SWITCHED: 'levelSwitched',
+        FRAG_CHANGED: 'fragChanged',
+        ERROR: 'error',
+      }
+      static ErrorTypes = { NETWORK_ERROR: 'networkError', MEDIA_ERROR: 'mediaError' }
+      handlers = new Map<string, (...args: unknown[]) => void>()
+      levels: unknown[] = []
+      media: HTMLVideoElement | null = null
+      currentLevel = -1
+      nextLevel = -1
+      liveSyncPosition: number | null = null
+      recoverMediaError = vi.fn()
+      destroy = vi.fn()
+      constructor() { fakeInstances.push(this) }
+      on(event: string, handler: (...args: unknown[]) => void) { this.handlers.set(event, handler) }
+      loadSource() {}
+      attachMedia(video: HTMLVideoElement) { this.media = video; video.src = 'blob:fake-hls' }
+    }
+    hlsLoader.load = async () => ({ default: FakeHls } as unknown as Awaited<ReturnType<typeof hlsLoader.load>>)
+    try {
+      session = new Session({ createSampler: () => null })
+      const hlsSource = { ...source, kind: 'hls' as const, url: 'https://example.test/live.m3u8' }
+      await session.loadSource('official', hlsSource)
+      const official = session.engine.element('official')
+      primeMediaElement(official, { duration: Infinity, seekableStart: 100, seekableEnd: 200, currentTime: 197 })
+      await session.seekPlaybackTo('official', 177)
+      expect(session.flush().appliedRewind.official).toBeCloseTo(20, 0)
+
+      // Fatal MEDIA_ERROR triggers onMediaReset, then HLS fires `canplay`/`playing` while `seeking` is still true.
+      fakeInstances[0]!.handlers.get('error')?.('error', { type: 'mediaError', fatal: true, details: 'fragParsingError' })
+      Object.defineProperty(official, 'seeking', { configurable: true, writable: true, value: true })
+      primeMediaElement(official, { duration: Infinity, seekableStart: 100, seekableEnd: 202, currentTime: 199 })
+      official.dispatchEvent(new Event('playing'))
+      await Promise.resolve()
+      // Still seeking -> reconciliation waits instead of dropping the pending reset flag.
+      expect(session.flush().appliedRewind.official).toBeCloseTo(20, 0)
+
+      // Once seeking settles and `seeked` fires, reconciliation clamps the impossible 20 s rewind to <= 3 s.
+      Object.defineProperty(official, 'seeking', { configurable: true, writable: true, value: false })
+      official.dispatchEvent(new Event('seeked'))
+      await Promise.resolve()
+      expect(session.flush().appliedRewind.official).toBeLessThanOrEqual(3)
+    } finally {
+      hlsLoader.load = originalLoad
+    }
+  })
+
+  it('reconciles stale impossible live rewind on queued unaligned syncPlaybackToLive', async () => {
+    session = new Session({ createSampler: () => null })
+    await session.loadSource('official', source)
+    const official = session.engine.element('official')
+    primeMediaElement(official, { duration: Infinity, seekableStart: 100, seekableEnd: 200, currentTime: 197 })
+    await session.seekPlaybackTo('official', 177)
+    expect(session.flush().appliedRewind.official).toBeCloseTo(20, 0)
+
+    // Unrecorded jump back to live edge leaves appliedRewind.official physically impossible.
+    primeMediaElement(official, { duration: Infinity, seekableStart: 100, seekableEnd: 202, currentTime: 199 })
+    // Queue a seek that becomes stale before dispatch, immediately followed by normal syncPlaybackToLive
+    // so syncPlaybackToLiveDetailed executes its queued unaligned no-seek branch.
+    const queuedSeek = session.seekPlaybackTo('official', 190)
+    const liveSync = session.syncPlaybackToLive('official')
+    await Promise.all([queuedSeek, liveSync])
+    expect(session.flush().appliedRewind.official).toBeLessThanOrEqual(3)
+  })
+
+  it('binds active local buffer retention to the mounted descriptor (next-load isolation) and ignores mismatched staged buffer states', async () => {
+    let bufferListener: ((state: import('../../electron/bufferManager').BufferState) => void) | undefined
+    let finishSwitch!: (value: unknown) => void
+    const switchQualityCalled = new Promise<void>(resolve => {
+      vi.stubGlobal('streamSyncer', {
+        invoke: vi.fn((method: string) => {
+          if (method === 'switchQuality') {
+            resolve()
+            return new Promise(done => { finishSwitch = done })
+          }
+          return Promise.resolve({ ok: true, value: {} })
+        }),
+        subscribeDanmaku: () => () => {},
+        subscribeBuffer: (cb: (state: import('../../electron/bufferManager').BufferState) => void) => {
+          bufferListener = cb
+          return () => { bufferListener = undefined }
+        },
+      })
+    })
+    try {
+      session = new Session({ createSampler: () => null })
+      const bufferedOfficial = {
+        ...source,
+        url: 'app://app/buffer/s1/official/g1/index.m3u8',
+        sourceQuality: '1080',
+        sourceQualities: [{ id: '1080', label: '原画' }, { id: '720', label: '超清' }],
+        producerId: 101,
+        bufferGeneration: 1,
+        bufferRetainSeconds: 180,
+      }
+      const bufferedCommentary = {
+        ...source,
+        url: 'app://app/buffer/s1/commentary/g1/index.m3u8',
+        producerId: 202,
+        bufferGeneration: 1,
+        bufferRetainSeconds: 300,
+      }
+      await session.loadSource('official', bufferedOfficial)
+      await session.loadSource('commentary', bufferedCommentary)
+      primeMediaElement(session.engine.element('official'), { duration: Infinity, seekableStart: 0, seekableEnd: 400, currentTime: 397 })
+      primeMediaElement(session.engine.element('commentary'), { duration: Infinity, seekableStart: 0, seekableEnd: 400, currentTime: 397 })
+
+      expect(session.flush().offsetLimits).toEqual({ official: 180, commentary: 300 })
+      expect(session.flush().autoAlignLimits).toEqual({ official: 180, commentary: 180 })
+
+      // Changing preference to 60 s does NOT alter mounted buffered streams ("下次生效").
+      session.updateSettings({ bufferRetentionSeconds: 60 })
+      expect(session.flush().offsetLimits).toEqual({ official: 180, commentary: 300 })
+
+      // Manual offset reaches full 300 s on commentary while clamping at 180 s on official.
+      await session.applyOffset(-260)
+      expect(session.flush().requestedOffsetSeconds).toBe(-260)
+      await session.applyOffset(260)
+      expect(session.flush().requestedOffsetSeconds).toBe(180)
+
+      // During an in-flight quality switch (qualityBusy=true), a committed/staged buffer state for g2 (60 s)
+      // updates bufferStates BEFORE g2 is mounted — the still-mounted g1 descriptor MUST keep 180 s!
+      const pendingSwitch = session.changeSourceQuality('official', '720')
+      await switchQualityCalled
+      // Identity-less `starting` state (no url, no stream metadata) must also NOT overwrite mounted 180 s descriptor.
+      bufferListener?.({
+        role: 'official',
+        state: 'starting',
+        seconds: 0,
+        retainSeconds: 30,
+      })
+      expect(session.flush().offsetLimits).toEqual({ official: 180, commentary: 300 })
+
+      bufferListener?.({
+        role: 'official',
+        state: 'ready',
+        seconds: 4,
+        retainSeconds: 60,
+        url: 'app://app/buffer/s1/official/g2/index.m3u8',
+        stream: { producerId: 101, bufferGeneration: 2, bufferRetainSeconds: 60 },
+      })
+      expect(session.flush().offsetLimits).toEqual({ official: 180, commentary: 300 })
+
+      // Once quality switch finishes and mounts g2 (60 s), official's effective retention switches cleanly to 60 s.
+      finishSwitch({
+        ok: true,
+        value: {
+          ok: true,
+          stream: {
+            platform: 'direct',
+            channel: 'test',
+            kind: 'progressive',
+            url: 'app://app/buffer/s1/official/g2/index.m3u8',
+            label: '测试',
+            requiresProxy: false,
+            quality: '720',
+            qualities: [{ id: '1080', label: '原画' }, { id: '720', label: '超清' }],
+            producerId: 101,
+            bufferGeneration: 2,
+            bufferRetainSeconds: 60,
+          },
+        },
+      })
+      await pendingSwitch
+      expect(session.flush().offsetLimits).toEqual({ official: 60, commentary: 300 })
+      expect(session.flush().autoAlignLimits).toEqual({ official: 60, commentary: 180 })
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('offers align-live-lag recovery under asymmetric limits even when sign flips to a larger magnitude within the opposite cap, and scales post-live-sync match window', async () => {
+    let call = 0
+    const measureFrames = vi.fn(async (request: FrameMeasureRequest): Promise<FrameMeasurement> => {
+      call += 1
+      if (call === 1) {
+        return {
+          samples: { official: 120, commentary: 120 },
+          reason: 'offset-out-of-range',
+          measuredResidualSeconds: 40,
+          measuredOffsetSeconds: 40,
+          limitSeconds: 30,
+          message: '两路相差约 40 秒（最多支持 30 秒），请确认是同一局或先追新',
+        }
+      }
+      const residual = request.fresh ? 0 : -60 - request.appliedOffsetSeconds
+      const total = request.appliedOffsetSeconds + residual
+      return {
+        samples: { official: 24, commentary: 24 },
+        estimate: {
+          status: 'ok',
+          residualSeconds: residual,
+          totalOffsetSeconds: total,
+          direction: Math.abs(total) <= 0.1 ? 'none' : total > 0 ? 'official' : 'commentary',
+          rewindSeconds: Math.abs(total) <= 0.1 ? 0 : Math.abs(total),
+          confidence: 0.96,
+          officialAnchorSpread: 0.01,
+          commentaryAnchorSpread: 0.01,
+          officialEvents: 24,
+          commentaryEvents: 24,
+        },
+      }
+    })
+    let mono = 10_000
+    session = new Session({ measureFrames, monotonicNow: () => mono })
+    await session.loadSource('official', {
+      ...source,
+      url: 'app://app/buffer/asym/official/g1/index.m3u8',
+      bufferRetainSeconds: 30,
+    })
+    await session.loadSource('commentary', {
+      ...source,
+      url: 'app://app/buffer/asym/commentary/g1/index.m3u8',
+      bufferRetainSeconds: 180,
+    })
+    for (const role of ['official', 'commentary'] as const) {
+      Object.defineProperty(session.engine.element(role), 'videoWidth', { configurable: true, value: 1920 })
+      Object.defineProperty(session.engine.element(role), 'videoHeight', { configurable: true, value: 1080 })
+    }
+    // Official at live edge (397/400), commentary lagging 100 s (297/400):
+    // Measured gap is +40 s (> official 30 s limit); syncing commentary to live shifts gap to -60 s,
+    // whose magnitude (60) is LARGER than 40 yet strictly within commentary's 180 s limit!
+    primeMediaElement(session.engine.element('official'), { duration: Infinity, seekableStart: 360, seekableEnd: 400, currentTime: 397 })
+    primeMediaElement(session.engine.element('commentary'), { duration: Infinity, seekableStart: 200, seekableEnd: 400, currentTime: 297 })
+    await session.setPlaying(true)
+    vi.spyOn(session.autoSync as unknown as { sleep(ms: number): Promise<void> }, 'sleep').mockImplementation(async ms => {
+      mono += ms
+      for (const role of ['official', 'commentary'] as const) {
+        const video = session.engine.element(role)
+        primeMediaElement(video, {
+          duration: Infinity,
+          seekableStart: role === 'official' ? 360 : 200,
+          seekableEnd: Math.max(400, video.currentTime + ms / 1000 * video.playbackRate),
+          currentTime: video.currentTime + ms / 1000 * video.playbackRate,
+        })
+      }
+    })
+
+    const failed = await session.syncNow()
+    expect(failed.failure?.kind).toBe('frame-match')
+    expect(session.flush().playbackRecovery).toMatchObject({
+      kind: 'align-live-lag',
+      reason: 'offset-out-of-range',
+      gapSeconds: 40,
+      limitSeconds: 30,
+    })
+
+    const recovered = await session.syncLiveAndAlign()
+    expect(recovered.phase).toBe('done')
+    expect(recovered.applied).toBe(true)
+    // Post-live-sync match window scales to max(autoAlignLimits) + 15 = 195 s!
+    expect(measureFrames.mock.calls[1]![0].windowMs).toBeGreaterThanOrEqual(195_000)
+    expect(session.flush().offsetSeconds).toBeCloseTo(-60, 1)
   })
 })

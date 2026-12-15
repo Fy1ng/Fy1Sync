@@ -15,15 +15,21 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react
 import { useSession, useSessionSnapshot } from '../app/SessionContext'
 import { shortcutTitle } from '../app/shortcuts'
 import type { PlaybackRecovery, Session, SessionSnapshot } from '../app/session'
-import { MAX_OFFSET_SECONDS, type SourceRole } from '../core/types'
+import { MAX_OFFSET_SECONDS, resolveOffsetLimits, type OffsetLimit, type SourceRole } from '../core/types'
 import { HoldButton, Icon, Popover, Segmented, Switch, usePopover } from './kit'
 import { canAnimateElement, EASE_OUT, EASE_SPRING } from './motion'
 import { NotificationRack, type PersistentNotice } from './NotificationCenter'
 import { ErrorText } from '../ui/ErrorDetails'
 import { useSourceLoader } from './sources'
+import {
+  AUTO_SWITCH_SENSITIVITY_OPTIONS,
+  formatCompactSensitivitySummary,
+} from './autoSwitchSensitivityUi'
 
-const clampOffset = (value: number): number =>
-  Math.round(Math.min(MAX_OFFSET_SECONDS, Math.max(-MAX_OFFSET_SECONDS, value)) * 100) / 100
+const clampOffset = (value: number, limit: OffsetLimit = MAX_OFFSET_SECONDS): number => {
+  const bounds = resolveOffsetLimits(limit)
+  return Math.round(Math.min(bounds.official, Math.max(-bounds.commentary, value)) * 100) / 100
+}
 
 export const nudgeStepFor = (shift: boolean, small: number, large: number): number => shift ? small : large
 
@@ -62,7 +68,7 @@ export function useNudge(): (direction: 'early' | 'late', size: number) => void 
     if (media.official.status === 'empty' || media.commentary.status === 'empty') return
     const base = pending.current ?? session.snapshot.requestedOffsetSeconds
     // Commentary early → hold the commentary back (more negative). Late → hold the picture.
-    const next = clampOffset(base + (direction === 'early' ? -size : size))
+    const next = clampOffset(base + (direction === 'early' ? -size : size), session.snapshot.offsetLimits)
     if (next === base) return
     pending.current = next
     void session.applyOffset(next)
@@ -75,7 +81,7 @@ export function SyncCapsule(): React.ReactNode {
   const nudge = useNudge()
   const modifier = useNudgeModifier()
   const editor = usePopover()
-  const { settings, autoSync } = snapshot
+  const { settings, autoSync, offsetLimits } = snapshot
   const requested = snapshot.requestedOffsetSeconds
   const shortfall = requested - snapshot.offsetSeconds
   const incomplete = Math.abs(shortfall) > 0.05
@@ -178,7 +184,7 @@ export function SyncCapsule(): React.ReactNode {
         className="capsule-nudge"
         label="回退画面"
         title={`${shortcutTitle(`回退画面 ${stepLabel}`, settings.shortcuts.nudgeBack, settings.shortcutsEnabled)}；按住 Shift 微调，长按连调`}
-        disabled={!paired || requested >= MAX_OFFSET_SECONDS}
+        disabled={!paired || requested >= offsetLimits.official}
         onPointerEnter={event => modifier.update(event.shiftKey)}
         onStep={(_held, keys) => move('late', keys)}
       >
@@ -198,7 +204,7 @@ export function SyncCapsule(): React.ReactNode {
           <span className="capsule-caption">{statusCaption}</span>
         </button>
         <Popover {...editor.popover} className="offset-editor" label="输入画面偏移">
-          <OffsetEditor value={requested} onDone={editor.close} />
+          <OffsetEditor value={requested} limits={offsetLimits} onDone={editor.close} />
         </Popover>
       </div>
 
@@ -206,7 +212,7 @@ export function SyncCapsule(): React.ReactNode {
         className="capsule-nudge"
         label="回退解说"
         title={`${shortcutTitle(`回退解说 ${stepLabel}`, settings.shortcuts.nudgeForward, settings.shortcutsEnabled)}；按住 Shift 微调，长按连调`}
-        disabled={!paired || requested <= -MAX_OFFSET_SECONDS}
+        disabled={!paired || requested <= -offsetLimits.commentary}
         onPointerEnter={event => modifier.update(event.shiftKey)}
         onStep={(_held, keys) => move('early', keys)}
       >
@@ -223,18 +229,27 @@ export function SyncCapsule(): React.ReactNode {
 }
 
 /** An exact alignment offset: which stream waits and by how many seconds. */
-function OffsetEditor({ value, onDone }: { value: number; onDone: () => void }): React.ReactNode {
+function OffsetEditor({
+  value,
+  limits,
+  onDone,
+}: {
+  value: number
+  limits: Record<SourceRole, number>
+  onDone: () => void
+}): React.ReactNode {
   const session = useSession()
   const [side, setSide] = useState<SourceRole>(value >= 0 ? 'official' : 'commentary')
   const [text, setText] = useState(value === 0 ? '' : Math.abs(value).toFixed(2).replace(/\.?0+$/, ''))
   const input = useRef<HTMLInputElement | null>(null)
   useEffect(() => { input.current?.select() }, [])
+  const maxForSide = side === 'official' ? limits.official : limits.commentary
   const seconds = Number(text.replace('，', '.').trim() || '0')
-  const valid = Number.isFinite(seconds) && seconds >= 0 && seconds <= MAX_OFFSET_SECONDS
+  const valid = Number.isFinite(seconds) && seconds >= 0 && seconds <= maxForSide
 
   const stepDraft = (delta: number): void => {
     const base = valid ? seconds : 0
-    const next = clampOffset((side === 'official' ? base : -base) + (side === 'official' ? delta : -delta))
+    const next = clampOffset((side === 'official' ? base : -base) + (side === 'official' ? delta : -delta), limits)
     const nextSide: SourceRole = next === 0 ? side : next > 0 ? 'official' : 'commentary'
     const abs = Math.abs(next)
     setSide(nextSide)
@@ -243,7 +258,7 @@ function OffsetEditor({ value, onDone }: { value: number; onDone: () => void }):
 
   const apply = (): void => {
     if (!valid) return
-    void session.applyOffset(clampOffset(side === 'official' ? seconds : -seconds))
+    void session.applyOffset(clampOffset(side === 'official' ? seconds : -seconds, limits))
     onDone()
   }
 
@@ -264,7 +279,7 @@ function OffsetEditor({ value, onDone }: { value: number; onDone: () => void }):
           </button>
         ))}
       </div>
-      {!valid && <p className="form-error">请输入 0 到 {MAX_OFFSET_SECONDS} 之间的数值</p>}
+      {!valid && <p className="form-error">请输入 0 到 {maxForSide} 之间的数值</p>}
       <div className="row-end">
         <button type="button" className="btn-quiet" onClick={() => { void session.resetOffset(); onDone() }}>清零</button>
         <button type="submit" className="btn-solid" disabled={!valid}>应用</button>
@@ -278,7 +293,13 @@ export function startAutoAlign(session: Session): void {
   void session.syncNow()
 }
 
-export function AutoAlign({ onOpenFrameSettings }: { onOpenFrameSettings?: () => void } = {}): React.ReactNode {
+export function AutoAlign({
+  onOpenFrameSettings,
+  onOpenAlignSettings,
+}: {
+  onOpenFrameSettings?: () => void
+  onOpenAlignSettings?: () => void
+} = {}): React.ReactNode {
   const session = useSession()
   const snapshot = useSessionSnapshot()
   const menu = usePopover()
@@ -327,6 +348,28 @@ export function AutoAlign({ onOpenFrameSettings }: { onOpenFrameSettings?: () =>
         <Switch label="画面不一致时自动切解说"
           checked={settings.autoSwitchCommentary}
           onChange={(checked) => session.setAutoSwitchCommentary(checked)} />
+        {settings.autoSwitchCommentary && (
+          <div className="align-sensitivity">
+            <Segmented
+              label="切换灵敏度"
+              value={settings.autoSwitchSensitivity.preset}
+              onChange={(preset) => session.updateSettings({ autoSwitchSensitivity: { preset } })}
+              options={AUTO_SWITCH_SENSITIVITY_OPTIONS}
+            />
+            <div className="align-sensitivity-meta">
+              <span>{formatCompactSensitivitySummary(settings.autoSwitchSensitivity, settings.autoSwitchBackToOfficial)}</span>
+              {settings.autoSwitchSensitivity.preset === 'custom' && onOpenAlignSettings && (
+                <button
+                  type="button"
+                  className="btn-quiet small"
+                  onClick={() => { menu.close(); onOpenAlignSettings() }}
+                >
+                  微调参数
+                </button>
+              )}
+            </div>
+          </div>
+        )}
         <Switch label="显示手动调整按钮"
           detail="关闭后仅隐藏底栏按钮，仍可用快捷键"
           checked={settings.showManualAdjustControls}
@@ -409,20 +452,21 @@ export function buildPlaybackRecoveryNotice(
   if (recovery.kind === 'align-live-lag') {
     const caughtUp = recovery.behindSeconds <= 0
     const behindRounded = Math.max(1, Math.round(recovery.behindSeconds))
+    const limit = Math.round(recovery.limitSeconds ?? MAX_OFFSET_SECONDS)
     const text = caughtUp
       ? recovery.reason === 'buffer-limit'
         ? '已同步到最新直播进度，但本地缓冲仍不足以完成对齐，请稍后重新对齐'
         : recovery.reason === 'offset-out-of-range'
           ? (recovery.gapSeconds !== null
-              ? `已同步到最新直播进度，但两路仍相差约 ${Math.round(recovery.gapSeconds)} 秒（超出 60 秒），请稍后重新对齐`
-              : '已同步到最新直播进度，但两路偏差仍超出 60 秒，请稍后重新对齐')
+              ? `已同步到最新直播进度，但两路仍相差约 ${Math.round(recovery.gapSeconds)} 秒（超出 ${limit} 秒），请稍后重新对齐`
+              : `已同步到最新直播进度，但两路偏差仍超出 ${limit} 秒，请稍后重新对齐`)
           : recovery.reason === 'no-match'
             ? '已同步到最新直播进度，但画面暂未匹配成功，请稍后重新对齐'
             : '已同步到最新直播进度，但本次自动对齐未完成，请稍后重新对齐'
       : recovery.reason === 'offset-out-of-range'
         ? (recovery.gapSeconds !== null
             ? `两路相差约 ${Math.round(recovery.gapSeconds)} 秒，直播进度落后约 ${behindRounded} 秒，建议先追新再对齐`
-            : `两路偏差超出 60 秒，直播进度落后约 ${behindRounded} 秒，建议先追新再对齐`)
+            : `两路偏差超出 ${limit} 秒，直播进度落后约 ${behindRounded} 秒，建议先追新再对齐`)
         : recovery.reason === 'buffer-limit'
           ? `缓冲不足且直播进度落后约 ${behindRounded} 秒，建议先追新再对齐`
           : `暂未找到共同画面，直播进度落后约 ${behindRounded} 秒，建议先追新再对齐`

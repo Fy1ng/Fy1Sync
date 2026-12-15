@@ -23,7 +23,7 @@ import { detectPlatform, resolveStream, type PlatformKind, type ResolveResult } 
 import { parseExcludeVideoCodecs, type YouTubeLowBitrateCodec } from './platforms/types'
 import { isYouTubeFormatFailure, isYouTubeRefusal, YOUTUBE_FORMAT_FAILURES, YOUTUBE_REFUSALS } from './platforms/youtube'
 import { checkUrlSyntax, ProxyError, safeFetch } from './safeFetch'
-import type { SourceRole } from '../src/core/types'
+import { isValidBufferRetentionSeconds, type SourceRole } from '../src/core/types'
 import type { BufferState } from '../electron/bufferManager'
 import type { LoginPlatform, LoginResult, LoginStatus } from '../electron/login'
 import { isLoginPlatform } from '../electron/cookies'
@@ -49,8 +49,8 @@ import { HardwareAccelerationError, type HardwareAccelerationService } from '../
 import { sanitizeStreamerName } from '../src/core/streamerName'
 
 export interface AcquisitionService {
-  resolve(input: string, platform: PlatformKind | undefined, role: SourceRole, quality?: string, preferAdaptive?: boolean, direct?: DirectStreamOptions, confirmedRoom?: string, excludeVideoCodecs?: YouTubeLowBitrateCodec[], preferHighestQuality?: boolean): Promise<ResolveResult>
-  switchQuality(role: SourceRole, quality: string): Promise<ResolveResult>
+  resolve(input: string, platform: PlatformKind | undefined, role: SourceRole, quality?: string, preferAdaptive?: boolean, direct?: DirectStreamOptions, confirmedRoom?: string, excludeVideoCodecs?: YouTubeLowBitrateCodec[], preferHighestQuality?: boolean, compactStream?: boolean, retainSeconds?: number): Promise<ResolveResult>
+  switchQuality(role: SourceRole, quality: string, retainSeconds?: number): Promise<ResolveResult>
   stop(role: SourceRole, expected?: { expectedProducerId?: number; expectedBufferGeneration?: number; expectedUrl?: string }): Promise<void>
   subscribe(listener: (state: BufferState) => void): () => void
   login(platform: LoginPlatform): Promise<LoginResult>
@@ -133,9 +133,11 @@ function fields(args: unknown, required: string[], optional: string[] = []): arg
 }
 
 function isNetworkPreferencePatch(value: unknown): value is NetworkPreferencePatch {
-  if (!fields(value, [], ['domesticRouting', 'media', 'sourceRules']) || !Object.values(value).some(field => field !== undefined)) return false
-  const { domesticRouting, media, sourceRules } = value
+  if (!fields(value, [], ['domesticRouting', 'media', 'sourceRules', 'resetUnavailableCredentials'])
+    || !Object.values(value).some(field => field !== undefined)) return false
+  const { domesticRouting, media, sourceRules, resetUnavailableCredentials } = value
   if (domesticRouting !== undefined && !isDomesticRouting(domesticRouting)) return false
+  if (resetUnavailableCredentials !== undefined && typeof resetUnavailableCredentials !== 'boolean') return false
   if (media !== undefined && (!record(media) || Object.entries(media).some(([key, field]) =>
     key === 'sourceRules'
     || (!Object.hasOwn(DEFAULT_MEDIA_NETWORK, key) && !isOptionalMediaOptionKey(key))
@@ -643,7 +645,7 @@ export function createDesktopService(deps: DesktopServiceDeps): DesktopService {
             }
           }
           case 'resolve': {
-            if (!fields(args, ['input'], ['platform', 'role', 'quality', 'preferAdaptive', 'preferHighestQuality', 'direct', 'excludeVideoCodecs'])) return fail('invalid-arguments', '媒体解析参数无效')
+            if (!fields(args, ['input'], ['platform', 'role', 'quality', 'preferAdaptive', 'preferHighestQuality', 'direct', 'excludeVideoCodecs', 'retainSeconds'])) return fail('invalid-arguments', '媒体解析参数无效')
             if (typeof args.input !== 'string' || args.input.trim().length === 0) {
               return fail('missing-input', '缺少要解析的地址或频道名')
             }
@@ -655,6 +657,7 @@ export function createDesktopService(deps: DesktopServiceDeps): DesktopService {
               || (args.role !== undefined && !isRole(args.role))
               || (args.preferAdaptive !== undefined && typeof args.preferAdaptive !== 'boolean')
               || (args.preferHighestQuality !== undefined && typeof args.preferHighestQuality !== 'boolean')
+              || (args.retainSeconds !== undefined && !isValidBufferRetentionSeconds(args.retainSeconds))
               || (args.quality !== undefined && (typeof args.quality !== 'string' || args.quality.length > 128))) {
               return fail('invalid-arguments', '媒体地址过长或平台参数无效')
             }
@@ -673,19 +676,22 @@ export function createDesktopService(deps: DesktopServiceDeps): DesktopService {
               return fail('invalid-arguments', '仅纯直播流直链支持自定义请求头与名称')
             }
             const preferHighestQuality = args.preferHighestQuality as boolean | undefined
+            const retainSeconds = args.retainSeconds as number | undefined
             if (deps.acquisition) {
               const role = args.role as SourceRole ?? 'official'
               const platform = args.platform as PlatformKind | undefined
               const quality = args.quality as string | undefined
-              const resolved = preferHighestQuality !== undefined
-                ? await deps.acquisition.resolve(input, platform, role, quality, args.preferAdaptive as boolean | undefined, directOptions, undefined, excludeVideoCodecs, preferHighestQuality)
-                : excludeVideoCodecs
-                  ? await deps.acquisition.resolve(input, platform, role, quality, args.preferAdaptive as boolean | undefined, directOptions, undefined, excludeVideoCodecs)
-                  : directOptions
-                    ? await deps.acquisition.resolve(input, platform, role, quality, args.preferAdaptive as boolean | undefined, directOptions)
-                    : args.preferAdaptive !== undefined
-                      ? await deps.acquisition.resolve(input, platform, role, quality, args.preferAdaptive as boolean)
-                      : await deps.acquisition.resolve(input, platform, role, quality)
+              const resolved = retainSeconds !== undefined
+                ? await deps.acquisition.resolve(input, platform, role, quality, args.preferAdaptive as boolean | undefined, directOptions, undefined, excludeVideoCodecs, preferHighestQuality, undefined, retainSeconds)
+                : preferHighestQuality !== undefined
+                  ? await deps.acquisition.resolve(input, platform, role, quality, args.preferAdaptive as boolean | undefined, directOptions, undefined, excludeVideoCodecs, preferHighestQuality)
+                  : excludeVideoCodecs
+                    ? await deps.acquisition.resolve(input, platform, role, quality, args.preferAdaptive as boolean | undefined, directOptions, undefined, excludeVideoCodecs)
+                    : directOptions
+                      ? await deps.acquisition.resolve(input, platform, role, quality, args.preferAdaptive as boolean | undefined, directOptions)
+                      : args.preferAdaptive !== undefined
+                        ? await deps.acquisition.resolve(input, platform, role, quality, args.preferAdaptive as boolean)
+                        : await deps.acquisition.resolve(input, platform, role, quality)
               return { ok: true, value: sanitizedFailure(resolved) }
             }
             if (fixturePath(input) && (args.platform === undefined || args.platform === 'direct')) {
@@ -723,10 +729,19 @@ export function createDesktopService(deps: DesktopServiceDeps): DesktopService {
             return { ok: true, value: { ok: true, stream: { ...publicStream, url, requiresProxy: false, notes: [] } } }
           }
           case 'switchQuality': {
-            if (!fields(args, ['role', 'quality']) || !isRole(args.role) || typeof args.quality !== 'string'
-              || args.quality.length === 0 || args.quality.length > 128) return fail('invalid-arguments', '画质参数无效')
+            if (!fields(args, ['role', 'quality'], ['retainSeconds']) || !isRole(args.role) || typeof args.quality !== 'string'
+              || args.quality.length === 0 || args.quality.length > 128
+              || (args.retainSeconds !== undefined && !isValidBufferRetentionSeconds(args.retainSeconds))) return fail('invalid-arguments', '画质参数无效')
             if (!deps.acquisition) return fail('not-available', '取流服务不可用')
-            return { ok: true, value: sanitizedFailure(await deps.acquisition.switchQuality(args.role, args.quality)) }
+            const retainSeconds = args.retainSeconds as number | undefined
+            return {
+              ok: true,
+              value: sanitizedFailure(
+                retainSeconds !== undefined
+                  ? await deps.acquisition.switchQuality(args.role, args.quality, retainSeconds)
+                  : await deps.acquisition.switchQuality(args.role, args.quality),
+              ),
+            }
           }
           case 'stopBuffer': {
             if (!fields(args, ['role'], ['expectedProducerId', 'expectedBufferGeneration', 'expectedUrl']) || !isRole(args.role)) {
@@ -786,9 +801,12 @@ export function createDesktopService(deps: DesktopServiceDeps): DesktopService {
             'chrome-not-found': '未找到系统 Chrome、Edge 或 Firefox 浏览器，请先安装其中之一后重试',
             'login-busy': '登录操作正在进行，请先完成当前登录页面',
             'login-cancelled': '登录操作已取消',
-            'login-incomplete': '登录未完成，原账号已保留，请重试',
+            'login-incomplete': record(args) && args.platform === 'youtube'
+              ? 'YouTube 登录未完成，原账号已保留。请在弹出的浏览器窗口完成登录后再关闭该窗口；如页面加载不出内容，请先确认系统代理或 YouTube 专用代理已生效'
+              : '登录未完成，原账号已保留，请重试',
             'login-failed': record(args) && args.platform === 'douyin' ? '抖音内嵌登录未完成，请在应用内重试' : '平台登录失败，请关闭登录页面后重试',
             'cookie-storage-failed': '登录信息保存失败，请重试',
+            'proxy-unsupported': '当前 YouTube 自定义代理包含鉴权或不被所选登录浏览器支持，请改用无鉴权的本地 HTTP/SOCKS5 代理或换用 Chrome/Edge 后重试',
           }
           return fail(String(error.code), messages[String(error.code)] ?? '账号操作失败', detail)
         }

@@ -74,6 +74,8 @@ export type ResolvedStream = {
   audioCodec?: 'eac3'
   /** Monotonic local buffer generation assigned by Acquisition; unchanged on buffer-preserving no-ops. */
   bufferGeneration?: number
+  /** Local DVR retention window (seconds) configured for this locally buffered stream. */
+  bufferRetainSeconds?: number
   /** Immutable Acquisition producer identity; constant across internal reconnects and URL/codec rotations. */
   producerId?: number
   /** True when served by experimental sub-second CMAF / LL-HLS local DVR buffering. */
@@ -147,6 +149,8 @@ export type ResolverDeps = {
   preferAdaptive?: boolean
   /** Global default quality preference: true picks highest available tier across platforms; false caps auto-selection to <=1080p/standard original. */
   preferHighestQuality?: boolean
+  /** Extreme performance mode for extra split-screen tiles: prefers lighter <=720p/non-60fps H.264 tiers on auto-load. */
+  compactStream?: boolean
   /** Explicitly opt into low-bitrate YouTube codec ranking (AV1/VP9). Default false preserves S2 fast-start. */
   preferLowBitrateCodec?: boolean
   /** False in software decode mode so VP9 is ranked ahead of heavier software AV1. */

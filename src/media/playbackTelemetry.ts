@@ -18,6 +18,7 @@ import { SOURCE_ROLES, type PlatformId, type SourceRole } from '../core/types'
 import type { MediaEngine, RoleState, RoleStatus } from './mediaEngine'
 import {
   classifyPlaybackSmoothness,
+  isNonPaintedParkedVideo,
   playbackBufferAt,
   type BufferPhase,
   type PlaybackDiagnosticCategory,
@@ -65,6 +66,8 @@ export interface RoleTelemetrySnapshot {
   mseBufferAheadSeconds: number
   /** Backend local DVR buffer seconds, separate from MSE forward buffer. */
   dvrBufferSeconds: number | null
+  /** Active local DVR retention window ceiling in seconds when known. */
+  dvrRetainSeconds: number | null
   dvrBufferPhase: BufferPhase | null
   dvrCompleteSegments: number | null
   /** Active/fallback/skipped status for experimental LL-HLS sub-second local DVR. */
@@ -437,10 +440,20 @@ export interface DvrLowLatencyTag {
   title: string
 }
 
+function formatDvrRetentionLabel(retainSeconds: number | null | undefined): string {
+  if (typeof retainSeconds !== 'number' || !Number.isFinite(retainSeconds) || retainSeconds <= 0) {
+    return '3 分钟'
+  }
+  const rounded = Math.round(retainSeconds)
+  if (rounded >= 60 && rounded % 60 === 0) return `${rounded / 60} 分钟`
+  return `${rounded} 秒`
+}
+
 /** Format a concise, sanitized badge for the local DVR low-latency state. */
 export function formatDvrLowLatencyTag(
   status: BufferLowLatencyStatus | null | undefined,
   partTargetSeconds: number | null | undefined,
+  retainSeconds?: number | null,
 ): DvrLowLatencyTag | null {
   if (status === 'active') {
     const partText = typeof partTargetSeconds === 'number' && Number.isFinite(partTargetSeconds) && partTargetSeconds > 0
@@ -449,7 +462,7 @@ export function formatDvrLowLatencyTag(
     return {
       label: `低延迟${partText}`,
       tone: 'ok',
-      title: '当前使用亚秒级流式子分块低延迟本地缓冲（保留约 3 分钟本地回看）',
+      title: `当前使用亚秒级流式子分块低延迟本地缓冲（保留约 ${formatDvrRetentionLabel(retainSeconds)}本地回看）`,
     }
   }
   if (status === 'fallback') {
@@ -493,17 +506,16 @@ export function formatTelemetrySummaryText(telemetry: PlaybackTelemetrySnapshot)
     lines.push(`呈现帧率 / P95：${fpsText} / ${p95Text}`)
     const dropPct = item.recentDropRate !== null
       ? `${(item.recentDropRate * 100).toFixed(1)}%`
-      : (item.droppedFrames !== null && item.totalFrames !== null && item.totalFrames > 0
-          ? `${((item.droppedFrames / item.totalFrames) * 100).toFixed(1)}%`
-          : '—')
+      : '—'
     const dropTotal = item.droppedFrames !== null && item.totalFrames !== null
       ? `${item.droppedFrames} / ${item.totalFrames}（近期丢帧率 ${dropPct}）`
       : '—'
     lines.push(`丢帧 / 总帧：${dropTotal}`)
     lines.push(`播放速率：${item.playbackRate.toFixed(2)}x`)
-    const llTag = formatDvrLowLatencyTag(item.dvrLowLatencyStatus, item.dvrPartTargetSeconds)
+    const llTag = formatDvrLowLatencyTag(item.dvrLowLatencyStatus, item.dvrPartTargetSeconds, item.dvrRetainSeconds)
+    const dvrRetainSuffix = item.dvrRetainSeconds !== null ? ` / ${Math.round(item.dvrRetainSeconds)}s` : ''
     const dvrText = item.dvrBufferSeconds !== null
-      ? `${item.dvrBufferSeconds.toFixed(1)}s（${item.dvrBufferPhase ? BUFFER_PHASE_LABEL[item.dvrBufferPhase] : '未知'}）${llTag ? ` · ${llTag.label}` : ''}`
+      ? `${item.dvrBufferSeconds.toFixed(1)}s${dvrRetainSuffix}（${item.dvrBufferPhase ? BUFFER_PHASE_LABEL[item.dvrBufferPhase] : '未知'}）${llTag ? ` · ${llTag.label}` : ''}`
       : '未启用'
     lines.push(`MSE 前向缓冲：${item.mseBufferAheadSeconds.toFixed(1)}s | 本地 DVR 缓冲：${dvrText}`)
     lines.push(`流畅度：${item.smoothness.hint}`)
@@ -817,6 +829,10 @@ export class PlaybackTelemetryCollector {
       ? (localBuffer.state as BufferPhase)
       : null
     const dvrSeconds = dvrPhase ? (finiteNonNegative(localBuffer?.seconds) ?? 0) : null
+    const rawDvrRetain = dvrPhase ? (localBuffer?.retainSeconds ?? roleState.descriptor?.bufferRetainSeconds) : null
+    const dvrRetainSeconds = typeof rawDvrRetain === 'number' && Number.isFinite(rawDvrRetain) && rawDvrRetain > 0
+      ? Math.round(rawDvrRetain)
+      : null
     const dvrCompleteSegments = dvrPhase ? finiteNonNegative(localBuffer?.completeSegments) : null
     const dvrPartTargetSeconds = typeof roleState.partTargetDuration === 'number'
       && Number.isFinite(roleState.partTargetDuration)
@@ -834,9 +850,13 @@ export class PlaybackTelemetryCollector {
             ? 'active'
             : null
 
+    const suppressDrops = isNonPaintedParkedVideo(video)
     const quality = typeof video.getVideoPlaybackQuality === 'function' ? video.getVideoPlaybackQuality() : null
     const totalFrames = finiteNonNegative(quality?.totalVideoFrames)
-    const droppedFrames = finiteNonNegative(quality?.droppedVideoFrames)
+    const droppedFrames = suppressDrops ? null : finiteNonNegative(quality?.droppedVideoFrames)
+    if (suppressDrops && meter.qualitySamples.length > 0) {
+      meter.qualitySamples.length = 0
+    }
 
     const activePlayback = roleState.status === 'ready' && !paused && !seeking && !ended
     if (totalFrames !== null && droppedFrames !== null && activePlayback) {
@@ -1003,6 +1023,7 @@ export class PlaybackTelemetryCollector {
       playbackRate: rawRate,
       mseBufferAheadSeconds: mseBuffer.bufferAhead,
       dvrBufferSeconds: dvrSeconds,
+      dvrRetainSeconds,
       dvrBufferPhase: dvrPhase,
       dvrCompleteSegments,
       dvrLowLatencyStatus,

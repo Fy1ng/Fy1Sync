@@ -731,4 +731,80 @@ describe('PlaybackTelemetryCollector', () => {
     expect(text2).toContain('本地 DVR 缓冲：25.0s（就绪）\n')
     expect(text2).not.toContain('常规 ·')
   })
+
+  it('suppresses compositor-skipped droppedFrames when a video is mounted in non-live .pip-parked and resets cleanly on unhide', () => {
+    let clock = 1000
+    const official = makeMockVideo({ withRvfc: false })
+    const commentary = makeMockVideo({ withRvfc: false })
+    const parked = document.createElement('span')
+    parked.className = 'pip-parked'
+    parked.appendChild(commentary.element)
+    document.body.appendChild(parked)
+    try {
+      commentary.setQuality(600, 450)
+      const engine: Pick<MediaEngine, 'element' | 'getState'> = {
+        element: (role) => (role === 'official' ? official.element : commentary.element),
+        getState: (): EngineState => ({ official: makeRoleState('official'), commentary: makeRoleState('commentary') }),
+      }
+      const collector = new PlaybackTelemetryCollector({
+        getEngine: () => engine,
+        getBuffers: () => ({ official: null, commentary: null }),
+        getDiagnostics: () => ({ official: null, commentary: null }),
+        readDecoderRuntime: async () => ({ mode: 'hardware', label: '硬件加速（自动解码）', detail: null }),
+        now: () => clock,
+      })
+
+      const hiddenSnap = collector.sampleNow()
+      expect(hiddenSnap.roles.commentary.droppedFrames).toBeNull()
+      expect(hiddenSnap.roles.commentary.recentDroppedFrames).toBeNull()
+      expect(hiddenSnap.roles.commentary.recentDropRate).toBeNull()
+
+      // Unhide: first visible sample establishes baseline (450); summary must not display cumulative
+      // hidden-period drops as recent drop rate before the visible window is established.
+      parked.classList.add('is-live')
+      clock = 2000
+      const unhideBaseline = collector.sampleNow()
+      expect(unhideBaseline.roles.commentary.droppedFrames).toBe(450)
+      expect(unhideBaseline.roles.commentary.recentDroppedFrames).toBeNull()
+      const unhideSummary = formatTelemetrySummaryText(unhideBaseline)
+      expect(unhideSummary).toContain('450 / 600（近期丢帧率 —）')
+      expect(unhideSummary).not.toContain('75.0%')
+
+      clock = 3000
+      commentary.setQuality(660, 450)
+      const steadyVisible = collector.sampleNow()
+      expect(steadyVisible.roles.commentary.recentDroppedFrames).toBe(0)
+      expect(steadyVisible.roles.commentary.recentDropRate).toBe(0)
+      expect(formatTelemetrySummaryText(steadyVisible)).toContain('450 / 660（近期丢帧率 0.0%）')
+    } finally {
+      parked.remove()
+    }
+  })
+
+  it('reports dvrRetainSeconds in snapshots and summary text when BufferState carries retainSeconds', () => {
+    const official = makeMockVideo({ withRvfc: false })
+    const commentary = makeMockVideo({ withRvfc: false })
+    const engine: Pick<MediaEngine, 'element' | 'getState'> = {
+      element: (role) => (role === 'official' ? official.element : commentary.element),
+      getState: (): EngineState => ({ official: makeRoleState('official'), commentary: makeRoleState('commentary') }),
+    }
+    const collector = new PlaybackTelemetryCollector({
+      getEngine: () => engine,
+      getBuffers: () => ({
+        official: {
+          role: 'official', state: 'ready', seconds: 45.0, retainSeconds: 300,
+          completeSegments: 22, lowLatency: true, lowLatencyStatus: 'active',
+        },
+        commentary: { role: 'commentary', state: 'ready', seconds: 20.0, retainSeconds: 90, completeSegments: 10 },
+      }),
+      getDiagnostics: () => ({ official: null, commentary: null }),
+      readDecoderRuntime: async () => ({ mode: 'hardware', label: '硬件加速（自动解码）', detail: null }),
+    })
+    const snap = collector.sampleNow()
+    expect(snap.roles.official.dvrRetainSeconds).toBe(300)
+    expect(snap.roles.commentary.dvrRetainSeconds).toBe(90)
+    const summary = formatTelemetrySummaryText(snap)
+    expect(summary).toContain('本地 DVR 缓冲：45.0s / 300s（就绪） · 低延迟')
+    expect(summary).toContain('本地 DVR 缓冲：20.0s / 90s（就绪）')
+  })
 })

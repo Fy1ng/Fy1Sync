@@ -10,6 +10,16 @@ const API_ORIGIN = 'https://api.gitcode.com'
 const DEFAULT_OWNER = 'Fy1ng'
 const DEFAULT_REPO = 'Fy1Sync'
 const CHECKSUMS_FILE = 'SHA256SUMS.txt'
+const DEFAULT_UPLOAD_CONCURRENCY = 3
+const MAX_UPLOAD_CONCURRENCY = 6
+
+function normalizeUploadConcurrency(value) {
+  if (value === undefined) return DEFAULT_UPLOAD_CONCURRENCY
+  if (!Number.isSafeInteger(value) || value < 1 || value > MAX_UPLOAD_CONCURRENCY) {
+    throw new Error(`Invalid GitCode upload concurrency: expected integer between 1 and ${MAX_UPLOAD_CONCURRENCY}`)
+  }
+  return value
+}
 
 function assertSafeHttpsUrl(rawUrl) {
   let parsed
@@ -46,7 +56,7 @@ async function verifyLocalArtifacts(directory, version) {
   const expected = [...packages, CHECKSUMS_FILE].sort()
   const actual = (await readdir(directory)).sort()
   if (JSON.stringify(actual) !== JSON.stringify(expected)) {
-    throw new Error(`Artifact directory must contain exact 13 release files for ${version}`)
+    throw new Error(`Artifact directory must contain exact ${expected.length} release files for ${version}`)
   }
   // Always upload binary packages first and SHA256SUMS.txt last.
   const orderedNames = [...packages, CHECKSUMS_FILE]
@@ -125,6 +135,37 @@ async function deleteExistingAssetIfNeeded(fetchImpl, repoBase, releaseId, exist
   )
 }
 
+async function uploadAsset(fetchImpl, repoBase, releaseId, tag, item, existingAsset, token, skipDelete = false) {
+  if (existingAsset && !skipDelete) {
+    await deleteExistingAssetIfNeeded(fetchImpl, repoBase, releaseId, existingAsset, token)
+  }
+
+  const ticket = await apiJson(
+    fetchImpl,
+    `${repoBase}/releases/${encodeURIComponent(tag)}/upload_url?file_name=${encodeURIComponent(item.name)}`,
+    token,
+  )
+  const uploadUrl = assertSafeHttpsUrl(ticket?.url)
+  const extraHeaders = ticket?.headers && typeof ticket.headers === 'object' && !Array.isArray(ticket.headers)
+    ? Object.fromEntries(Object.entries(ticket.headers).filter(([k, v]) => typeof k === 'string' && typeof v === 'string'))
+    : {}
+  const payload = await readFile(item.filePath)
+  if (payload.byteLength !== item.size) {
+    throw new Error(`Artifact size changed during upload: ${item.name}`)
+  }
+  const putResponse = await fetchImpl(uploadUrl, {
+    method: 'PUT',
+    headers: {
+      'Content-Length': String(payload.byteLength),
+      ...extraHeaders,
+    },
+    body: payload,
+  })
+  if (!putResponse.ok) {
+    throw new Error(`Uploading ${item.name} to GitCode storage failed with HTTP ${putResponse.status}`)
+  }
+}
+
 export async function syncGitcodeRelease({
   version,
   directory,
@@ -134,9 +175,11 @@ export async function syncGitcodeRelease({
   repo = DEFAULT_REPO,
   targetCommitish = 'main',
   ifConfigured = false,
+  uploadConcurrency = DEFAULT_UPLOAD_CONCURRENCY,
   fetchImpl = globalThis.fetch,
 }) {
   validateReleaseVersion(version)
+  const concurrency = normalizeUploadConcurrency(uploadConcurrency)
   if (!/^[A-Za-z0-9_.-]+$/.test(owner) || !/^[A-Za-z0-9_.-]+$/.test(repo)) {
     throw new Error('Invalid GitCode repository owner or name')
   }
@@ -152,6 +195,11 @@ export async function syncGitcodeRelease({
   }
 
   const files = await verifyLocalArtifacts(directory, version)
+  const packageFiles = files.filter(item => item.name !== CHECKSUMS_FILE)
+  const checksumItem = files.find(item => item.name === CHECKSUMS_FILE)
+  if (!checksumItem) {
+    throw new Error(`Missing ${CHECKSUMS_FILE} in verified release artifacts`)
+  }
   const tag = `v${version}`
   const title = `Fy1Sync ${version}`
   const repoBase = `/api/v5/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`
@@ -186,53 +234,67 @@ export async function syncGitcodeRelease({
       .map(asset => [asset.name, asset]),
   )
 
-  const remoteSumsText = await fetchRemoteChecksumsText(fetchImpl, existingAssets.get(CHECKSUMS_FILE), cleanToken)
+  const existingChecksums = existingAssets.get(CHECKSUMS_FILE)
+  const remoteSumsText = await fetchRemoteChecksumsText(fetchImpl, existingChecksums, cleanToken)
   const remoteHashes = parseSha256Sums(remoteSumsText ?? '')
 
-  const uploaded = []
+  const packagesToUpload = []
   const reused = []
-  for (const item of files) {
+  for (const item of packageFiles) {
     const existing = existingAssets.get(item.name)
-    if (item.name === CHECKSUMS_FILE) {
-      // Never skip SHA256SUMS.txt based on byte size alone (fixed-length hex lines always have identical byte size).
-      if (existing && uploaded.length === 0 && remoteSumsText !== null && remoteSumsText === item.text) {
-        reused.push(item.name)
-        continue
-      }
-    } else if (existing && Number(existing.size) === item.size && remoteHashes.get(item.name) === item.sha256) {
+    if (existing && Number(existing.size) === item.size && remoteHashes.get(item.name) === item.sha256) {
       reused.push(item.name)
-      continue
+    } else {
+      packagesToUpload.push(item)
     }
+  }
 
-    if (existing) {
-      await deleteExistingAssetIfNeeded(fetchImpl, repoBase, release?.id, existing, cleanToken)
-    }
+  let checksumsDeleted = false
+  const mutatesExistingPackage = packagesToUpload.some(item => existingAssets.has(item.name))
+  if (mutatesExistingPackage && existingChecksums) {
+    // Invalidate stale SHA256SUMS.txt before mutating any existing binary asset so partial failure
+    // can never leave an old manifest claiming a mixed/replaced release set is still valid.
+    await deleteExistingAssetIfNeeded(fetchImpl, repoBase, release?.id, existingChecksums, cleanToken)
+    checksumsDeleted = true
+  }
 
-    const ticket = await apiJson(
-      fetchImpl,
-      `${repoBase}/releases/${encodeURIComponent(tag)}/upload_url?file_name=${encodeURIComponent(item.name)}`,
-      cleanToken,
-    )
-    const uploadUrl = assertSafeHttpsUrl(ticket?.url)
-    const extraHeaders = ticket?.headers && typeof ticket.headers === 'object' && !Array.isArray(ticket.headers)
-      ? Object.fromEntries(Object.entries(ticket.headers).filter(([k, v]) => typeof k === 'string' && typeof v === 'string'))
-      : {}
-    const payload = await readFile(item.filePath)
-    if (payload.byteLength !== item.size) {
-      throw new Error(`Artifact size changed during upload: ${item.name}`)
+  if (packagesToUpload.length > 0) {
+    let nextIndex = 0
+    let firstError = null
+    const runWorker = async () => {
+      while (true) {
+        if (firstError) break
+        const index = nextIndex++
+        if (index >= packagesToUpload.length) break
+        const item = packagesToUpload[index]
+        try {
+          await uploadAsset(fetchImpl, repoBase, release?.id, tag, item, existingAssets.get(item.name), cleanToken)
+        } catch (error) {
+          if (!firstError) firstError = error
+          break
+        }
+      }
     }
-    const putResponse = await fetchImpl(uploadUrl, {
-      method: 'PUT',
-      headers: {
-        'Content-Length': String(payload.byteLength),
-        ...extraHeaders,
-      },
-      body: payload,
-    })
-    if (!putResponse.ok) {
-      throw new Error(`Uploading ${item.name} to GitCode storage failed with HTTP ${putResponse.status}`)
+    const workerCount = Math.min(concurrency, packagesToUpload.length)
+    await Promise.all(Array.from({ length: workerCount }, () => runWorker()))
+    if (firstError) {
+      throw firstError
     }
-    uploaded.push(item.name)
+  }
+
+  const uploaded = packagesToUpload.map(item => item.name)
+
+  // Never skip SHA256SUMS.txt based on byte size alone (fixed-length hex lines always have identical byte size).
+  if (
+    existingChecksums
+    && uploaded.length === 0
+    && remoteSumsText !== null
+    && remoteSumsText === checksumItem.text
+  ) {
+    reused.push(CHECKSUMS_FILE)
+  } else {
+    await uploadAsset(fetchImpl, repoBase, release?.id, tag, checksumItem, existingChecksums, cleanToken, checksumsDeleted)
+    uploaded.push(CHECKSUMS_FILE)
   }
 
   return { skipped: false, tag, uploaded, reused }
@@ -245,6 +307,7 @@ function parseCliArgs(argv) {
     version: undefined,
     targetCommitish: 'main',
     ifConfigured: false,
+    uploadConcurrency: DEFAULT_UPLOAD_CONCURRENCY,
   }
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]
@@ -253,6 +316,7 @@ function parseCliArgs(argv) {
     else if (arg === '--version') options.version = argv[++i]
     else if (arg === '--target-commitish') options.targetCommitish = argv[++i]
     else if (arg === '--if-configured') options.ifConfigured = true
+    else if (arg === '--concurrency') options.uploadConcurrency = normalizeUploadConcurrency(Number(argv[++i]))
     else throw new Error(`Unsupported argument: ${arg}`)
   }
   return options
@@ -270,6 +334,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     notes,
     targetCommitish: args.targetCommitish,
     ifConfigured: args.ifConfigured,
+    uploadConcurrency: args.uploadConcurrency,
   })
   if (outcome.skipped) {
     console.log('未配置 GITCODE_TOKEN，跳过 GitCode Release 自动同步')

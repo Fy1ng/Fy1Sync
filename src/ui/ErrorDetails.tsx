@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useId, useRef, useState } from 'react'
 import { displayError, errorDetails, errorMessage, shouldShowErrorDetails, type DisplayError, type ErrorDetails as ErrorFields } from '../core/errorDetails'
+import { useFeedbackEntry } from './feedbackEntry'
 import './errorDetails.css'
 
 function useErrorDetailsDisclosure(error: unknown, summary?: string, onOpenChange?: (open: boolean) => void, controlledOpen?: boolean) {
@@ -45,20 +46,30 @@ function useErrorDetailsDisclosure(error: unknown, summary?: string, onOpenChang
       setCopyError(displayError(caught, '复制失败，可选择下方内容手动复制'))
     })
   }
-  return { visible, open, copied, copyError, id, content, toggle, copy }
+  return { visible, open, copied, copyError, id, content, fields, toggle, copy }
 }
 
-function ErrorDetailsPanel({ id, copied, copyError, content, onCopy }: {
+function ErrorDetailsPanel({ id, copied, copyError, content, summary, fields, onCopy }: {
   id: string
   copied: boolean
   copyError: DisplayError | null
   content: string
+  summary?: string
+  fields: ErrorFields
   onCopy: () => void
 }): React.ReactNode {
+  const openFeedback = useFeedbackEntry()
   return <span id={id} className="error-details-panel" role="region" aria-label="原始错误信息" onClick={event => event.stopPropagation()}>
     <span className="error-details-toolbar">
       <span>认证信息已脱敏</span>
-      <button type="button" onClick={onCopy}>{copied ? '已复制' : '复制错误信息'}</button>
+      <span className="error-details-toolbar-actions">
+        {openFeedback && (
+          <button type="button" onClick={() => openFeedback({ summary, detail: fields })}>
+            反馈此问题
+          </button>
+        )}
+        <button type="button" onClick={onCopy}>{copied ? '已复制' : '复制错误信息'}</button>
+      </span>
     </span>
     {copyError && <span role="alert"><ErrorText error={copyError} /></span>}
     <code className="error-details-code" tabIndex={0}>{content}</code>
@@ -79,7 +90,7 @@ export function ErrorDetailsButton({ error, summary, label = '查看原始错误
     <button type="button" className="error-details-toggle" aria-expanded={state.open} aria-controls={state.id} onClick={state.toggle}>
       {state.open ? '收起原始错误' : label}
     </button>
-    {state.open && <ErrorDetailsPanel id={state.id} copied={state.copied} copyError={state.copyError} content={state.content} onCopy={state.copy} />}
+    {state.open && <ErrorDetailsPanel id={state.id} copied={state.copied} copyError={state.copyError} content={state.content} summary={summary} fields={state.fields} onCopy={state.copy} />}
   </span>
 }
 
@@ -100,7 +111,7 @@ export function ErrorActionRow({ error, summary, children }: { error?: unknown; 
         </button>
       )}
     </span>
-    {state.visible && state.open && <ErrorDetailsPanel id={state.id} copied={state.copied} copyError={state.copyError} content={state.content} onCopy={state.copy} />}
+    {state.visible && state.open && <ErrorDetailsPanel id={state.id} copied={state.copied} copyError={state.copyError} content={state.content} summary={summary} fields={state.fields} onCopy={state.copy} />}
   </>
 }
 

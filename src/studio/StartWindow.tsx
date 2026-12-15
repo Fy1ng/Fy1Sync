@@ -35,6 +35,7 @@ import { NotificationCenter } from './NotificationCenter'
 import { StartupUpdatePrompt } from './about/AppUpdate'
 import { OnboardingTour } from './OnboardingTour'
 import { useOnboarding } from './useOnboarding'
+import { FeedbackEntryProvider, type FeedbackTrigger } from '../ui/feedbackEntry'
 import './studio.css'
 import './startWindow.css'
 
@@ -418,9 +419,18 @@ export function StartWindow(): React.ReactNode {
   const [searchTarget, setSearchTarget] = useState<LiveSearchTarget | undefined>(undefined)
   const [scheduleOpen, setScheduleOpen] = useState(false)
   const [browserImportOpen, setBrowserImportOpen] = useState(false)
+  const feedbackFocusRef = useRef(0)
 
   const openSettings = useCallback((section?: SettingsSection, account?: SettingsTarget['account']) => {
     setSettingsAt({ section: section ?? remembered<SettingsSection>('settings:section') ?? 'general', ...(account ? { account } : {}) })
+  }, [])
+  const openFeedback = useCallback((trigger?: FeedbackTrigger) => {
+    setSettingsAt({
+      section: 'general',
+      general: 'about',
+      focusFeedback: ++feedbackFocusRef.current,
+      feedbackTrigger: trigger ?? null,
+    })
   }, [])
 
   useEffect(() => {
@@ -477,28 +487,30 @@ export function StartWindow(): React.ReactNode {
   }, [])
 
   return (
-    <div className="studio start-window">
-      <BrowserLoginImportProvider onOpenChange={setBrowserImportOpen}>
-        <RemoteSourceLoaderProvider workspace={workspace} onOpenSettings={setSettingsAt}>
-          <StartWindowContent
-            workspace={workspace}
-            settingsAt={settingsAt}
-            setSettingsAt={setSettingsAt}
-            favorites={favorites}
-            setFavorites={setFavorites}
-            searchTarget={searchTarget}
-            setSearchTarget={setSearchTarget}
-            scheduleOpen={scheduleOpen}
-            setScheduleOpen={setScheduleOpen}
-            browserImportOpen={browserImportOpen}
-            openSettings={openSettings}
-            openPlayer={openPlayer}
-            openPlayerAsync={openPlayerAsync}
-            embeddedLogin={embeddedLogin}
-          />
-        </RemoteSourceLoaderProvider>
-      </BrowserLoginImportProvider>
-    </div>
+    <FeedbackEntryProvider onOpenFeedback={openFeedback}>
+      <div className="studio start-window">
+        <BrowserLoginImportProvider onOpenChange={setBrowserImportOpen}>
+          <RemoteSourceLoaderProvider workspace={workspace} onOpenSettings={setSettingsAt}>
+            <StartWindowContent
+              workspace={workspace}
+              settingsAt={settingsAt}
+              setSettingsAt={setSettingsAt}
+              favorites={favorites}
+              setFavorites={setFavorites}
+              searchTarget={searchTarget}
+              setSearchTarget={setSearchTarget}
+              scheduleOpen={scheduleOpen}
+              setScheduleOpen={setScheduleOpen}
+              browserImportOpen={browserImportOpen}
+              openSettings={openSettings}
+              openPlayer={openPlayer}
+              openPlayerAsync={openPlayerAsync}
+              embeddedLogin={embeddedLogin}
+            />
+          </RemoteSourceLoaderProvider>
+        </BrowserLoginImportProvider>
+      </div>
+    </FeedbackEntryProvider>
   )
 }
 

@@ -2195,4 +2195,47 @@ describe('BufferManager RTMP direct streams', () => {
     await until(() => fRetry.current().state === 'failed')
     expect(attempts).toBe(2)
   })
+
+  it('supports per-session retainSeconds above the 180 s default up to maxRetainSeconds and isolates staged sessions', async () => {
+    const f = await fixture()
+    const started = await f.manager.start(
+      'official',
+      async () => ({ url: 'https://cdn.example/live.flv' }),
+      { retainSeconds: 300 },
+    )
+    await until(() => f.children.length === 1)
+
+    // Write 120 x 2 s segments = 240 s total (> 180 s default, < 300 s configured retention): none should be trimmed!
+    const durations = Array.from({ length: 120 }, () => 2)
+    await writeManifest(f, 0, durations, 0)
+    await f.clock.advance(100)
+    await until(() => f.current().state === 'ready')
+    expect(f.current().retainSeconds).toBe(300)
+    expect(f.current().seconds).toBeCloseTo(240, 0)
+
+    const playlist240 = await (await f.manager.handle(new Request(started.url))).text()
+    expect(playlist240).toContain('segment_0_000000000.ts')
+    expect(playlist240).toContain('segment_0_000000119.ts')
+
+    // Stage a candidate with a higher retainSeconds (999 -> clamped to 600): active session keeps retainSeconds = 300.
+    const stagedStates: BufferState[] = []
+    const staged = await f.manager.stage(
+      'official',
+      async () => ({ url: 'https://cdn.example/live-hd.flv' }),
+      state => stagedStates.push(state),
+      { retainSeconds: 999 },
+    )
+    await until(() => f.children.length === 2)
+    await writeManifest(f, 1, [2, 2], 0)
+    await f.clock.advance(100)
+    await until(() => stagedStates.some(state => state.state === 'ready'))
+    expect(stagedStates.at(-1)?.retainSeconds).toBe(600)
+    expect(f.current().retainSeconds).toBe(300)
+
+    // Commit swaps atomically and switches active retainSeconds to 600.
+    const committed = staged.commit()
+    expect(committed.url).not.toBe(started.url)
+    await f.clock.advance(100)
+    expect(f.current().retainSeconds).toBe(600)
+  })
 })

@@ -993,5 +993,22 @@ describe('Bilibili actual upstream quality', () => {
       fetchJson: fetchAllUpgradeDenied,
     })
     expect(keptBase).toMatchObject({ ok: true, stream: { quality: '10000', url: 'https://cdn.bilivideo.com/live_10000.m3u8' } })
+
+    // Compact mode requests qn=150 first and falls back once to qn=10000 when a live room serves no streams for 150.
+    const requestedQns: number[] = []
+    const compactFallback = await resolveBilibili('12345', {
+      ...dependencies(undefined, {}),
+      compactStream: true,
+      fetchJson: vi.fn(async (url: string) => {
+        const qn = Number(new URL(url).searchParams.get('qn'))
+        requestedQns.push(qn)
+        if (qn === 150) {
+          return { code: 0, data: { live_status: 1, playurl_info: { playurl: { g_qn_desc: [], stream: [] } } } }
+        }
+        return makePayload(10000, [10000])
+      }),
+    })
+    expect(requestedQns).toEqual([150, 10000])
+    expect(compactFallback).toMatchObject({ ok: true, stream: { quality: '10000', url: 'https://cdn.bilivideo.com/live_10000.m3u8' } })
   })
 })

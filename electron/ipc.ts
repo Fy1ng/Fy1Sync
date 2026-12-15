@@ -31,7 +31,19 @@ export interface IpcHandlerOptions {
 }
 export type IpcWindowRole = 'player' | 'start' | 'restricted'
 interface WindowEntry { contents: WebContents; role: IpcWindowRole; generation: number; navigating: boolean; unregister: () => void; detach: () => void }
-interface Subscription { owner: WindowEntry; id: string; room: string | null; generation: number; controller: AbortController; release: () => void }
+interface Subscription {
+  owner: WindowEntry
+  id: string
+  room: string | null
+  generation: number
+  controller: AbortController
+  release: () => void
+  pendingDanmaku?: Array<{ room: string; data: unknown }>
+  danmakuFlushTimer?: ReturnType<typeof setTimeout>
+}
+
+const DANMAKU_IPC_BATCH_WINDOW_MS = 16
+const DANMAKU_IPC_BATCH_MAX_ITEMS = 64
 
 /** Playback-owning methods are restricted to the Player window so closing it tears down all media resources. */
 const PLAYER_ONLY_METHODS = new Set<string>([
@@ -137,8 +149,64 @@ export function installIpcHandlers(ipc: Pick<IpcMain, 'handle' | 'removeHandler'
       return true
     } catch { return false }
   }
-  const sendDanmaku = (entry: Subscription, room: string, event: string, data: unknown): boolean =>
-    allowRoom(entry.owner, room) && send(entry.owner, 'stream-syncer:danmaku', { subscriptionId: entry.id, event, data })
+  const discardDanmakuBatch = (entry: Subscription): void => {
+    if (entry.danmakuFlushTimer !== undefined) {
+      clearTimeout(entry.danmakuFlushTimer)
+      entry.danmakuFlushTimer = undefined
+    }
+    entry.pendingDanmaku = undefined
+  }
+  const isLiveSubscription = (entry: Subscription): boolean =>
+    subscriptions.get(keyFor(entry.owner, entry.id)) === entry
+    && entry.owner.generation === entry.generation
+    && registered(entry.owner)
+    && !entry.owner.navigating
+  const flushDanmakuBatch = (entry: Subscription): void => {
+    if (entry.danmakuFlushTimer !== undefined) {
+      clearTimeout(entry.danmakuFlushTimer)
+      entry.danmakuFlushTimer = undefined
+    }
+    const batch = entry.pendingDanmaku
+    entry.pendingDanmaku = undefined
+    if (!batch || batch.length === 0) return
+    if (!isLiveSubscription(entry)) return
+    const items: Array<{ event: string; data: unknown }> = []
+    for (const item of batch) {
+      if (allowRoom(entry.owner, item.room)) {
+        items.push({ event: 'danmaku', data: item.data })
+      }
+    }
+    if (items.length === 0) return
+    if (items.length === 1) {
+      send(entry.owner, 'stream-syncer:danmaku', { subscriptionId: entry.id, event: 'danmaku', data: items[0]!.data })
+      return
+    }
+    send(entry.owner, 'stream-syncer:danmaku-batch', { subscriptionId: entry.id, items })
+  }
+  const sendDanmaku = (entry: Subscription, room: string, event: string, data: unknown): boolean => {
+    // Preserve strict FIFO ordering across batched danmaku and synchronous control/meta events.
+    flushDanmakuBatch(entry)
+    return allowRoom(entry.owner, room) && send(entry.owner, 'stream-syncer:danmaku', { subscriptionId: entry.id, event, data })
+  }
+  const queueDanmaku = (entry: Subscription, room: string, data: unknown): boolean => {
+    if (!isLiveSubscription(entry) || !allowRoom(entry.owner, room)) return false
+    try {
+      if (entry.owner.contents.isDestroyed() || !isAppDocument(entry.owner.contents.mainFrame.url)) return false
+    } catch {
+      return false
+    }
+    entry.pendingDanmaku ??= []
+    entry.pendingDanmaku.push({ room, data })
+    if (entry.pendingDanmaku.length >= DANMAKU_IPC_BATCH_MAX_ITEMS) {
+      flushDanmakuBatch(entry)
+    } else if (entry.danmakuFlushTimer === undefined) {
+      entry.danmakuFlushTimer = setTimeout(() => {
+        entry.danmakuFlushTimer = undefined
+        flushDanmakuBatch(entry)
+      }, DANMAKU_IPC_BATCH_WINDOW_MS)
+    }
+    return true
+  }
   const broadcast = (channel: string, event: FeatureEvent, payload: unknown) => {
     for (const owner of windows.values()) if (allowEvent(owner, event)) send(owner, channel, payload)
   }
@@ -172,6 +240,7 @@ export function installIpcHandlers(ipc: Pick<IpcMain, 'handle' | 'removeHandler'
     }
     syncSendRoom()
     for (const entry of removed) {
+      discardDanmakuBatch(entry)
       entry.controller.abort()
       safeRelease(entry.release)
       if (entry.room) safeRelease(() => service.relay.closeIdleRoom?.(entry.room!))
@@ -402,6 +471,7 @@ export function installIpcHandlers(ipc: Pick<IpcMain, 'handle' | 'removeHandler'
     syncSendRoom()
     const current = () => subscriptions.get(key) === entry && owner.generation === generation && !owner.navigating && sender(event) === owner
     const discard = () => {
+      discardDanmakuBatch(entry)
       if (subscriptions.get(key) === entry) subscriptions.delete(key)
       entry.controller.abort()
       syncSendRoom()
@@ -450,6 +520,9 @@ export function installIpcHandlers(ipc: Pick<IpcMain, 'handle' | 'removeHandler'
             sendDanmaku(entry, canonical, event, data)
             return false
           }
+          if (event === 'danmaku') {
+            return queueDanmaku(entry, canonical, data)
+          }
           if (event === 'huya-echo-meta') {
             if (!isPlayer(entry.owner) || entry.room !== canonical) return false
             const payload = data as { room?: unknown; deliveryToken?: unknown; accountEpoch?: unknown; echoKey?: unknown }
@@ -474,6 +547,8 @@ export function installIpcHandlers(ipc: Pick<IpcMain, 'handle' | 'removeHandler'
       entry.release = () => { if (!released) { released = true; release() } }
       if (!current() || !allowRoom(owner, canonical)) { discard(); return cancelled() }
       entry.room = canonical
+      // Flush any initial `room.recent` replay queued synchronously during `relay.subscribe`.
+      flushDanmakuBatch(entry)
       syncTaskRoom()
       return { ok: true, value: { ok: true, room: canonical } }
     } catch (error) {
@@ -488,6 +563,7 @@ export function installIpcHandlers(ipc: Pick<IpcMain, 'handle' | 'removeHandler'
     if (!isPlayer(owner) && (owner.role === 'start' || !options.allowRoom)) return denied()
     const key = keyFor(owner, subscriptionId), entry = subscriptions.get(key)
     subscriptions.delete(key)
+    if (entry) discardDanmakuBatch(entry)
     entry?.controller.abort()
     syncSendRoom()
     safeRelease(entry?.release)

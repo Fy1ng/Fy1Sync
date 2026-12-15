@@ -3,7 +3,7 @@ import path from 'node:path'
 import os from 'node:os'
 import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { CookieStore, cookieDomainAllowed, filterStorableBrowserCookies, hasAuthenticationCookies, isLoginPlatform, isStorableBrowserCookie, validAccountIdentity, type CookieProtection } from './cookies'
+import { CookieStore, cookieDomainAllowed, detectYoutubeBoundSession, filterStorableBrowserCookies, hasAuthenticationCookies, isLoginPlatform, isStorableBrowserCookie, validAccountIdentity, type CookieProtection } from './cookies'
 import { messageCredentials } from '../server/douyu/messageProtocol'
 import type { BrowserCookie } from './cookies'
 import { containedPath, LOGIN_COOKIES_DIR, powershellEnvironment, privateDirectory } from './privateStorage'
@@ -1535,5 +1535,288 @@ describe('display identity of a saved login', () => {
     } finally {
       fs.rmSync(dir, { recursive: true, force: true })
     }
+  })
+
+  it('guards persisted YouTube LOGIN_INFO against unauthorized auth loss while keeping credentialRevision stable on freshness rotations', async () => {
+    const manager = store()
+    manager.write('youtube', [
+      cookie({ name: 'LOGIN_INFO', value: 'stable-login-info', httpOnly: true }),
+      cookie({ name: 'SAPISID', value: 'stable-sapisid', httpOnly: false }),
+      cookie({ name: '__Secure-1PSIDTS', value: 'ts-v1', httpOnly: true }),
+    ], undefined, 'official')
+    const revAfterLogin = manager.credentialRevision('youtube')
+
+    // 1. setAllowAuthLoss(false) refuses to commit an auth-less temp file even if yt-dlp strips LOGIN_INFO.
+    await manager.withTemporaryCookies('youtube', async (file, controls) => {
+      controls?.setAllowAuthLoss?.(false)
+      expect(file).toBeTruthy()
+      fs.writeFileSync(file!, '# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t0\tVISITOR_INFO1_LIVE\tabc\n', 'utf8')
+      const outcome = controls?.sync()
+      expect(outcome).toEqual({ hadAuth: true, hasAuth: true })
+    })
+    expect((await manager.status()).youtube).toMatchObject({ loggedIn: true, loginSource: 'official' })
+    expect(manager.credentialRevision('youtube')).toBe(revAfterLogin)
+
+    // 2. When auth stays intact, freshness cookie updates persist WITHOUT bumping credentialRevision.
+    await manager.withTemporaryCookies('youtube', async (file, controls) => {
+      controls?.setAllowAuthLoss?.(false)
+      const currentText = fs.readFileSync(file!, 'utf8')
+      fs.writeFileSync(file!, currentText.replace('ts-v1', 'ts-v2'), 'utf8')
+    })
+    expect(manager.credentialRevision('youtube')).toBe(revAfterLogin)
+    const afterFreshnessSync = await manager.withTemporaryCookies('youtube', async file => (file ? fs.readFileSync(file, 'utf8') : ''))
+    expect(afterFreshnessSync).toContain('ts-v2')
+    expect(afterFreshnessSync).toContain('stable-login-info')
+
+    // 3. beforeMaterialize rotates and persists inside the same queue turn before temp cookies.txt is written.
+    const materialized = await manager.withTemporaryCookies('youtube', async file => (file ? fs.readFileSync(file, 'utf8') : ''), () => true, undefined, async ({ cookies: current, loginSource }) => {
+      expect(loginSource).toBe('official')
+      return current.map(item => item.name === '__Secure-1PSIDTS' ? { ...item, value: 'ts-v3-rotated' } : item)
+    })
+    expect(materialized).toContain('ts-v3-rotated')
+    expect(manager.credentialRevision('youtube')).toBe(revAfterLogin)
+
+    // 3b. beforeMaterialize tolerates transient rename EBUSY without aborting extraction.
+    const originalRename = fs.renameSync
+    let busyCount = 0
+    const renameSpy = vi.spyOn(fs, 'renameSync').mockImplementation((oldPath, newPath) => {
+      if (String(newPath).endsWith('youtube.txt') && busyCount < 10) {
+        busyCount++
+        throw Object.assign(new Error('EBUSY'), { code: 'EBUSY' })
+      }
+      return originalRename(oldPath, newPath)
+    })
+    try {
+      const stillMaterialized = await manager.withTemporaryCookies('youtube', async file => (file ? fs.readFileSync(file, 'utf8') : ''), () => true, undefined, async ({ cookies: current }) =>
+        current.map(item => item.name === '__Secure-1PSIDTS' ? { ...item, value: 'ts-v3-busy' } : item))
+      expect(stillMaterialized).toContain('stable-login-info')
+      expect(manager.credentialRevision('youtube')).toBe(revAfterLogin)
+    } finally {
+      renameSpy.mockRestore()
+    }
+
+    // 4. rotateYoutubeCookies skips when queue is busy and rotates when idle without bumping credentialRevision.
+    let releaseHolder!: () => void
+    let holderEntered!: () => void
+    const entered = new Promise<void>(resolve => { holderEntered = resolve })
+    const held = manager.withTemporaryCookies('youtube', async () => {
+      holderEntered()
+      await new Promise<void>(resolve => { releaseHolder = resolve })
+    })
+    await entered
+    const skippedRotate = vi.fn(async () => null)
+    expect(await manager.rotateYoutubeCookies(skippedRotate, { skipIfBusy: true })).toBe('skipped')
+    expect(skippedRotate).not.toHaveBeenCalled()
+    releaseHolder()
+    await held
+
+    expect(await manager.rotateYoutubeCookies(async ({ cookies: current, loginSource }) => {
+      expect(loginSource).toBe('official')
+      return current.map(item => item.name === '__Secure-1PSIDTS' ? { ...item, value: 'ts-v4-bg' } : item)
+    }, { skipIfBusy: true })).toBe('rotated')
+    expect(manager.credentialRevision('youtube')).toBe(revAfterLogin)
+    expect(await manager.withTemporaryCookies('youtube', async file => (file ? fs.readFileSync(file, 'utf8') : ''))).toContain('ts-v4-bg')
+
+    // 4b. status() retries cleanly when a metadata-only rotation interleaves with its read,
+    // without failing or breaking Acquisition's auth snapshot, while still failing on a real write/logout.
+    const realOpen = fs.promises.open
+    const releasePaused = pauseOpen()
+    const statusReading = manager.status()
+    await new Promise<void>(resolve => setImmediate(resolve))
+    expect(await manager.rotateYoutubeCookies(async ({ cookies: current }) =>
+      current.map(item => item.name === '__Secure-1PSIDTS' ? { ...item, value: 'ts-v5-interleaved' } : item),
+    )).toBe('rotated')
+    releasePaused()
+    expect((await statusReading).youtube).toMatchObject({ loggedIn: true, loginSource: 'official' })
+    expect(manager.credentialRevision('youtube')).toBe(revAfterLogin)
+    vi.restoreAllMocks()
+
+    // Real credential replacement racing with status() still throws immediately.
+    const releasePausedReal = pauseOpen()
+    const statusRacingReal = manager.status()
+    await new Promise<void>(resolve => setImmediate(resolve))
+    manager.write('youtube', [
+      cookie({ name: 'LOGIN_INFO', value: 'stable-login-info', httpOnly: true }),
+      cookie({ name: 'SAPISID', value: 'stable-sapisid', httpOnly: false }),
+      cookie({ name: '__Secure-1PSIDTS', value: 'ts-v5-real-write', httpOnly: true }),
+    ], undefined, 'official')
+    releasePausedReal()
+    await expect(statusRacingReal).rejects.toThrow('账号数据读写失败')
+    const revAfterRealWrite = manager.credentialRevision('youtube')
+    expect(revAfterRealWrite).toBe(revAfterLogin + 1)
+    vi.restoreAllMocks()
+
+    // 4c. beforeMaterialize uses the committed snapshot directly (no follow-up disk read required) so transient post-commit open locks can never feed stale pre-rotation tokens to yt-dlp.
+    let blockNextOpen = false
+    const openSpy = vi.spyOn(fs.promises, 'open').mockImplementation(async (...args) => {
+      if (blockNextOpen) {
+        blockNextOpen = false
+        throw Object.assign(new Error('EBUSY'), { code: 'EBUSY' })
+      }
+      return realOpen(...args)
+    })
+    try {
+      const committedMaterialized = await manager.withTemporaryCookies('youtube', async file => (file ? fs.readFileSync(file, 'utf8') : ''), () => true, undefined, async ({ cookies: current }) => {
+        blockNextOpen = true
+        return current.map(item => item.name === '__Secure-1PSIDTS' ? { ...item, value: 'ts-v6-committed-direct' } : item)
+      })
+      expect(committedMaterialized).toContain('ts-v6-committed-direct')
+      expect(committedMaterialized).not.toContain('ts-v5-real-write')
+    } finally {
+      openSpy.mockRestore()
+    }
+
+    // 4d. Concurrent logout/re-login in the microtask between beforeMaterialize commit and await resumption
+    // MUST abort extraction rather than pairing the pre-logout snapshot with the newer revision.
+    const realRenameForRace = fs.renameSync
+    let triggeredPostCommitLogout = false
+    const raceRenameSpy = vi.spyOn(fs, 'renameSync').mockImplementation((oldPath, newPath) => {
+      realRenameForRace(oldPath, newPath)
+      if (!triggeredPostCommitLogout && String(newPath).endsWith('youtube.txt')) {
+        triggeredPostCommitLogout = true
+        queueMicrotask(() => {
+          manager.logout('youtube')
+        })
+      }
+    })
+    const callbackAfterRace = vi.fn(async () => 'should-not-run')
+    try {
+      await expect(manager.withTemporaryCookies('youtube', callbackAfterRace, () => true, undefined, async ({ cookies: current }) =>
+        current.map(item => item.name === '__Secure-1PSIDTS' ? { ...item, value: 'ts-v7-raced' } : item),
+      )).rejects.toThrow('账号数据读写失败')
+      expect(triggeredPostCommitLogout).toBe(true)
+      expect(callbackAfterRace).not.toHaveBeenCalled()
+      expect((await manager.status()).youtube.loggedIn).toBe(false)
+    } finally {
+      raceRenameSpy.mockRestore()
+    }
+
+    // Re-seed YouTube auth before testing explicit invalidate().
+    manager.write('youtube', [
+      cookie({ name: 'LOGIN_INFO', value: 'stable-login-info', httpOnly: true }),
+      cookie({ name: 'SAPISID', value: 'stable-sapisid', httpOnly: false }),
+    ], undefined, 'official')
+    const revBeforeInvalidate = manager.credentialRevision('youtube')
+
+    // 5. Explicit invalidate() authorizes auth loss and bumps credentialRevision.
+    await manager.withTemporaryCookies('youtube', async (file, controls) => {
+      controls?.setAllowAuthLoss?.(false)
+      fs.writeFileSync(file!, '# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t0\tVISITOR_INFO1_LIVE\tabc\n', 'utf8')
+      controls?.invalidate()
+    })
+    expect((await manager.status()).youtube.loggedIn).toBe(false)
+    expect(manager.credentialRevision('youtube')).toBe(revBeforeInvalidate + 1)
+  })
+
+  it('detects Chromium DBSC short-lived YouTube bound session cookies without flagging standard long-lived cookies', () => {
+    expect(detectYoutubeBoundSession([
+      cookie({ domain: '.youtube.com', name: '__Secure-1PSIDRTS', expirationDate: now + 600 }),
+    ], now)).toBe(true)
+    expect(detectYoutubeBoundSession([
+      cookie({ domain: '.google.com', name: '__Secure-3PSIDRTS', expirationDate: now + 3600 }),
+    ], now)).toBe(true)
+    expect(detectYoutubeBoundSession([
+      cookie({ domain: '.youtube.com', name: '__Secure-1PSIDTS', expirationDate: now + 600 }),
+    ], now)).toBe(true)
+    expect(detectYoutubeBoundSession([
+      cookie({ domain: '.youtube.com', name: '__Secure-3PSIDTS', expirationDate: now + 1800 }),
+    ], now)).toBe(true)
+
+    // Standard 180-day PSIDTS, session cookies, expired cookies, or non-YouTube domains must NOT trigger.
+    expect(detectYoutubeBoundSession([
+      cookie({ domain: '.youtube.com', name: '__Secure-1PSIDTS', expirationDate: now + 180 * 86400 }),
+      cookie({ domain: '.youtube.com', name: '__Secure-3PSIDTS', expirationDate: now + 180 * 86400 }),
+      cookie({ domain: '.youtube.com', name: 'LOGIN_INFO', expirationDate: now + 365 * 86400 }),
+    ], now)).toBe(false)
+    expect(detectYoutubeBoundSession([
+      cookie({ domain: '.youtube.com', name: '__Secure-1PSIDRTS', session: true, expirationDate: undefined }),
+      cookie({ domain: '.youtube.com', name: '__Secure-1PSIDTS', expirationDate: 0 }),
+    ], now)).toBe(false)
+    expect(detectYoutubeBoundSession([
+      cookie({ domain: '.youtube.com', name: '__Secure-1PSIDRTS', expirationDate: now - 10 }),
+    ], now)).toBe(false)
+    expect(detectYoutubeBoundSession([
+      cookie({ domain: '.example.com', name: '__Secure-1PSIDRTS', expirationDate: now + 600 }),
+    ], now)).toBe(false)
+  })
+
+  it('persists, preserves across rotation/identity attachment, clears on auth loss, and validates youtubeKeepalive metadata', async () => {
+    const manager = store()
+    const baseCookies = [
+      cookie({ name: 'LOGIN_INFO', value: 'stable-login', httpOnly: true, expirationDate: now + 86400 }),
+      cookie({ name: 'SAPISID', value: 'stable-sapisid', httpOnly: false, expirationDate: now + 86400 }),
+      cookie({ name: '__Secure-1PSIDTS', value: 'ts-initial', httpOnly: true, expirationDate: now + 86400 }),
+    ]
+
+    // Manual YouTube import with keepalive persists metadata and exposes youtubeKeepalive: true.
+    manager.write('youtube', baseCookies, { username: '孤立频道', uid: 'uc-1' }, 'browser-import', 'verified', true)
+    expect((await manager.status()).youtube).toMatchObject({
+      loggedIn: true,
+      loginSource: 'browser-import',
+      youtubeKeepalive: true,
+      nickname: '孤立频道',
+    })
+
+    // Non-YouTube platforms ignore youtubeKeepalive.
+    manager.write('bilibili', [
+      cookie({ domain: '.bilibili.com', name: 'SESSDATA', value: 'bili-secret' }),
+      cookie({ domain: '.bilibili.com', name: 'DedeUserID', value: '12345' }),
+    ], undefined, 'browser-import', 'verified', true)
+    expect((await manager.status()).bilibili.youtubeKeepalive).toBeUndefined()
+
+    // attachIdentityDetailed preserves youtubeKeepalive.
+    const attachResult = await manager.attachIdentityDetailed('youtube', async () => ({
+      username: '更新频道',
+      uid: 'uc-1',
+      avatar: 'data:image/png;base64,iVBORw0KGgo=',
+    }))
+    expect(attachResult.updated).toBe(true)
+    expect((await manager.status()).youtube).toMatchObject({
+      loggedIn: true,
+      loginSource: 'browser-import',
+      youtubeKeepalive: true,
+      nickname: '更新频道',
+    })
+
+    // rotateYoutubeCookies receives keepalive: true and preserves the flag after committing rotated tokens.
+    let hookKeepalive: boolean | undefined
+    const rotated = await manager.rotateYoutubeCookies(async ({ cookies: current, loginSource, keepalive }) => {
+      expect(loginSource).toBe('browser-import')
+      hookKeepalive = keepalive
+      return current.map(item => item.name === '__Secure-1PSIDTS' ? { ...item, value: 'ts-rotated' } : item)
+    })
+    expect(rotated).toBe('rotated')
+    expect(hookKeepalive).toBe(true)
+    expect((await manager.status()).youtube).toMatchObject({
+      loggedIn: true,
+      loginSource: 'browser-import',
+      youtubeKeepalive: true,
+    })
+
+    // withTemporaryCookies passes keepalive: true to beforeMaterialize and preserves it across sync.
+    let preExtractKeepalive: boolean | undefined
+    await manager.withTemporaryCookies('youtube', async file => {
+      const content = fs.readFileSync(file!, 'utf8')
+      expect(content).toContain('ts-rotated-2')
+      return 'ok'
+    }, () => true, undefined, async ({ cookies: current, keepalive }) => {
+      preExtractKeepalive = keepalive
+      return current.map(item => item.name === '__Secure-1PSIDTS' ? { ...item, value: 'ts-rotated-2' } : item)
+    })
+    expect(preExtractKeepalive).toBe(true)
+    expect((await manager.status()).youtube.youtubeKeepalive).toBe(true)
+
+    // Invalidating auth clears youtubeKeepalive.
+    await manager.withTemporaryCookies('youtube', async (file, controls) => {
+      fs.writeFileSync(file!, '# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t0\tVISITOR_INFO1_LIVE\tabc\n', 'utf8')
+      controls?.invalidate()
+    })
+    expect((await manager.status()).youtube).toMatchObject({ loggedIn: false })
+    expect((await manager.status()).youtube.youtubeKeepalive).toBeUndefined()
+
+    // Malformed # Fy1Sync-Youtube-Keepalive header fails closed.
+    const filePath = path.join(root, LOGIN_COOKIES_DIR, 'youtube.txt')
+    fs.writeFileSync(filePath, '# Netscape HTTP Cookie File\n# Fy1Sync-Youtube-Keepalive\t2\n.youtube.com\tTRUE\t/\tTRUE\t0\tSAPISID\tx\n', 'utf8')
+    await expect(manager.status()).rejects.toThrow('账号数据读写失败，未返回任何 cookie 数据')
   })
 })

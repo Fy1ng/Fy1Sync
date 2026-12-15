@@ -1,8 +1,12 @@
 import { createHash } from 'node:crypto'
 import { cp, lstat, mkdir, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { createRequire } from 'node:module'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { computeMaxInstallDir, packagingTarget } from './packaging-platform.mjs'
+
+const require = createRequire(import.meta.url)
+const { createPackage } = require('@electron/asar')
 
 const root = fileURLToPath(new URL('../', import.meta.url))
 const target = packagingTarget()
@@ -87,11 +91,75 @@ const toolInventory = JSON.parse(await readFile(path.join(root, '.packaging', 't
 const teamLogosDir = path.join(root, '.packaging', 'team-logos')
 const teamLogoFiles = await lstat(teamLogosDir).then(() => listRelativeFiles(teamLogosDir), () => [])
 if (target.platform === 'win32') {
+  const coreStageDir = path.join(root, '.packaging', 'core-stage')
+  const coreDestDir = path.join(root, '.packaging', 'core')
+  const coreSlotADir = path.join(coreDestDir, 'a')
+  const bootstrapDestDir = path.join(root, '.packaging', 'bootstrap-app')
+  for (const dir of [coreStageDir, coreDestDir, bootstrapDestDir]) {
+    if (path.dirname(dir) !== path.join(root, '.packaging')) throw new Error(`Invalid staging directory: ${dir}`)
+    await rm(dir, { recursive: true, force: true })
+  }
+  // Stage A/B core ASAR contents without `network-runtime.cjs` (stored physically alongside `app.asar`).
+  await cp(destination, coreStageDir, { recursive: true })
+  await rm(path.join(coreStageDir, 'electron', 'network-runtime.cjs'), { force: true })
+  await mkdir(coreSlotADir, { recursive: true })
+  const coreAsarPath = path.join(coreSlotADir, 'app.asar')
+  await createPackage(coreStageDir, coreAsarPath)
+  await rm(coreStageDir, { recursive: true, force: true })
+
+  const coreNetworkRuntimePath = path.join(coreSlotADir, 'network-runtime.cjs')
+  await cp(path.join(root, 'dist', 'electron', 'network-runtime.cjs'), coreNetworkRuntimePath)
+  const coreAsarBytes = await readFile(coreAsarPath)
+  const coreRuntimeBytes = await readFile(coreNetworkRuntimePath)
+  const coreAsarSha = createHash('sha256').update(coreAsarBytes).digest('hex')
+  const coreRuntimeSha = createHash('sha256').update(coreRuntimeBytes).digest('hex')
+  await writeFile(path.join(coreSlotADir, 'slot.json'), JSON.stringify({
+    schemaVersion: 1,
+    slot: 'a',
+    version: pkg.version,
+    asarSha256: coreAsarSha,
+    asarBytes: coreAsarBytes.length,
+    networkRuntimeSha256: coreRuntimeSha,
+    networkRuntimeBytes: coreRuntimeBytes.length,
+    committed: true,
+  }, null, 2) + '\n')
+  await writeFile(path.join(coreDestDir, 'state.json'), JSON.stringify({
+    schemaVersion: 1,
+    phase: 'committed',
+    activeSlot: 'a',
+    version: pkg.version,
+    asarSha256: coreAsarSha,
+    asarBytes: coreAsarBytes.length,
+    networkRuntimeSha256: coreRuntimeSha,
+    networkRuntimeBytes: coreRuntimeBytes.length,
+  }, null, 2) + '\n')
+
+  // Stage minimal immutable outer `resources/app.asar` bootstrapper.
+  await mkdir(bootstrapDestDir, { recursive: true })
+  await writeFile(path.join(bootstrapDestDir, 'package.json'), JSON.stringify({
+    name: pkg.name, version: pkg.version, description: pkg.description, license: pkg.license,
+    homepage: 'https://github.com/Fy1ng/Fy1Sync',
+    main: 'bootstrap.cjs',
+  }, null, 2) + '\n')
+  await cp(path.join(root, 'dist', 'bootstrap', 'bootstrap.cjs'), path.join(bootstrapDestDir, 'bootstrap.cjs'))
+
   const limits = computeMaxInstallDir({
     toolFiles: toolInventory.map(entry => entry.file),
     teamLogoFiles,
     nativeFiles,
-    extraRelativePaths: clientAssetPaths,
+    extraRelativePaths: [
+      ...clientAssetPaths,
+      'resources/core/state.json',
+      'resources/core/failed-versions.json',
+      'resources/core/catalog-watermark.json',
+      'resources/core/a/slot.json',
+      'resources/core/a/app.asar',
+      'resources/core/a/network-runtime.cjs',
+      'resources/core/b/slot.json',
+      'resources/core/b/app.asar',
+      'resources/core/b/network-runtime.cjs',
+      'resources/core/b/.network-runtime.cjs-00000000-0000-0000-0000-000000000000.tmp',
+    ],
   })
   await writeFile(path.join(root, '.packaging', 'install-path-limit.nsh'), `!define STREAM_SYNC_MAX_INSTALL_DIR ${limits.maximumDirectoryLength}\n`)
   await writeFile(path.join(root, '.packaging', 'install-path-limit.json'), JSON.stringify(limits, null, 2) + '\n')

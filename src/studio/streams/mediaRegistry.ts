@@ -34,7 +34,7 @@ export class MediaRegistry {
     if (this.closed || this.retired.has(id)) return null
     let entry = this.entries.get(id)
     if (!entry) {
-      entry = { media: new IndependentMedia(id), loadedKey: null, readyCount: 0, lastPhase: null }
+      entry = { media: new IndependentMedia(id, { compactBuffer: true }), loadedKey: null, readyCount: 0, lastPhase: null }
       this.entries.set(id, entry)
     }
     return entry
@@ -92,6 +92,7 @@ export function descriptorFor(view: StreamSessionView, stream: NonNullable<Strea
     ...(stream.audioCodec ? { audioCodec: stream.audioCodec } : {}),
     ...(view.bufferGeneration !== undefined || stream.bufferGeneration !== undefined
       ? { bufferGeneration: view.bufferGeneration ?? stream.bufferGeneration } : {}),
+    ...(stream.bufferRetainSeconds !== undefined ? { bufferRetainSeconds: stream.bufferRetainSeconds } : {}),
     ...(stream.streamerName ? { streamerName: stream.streamerName } : {}),
     ...(stream.displayRoom ? { displayRoom: stream.displayRoom } : {}),
     ...(room ? { sourceRoom: room } : {}),

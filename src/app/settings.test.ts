@@ -148,12 +148,13 @@ describe('mergeSettings', () => {
   })
 
   it('normalizes the camera upscaler without breaking older settings', () => {
-    expect(mergeSettings({ volume: { commentary: 0.4 } }).cameraUpscale).toBe('performance')
+    expect(DEFAULT_SETTINGS.cameraUpscale).toBe('off')
+    expect(mergeSettings({ volume: { commentary: 0.4 } }).cameraUpscale).toBe('off')
     for (const tier of ['off', 'performance', 'quality'] as const) {
       expect(mergeSettings({ cameraUpscale: tier }).cameraUpscale).toBe(tier)
     }
     for (const value of [null, true, 4, 'auto', {}, []]) {
-      expect(mergeSettings({ cameraUpscale: value }).cameraUpscale).toBe('performance')
+      expect(mergeSettings({ cameraUpscale: value }).cameraUpscale).toBe('off')
     }
   })
 
@@ -231,6 +232,56 @@ describe('mergeSettings', () => {
     expect(loadSettings(storage)).toMatchObject({
       autoSwitchCommentary: true,
       autoSwitchBackToOfficial: false,
+    })
+  })
+
+  it('defaults autoSwitchSensitivity to balanced, clamps/snaps custom values, and repairs malformed blobs', () => {
+    expect(DEFAULT_SETTINGS.autoSwitchSensitivity).toEqual({
+      preset: 'balanced',
+      visual: 50,
+      divergeSeconds: 6,
+      recoverSeconds: 3,
+    })
+    expect(mergeSettings({}).autoSwitchSensitivity).toEqual(DEFAULT_SETTINGS.autoSwitchSensitivity)
+    expect(mergeSettings({
+      autoSwitchSensitivity: { preset: 'sensitive', visual: 80, divergeSeconds: 4.5, recoverSeconds: 2.5 },
+    }).autoSwitchSensitivity).toEqual({
+      preset: 'sensitive',
+      visual: 80,
+      divergeSeconds: 4.5,
+      recoverSeconds: 2.5,
+    })
+    // Clamping & 0.5 s step snapping for custom bounds
+    expect(mergeSettings({
+      autoSwitchSensitivity: { preset: 'custom', visual: 140, divergeSeconds: 1.2, recoverSeconds: 12.8 },
+    }).autoSwitchSensitivity).toEqual({
+      preset: 'custom',
+      visual: 100,
+      divergeSeconds: 2,
+      recoverSeconds: 10,
+    })
+    expect(mergeSettings({
+      autoSwitchSensitivity: { preset: 'custom', visual: -15, divergeSeconds: 4.74, recoverSeconds: 2.26 },
+    }).autoSwitchSensitivity).toEqual({
+      preset: 'custom',
+      visual: 0,
+      divergeSeconds: 4.5,
+      recoverSeconds: 2.5,
+    })
+    for (const bad of [null, 'sensitive', 42, [], { preset: 'invalid', visual: Number.NaN, divergeSeconds: 'x', recoverSeconds: null }]) {
+      expect(mergeSettings({ autoSwitchSensitivity: bad } as unknown).autoSwitchSensitivity)
+        .toEqual(DEFAULT_SETTINGS.autoSwitchSensitivity)
+    }
+    const storage = fakeStorage()
+    saveSettings({
+      ...DEFAULT_SETTINGS,
+      autoSwitchSensitivity: { preset: 'custom', visual: 75, divergeSeconds: 4, recoverSeconds: 1.5 },
+    }, storage)
+    expect(loadSettings(storage).autoSwitchSensitivity).toEqual({
+      preset: 'custom',
+      visual: 75,
+      divergeSeconds: 4,
+      recoverSeconds: 1.5,
     })
   })
 
@@ -452,5 +503,39 @@ describe('youtubeResolveQuality', () => {
     expect(youtubeResolveQuality({ youtubeDefaultQuality: 'highest', preferAdaptive: true })).toEqual({
       preferAdaptive: true,
     })
+  })
+})
+
+describe('performanceMode setting', () => {
+  it('defaults to false, persists cleanly, and falls back to false on invalid stored values', () => {
+    const storage = fakeStorage()
+    expect(loadSettings(storage).performanceMode).toBe(false)
+    saveSettings({ ...DEFAULT_SETTINGS, performanceMode: true }, storage)
+    expect(loadSettings(storage).performanceMode).toBe(true)
+    for (const invalid of [null, 'true', 1, {}, []]) {
+      expect(mergeSettings({ performanceMode: invalid }).performanceMode).toBe(false)
+    }
+  })
+})
+
+describe('bufferRetentionSeconds setting', () => {
+  it('defaults to 180 s, clamps out-of-range values to 30..600 s, rounds fractional inputs, and repairs invalid types', () => {
+    const storage = fakeStorage()
+    expect(DEFAULT_SETTINGS.bufferRetentionSeconds).toBe(180)
+    expect(loadSettings(storage).bufferRetentionSeconds).toBe(180)
+
+    saveSettings({ ...DEFAULT_SETTINGS, bufferRetentionSeconds: 300 }, storage)
+    expect(loadSettings(storage).bufferRetentionSeconds).toBe(300)
+
+    expect(mergeSettings({ bufferRetentionSeconds: 30 }).bufferRetentionSeconds).toBe(30)
+    expect(mergeSettings({ bufferRetentionSeconds: 600 }).bufferRetentionSeconds).toBe(600)
+    expect(mergeSettings({ bufferRetentionSeconds: 10 }).bufferRetentionSeconds).toBe(30)
+    expect(mergeSettings({ bufferRetentionSeconds: 1200 }).bufferRetentionSeconds).toBe(600)
+    expect(mergeSettings({ bufferRetentionSeconds: 120.4 }).bufferRetentionSeconds).toBe(120)
+    expect(mergeSettings({ bufferRetentionSeconds: 120.6 }).bufferRetentionSeconds).toBe(121)
+
+    for (const invalid of [null, undefined, '300', true, Number.NaN, Number.POSITIVE_INFINITY, {}, []]) {
+      expect(mergeSettings({ bufferRetentionSeconds: invalid }).bufferRetentionSeconds).toBe(180)
+    }
   })
 })

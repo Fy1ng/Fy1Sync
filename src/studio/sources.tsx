@@ -17,16 +17,24 @@ import { parseDouyinInput } from '../core/douyinInput'
 import { isRtmpScheme } from '../core/rtmpUrl'
 import { douyinDanmakuRoom, parseRoomInput, roomFromInput, type RoomPlatform } from '../core/sourceDanmaku'
 import { formatPlatformDisplayName, sanitizeDisplayRoom, sanitizeStreamerName } from '../core/streamerName'
-import { SOURCE_ROLES, type MediaDescriptor, type PlatformId, type SourceRole } from '../core/types'
+import {
+  DEFAULT_BUFFER_RETENTION_SECONDS,
+  normalizeBufferRetentionSeconds,
+  SOURCE_ROLES,
+  type MediaDescriptor,
+  type PlatformId,
+  type SourceRole,
+} from '../core/types'
 import { LAST_SOURCES_STORAGE_KEY, lastSource, loadLastSources, saveLastSources, type LastSources } from '../app/lastSources'
 import type { BufferState } from '../../electron/bufferManager'
 import type { LoginPlatform, LoginStatus } from '../../electron/login'
 import { streamFailureHint } from '../../server/networkFailure'
-import { displayError, errorDetails, errorMessage, type ErrorDetails } from '../core/errorDetails'
+import { displayError, errorDetails, errorMessage, shouldShowErrorDetails, type ErrorDetails } from '../core/errorDetails'
 import { notifyLoginStateChanged, subscribeLoginStateChanged } from '../core/loginEvents'
 import { isHlsNonDecodeMediaError, type MediaError } from '../media/hlsController'
 import { detectUnsupportedYoutubeCodecs, isDouyuQualitySteppedDown } from '../media/quality'
 import { ErrorActionRow } from '../ui/ErrorDetails'
+import { useFeedbackEntry } from '../ui/feedbackEntry'
 import { bufferStatusText } from '../ui/bufferStatus'
 import { refreshLoginStatus } from './login/status'
 import { BrowserImportButton } from './login/BrowserLoginImport'
@@ -105,7 +113,7 @@ const YOUTUBE_LOGIN_REQUIRED_PROBLEM: RoleProblem = {
 const SIGN_IN_REFUSALS = new Set(['cookies-invalidated', 'bot-check', 'sign-in', 'members-only', 'age-restricted'])
 
 const NETWORK_SETTING_CODES = new Set([
-  'bot-check', 'geo-restricted', 'socks4-unsupported', 'proxy-type-unsupported',
+  'bot-check', 'geo-restricted', 'socks4-unsupported', 'proxy-type-unsupported', 'network-credentials-unavailable',
   'media-network-boundary', 'proxy-resolution-failed', 'proxy-unreachable', 'proxy-rejected',
   'proxy-failed', 'dns-failed', 'connection-refused', 'connection-timeout', 'connection-failed',
   'tls-certificate', 'tls-failed', 'rtmp-handshake-failed', 'rtmp-protocol-error',
@@ -114,7 +122,7 @@ const NETWORK_SETTING_CODES = new Set([
 const DECODE_SETTING_CODES = new Set(['media-codec-unsupported', 'media-format-invalid'])
 
 const NON_RETRYABLE_UPSTREAM_REASONS = new Set([
-  'socks4-unsupported', 'proxy-type-unsupported', 'media-network-boundary',
+  'socks4-unsupported', 'proxy-type-unsupported', 'network-credentials-unavailable', 'media-network-boundary',
   'policy-rejected', 'invalid-url', 'bad-scheme', 'bad-port', 'host-not-allowed',
   'credentials-cross-origin', 'rtmp-encrypted-unsupported',
 ])
@@ -532,22 +540,33 @@ export function SourceLoaderProvider({ children, onOpenSettings, onSourceAttachi
       }
       const youtubeQuality = parsed.platform === 'youtube' ? youtubeResolveQuality(session.settings) : null
       const preferHighestQuality = session.settings.autoHighestQuality
+      const configuredRetain = normalizeBufferRetentionSeconds(session.settings.bufferRetentionSeconds)
+      const retainSeconds = configuredRetain !== DEFAULT_BUFFER_RETENTION_SECONDS ? configuredRetain : undefined
       const excludeVideoCodecs = parsed.platform === 'youtube' ? detectUnsupportedYoutubeCodecs() : []
-      const result = excludeVideoCodecs.length > 0
+      const result = retainSeconds !== undefined
         ? await apiClient.resolve(
             parsed.url, parsed.platform, role, youtubeQuality?.quality,
             youtubeQuality ? youtubeQuality.preferAdaptive : (session.settings.preferAdaptive || undefined),
             hasDirectOptions(direct) ? direct : undefined,
-            excludeVideoCodecs,
+            excludeVideoCodecs.length > 0 ? excludeVideoCodecs : undefined,
             preferHighestQuality,
+            retainSeconds,
           )
-        : await apiClient.resolve(
-            parsed.url, parsed.platform, role, youtubeQuality?.quality,
-            youtubeQuality ? youtubeQuality.preferAdaptive : (session.settings.preferAdaptive || undefined),
-            hasDirectOptions(direct) ? direct : undefined,
-            undefined,
-            preferHighestQuality,
-          )
+        : excludeVideoCodecs.length > 0
+          ? await apiClient.resolve(
+              parsed.url, parsed.platform, role, youtubeQuality?.quality,
+              youtubeQuality ? youtubeQuality.preferAdaptive : (session.settings.preferAdaptive || undefined),
+              hasDirectOptions(direct) ? direct : undefined,
+              excludeVideoCodecs,
+              preferHighestQuality,
+            )
+          : await apiClient.resolve(
+              parsed.url, parsed.platform, role, youtubeQuality?.quality,
+              youtubeQuality ? youtubeQuality.preferAdaptive : (session.settings.preferAdaptive || undefined),
+              hasDirectOptions(direct) ? direct : undefined,
+              undefined,
+              preferHighestQuality,
+            )
       if (generation !== session.sourceRevision(role)) {
         if (result.ok && result.value.ok) {
           const orphan = result.value.stream
@@ -628,6 +647,7 @@ export function SourceLoaderProvider({ children, onOpenSettings, onSourceAttachi
         videoCodec: stream.videoCodec,
         audioCodec: stream.audioCodec,
         bufferGeneration: stream.bufferGeneration,
+        ...(stream.bufferRetainSeconds !== undefined ? { bufferRetainSeconds: stream.bufferRetainSeconds } : {}),
         producerId: stream.producerId,
         ...(stream.lowLatency ? { lowLatency: true } : {}),
         sourceRoom: stream.sourceRoom ?? stream.danmakuRoom,
@@ -1367,16 +1387,37 @@ export function SourceIssue({ role, className }: { role: SourceRole; className?:
   const mediaError = !load.problem && state.status === 'error' ? state.error ?? null : null
   const problem = load.problem
   const buffer = snapshot.buffers[role]
+  const openFeedback = useFeedbackEntry()
   const currentBuffer = buffer && (!load.busy || buffer !== load.staleBuffer) ? buffer : null
+  const activeLoginPlatform = load.login ?? load.qualityDowngrade?.platform ?? null
+  const browserLoginHint = load.loggingIn && (activeLoginPlatform === 'youtube' || activeLoginPlatform === 'twitch')
+    ? activeLoginPlatform === 'youtube'
+      ? '请在弹出的浏览器窗口中登录 YouTube，完成后关闭该窗口（独立窗口不加载浏览器代理插件，如页面无内容请确认系统代理或 YouTube 专用代理已开启）'
+      : '请在弹出的浏览器窗口中登录 Twitch，完成后关闭该窗口'
+    : null
+  if (!problem && !mediaError && browserLoginHint) {
+    return (
+      <div className="source-issue muted" role="status">
+        <p className="source-issue-text">{browserLoginHint}</p>
+      </div>
+    )
+  }
   if (!problem && (load.busy || !mediaError) && currentBuffer && (currentBuffer.failure || currentBuffer.state === 'failed')) {
     const summary = bufferStatusText(currentBuffer)
+    const bufferError = currentBuffer.failure ?? { reason: currentBuffer.reason, message: summary }
     const canRetry = !load.busy || currentBuffer.state === 'reconnecting' || currentBuffer.state === 'failed'
+    const canReport = Boolean(openFeedback && shouldShowErrorDetails(bufferError, undefined, summary))
     return (
       <div className={`source-issue ${className ?? 'muted'}`}>
         <p className="source-issue-text">{summary}</p>
-        <ErrorActionRow error={currentBuffer.failure ?? { reason: currentBuffer.reason, message: summary }} summary={summary}>
+        <ErrorActionRow error={bufferError} summary={summary}>
           <button type="button" className="btn-quiet small" disabled={!canRetry || load.loggingIn || load.updatingTool}
             onClick={() => void loader.retry(role)}>重试</button>
+          {canReport && (
+            <button type="button" className="btn-quiet small" onClick={() => openFeedback?.({ summary, detail: bufferError })}>
+              反馈问题
+            </button>
+          )}
         </ErrorActionRow>
       </div>
     )
@@ -1390,6 +1431,7 @@ export function SourceIssue({ role, className }: { role: SourceRole; className?:
   const actions = deriveProblemActions(problem, mediaError, load)
   const busy = load.busy || load.loggingIn || load.updatingTool
   const loginName = load.login ? spaced(LOGIN_LABEL[load.login]) : ''
+  const canReport = Boolean(openFeedback && shouldShowErrorDetails(rawError, undefined, text))
 
   return (
     <div className={className ? `source-issue ${className}` : 'source-issue'} role="alert">
@@ -1423,7 +1465,13 @@ export function SourceIssue({ role, className }: { role: SourceRole; className?:
             重试
           </button>
         )}
+        {canReport && (
+          <button type="button" className="btn-quiet small" onClick={() => openFeedback?.({ summary: text, detail: rawError })}>
+            反馈问题
+          </button>
+        )}
       </ErrorActionRow>
+      {browserLoginHint && <p className="muted" role="status">{browserLoginHint}</p>}
     </div>
   )
 }

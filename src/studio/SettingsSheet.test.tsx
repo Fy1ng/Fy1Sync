@@ -72,7 +72,7 @@ function shortcutRow(action: string): ReturnType<typeof within> {
 }
 
 describe('playback diagnostics settings', () => {
-  it('shows both stall summaries only in general tools without another export button', async () => {
+  it('shows stall summaries in general tools and consolidates feedback export into About', async () => {
     const current = new Session({ createSampler: () => null })
     sessions.push(current)
     const initial = current.snapshot
@@ -80,21 +80,119 @@ describe('playback diagnostics settings', () => {
       official: { durationMs: 2500, category: 'fetch', hint: '播放器未收到新数据', ongoing: false },
       commentary: { durationMs: 4100, category: 'playback', hint: '已收到数据但画面未更新', ongoing: true },
     } })
-    invoke.mockResolvedValueOnce({ ok: true, value: {
-      tools: [], fixturesAvailable: false, provider: { available: true, source: 'bundled' },
-      update: { phase: 'idle', message: '', downloadedBytes: 0, totalBytes: 0 },
-    } })
-    mount(null, current)
-    expect(screen.queryByText(/最近卡顿/)).toBeNull()
-    generalPage('取流工具')
-    const tools = within(screen.getByRole('region', { name: '取流工具' }))
-    await tools.findByText('暂无取流工具')
-    expect(tools.getByText('画面最近卡顿').closest('div')).toHaveTextContent('2.5 秒，播放器未收到新数据')
-    expect(tools.getByText('解说最近卡顿').closest('div')).toHaveTextContent('4.1 秒（尚未恢复），已收到数据但画面未更新')
-    expect(tools.getAllByRole('button', { name: '导出诊断报告' })).toHaveLength(1)
-    expect(tools.queryByRole('button', { name: '导出播放诊断' })).toBeNull()
-    generalPage('对齐')
-    expect(screen.queryByText(/最近卡顿/)).toBeNull()
+    const fallbackInvoke = invoke.getMockImplementation()
+    invoke.mockImplementation(async (method: string) => {
+      if (method === 'getToolsStatus') {
+        return { ok: true, value: {
+          tools: [], fixturesAvailable: false, provider: { available: true, source: 'bundled' },
+          update: { phase: 'idle', message: '', downloadedBytes: 0, totalBytes: 0 },
+        } }
+      }
+      if (method === 'getOnlineUpdateState') {
+        return { ok: true, value: {
+          phase: 'idle', source: 'gitcode', availableSources: ['gitcode', 'github'], currentAppVersion: '0.9.0',
+          checkedAt: null, message: '', application: {
+            phase: 'unavailable', mode: 'full', fallbackReason: null, version: null, notes: null, downloadedBytes: 0, totalBytes: null, message: '',
+          },
+        } }
+      }
+      if (method === 'getFeedbackContext') {
+        return { ok: true, value: {
+          schemaVersion: 1, generatedAt: 1,
+          app: { version: '0.9.0', electron: '44.0.0', node: '22.14.0', platform: 'win32', arch: 'x64', osRelease: '10.0.19045', packaged: true },
+          acquisition: null,
+          decoder: { mode: 'auto', directComposition: 'auto', hardwareAccelerationDisabled: false, hardwareAccelerationReason: null },
+          network: { domesticRouting: 'direct', mediaRouting: 'platform', systemProxyType: 'direct', hasCustomProxy: false, hasPlatformProxy: false },
+          login: { douyu: false, bilibili: false, huya: false, douyin: false, youtube: false, twitch: false },
+          log: { available: false, text: '', truncated: false, lineCount: 0 },
+        } }
+      }
+      return fallbackInvoke ? fallbackInvoke(method) : { ok: true, value: {} }
+    })
+    try {
+      mount(null, current)
+      expect(screen.queryByText(/最近卡顿/)).toBeNull()
+      generalPage('取流工具')
+      const tools = within(screen.getByRole('region', { name: '取流工具' }))
+      await tools.findByText('暂无取流工具')
+      expect(tools.getByText('画面最近卡顿').closest('div')).toHaveTextContent('2.5 秒，播放器未收到新数据')
+      expect(tools.getByText('解说最近卡顿').closest('div')).toHaveTextContent('4.1 秒（尚未恢复），已收到数据但画面未更新')
+      expect(tools.queryByRole('button', { name: '导出诊断报告' })).toBeNull()
+      expect(tools.queryByRole('button', { name: '导出播放诊断' })).toBeNull()
+      generalPage('关于')
+      const feedback = within(screen.getAllByRole('region', { name: '反馈问题' })[0]!)
+      expect(await feedback.findByLabelText('反馈内容预览')).toHaveTextContent('Fy1Sync: 0.9.0')
+      expect(feedback.getByRole('button', { name: '在 GitHub 上反馈' })).toBeEnabled()
+      generalPage('对齐')
+      expect(screen.queryByText(/最近卡顿/)).toBeNull()
+      section('账号')
+      fireEvent.click(screen.getByRole('button', { name: '反馈问题' }))
+      const jumpedFeedback = within(screen.getAllByRole('region', { name: '反馈问题' })[0]!)
+      expect(await jumpedFeedback.findByLabelText('反馈内容预览')).toHaveTextContent('Fy1Sync: 0.9.0')
+      // One-shot jump does not replay after switching to another general sub-page and returning to 通用.
+      generalPage('对齐')
+      section('账号')
+      section('通用')
+      expect(screen.getByRole('region', { name: '对齐' })).toBeInTheDocument()
+    } finally {
+      if (fallbackInvoke) invoke.mockImplementation(fallbackInvoke)
+    }
+  })
+
+  it('attaches and clears triggering error context when Settings opens directly to feedback', async () => {
+    const fallbackInvoke = invoke.getMockImplementation()
+    invoke.mockImplementation(async (method: string) => {
+      if (method === 'getOnlineUpdateState') {
+        return { ok: true, value: {
+          phase: 'idle', source: 'gitcode', availableSources: ['gitcode', 'github'], currentAppVersion: '0.9.0',
+          checkedAt: null, message: '', application: {
+            phase: 'unavailable', mode: 'full', fallbackReason: null, version: null, notes: null, downloadedBytes: 0, totalBytes: null, message: '',
+          },
+        } }
+      }
+      if (method === 'getFeedbackContext') {
+        return { ok: true, value: {
+          schemaVersion: 1, generatedAt: 1,
+          app: { version: '0.9.0', electron: '44.0.0', node: '22.14.0', platform: 'win32', arch: 'x64', osRelease: '10.0.19045', packaged: true },
+          acquisition: null,
+          decoder: { mode: 'auto', directComposition: 'auto', hardwareAccelerationDisabled: false, hardwareAccelerationReason: null },
+          network: { domesticRouting: 'direct', mediaRouting: 'platform', systemProxyType: 'direct', hasCustomProxy: false, hasPlatformProxy: false },
+          login: { douyu: false, bilibili: false, huya: false, douyin: false, youtube: false, twitch: false },
+          log: { available: false, text: '', truncated: false, lineCount: 0 },
+        } }
+      }
+      return fallbackInvoke ? fallbackInvoke(method) : { ok: true, value: {} }
+    })
+    try {
+      const current = new Session({ createSampler: () => null })
+      sessions.push(current)
+      render(
+        <SessionProvider session={current}>
+          <SettingsSheet
+            target={{
+              section: 'general',
+              general: 'about',
+              focusFeedback: 1,
+              feedbackTrigger: { summary: '拉流超时', detail: { code: 'timeout', status: 504 } },
+            }}
+            room={null}
+            onClose={() => {}}
+            onWatch={() => {}}
+            onFill={() => {}}
+          />
+        </SessionProvider>,
+      )
+      expect(await screen.findByText('已附带刚才触发的报错信息（已脱敏）')).toBeInTheDocument()
+      const preview = screen.getByLabelText('反馈内容预览')
+      expect(preview).toHaveTextContent('## 触发报错')
+      expect(preview).toHaveTextContent('拉流超时')
+      expect(preview).toHaveTextContent('status: 504')
+      fireEvent.click(screen.getByRole('button', { name: '移除' }))
+      expect(screen.queryByText('已附带刚才触发的报错信息（已脱敏）')).toBeNull()
+      expect(preview).not.toHaveTextContent('## 触发报错')
+    } finally {
+      if (fallbackInvoke) invoke.mockImplementation(fallbackInvoke)
+    }
   })
 })
 
@@ -858,6 +956,35 @@ describe('network settings simplified auto-save', () => {
       if (!customSettled && resolveNewCustom) resolveNewCustom({ ok: true, value: networkPreferences })
     }
   })
+
+  it('surfaces unreadable encrypted credentials warning and lets the user reset them in one click', async () => {
+    vi.spyOn(apiClient, 'getNetworkPreferences').mockResolvedValue({
+      ok: true,
+      value: {
+        ...networkPreferences,
+        credentialsUnavailable: {
+          all: false,
+          proxyKeys: ['youtubeProxyUrl'],
+          headerOrigins: ['https://private.invalid'],
+        },
+      },
+    })
+    const save = vi.spyOn(apiClient, 'setNetworkPreferences').mockResolvedValue({
+      ok: true,
+      value: networkPreferences,
+    })
+
+    mount()
+    generalPage('网络')
+    expect(await screen.findByText(/YouTube 专用代理、自定义来源请求头/)).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: '清除无法读取的凭据' }))
+
+    await waitFor(() => expect(save).toHaveBeenCalledWith({
+      patch: { resetUnavailableCredentials: true },
+    }))
+    expect(await screen.findByText('已自动保存')).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: '清除无法读取的凭据' })).not.toBeInTheDocument()
+  })
 })
 
 describe('settings account navigation', () => {
@@ -1370,6 +1497,83 @@ describe('decoding hardware acceleration safe-mode status and recovery', () => {
     expect(back).toBeDisabled()
   })
 
+  it('exposes auto-switch sensitivity presets and custom sliders under 对齐 settings', async () => {
+    const { session } = mount()
+    generalPage('对齐')
+    const master = screen.getByRole('switch', { name: /画面不一致时自动切解说/ })
+    const back = screen.getByRole('switch', { name: /画面恢复后自动切回主画面/ })
+    const group = screen.getByRole('radiogroup', { name: '切换灵敏度' })
+
+    expect(within(group).getByRole('radio', { name: '标准' })).toBeChecked()
+    for (const radio of within(group).getAllByRole('radio')) {
+      expect(radio).toBeDisabled()
+    }
+
+    await act(async () => { fireEvent.click(master) })
+    for (const radio of within(group).getAllByRole('radio')) {
+      expect(radio).toBeEnabled()
+    }
+
+    // Switching presets updates settings and persists.
+    await act(async () => { fireEvent.click(within(group).getByRole('radio', { name: '灵敏' })) })
+    expect(session.settings.autoSwitchSensitivity.preset).toBe('sensitive')
+    expect(loadSettings().autoSwitchSensitivity.preset).toBe('sensitive')
+    expect(screen.queryByRole('slider', { name: '画面差异灵敏度' })).toBeNull()
+
+    // Selecting 自定义 reveals all three custom sliders and reset button.
+    await act(async () => { fireEvent.click(within(group).getByRole('radio', { name: '自定义' })) })
+    const visualSlider = screen.getByRole('slider', { name: '画面差异灵敏度' })
+    const divergeSlider = screen.getByRole('slider', { name: '切至解说等待' })
+    const recoverSlider = screen.getByRole('slider', { name: '切回主画面等待' })
+    const resetBtn = screen.getByRole('button', { name: '恢复标准值' })
+    expect(resetBtn).toBeDisabled()
+
+    await act(async () => {
+      fireEvent.change(visualSlider, { target: { value: '80' } })
+      fireEvent.change(divergeSlider, { target: { value: '3.5' } })
+      fireEvent.change(recoverSlider, { target: { value: '2' } })
+    })
+    expect(session.settings.autoSwitchSensitivity).toEqual({
+      preset: 'custom',
+      visual: 80,
+      divergeSeconds: 3.5,
+      recoverSeconds: 2,
+    })
+    expect(loadSettings().autoSwitchSensitivity).toEqual({
+      preset: 'custom',
+      visual: 80,
+      divergeSeconds: 3.5,
+      recoverSeconds: 2,
+    })
+    expect(resetBtn).toBeEnabled()
+
+    // Disabling return-to-official disables only the recover wait slider.
+    await act(async () => { fireEvent.click(back) })
+    expect(recoverSlider).toBeDisabled()
+    expect(divergeSlider).toBeEnabled()
+    await act(async () => { fireEvent.click(back) })
+    expect(recoverSlider).toBeEnabled()
+
+    // Switching away to 保守 and back to 自定义 preserves custom fine-tuning values.
+    await act(async () => { fireEvent.click(within(group).getByRole('radio', { name: '保守' })) })
+    await act(async () => { fireEvent.click(within(group).getByRole('radio', { name: '自定义' })) })
+    expect(session.settings.autoSwitchSensitivity).toEqual({
+      preset: 'custom',
+      visual: 80,
+      divergeSeconds: 3.5,
+      recoverSeconds: 2,
+    })
+
+    // Clicking 恢复标准值 resets custom values to standard defaults while staying on 自定义.
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: '恢复标准值' })) })
+    expect(session.settings.autoSwitchSensitivity).toEqual({
+      preset: 'custom',
+      visual: 50,
+      divergeSeconds: 6,
+      recoverSeconds: 3,
+    })
+  })
+
   it('offers 0.5 s through 2 s seekThresholdSeconds options under 对齐 settings with 0.5 s default', async () => {
     const { session } = mount()
     generalPage('对齐')
@@ -1409,5 +1613,153 @@ describe('decoding hardware acceleration safe-mode status and recovery', () => {
     expect(toggle).not.toBeChecked()
     expect(session.settings.showManualAdjustControls).toBe(false)
     expect(loadSettings().showManualAdjustControls).toBe(false)
+  })
+
+  it('displays calm keepalive status for manual YouTube import with youtubeKeepalive enabled', async () => {
+    const base = { douyu: anonymous, bilibili: anonymous, huya: anonymous, douyin: anonymous, twitch: anonymous }
+    vi.spyOn(apiClient, 'loginStatus').mockResolvedValue({
+      ok: true,
+      value: {
+        ...base,
+        youtube: {
+          ...anonymous,
+          loggedIn: true,
+          loginSource: 'browser-import',
+          youtubeKeepalive: true,
+          nickname: '无痕保活频道',
+          cookieCount: 4,
+          authKeysPresent: ['LOGIN_INFO', 'SAPISID'],
+        },
+      },
+    })
+    mount()
+    section('账号')
+    platform('YouTube')
+    expect(await screen.findByText('（手动导入 · 自动续期）')).toBeInTheDocument()
+    expect(screen.getByText(/当前手动导入的登录态已开启后台自动续期/)).toBeInTheDocument()
+    expect(screen.queryByText('（浏览器导入，易失效）')).toBeNull()
+    expect(screen.getByText(/独立窗口不加载浏览器代理插件.*尝试其他方式/)).toBeInTheDocument()
+  })
+
+  it('refreshes live OS system proxy state on 重新检测 and shows detailed SOCKS4 guidance', async () => {
+    const getPrefs = vi.spyOn(apiClient, 'getNetworkPreferences')
+      .mockResolvedValueOnce({
+        ok: true,
+        value: {
+          ...networkPreferences,
+          systemProxy: { type: 'SOCKS', fallbackReason: 'socks4-unsupported' },
+        },
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        value: {
+          ...networkPreferences,
+          systemProxy: { type: 'direct' },
+        },
+      })
+    mount()
+    generalPage('网络')
+    expect(await screen.findByText(/系统代理被识别为 SOCKS4.*HTTP／混合端口.*自定义代理/)).toBeInTheDocument()
+    const refreshBtn = screen.getByRole('button', { name: '重新检测' })
+    expect(refreshBtn).toBeEnabled()
+    fireEvent.click(refreshBtn)
+    await waitFor(() => expect(getPrefs).toHaveBeenCalledTimes(2))
+    expect(await screen.findByText('未设置，直接连接')).toBeInTheDocument()
+    expect(screen.queryByText(/系统代理被识别为 SOCKS4/)).toBeNull()
+  })
+
+  it('re-enables 重新检测 even when an auto-save completes while a manual refresh request is still in flight', async () => {
+    let finishSecondRead!: (result: { ok: true; value: NetworkPreferenceState }) => void
+    const getPrefs = vi.spyOn(apiClient, 'getNetworkPreferences')
+      .mockResolvedValueOnce({ ok: true, value: networkPreferences })
+      .mockImplementationOnce(() => new Promise(resolve => { finishSecondRead = resolve }))
+    const save = vi.spyOn(apiClient, 'setNetworkPreferences').mockResolvedValueOnce({
+      ok: true,
+      value: { ...networkPreferences, domesticRouting: 'system' },
+    })
+
+    mount()
+    generalPage('网络')
+    const refreshBtn = await screen.findByRole('button', { name: '重新检测' })
+    expect(refreshBtn).toBeEnabled()
+
+    // Start manual refresh (stays in flight).
+    fireEvent.click(refreshBtn)
+    await waitFor(() => expect(getPrefs).toHaveBeenCalledTimes(2))
+    expect(screen.getByRole('button', { name: '检测中…' })).toBeDisabled()
+
+    // Trigger an auto-save that resolves BEFORE the earlier refresh completes.
+    fireEvent.click(screen.getByRole('switch', { name: /^国内平台直接连接/ }))
+    await waitFor(() => expect(save).toHaveBeenCalledTimes(1))
+    await screen.findByText('已自动保存')
+
+    // Refresh button must already be restored and stay enabled after the stale read finishes.
+    expect(screen.getByRole('button', { name: '重新检测' })).toBeEnabled()
+    await act(async () => { finishSecondRead({ ok: true, value: networkPreferences }) })
+    expect(screen.getByRole('button', { name: '重新检测' })).toBeEnabled()
+  })
+
+  it('configures 本地回看缓存 under 对齐 settings with presets, custom validation, dynamic alignment hints, and pending-reload notice', async () => {
+    const { session } = mount()
+    // Mount an active local buffered stream at default 180 s before opening settings adjustments.
+    await act(async () => {
+      await session.loadSource('official', {
+        kind: 'hls',
+        url: 'app://app/buffer/s1/official/g1/index.m3u8',
+        input: 'https://live.bilibili.com/6',
+        label: 'B站 6',
+        loop: false,
+        viaProxy: false,
+        platform: 'bilibili',
+        bufferRetainSeconds: 180,
+      })
+    })
+
+    generalPage('对齐')
+    const group = screen.getByRole('radiogroup', { name: '本地回看缓存' })
+    for (const label of ['1 分钟', '3 分钟', '5 分钟', '10 分钟', '自定义']) {
+      expect(within(group).getByRole('radio', { name: label })).toBeInTheDocument()
+    }
+    expect(within(group).getByRole('radio', { name: '3 分钟' })).toBeChecked()
+    expect(session.settings.bufferRetentionSeconds).toBe(180)
+    expect(screen.getByText(/同时决定最大对齐与回退范围（当前 ±180 秒）；修改后下次载入直播生效/)).toBeInTheDocument()
+    expect(screen.queryByRole('status')).toBeNull()
+
+    // Select 5 分钟 (300 s): updates saved setting, displays >180 s split-cap hint AND active-stream pending-reload notice.
+    await act(async () => { fireEvent.click(within(group).getByRole('radio', { name: '5 分钟' })) })
+    expect(session.settings.bufferRetentionSeconds).toBe(300)
+    expect(loadSettings().bufferRetentionSeconds).toBe(300)
+    expect(screen.getByText(/手动回退上限随缓存放宽至 ±300 秒，自动画面匹配最高支持 180 秒/)).toBeInTheDocument()
+    expect(screen.getByRole('status')).toHaveTextContent('当前播放中的直播仍沿用 180 秒缓存，重新载入后将使用新的 300 秒设置')
+
+    // Active buffered stream keeps its mounted 180 s limit ("下次生效").
+    expect(session.flush().offsetLimits.official).toBe(180)
+
+    // Switch to 自定义: reveals slider, exact numeric input, validation, blur recovery, and reset button.
+    await act(async () => { fireEvent.click(within(group).getByRole('radio', { name: '自定义' })) })
+    const input = screen.getByRole('spinbutton', { name: '自定义本地回看缓存秒数' })
+    expect(input).toHaveValue(300)
+
+    // Enter invalid value (< 30) -> shows error and does NOT overwrite saved setting; blur restores valid value.
+    await act(async () => { fireEvent.change(input, { target: { value: '15' } }) })
+    expect(input).toHaveAttribute('aria-invalid', 'true')
+    expect(screen.getByText('请输入 30 到 600 之间的整数秒')).toBeInTheDocument()
+    expect(session.settings.bufferRetentionSeconds).toBe(300)
+
+    await act(async () => { fireEvent.blur(input) })
+    expect(input).toHaveValue(300)
+    expect(input).toHaveAttribute('aria-invalid', 'false')
+
+    // Enter valid custom value (90 s) -> persists immediately and updates hint.
+    await act(async () => { fireEvent.change(input, { target: { value: '90' } }) })
+    expect(session.settings.bufferRetentionSeconds).toBe(90)
+    expect(loadSettings().bufferRetentionSeconds).toBe(90)
+    expect(screen.getByText(/当前 ±90 秒/)).toBeInTheDocument()
+
+    // Click 恢复默认（3 分钟）-> resets to 180 s and clears pending-reload notice since mounted stream is 180 s.
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: '恢复默认（3 分钟）' })) })
+    expect(session.settings.bufferRetentionSeconds).toBe(180)
+    expect(loadSettings().bufferRetentionSeconds).toBe(180)
+    expect(screen.queryByRole('status')).toBeNull()
   })
 })

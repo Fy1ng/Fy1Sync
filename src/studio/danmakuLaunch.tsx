@@ -8,7 +8,7 @@
  */
 
 import { createContext, useContext, useEffect, useRef } from 'react'
-import { useSessionSnapshot } from '../app/SessionContext'
+import { useSessionSelector } from '../app/SessionContext'
 import type { BilibiliReplyTarget } from '../core/bilibiliMessage'
 import type { BilibiliEmote } from '../core/bilibiliMetadata'
 import type { DanmakuMessage } from '../core/danmakuTimeline'
@@ -430,14 +430,14 @@ export class DanmakuLaunchController {
 const DanmakuLaunchContext = createContext<DanmakuLaunchController | null>(null)
 
 export function DanmakuLaunchProvider({ children }: { children: React.ReactNode }): React.ReactNode {
-  const { danmaku } = useSessionSnapshot()
+  const danmakuRoom = useSessionSelector((s) => s.danmaku.room)
   const controllerRef = useRef<DanmakuLaunchController | null>(null)
   if (!controllerRef.current) controllerRef.current = new DanmakuLaunchController()
   const controller = controllerRef.current
 
   useEffect(() => {
-    controller.setActiveRoom(danmaku.room)
-  }, [controller, danmaku.room])
+    controller.setActiveRoom(danmakuRoom)
+  }, [controller, danmakuRoom])
 
   return (
     <DanmakuLaunchContext.Provider value={controller}>

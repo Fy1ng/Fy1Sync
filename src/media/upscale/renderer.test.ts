@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { CameraUpscaler, CameraUpscalerInitError, planUpscaleResources, type UpscaleOptions } from './renderer'
+import { CameraUpscaler, CameraUpscalerInitError, FrameIntervalTracker, planUpscaleResources, type UpscaleOptions } from './renderer'
 import type { GpuContext, GpuDevice, GpuErrorFilter, GpuLimits } from './gpu'
 import { spanFitsDevice } from './span'
 
@@ -1127,5 +1127,352 @@ describe('camera renderer scheduling, original comparison, seeking, and readback
     }
     expect(onDowngrade).not.toHaveBeenCalled()
     expect(renderer.diagnostics().tier).toBe('performance')
+  })
+
+  it('preserves matched SPAN raw/enhanced pairs across non-infer frames, skips unused original pass on non-SPAN tiers, and immediately restores enhanced output when interaction ends', async () => {
+    const onDowngrade = vi.fn()
+    renderer = await CameraUpscaler.create({ canvas, video: videoCtl.video, options, onDowngrade })
+    await Promise.resolve()
+    present(1)
+    expect(renderer.diagnostics().effectiveTier).toBe('quality')
+
+    // On an intervening non-SPAN frame, `crop` updates for temporal cleaning, while `camera-original`
+    // must NOT be re-drawn from the newer frame when entering compare mode.
+    const beginPass = vi.mocked(harness.device.createCommandEncoder)
+    present(2) // 16.67ms later -> non-infer frame
+    const encodersBeforeCompare = beginPass.mock.calls.length
+    renderer.setCompareOriginal(true)
+    expect(harness.copies.at(-1)?.label).toBe('camera-original')
+    const compareEncoder = beginPass.mock.results[encodersBeforeCompare]?.value
+    expect(compareEncoder.beginRenderPass).not.toHaveBeenCalled()
+    renderer.setCompareOriginal(false)
+
+    // Active drag/resize bypasses heavy SPAN inference and keeps live frames presenting via crop -> original -> canvas.
+    mocks.infer.mockClear()
+    mocks.clean.mockClear()
+    mocks.invalidate.mockClear()
+    harness.copies.length = 0
+    renderer.setInteracting(true)
+    for (let frame = 3; frame <= 10; frame++) present(frame)
+    expect(mocks.infer).not.toHaveBeenCalled()
+    expect(mocks.clean).not.toHaveBeenCalled()
+    expect(harness.copies.at(-1)?.label).toBe('camera-original')
+    expect(onDowngrade).not.toHaveBeenCalled()
+
+    // Releasing interaction invalidates stale temporal history and IMMEDIATELY re-renders the enhanced SPAN
+    // frame before any subsequent video callback (so pausing right after release never freezes on raw output).
+    renderer.setInteracting(false)
+    expect(mocks.invalidate).toHaveBeenCalledTimes(1)
+    expect(mocks.clean).toHaveBeenCalledTimes(1)
+    expect(mocks.infer).toHaveBeenCalledTimes(1)
+    expect(harness.copies.at(-1)?.label).toBe('camera-bilinear')
+    const enhancedRead = await renderer.readback()
+    expect(enhancedRead.width).toBe(313)
+    expect(enhancedRead.height).toBe(177)
+
+    // Non-SPAN performance tier skips drawing `camera-original` on normal frames and renders it lazily on demand.
+    renderer.dispose()
+    harness = makeDeviceHarness()
+    vi.spyOn(canvas, 'getContext').mockReturnValue(harness.context as unknown as RenderingContext)
+    installGpu(harness)
+    renderer = await CameraUpscaler.create({ canvas, video: videoCtl.video, options: { ...options, tier: 'performance' } })
+    const perfEncoders = vi.mocked(harness.device.createCommandEncoder)
+    perfEncoders.mockClear()
+    present(11)
+    // Only crop + easu + rcas (3 render passes), NOT the unused 4th `original` pass.
+    const frameEncoder = perfEncoders.mock.results[0]?.value
+    expect(frameEncoder.beginRenderPass).toHaveBeenCalledTimes(3)
+    const lazyRaw = await renderer.readback(true)
+    expect(lazyRaw.width).toBe(313)
+    expect(lazyRaw.height).toBe(177)
+  })
+
+  it('prevents GPU-stall dropped callbacks from inflating frameInterval and blinding timestamp-query auto-downgrade', async () => {
+    const tracker = new FrameIntervalTracker()
+    // 6 clean 60fps frames lock cadence to 16.67 ms.
+    for (let i = 0; i < 6; i++) tracker.observe(1000 / 60, 1, false)
+    expect(tracker.locked).toBe(true)
+    expect(tracker.value).toBeCloseTo(1000 / 60, 2)
+    // Stalled 33.3 ms / 50 ms callbacks while GPU is busy MUST NOT raise frameInterval.
+    for (let i = 0; i < 30; i++) tracker.observe(i % 2 === 0 ? 50 : 1000 / 30, 1, true)
+    expect(tracker.value).toBeCloseTo(1000 / 60, 2)
+    // Skipped frames (presentedDelta > 1) never raise frameInterval even when GPU is idle.
+    for (let i = 0; i < 20; i++) tracker.observe(1000 / 30, 2, false)
+    expect(tracker.value).toBeCloseTo(1000 / 60, 2)
+    // A genuine 30fps stream while GPU is healthy adapts cleanly after sustained steady frames.
+    for (let i = 0; i < 12; i++) tracker.observe(1000 / 30, 1, false)
+    expect(tracker.value).toBeCloseTo(1000 / 30, 2)
+    // Returning to a genuine 60fps stream adapts downward promptly.
+    for (let i = 0; i < 3; i++) tracker.observe(1000 / 60, 1, false)
+    expect(tracker.value).toBeCloseTo(1000 / 60, 2)
+
+    // End-to-end timestamp-query test: 60fps video stalls at 35 ms SPAN GPU time and callbacks slip to 50 ms
+    // with presentedDelta === 1; renderer MUST keep frameInterval at ~16.67 ms and auto-downgrade to performance.
+    const gpuDurationNs = 35_000_000n
+    const tsBuffer = new BigUint64Array([0n, gpuDurationNs]).buffer
+    harness = makeDeviceHarness({ features: ['timestamp-query', 'shader-f16'], mapReadPixels: new Uint8Array(tsBuffer) })
+    mocks.spanPrecision = 'f16'
+    vi.spyOn(canvas, 'getContext').mockReturnValue(harness.context as unknown as RenderingContext)
+    installGpu(harness)
+    const onDowngrade = vi.fn()
+    renderer = await CameraUpscaler.create({ canvas, video: videoCtl.video, options, onDowngrade })
+    await Promise.resolve()
+    // Warm up 6 clean 60fps callbacks (still pre-stall) then drive 65 stalled 50ms callbacks with 35ms GPU timestamps.
+    let now = 0
+    let media = 0
+    let presented = 0
+    for (let i = 0; i < 6; i++) {
+      now += 1000 / 60
+      media += 1 / 60
+      presented += 1
+      videoCtl.getCallback()!(now, { mediaTime: media, presentedFrames: presented } as VideoFrameCallbackMetadata)
+      await Promise.resolve()
+    }
+    for (let i = 0; i < 65; i++) {
+      now += 50
+      media += 0.05
+      presented += 1
+      videoCtl.getCallback()!(now, { mediaTime: media, presentedFrames: presented } as VideoFrameCallbackMetadata)
+      await Promise.resolve()
+      await Promise.resolve()
+    }
+    expect(renderer.diagnostics().frameInterval).toBeCloseTo(1000 / 60, 1)
+    expect(onDowngrade).toHaveBeenCalledWith('performance', 'overload')
+    expect(renderer.diagnostics().tier).toBe('performance')
+  })
+
+  it('caches stage bind groups for internal texture inputs across repeated frames', async () => {
+    renderer = await CameraUpscaler.create({ canvas, video: videoCtl.video, options: { ...options, tier: 'performance' } })
+    present(1)
+    const afterFirst = vi.mocked(harness.device.createBindGroup).mock.calls.length
+    present(2)
+    present(3)
+    // Only the crop stage (external video texture) creates a fresh bind group per frame (1/frame, not 3/frame).
+    expect(vi.mocked(harness.device.createBindGroup).mock.calls.length - afterFirst).toBe(2)
+  })
+
+  it('scales frameInterval cleanly with playbackRate (0.5x/2x), calibrates zero-drop 30fps at 27ms GPU, catches cold-start 60fps drops, and isolates stale samples across source resets', async () => {
+    // 1. Locked 60fps switching to 0.5x slow motion with 15ms GPU MUST NOT falsely downgrade.
+    const slowTsBuf = new BigUint64Array([0n, 15_000_000n]).buffer
+    harness = makeDeviceHarness({ features: ['timestamp-query'], mapReadPixels: new Uint8Array(slowTsBuf) })
+    vi.spyOn(canvas, 'getContext').mockReturnValue(harness.context as unknown as RenderingContext)
+    installGpu(harness)
+    let droppedFramesCount = 0
+    Object.defineProperty(videoCtl.video, 'getVideoPlaybackQuality', {
+      configurable: true,
+      value: () => ({ droppedVideoFrames: droppedFramesCount, totalVideoFrames: 0, corruptedVideoFrames: 0, creationTime: 0 }),
+    })
+    const onDowngradeSlow = vi.fn()
+    renderer = await CameraUpscaler.create({
+      canvas, video: videoCtl.video, options: { ...options, tier: 'performance' }, onDowngrade: onDowngradeSlow,
+    })
+    let now = 0
+    let media = 0
+    let presented = 0
+    for (let i = 0; i < 8; i++) {
+      now += 1000 / 60
+      media += 1 / 60
+      presented += 1
+      videoCtl.getCallback()!(now, { mediaTime: media, presentedFrames: presented } as VideoFrameCallbackMetadata)
+      await Promise.resolve(); await Promise.resolve()
+    }
+    videoCtl.video.playbackRate = 0.5
+    for (let i = 0; i < 65; i++) {
+      now += 1000 / 30
+      media += 1 / 60
+      presented += 1
+      videoCtl.getCallback()!(now, { mediaTime: media, presentedFrames: presented } as VideoFrameCallbackMetadata)
+      await Promise.resolve(); await Promise.resolve()
+    }
+    expect(renderer.diagnostics().frameInterval).toBeCloseTo(1000 / 30, 1)
+    expect(onDowngradeSlow).not.toHaveBeenCalled()
+    renderer.dispose()
+
+    // 2. Cold start on genuine zero-drop 30fps source with 27ms GPU calibrates to 33.33ms without false downgrade.
+    const ts27 = new BigUint64Array([0n, 27_000_000n]).buffer
+    harness = makeDeviceHarness({ features: ['timestamp-query'], mapReadPixels: new Uint8Array(ts27) })
+    vi.spyOn(canvas, 'getContext').mockReturnValue(harness.context as unknown as RenderingContext)
+    installGpu(harness)
+    videoCtl.video.playbackRate = 1
+    droppedFramesCount = 0
+    const onDowngrade30 = vi.fn()
+    renderer = await CameraUpscaler.create({
+      canvas, video: videoCtl.video, options: { ...options, tier: 'performance' }, onDowngrade: onDowngrade30,
+    })
+    now = 0; media = 0; presented = 0
+    for (let i = 0; i < 70; i++) {
+      now += 1000 / 30
+      media += 1 / 30
+      presented += 1
+      videoCtl.getCallback()!(now, { mediaTime: media, presentedFrames: presented } as VideoFrameCallbackMetadata)
+      await Promise.resolve(); await Promise.resolve()
+    }
+    expect(renderer.diagnostics().frameInterval).toBeCloseTo(1000 / 30, 1)
+    expect(onDowngrade30).not.toHaveBeenCalled()
+    renderer.dispose()
+
+    // 3. Cold start on 60fps source stalling to 33.33ms at 20ms GPU (dropping every other frame) MUST stay at 16.67ms and downgrade.
+    const ts20 = new BigUint64Array([0n, 20_000_000n]).buffer
+    harness = makeDeviceHarness({ features: ['timestamp-query'], mapReadPixels: new Uint8Array(ts20) })
+    vi.spyOn(canvas, 'getContext').mockReturnValue(harness.context as unknown as RenderingContext)
+    installGpu(harness)
+    droppedFramesCount = 0
+    const onDowngradeStall = vi.fn()
+    renderer = await CameraUpscaler.create({
+      canvas, video: videoCtl.video, options: { ...options, tier: 'performance' }, onDowngrade: onDowngradeStall,
+    })
+    now = 0; media = 0; presented = 0
+    for (let i = 0; i < 65; i++) {
+      now += 1000 / 30
+      media += 1 / 30
+      presented += 1
+      droppedFramesCount += 1
+      videoCtl.getCallback()!(now, { mediaTime: media, presentedFrames: presented } as VideoFrameCallbackMetadata)
+      await Promise.resolve(); await Promise.resolve()
+    }
+    expect(renderer.diagnostics().frameInterval).toBeCloseTo(1000 / 60, 1)
+    expect(onDowngradeStall).toHaveBeenCalledWith('off', 'overload')
+    renderer.dispose()
+
+    // 4. Stale in-flight GPU callbacks from a previous source are ignored after loadstart/loadedmetadata.
+    let releaseOldTimer!: () => void
+    const oldTimerGate = new Promise<void>(resolve => { releaseOldTimer = resolve })
+    const ts50 = new BigUint64Array([0n, 50_000_000n]).buffer
+    harness = makeDeviceHarness({ features: ['timestamp-query'], mapReadPixels: new Uint8Array(ts50), deferMapAsync: oldTimerGate })
+    vi.spyOn(canvas, 'getContext').mockReturnValue(harness.context as unknown as RenderingContext)
+    installGpu(harness)
+    renderer = await CameraUpscaler.create({
+      canvas, video: videoCtl.video, options: { ...options, tier: 'performance' },
+    })
+    // Trigger a source reset while the initial 50ms timestamp readback is still pending.
+    videoCtl.video.dispatchEvent(new Event('loadstart'))
+    releaseOldTimer()
+    await Promise.resolve(); await Promise.resolve()
+    expect(renderer.diagnostics().samples).toHaveLength(0)
+    renderer.dispose()
+
+    // 5. Hidden non-live `.pip-parked` video ignores Chromium's compositor-skip droppedVideoFrames counter.
+    const parkedHost = document.createElement('span')
+    parkedHost.className = 'pip-parked'
+    parkedHost.appendChild(videoCtl.video)
+    document.body.appendChild(parkedHost)
+    try {
+      const ts5 = new BigUint64Array([0n, 5_000_000n]).buffer
+      harness = makeDeviceHarness({ features: ['timestamp-query'], mapReadPixels: new Uint8Array(ts5) })
+      vi.spyOn(canvas, 'getContext').mockReturnValue(harness.context as unknown as RenderingContext)
+      installGpu(harness)
+      droppedFramesCount = 0
+      const onDowngradeParked = vi.fn()
+      renderer = await CameraUpscaler.create({
+        canvas, video: videoCtl.video, options: { ...options, tier: 'performance' }, onDowngrade: onDowngradeParked,
+      })
+      now = 0; media = 0; presented = 0
+      for (let i = 0; i < 65; i++) {
+        now += 1000 / 60
+        media += 1 / 60
+        presented += 1
+        // Simulate Chromium incrementing droppedVideoFrames on every unsubmitted opacity:0 frame.
+        droppedFramesCount += 3
+        videoCtl.getCallback()!(now, { mediaTime: media, presentedFrames: presented } as VideoFrameCallbackMetadata)
+        await Promise.resolve(); await Promise.resolve()
+      }
+      expect(onDowngradeParked).not.toHaveBeenCalled()
+      renderer.dispose()
+    } finally {
+      parkedHost.remove()
+    }
+  })
+
+  it('deduplicates 720Hz rAF fallback sub-ticks when audio-clock currentTime advances without a new decoded video frame', async () => {
+    const rafCallbacks: FrameRequestCallback[] = []
+    vi.stubGlobal('requestAnimationFrame', vi.fn((cb: FrameRequestCallback) => {
+      rafCallbacks.push(cb)
+      return rafCallbacks.length
+    }))
+    vi.stubGlobal('cancelAnimationFrame', vi.fn())
+
+    const video = document.createElement('video')
+    let currentTime = 1.0
+    let totalFrames = 100
+    Object.defineProperties(video, {
+      readyState: { configurable: true, value: 4 },
+      videoWidth: { configurable: true, value: 1920 },
+      videoHeight: { configurable: true, value: 1080 },
+      seeking: { configurable: true, value: false },
+      paused: { configurable: true, value: false },
+      playbackRate: { configurable: true, value: 1 },
+      currentTime: { configurable: true, get: () => currentTime },
+      requestVideoFrameCallback: { configurable: true, value: undefined },
+      getVideoPlaybackQuality: {
+        configurable: true,
+        value: () => ({ creationTime: 0, totalVideoFrames: totalFrames, droppedVideoFrames: 0, corruptedVideoFrames: 0 }),
+      },
+    })
+
+    const canvas = document.createElement('canvas')
+    const harness = makeDeviceHarness()
+    vi.spyOn(canvas, 'getContext').mockReturnValue(harness.context as unknown as RenderingContext)
+    installGpu(harness)
+
+    const renderer = await CameraUpscaler.create({
+      canvas,
+      video,
+      options: { crop: { x: 0, y: 0, width: 320, height: 180 }, cssWidth: 320, cssHeight: 180, dpr: 1, tier: 'performance' },
+    })
+    const submitSpy = vi.mocked(harness.device.queue.submit)
+    submitSpy.mockClear()
+
+    // Initial decoded frame (totalFrames = 101) submits once.
+    totalFrames = 101
+    currentTime = 1.0167
+    rafCallbacks.pop()!(1000)
+    expect(submitSpy).toHaveBeenCalledTimes(1)
+
+    // Ten consecutive 720Hz VSync ticks (1.39ms apart) interpolate audio-clock currentTime while totalFrames stays 101:
+    // ZERO redundant GPU submissions may occur!
+    for (let i = 1; i <= 10; i += 1) {
+      currentTime = 1.0167 + i * (1 / 720)
+      rafCallbacks.pop()!(1000 + i * (1000 / 720))
+    }
+    expect(submitSpy).toHaveBeenCalledTimes(1)
+
+    // Next decoded video frame (totalFrames = 102) submits immediately.
+    totalFrames = 102
+    currentTime = 1.0333
+    rafCallbacks.pop()!(1000 + 1000 / 60)
+    expect(submitSpy).toHaveBeenCalledTimes(2)
+
+    renderer.dispose()
+
+    // 30fps video (33.3ms decoded interval) on a 720Hz display with 15ms GPU time must NOT
+    // falsely classify normal 33.3ms intervals as dropped frames or auto-downgrade.
+    rafCallbacks.length = 0
+    const ts15 = new BigUint64Array([0n, 15_000_000n]).buffer
+    const harness30 = makeDeviceHarness({ features: ['timestamp-query'], mapReadPixels: new Uint8Array(ts15) })
+    vi.spyOn(canvas, 'getContext').mockReturnValue(harness30.context as unknown as RenderingContext)
+    installGpu(harness30)
+    const onDowngrade30 = vi.fn()
+    const renderer30 = await CameraUpscaler.create({
+      canvas,
+      video,
+      options: { crop: { x: 0, y: 0, width: 320, height: 180 }, cssWidth: 320, cssHeight: 180, dpr: 1, tier: 'performance' },
+      onDowngrade: onDowngrade30,
+    })
+    let clockMs = 2000
+    totalFrames = 200
+    for (let f = 1; f <= 65; f += 1) {
+      // 24 VSync ticks at 720Hz per 30fps video frame (1.389ms each = 33.33ms total).
+      for (let sub = 0; sub < 24; sub += 1) {
+        clockMs += 1000 / 720
+        currentTime = 2.0 + (f * 24 + sub) / 720
+        if (sub === 0) totalFrames = 200 + f
+        rafCallbacks.pop()!(clockMs)
+        await Promise.resolve()
+      }
+      await Promise.resolve()
+    }
+    expect(onDowngrade30).not.toHaveBeenCalled()
+    renderer30.dispose()
+    vi.unstubAllGlobals()
   })
 })

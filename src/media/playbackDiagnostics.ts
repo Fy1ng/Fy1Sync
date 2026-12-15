@@ -28,6 +28,8 @@ export interface PlaybackDiagnosticInput {
   fragment: { phase: FragmentPhase; elapsedMs: number; start?: number; end?: number; loadMs?: number | null } | null
   error: { type: string; details: string; ageMs?: number } | null
   droppedFrames: number | null
+  /** True when the video is intentionally mounted in a non-painted parked host (`.pip-parked` without `.is-live`). */
+  droppedFramesSuppressed?: boolean
   totalVideoFrames?: number | null
   presentedFps?: number | null
   frameIntervalP95Ms?: number | null
@@ -330,6 +332,18 @@ export function classifyPlaybackSmoothness(
   return { kind: 'smooth', hint: '播放流畅', presentedFps, dropRate, frameIntervalP95Ms }
 }
 
+/**
+ * Chromium skips compositor frame submission for intentionally hidden `opacity: 0` parked
+ * `<video>` elements (`.pip-parked` without `.is-live`), counting those unsubmitted frames
+ * in `getVideoPlaybackQuality().droppedVideoFrames` even though decoding and rVFC stay at
+ * full frame rate. Detect this host state so drop diagnostics do not mistake parked hiding
+ * for real decode/render frame drops.
+ */
+export function isNonPaintedParkedVideo(video: HTMLVideoElement | null | undefined): boolean {
+  const list = video?.parentElement?.classList
+  return Boolean(list && list.contains('pip-parked') && !list.contains('is-live'))
+}
+
 /** Bounded renderer-only evidence. Incoming third-party objects are never retained. */
 export class PlaybackDiagnostics {
   private readonly roles: Record<SourceRole, RoleDiagnostics> = { official: emptyRole(), commentary: emptyRole() }
@@ -349,10 +363,19 @@ export class PlaybackDiagnostics {
     if (playlistEnd === null) state.playlistChangedAt = null
     else if (state.playlistChangedAt === null || previous?.playlistEnd === null || playlistEnd > (previous?.playlistEnd ?? -Infinity) + 0.01) state.playlistChangedAt = at
 
-    const dropped = nonnegative(input.droppedFrames)
+    const suppressedDrops = input.droppedFramesSuppressed === true
+    const dropped = suppressedDrops ? null : nonnegative(input.droppedFrames)
     let stepDroppedDelta: number | null = null
     let stepDroppedSpanMs: number | null = null
-    if (dropped !== null) {
+    if (suppressedDrops) {
+      // Clear drop baseline and pending window delta while parked non-painted so returning to a
+      // visible host never attributes accumulated parked skips as a sudden drop spike.
+      state.droppedFrames = null
+      state.droppedFramesAt = null
+      state.windowDroppedFramesDelta = null
+      state.windowDroppedStartAt = null
+      state.windowDroppedEndAt = null
+    } else if (dropped !== null) {
       if (state.droppedFrames !== null && state.droppedFramesAt !== null) {
         stepDroppedDelta = Math.max(0, dropped - state.droppedFrames)
         stepDroppedSpanMs = Math.max(0, at - state.droppedFramesAt)

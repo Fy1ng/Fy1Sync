@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { fireEvent, render, screen, cleanup } from '@testing-library/react'
 import { afterEach } from 'vitest'
 import { ErrorActionRow, ErrorText } from './ErrorDetails'
+import { FeedbackEntryProvider } from './feedbackEntry'
 
 afterEach(cleanup)
 describe('error detail controls', () => {
@@ -81,5 +82,23 @@ describe('error detail controls', () => {
     fireEvent.click(screen.getByRole('button', { name: '查看原始错误' }))
     expect(row).not.toContainElement(screen.getByRole('region', { name: '原始错误信息' }))
     expect(screen.getByRole('region', { name: '原始错误信息' }).textContent).toContain('ECONNREFUSED')
+  })
+
+  it('offers 反馈此问题 inside the expanded technical error toolbar when FeedbackEntryProvider is present', () => {
+    const onOpenFeedback = vi.fn()
+    render(
+      <FeedbackEntryProvider onOpenFeedback={onOpenFeedback}>
+        <p><ErrorText error={{ code: 'not-live', message: '直播当前未开始' }} message="直播当前未开始" /></p>
+        <p><ErrorText error={{ code: 'upstream-error', message: '拉流失败', detail: { status: 503 } }} message="拉流失败" /></p>
+      </FeedbackEntryProvider>,
+    )
+    expect(screen.getAllByRole('button', { name: '查看原始错误' })).toHaveLength(1)
+    fireEvent.click(screen.getByRole('button', { name: '查看原始错误' }))
+    const feedbackBtn = screen.getByRole('button', { name: '反馈此问题' })
+    fireEvent.click(feedbackBtn)
+    expect(onOpenFeedback).toHaveBeenCalledExactlyOnceWith({
+      summary: '拉流失败',
+      detail: expect.objectContaining({ code: 'upstream-error', detail: { status: 503 } }),
+    })
   })
 })

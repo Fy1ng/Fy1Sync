@@ -23,27 +23,61 @@ export function watchCameraFrames(video: HTMLVideoElement, receive: (mediaTime: 
     video.addEventListener('emptied', invalidate)
     video.addEventListener('loadstart', invalidate)
   }
+  let watchdog: ReturnType<typeof setInterval> | null = null
   if (typeof video.requestVideoFrameCallback === 'function') {
     let lastRvfcAt = Number.NEGATIVE_INFINITY
+    let lastRvfcWall = Number.NEGATIVE_INFINITY
+    let lastFallbackPaintAt = Number.NEGATIVE_INFINITY
+    const cancelFallbackRaf = (): void => {
+      if (animation) {
+        cancelAnimationFrame(animation)
+        animation = 0
+      }
+    }
+    const recover = (now: number): void => {
+      animation = 0
+      if (stopped) return
+      if (now - lastRvfcAt >= 60) {
+        // Cap degraded preview redraws to ~60fps on 360Hz/540Hz/720Hz displays while keeping smooth fallback motion.
+        if (now - lastFallbackPaintAt >= 15) {
+          lastFallbackPaintAt = now
+          paint(video.currentTime)
+        }
+        if (!stopped) animation = requestAnimationFrame(recover)
+      }
+    }
+    const armFallbackRaf = (): void => {
+      if (!stopped && !animation) animation = requestAnimationFrame(recover)
+    }
     const next: VideoFrameRequestCallback = (now, metadata) => {
       lastRvfcAt = now
+      lastRvfcWall = performance.now()
+      cancelFallbackRaf()
       paint(metadata.mediaTime)
       if (!stopped) frame = video.requestVideoFrameCallback(next)
     }
     frame = video.requestVideoFrameCallback(next)
     if (options.previewFallback) {
       // A modal or occluded video may stop or throttle presentation callbacks while its pixels remain readable.
-      // Only previews use this recovery path; analysis still requires decoded frame timestamps.
-      const recover = (now: number): void => {
-        if (stopped) return
-        if (now - lastRvfcAt >= 60) paint(video.currentTime)
-        animation = requestAnimationFrame(recover)
-      }
-      animation = requestAnimationFrame(recover)
+      // Arm fallback immediately until the first rVFC arrives; once rVFC is healthy, cancel rAF so 360-720Hz
+      // displays never spin idly, and rely on a low-frequency 60ms watchdog to re-arm fallback if rVFC stalls.
+      armFallbackRaf()
+      watchdog = setInterval(() => {
+        if (stopped || animation) return
+        if (lastRvfcWall === Number.NEGATIVE_INFINITY || performance.now() - lastRvfcWall >= 60) {
+          armFallbackRaf()
+        }
+      }, 60)
     }
   } else {
-    const next = (): void => {
-      paint(video.currentTime)
+    let lastFallbackPaintAt = Number.NEGATIVE_INFINITY
+    const next = (now: number): void => {
+      animation = 0
+      if (stopped) return
+      if (now - lastFallbackPaintAt >= 15) {
+        lastFallbackPaintAt = now
+        paint(video.currentTime)
+      }
       if (!stopped) animation = requestAnimationFrame(next)
     }
     animation = requestAnimationFrame(next)
@@ -51,6 +85,7 @@ export function watchCameraFrames(video: HTMLVideoElement, receive: (mediaTime: 
   refresh()
   return () => {
     stopped = true
+    if (watchdog !== null) clearInterval(watchdog)
     if (frame) video.cancelVideoFrameCallback(frame)
     if (animation) cancelAnimationFrame(animation)
     events.forEach(event => video.removeEventListener(event, refresh))

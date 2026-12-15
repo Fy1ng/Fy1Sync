@@ -18,7 +18,7 @@ import type { FeatureEvent } from '../../electron/featureContracts'
 import type { WindowMode } from '../../electron/workspaceContracts'
 import { primeMediaElement } from '../test/setup'
 import { loadPreviewWindow, PREVIEW_WINDOW_STORAGE_KEY, savePreviewWindow } from './PreviewPip'
-import { SECONDARY_POPOUT_FRAME, SECONDARY_POPOUT_PATH, SECONDARY_POPOUT_READY_EVENT, SECONDARY_POPOUT_ROOT_ID, useSecondaryPopout } from './SecondaryPopout'
+import { computePopoutCanvasSize, SECONDARY_POPOUT_FRAME, SECONDARY_POPOUT_PATH, SECONDARY_POPOUT_READY_EVENT, SECONDARY_POPOUT_ROOT_ID, useSecondaryPopout } from './SecondaryPopout'
 import { Studio } from './Studio'
 
 const sessions: Session[] = []
@@ -1426,6 +1426,119 @@ describe('secondary preview popout window', () => {
       fireEvent.pointerMove(stage, { clientX: 300, clientY: 320 })
       await act(async () => { await vi.advanceTimersByTimeAsync(2_100) })
       expect(stage).not.toHaveAttribute('data-fs-bar-visible')
+
+      unmount()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('caps mirror canvas backing store to display size x DPR and redraws on resize while paused', async () => {
+    expect(computePopoutCanvasSize(3840, 2160, 480, 270, 1)).toEqual({ width: 480, height: 270 })
+    expect(computePopoutCanvasSize(3840, 2160, 480, 270, 2)).toEqual({ width: 960, height: 540 })
+    expect(computePopoutCanvasSize(1280, 720, 1920, 1080, 2)).toEqual({ width: 1280, height: 720 })
+    expect(computePopoutCanvasSize(1920, 1080, 0, 0, 1)).toEqual({ width: 1920, height: 1080 })
+
+    const fakePopout = createFakePopoutWindow()
+    Object.defineProperty(fakePopout.window, 'devicePixelRatio', { configurable: true, value: 1.5 })
+    vi.spyOn(window, 'open').mockReturnValue(fakePopout.window)
+
+    const { session, unmount } = await mountDualSources()
+    const commentaryVideo = session.engine.element('commentary')
+    Object.defineProperty(commentaryVideo, 'videoWidth', { configurable: true, value: 3840 })
+    Object.defineProperty(commentaryVideo, 'videoHeight', { configurable: true, value: 2160 })
+    Object.defineProperty(commentaryVideo, 'paused', { configurable: true, value: true })
+    await act(async () => { await new Promise((r) => setTimeout(r, 0)) })
+
+    fireEvent.click(screen.getByRole('button', { name: '弹出到独立窗口' }))
+    const canvas = fakePopout.document.querySelector<HTMLCanvasElement>('.popout-canvas')!
+    let clientW = 480
+    let clientH = 270
+    Object.defineProperties(canvas, {
+      clientWidth: { configurable: true, get: () => clientW },
+      clientHeight: { configurable: true, get: () => clientH },
+    })
+
+    // Trigger resize while paused -> backing store updates to 480*1.5 = 720x405 and redraws immediately.
+    fakePopout.drawImageSpy.mockClear()
+    act(() => { fakePopout.window.dispatchEvent(new Event('resize')) })
+    expect(canvas.width).toBe(720)
+    expect(canvas.height).toBe(405)
+    expect(fakePopout.drawImageSpy).toHaveBeenCalledWith(commentaryVideo, 0, 0, 720, 405)
+
+    // Resizing larger updates the backing store proportionally even while paused.
+    clientW = 800
+    clientH = 450
+    fakePopout.drawImageSpy.mockClear()
+    act(() => { fakePopout.window.dispatchEvent(new Event('resize')) })
+    expect(canvas.width).toBe(1200)
+    expect(canvas.height).toBe(675)
+    expect(fakePopout.drawImageSpy).toHaveBeenCalledWith(commentaryVideo, 0, 0, 1200, 675)
+
+    unmount()
+  })
+
+  it('stops childWindow rAF idle spin while rVFC is healthy and re-arms fallback + rVFC when rVFC stalls', async () => {
+    vi.useFakeTimers()
+    try {
+      const fakePopout = createFakePopoutWindow()
+      vi.spyOn(window, 'open').mockReturnValue(fakePopout.window)
+
+      const { session, unmount } = await mountDualSources()
+      const commentaryVideo = session.engine.element('commentary')
+      Object.defineProperty(commentaryVideo, 'videoWidth', { configurable: true, value: 1920 })
+      Object.defineProperty(commentaryVideo, 'videoHeight', { configurable: true, value: 1080 })
+      Object.defineProperty(commentaryVideo, 'paused', { configurable: true, value: false })
+      let rvfcCb: ((now: number, metadata: VideoFrameCallbackMetadata) => void) | null = null
+      let nextRvfcId = 1
+      const rvfcSpy = vi.fn((cb: (now: number, metadata: VideoFrameCallbackMetadata) => void) => {
+        rvfcCb = cb
+        return nextRvfcId++
+      })
+      const cancelRvfcSpy = vi.fn()
+      Object.defineProperty(commentaryVideo, 'requestVideoFrameCallback', { configurable: true, value: rvfcSpy })
+      Object.defineProperty(commentaryVideo, 'cancelVideoFrameCallback', { configurable: true, value: cancelRvfcSpy })
+
+      await act(async () => { await vi.advanceTimersByTimeAsync(10) })
+      fireEvent.click(screen.getByRole('button', { name: '弹出到独立窗口' }))
+
+      // Healthy rVFC fires -> initial mount tick observes fresh rVFC and stops re-scheduling rAF (0Hz idle spin).
+      const rafSpy = fakePopout.window.requestAnimationFrame as unknown as ReturnType<typeof vi.fn>
+      act(() => {
+        rvfcCb?.(performance.now(), { mediaTime: 1, presentedFrames: 1 } as VideoFrameCallbackMetadata)
+        fakePopout.flushRaf()
+      })
+      const rafCountWhileHealthy = rafSpy.mock.calls.length
+      for (let i = 2; i <= 5; i += 1) {
+        await act(async () => { await vi.advanceTimersByTimeAsync(16) })
+        act(() => {
+          rvfcCb?.(performance.now(), { mediaTime: 1 + i / 60, presentedFrames: i } as VideoFrameCallbackMetadata)
+        })
+      }
+      expect(rafSpy.mock.calls.length).toBe(rafCountWhileHealthy)
+
+      // Once rVFC stops for >= 120ms, the stale deadline timer re-registers rVFC and re-arms fallback rAF.
+      const rvfcCountBeforeStall = rvfcSpy.mock.calls.length
+      await act(async () => { await vi.advanceTimersByTimeAsync(130) })
+      expect(rvfcSpy.mock.calls.length).toBeGreaterThan(rvfcCountBeforeStall)
+      expect(rafSpy.mock.calls.length).toBeGreaterThan(rafCountWhileHealthy)
+
+      // Path A: Even while fallback rAF keeps running and updating lastTickWallMs, a dropped handle
+      // re-registers via the backup watchdog after >= 1s.
+      const rvfcBeforeFallbackSpin = rvfcSpy.mock.calls.length
+      for (let step = 0; step < 6; step += 1) {
+        await act(async () => { await vi.advanceTimersByTimeAsync(200) })
+        act(() => { fakePopout.flushRaf() })
+      }
+      expect(rvfcSpy.mock.calls.length).toBeGreaterThan(rvfcBeforeFallbackSpin)
+
+      // Path B: Handle dropped during pause re-registers promptly when playback resumes (`playing`).
+      Object.defineProperty(commentaryVideo, 'paused', { configurable: true, value: true })
+      await act(async () => { await vi.advanceTimersByTimeAsync(300) })
+      const rvfcBeforeResume = rvfcSpy.mock.calls.length
+      Object.defineProperty(commentaryVideo, 'paused', { configurable: true, value: false })
+      act(() => { commentaryVideo.dispatchEvent(new Event('playing')) })
+      expect(rvfcSpy.mock.calls.length).toBeGreaterThan(rvfcBeforeResume)
 
       unmount()
     } finally {

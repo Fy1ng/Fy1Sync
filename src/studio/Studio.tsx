@@ -10,7 +10,8 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { apiClient } from '../app/apiClient'
 import { useChromeInsets, useDockFold, useFullscreen, useOverlayVisibility, usePublishedHeight } from '../app/hooks'
-import { useSession, useSessionSnapshot } from '../app/SessionContext'
+import { isWindows } from '../app/platform'
+import { useSession, useSessionSelector, useSessionSnapshot } from '../app/SessionContext'
 import { SEEK_SHORTCUT_STEPS, shortcutActionFor, shortcutTitle, type ShortcutAction } from '../app/shortcuts'
 import { useCamera } from '../app/useCamera'
 import { isCommercialBreakActive, TWITCH_COMMERCIAL_BREAK_NOTICE } from '../core/commercialBreak'
@@ -19,6 +20,7 @@ import { errorDetails, errorMessage } from '../core/errorDetails'
 import { SOURCE_ROLES, type SourceRole } from '../core/types'
 import type { WindowMode, WorkspacePlayerCommand, WorkspacePlayerReport, WorkspaceSlotSnapshot } from '../../electron/workspaceContracts'
 import { CameraOverlay } from '../ui/CameraOverlay'
+import { FeedbackEntryProvider, type FeedbackTrigger } from '../ui/feedbackEntry'
 import type { StageInsets } from '../ui/floatingWindow'
 import { INITIAL_UPSCALE_STATE } from '../ui/useCameraUpscale'
 import { CameraButton } from './CameraButton'
@@ -159,11 +161,39 @@ function isInteractiveControlActivation(event: Pick<KeyboardEvent, 'code' | 'key
   return target instanceof Element && target.closest(INTERACTIVE_CONTROL_SELECTOR) !== null
 }
 
+/**
+ * Decide whether the hidden secondary video container needs the `is-live` composited paint pass.
+ * On Windows, exposing a second composited `<video>` (`opacity: 0.001; z-index: 1`) triggers
+ * Chromium's dual-video half-refresh throttling on high-Hz displays, whereas keeping it in the
+ * connected `opacity: 0` parked container still drives `requestVideoFrameCallback`, `createImageBitmap`
+ * frame matching, and camera overlay capture at full frame rate without halving display Hz.
+ */
+export function shouldKeepParkedVideoLive(input: {
+  secondaryPopoutOpen: boolean
+  showPreview: boolean
+  secondaryInSplit: boolean
+  otherEmpty: boolean
+  mainEmpty: boolean
+  pipPresentationReduced: boolean
+  otherRole: SourceRole
+  framing: boolean
+  cameraOverlayActive: boolean
+  windows: boolean
+}): boolean {
+  if (input.secondaryPopoutOpen) return true
+  if (input.showPreview || input.secondaryInSplit || input.otherEmpty) return false
+  if (input.windows) return false
+  if (input.otherRole === 'commentary' && input.framing) return true
+  return (!input.pipPresentationReduced && !input.mainEmpty)
+    || (input.otherRole === 'commentary' && input.cameraOverlayActive)
+}
+
 export function Studio({ windowMode = 'single' }: { windowMode?: WindowMode } = {}): React.ReactNode {
   const session = useSession()
   const [settingsAt, setSettingsAt] = useState<SettingsTarget | null>(null)
   const [giftOpen, setGiftOpen] = useState(false)
   const giftBusyRef = useRef(false)
+  const feedbackFocusRef = useRef(0)
   const splitWindow = windowMode === 'split'
   const handleSourceAttaching = useCallback(() => {
     if (splitWindow) void apiClient.feature('presentPlayerWindow', undefined)
@@ -176,6 +206,14 @@ export function Studio({ windowMode = 'single' }: { windowMode?: WindowMode } = 
     setGiftOpen(false)
     setSettingsAt(target)
   }, [session])
+  const openFeedback = useCallback((trigger?: FeedbackTrigger) => {
+    openSettingsTarget({
+      section: 'general',
+      general: 'about',
+      focusFeedback: ++feedbackFocusRef.current,
+      feedbackTrigger: trigger ?? null,
+    })
+  }, [openSettingsTarget])
   const guardedSetSettingsAt = useCallback<React.Dispatch<React.SetStateAction<SettingsTarget | null>>>((next) => {
     if (typeof next !== 'function') {
       if (next !== null) {
@@ -192,26 +230,28 @@ export function Studio({ windowMode = 'single' }: { windowMode?: WindowMode } = 
     })
   }, [openSettingsTarget])
   return (
-    <SourceLoaderProvider onOpenSettings={openSettingsTarget} onSourceAttaching={splitWindow ? handleSourceAttaching : undefined}>
-      <DanmakuLaunchProvider>
-        <ComposerProvider>
-          <PlatformComposerProvider>
-            <HuyaComposerProvider>
-              <DouyinComposerProvider>
-                <StudioView
-                  settingsAt={settingsAt}
-                  setSettingsAt={guardedSetSettingsAt}
-                  giftOpen={giftOpen}
-                  setGiftOpen={setGiftOpen}
-                  giftBusyRef={giftBusyRef}
-                  windowMode={windowMode}
-                />
-              </DouyinComposerProvider>
-            </HuyaComposerProvider>
-          </PlatformComposerProvider>
-        </ComposerProvider>
-      </DanmakuLaunchProvider>
-    </SourceLoaderProvider>
+    <FeedbackEntryProvider onOpenFeedback={openFeedback}>
+      <SourceLoaderProvider onOpenSettings={openSettingsTarget} onSourceAttaching={splitWindow ? handleSourceAttaching : undefined}>
+        <DanmakuLaunchProvider>
+          <ComposerProvider>
+            <PlatformComposerProvider>
+              <HuyaComposerProvider>
+                <DouyinComposerProvider>
+                  <StudioView
+                    settingsAt={settingsAt}
+                    setSettingsAt={guardedSetSettingsAt}
+                    giftOpen={giftOpen}
+                    setGiftOpen={setGiftOpen}
+                    giftBusyRef={giftBusyRef}
+                    windowMode={windowMode}
+                  />
+                </DouyinComposerProvider>
+              </HuyaComposerProvider>
+            </PlatformComposerProvider>
+          </ComposerProvider>
+        </DanmakuLaunchProvider>
+      </SourceLoaderProvider>
+    </FeedbackEntryProvider>
   )
 }
 
@@ -226,11 +266,24 @@ function StudioView({ settingsAt, setSettingsAt, giftOpen, setGiftOpen, giftBusy
   const splitWindow = windowMode === 'split'
   const session = useSession()
   const snapshot = useSessionSnapshot()
+  const perfMode = snapshot.settings.performanceMode
+  useEffect(() => {
+    if (typeof document === 'undefined') return
+    if (perfMode) document.documentElement.dataset.perfMode = 'on'
+    else delete document.documentElement.dataset.perfMode
+    return () => { delete document.documentElement.dataset.perfMode }
+  }, [perfMode])
   const platformRooms = usePlatformRoomActivities()
-  const restrictedChatSources = SOURCE_ROLES.filter(role => {
-    const source = snapshot.media[role]
-    return source.status === 'ready' && (source.descriptor?.platform === 'youtube' || source.descriptor?.platform === 'twitch')
-  })
+  const officialRestricted = snapshot.media.official.status === 'ready'
+    && (snapshot.media.official.descriptor?.platform === 'youtube' || snapshot.media.official.descriptor?.platform === 'twitch')
+  const commentaryRestricted = snapshot.media.commentary.status === 'ready'
+    && (snapshot.media.commentary.descriptor?.platform === 'youtube' || snapshot.media.commentary.descriptor?.platform === 'twitch')
+  const restrictedChatSources = useMemo<SourceRole[]>(() => {
+    const roles: SourceRole[] = []
+    if (officialRestricted) roles.push('official')
+    if (commentaryRestricted) roles.push('commentary')
+    return roles
+  }, [officialRestricted, commentaryRestricted])
   const chatRoom = snapshot.danmaku.room
   const douyuRoom = chatRoom && /^[1-9][0-9]{0,11}$/.test(chatRoom) ? chatRoom : null
   const lottery = useDouyuLottery(douyuRoom, snapshot.danmaku.connected, {
@@ -534,6 +587,13 @@ function StudioView({ settingsAt, setSettingsAt, giftOpen, setGiftOpen, giftBusy
     }
     session.updateSettings({ sidebarVisible: open })
   }, [chatOpen, hasSidebar, intakeBlocking, session])
+  const closeChatDrawer = useCallback(() => {
+    setManualChatDrawer(false)
+    setChat(false)
+  }, [setChat])
+  const handleDisconnectChatRoom = useCallback(() => {
+    setManualChatDrawer(true)
+  }, [])
   dockChatBackRef.current = () => {
     setManualChatDrawer(true)
     setChat(true)
@@ -891,6 +951,18 @@ function StudioView({ settingsAt, setSettingsAt, giftOpen, setGiftOpen, giftBusy
     && !secondaryPopout.open
     && !secondaryInSplit
     && (quickSwitchControlsOfficialPreview ? !quickSwitch.previewDismissedDuringSwitch : !previewHidden)
+  const keepParkedVideoLive = shouldKeepParkedVideoLive({
+    secondaryPopoutOpen: secondaryPopout.open,
+    showPreview,
+    secondaryInSplit,
+    otherEmpty: otherMedia.status === 'empty',
+    mainEmpty: mainMedia.status === 'empty',
+    pipPresentationReduced: snapshot.pipPresentationReduced,
+    otherRole,
+    framing,
+    cameraOverlayActive: showCameraOverlay && Boolean(camera.config?.enabled),
+    windows: isWindows(),
+  })
   const mainCommercialBreak = isCommercialBreakActive({
     platform: mainMedia.descriptor?.platform,
     status: mainMedia.status,
@@ -1650,7 +1722,7 @@ function StudioView({ settingsAt, setSettingsAt, giftOpen, setGiftOpen, giftBusy
                 )}
                 {/* Always-connected parking container so toggling PreviewPip, popping out, or swapping roles never detaches a `<video>`. */}
                 <span
-                  className={secondaryPopout.open || (!showPreview && !secondaryInSplit && otherRole === 'commentary' && (framing || (showCameraOverlay && Boolean(camera.config?.enabled)))) ? 'pip-parked is-live' : 'pip-parked'}
+                  className={keepParkedVideoLive ? 'pip-parked is-live' : 'pip-parked'}
                   ref={parkedHostRef}
                   aria-hidden="true"
                 />
@@ -1686,7 +1758,10 @@ function StudioView({ settingsAt, setSettingsAt, giftOpen, setGiftOpen, giftBusy
               </div>
               <div className="dock-center" data-tour="dock-align">
                 {snapshot.settings.showManualAdjustControls && <SyncCapsule />}
-                <AutoAlign onOpenFrameSettings={() => openSettings('frame-matching')} />
+                <AutoAlign
+                  onOpenFrameSettings={() => openSettings('frame-matching')}
+                  onOpenAlignSettings={() => setSettingsAt({ section: 'general', general: 'align' })}
+                />
                 <PeerSyncControl />
               </div>
               <div className="dock-right" data-tour="dock-right">
@@ -1781,11 +1856,11 @@ function StudioView({ settingsAt, setSettingsAt, giftOpen, setGiftOpen, giftBusy
         <div className="drawer-slot" aria-hidden={!chatOpen || undefined} inert={!chatOpen}>
           {drawerMounted && (
             <ChatDrawer
-              onClose={() => { setManualChatDrawer(false); setChat(false) }}
+              onClose={closeChatDrawer}
               onPopout={openChatPopout}
               onOpenSettings={openSettings}
               onOpenRecords={openRecords}
-              onDisconnectRoom={() => setManualChatDrawer(true)}
+              onDisconnectRoom={handleDisconnectChatRoom}
               douyuLottery={douyuRoom ? lottery : undefined}
               platformActivities={platformRooms.cards}
               restrictedChatSources={restrictedChatSources}
@@ -1892,7 +1967,7 @@ function StudioView({ settingsAt, setSettingsAt, giftOpen, setGiftOpen, giftBusy
               openRecords(tab, uid)
               try { window.focus() } catch { /* Ignore focus errors. */ }
             }}
-            onDisconnectRoom={() => setManualChatDrawer(true)}
+            onDisconnectRoom={handleDisconnectChatRoom}
             douyuLottery={douyuRoom ? lottery : undefined}
             platformActivities={platformRooms.cards}
             restrictedChatSources={restrictedChatSources}
@@ -1953,7 +2028,21 @@ const executedWorkspaceCommands = new Set<string>()
 /** Syncs player slot state to the Start Menu window and executes commands dispatched from it. */
 function PlayerWorkspaceBridge({ onOpenChat }: { onOpenChat: () => void }): null {
   const session = useSession()
-  const snapshot = useSessionSnapshot()
+  const media = useSessionSelector(
+    (s) => ({
+      official: s.media.official,
+      commentary: s.media.commentary,
+    }),
+    (a, b) =>
+      a.official.status === b.official.status
+      && a.official.firstFrame === b.official.firstFrame
+      && a.official.descriptor === b.official.descriptor
+      && a.official.error === b.official.error
+      && a.commentary.status === b.commentary.status
+      && a.commentary.firstFrame === b.commentary.firstFrame
+      && a.commentary.descriptor === b.commentary.descriptor
+      && a.commentary.error === b.commentary.error,
+  )
   const loader = useSourceLoader()
   const composer = useComposer()
   const loaderRef = useRef(loader)
@@ -1969,8 +2058,8 @@ function PlayerWorkspaceBridge({ onOpenChat }: { onOpenChat: () => void }): null
       restoring: loader.restoring,
       restoreProblem: loader.restoreProblem,
       slots: {
-        official: buildWorkspaceSlot(snapshot.media.official, loader.state.official, session.sourceRevision('official')),
-        commentary: buildWorkspaceSlot(snapshot.media.commentary, loader.state.commentary, session.sourceRevision('commentary')),
+        official: buildWorkspaceSlot(media.official, loader.state.official, session.sourceRevision('official')),
+        commentary: buildWorkspaceSlot(media.commentary, loader.state.commentary, session.sourceRevision('commentary')),
       },
     }
     const signature = JSON.stringify(report)
@@ -1983,14 +2072,14 @@ function PlayerWorkspaceBridge({ onOpenChat }: { onOpenChat: () => void }): null
     loader.restoreProblem,
     loader.state.official,
     loader.state.commentary,
-    snapshot.media.official.status,
-    snapshot.media.official.firstFrame,
-    snapshot.media.official.descriptor,
-    snapshot.media.official.error,
-    snapshot.media.commentary.status,
-    snapshot.media.commentary.firstFrame,
-    snapshot.media.commentary.descriptor,
-    snapshot.media.commentary.error,
+    media.official.status,
+    media.official.firstFrame,
+    media.official.descriptor,
+    media.official.error,
+    media.commentary.status,
+    media.commentary.firstFrame,
+    media.commentary.descriptor,
+    media.commentary.error,
   ])
 
   useEffect(() => {

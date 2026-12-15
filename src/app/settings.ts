@@ -14,8 +14,17 @@ import type { DanmakuArea } from '../core/danmakuLanes'
 import { DEFAULT_FILTER_SETTINGS, type DanmakuFilterSettings } from '../core/danmakuFilter'
 import { normalizeSteps } from '../ui/controls/manualOffset'
 import type { RoiRect } from '../core/profileSchema'
-import type { SourceRole } from '../core/types'
+import {
+  DEFAULT_BUFFER_RETENTION_SECONDS,
+  normalizeBufferRetentionSeconds,
+  type SourceRole,
+} from '../core/types'
 import { normalizeBasicClockMemory, type BasicClockMemoryEntry } from '../core/basicClockMemory'
+import {
+  DEFAULT_AUTO_SWITCH_SENSITIVITY,
+  normalizeAutoSwitchSensitivity,
+  type AutoSwitchSensitivitySettings,
+} from '../sync/autoSwitchCommentary'
 import { DEFAULT_SHORTCUTS, normalizeShortcuts, type ShortcutBindings } from './shortcuts'
 
 export const SETTINGS_KEY = 'stream-sync.settings.v1'
@@ -64,6 +73,8 @@ export interface AppSettings {
   autoSwitchCommentary: boolean
   /** Automatically return to official once diverged streams consistently match again. */
   autoSwitchBackToOfficial: boolean
+  /** Sensitivity preset and custom fine-tuning parameters for automatic commentary switching. */
+  autoSwitchSensitivity: AutoSwitchSensitivitySettings
   /** Imperceptibly catch up small live-stream drift via micro playbackRate nudging. */
   liveAutoDriftCatchup: boolean
   /** Show the manual alignment nudge/readout capsule in the player dock. Hidden by default; shortcuts stay active. */
@@ -77,9 +88,13 @@ export interface AppSettings {
   basicClockMemory: BasicClockMemoryEntry[]
   detectWindowSeconds: number
   seekThresholdSeconds: number
+  /** Local DVR buffer retention window (seconds), applied on next stream load; sync offset limits follow this. */
+  bufferRetentionSeconds: number
   sidebarVisible: boolean
   /** Global default quality preference: true picks highest available across platforms; false caps auto-load to <=1080p/standard original. */
   autoHighestQuality: boolean
+  /** Extreme-load / low-end performance mode: caps newly opened extra split streams' default quality and simplifies danmaku text shadows. */
+  performanceMode: boolean
   /** Legacy synchronized flag retained for serialized settings compatibility. */
   preferAdaptive: boolean
   /** Legacy synchronized YouTube preference retained for serialized settings compatibility. */
@@ -113,6 +128,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   autoSyncIntervalSeconds: 30,
   autoSwitchCommentary: false,
   autoSwitchBackToOfficial: true,
+  autoSwitchSensitivity: { ...DEFAULT_AUTO_SWITCH_SENSITIVITY },
   liveAutoDriftCatchup: true,
   showManualAdjustControls: false,
   recognitionMode: 'frame-hash',
@@ -123,11 +139,13 @@ export const DEFAULT_SETTINGS: AppSettings = {
   basicClockMemory: [],
   detectWindowSeconds: 3,
   seekThresholdSeconds: 0.5,
+  bufferRetentionSeconds: DEFAULT_BUFFER_RETENTION_SECONDS,
   sidebarVisible: true,
   autoHighestQuality: true,
+  performanceMode: false,
   preferAdaptive: true,
   youtubeDefaultQuality: 'highest',
-  cameraUpscale: 'performance',
+  cameraUpscale: 'off',
 }
 
 function clamp(value: unknown, min: number, max: number, fallback: number): number {
@@ -232,6 +250,7 @@ export function mergeSettings(raw: unknown): AppSettings {
     autoSyncIntervalSeconds: clamp(stored.autoSyncIntervalSeconds, 10, 600, 30),
     autoSwitchCommentary: boolean(stored.autoSwitchCommentary, defaults.autoSwitchCommentary),
     autoSwitchBackToOfficial: boolean(stored.autoSwitchBackToOfficial, defaults.autoSwitchBackToOfficial),
+    autoSwitchSensitivity: normalizeAutoSwitchSensitivity(stored.autoSwitchSensitivity),
     liveAutoDriftCatchup: boolean(stored.liveAutoDriftCatchup, defaults.liveAutoDriftCatchup),
     showManualAdjustControls: boolean(stored.showManualAdjustControls, defaults.showManualAdjustControls),
     savedRoomSystemNotice: boolean(stored.savedRoomSystemNotice, defaults.savedRoomSystemNotice),
@@ -247,8 +266,10 @@ export function mergeSettings(raw: unknown): AppSettings {
     // Only 2 s and 3 s windows are offered; anything else came from a bad blob.
     detectWindowSeconds: stored.detectWindowSeconds === 2 ? 2 : 3,
     seekThresholdSeconds: clamp(stored.seekThresholdSeconds, 0.2, 2, 0.5),
+    bufferRetentionSeconds: normalizeBufferRetentionSeconds(stored.bufferRetentionSeconds, defaults.bufferRetentionSeconds),
     sidebarVisible: boolean(stored.sidebarVisible, defaults.sidebarVisible),
     autoHighestQuality,
+    performanceMode: boolean(stored.performanceMode, defaults.performanceMode),
     preferAdaptive,
     youtubeDefaultQuality,
     cameraUpscale: stored.cameraUpscale === 'off' || stored.cameraUpscale === 'performance' || stored.cameraUpscale === 'quality'

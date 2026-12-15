@@ -25,6 +25,7 @@ import {
 } from '../media/playbackTelemetry'
 import { Icon } from './kit'
 import { ROLE_LABEL } from './sources'
+import { useFeedbackEntry } from '../ui/feedbackEntry'
 import './PlaybackStatsHud.css'
 
 const EDITABLE_SELECTOR = 'input, textarea, select, [contenteditable]:not([contenteditable="false"])'
@@ -216,10 +217,9 @@ function statusTextFor(item: RoleTelemetrySnapshot): string {
 
 function formatDropSummary(item: RoleTelemetrySnapshot): string {
   if (item.droppedFrames === null || item.totalFrames === null) return '—'
-  const rate = item.recentDropRate !== null
-    ? item.recentDropRate
-    : (item.totalFrames > 0 ? item.droppedFrames / item.totalFrames : 0)
-  return `${item.droppedFrames} / ${item.totalFrames} (${(rate * 100).toFixed(1)}%)`
+  return item.recentDropRate !== null
+    ? `${item.droppedFrames} / ${item.totalFrames} (${(item.recentDropRate * 100).toFixed(1)}%)`
+    : `${item.droppedFrames} / ${item.totalFrames}`
 }
 
 function RoleTelemetryCard({ item, isMain }: { item: RoleTelemetrySnapshot; isMain: boolean }): React.ReactNode {
@@ -229,11 +229,12 @@ function RoleTelemetryCard({ item, isMain }: { item: RoleTelemetrySnapshot; isMa
     ? `${item.presentedFps.toFixed(1)} fps${item.frameIntervalP95Ms !== null ? ` · P95 ${item.frameIntervalP95Ms.toFixed(1)} ms` : ''}`
     : '—'
   const rateDeviation = Math.abs(item.playbackRate - 1) > 0.01
+  const dvrRetainSuffix = item.dvrRetainSeconds !== null ? ` / ${Math.round(item.dvrRetainSeconds)}s` : ''
   const dvrText = item.dvrBufferSeconds !== null
-    ? `${item.dvrBufferSeconds.toFixed(1)}s · ${item.dvrBufferPhase ? BUFFER_PHASE_LABEL[item.dvrBufferPhase] : '未知'}`
+    ? `${item.dvrBufferSeconds.toFixed(1)}s${dvrRetainSuffix} · ${item.dvrBufferPhase ? BUFFER_PHASE_LABEL[item.dvrBufferPhase] : '未知'}`
     : '未启用'
   const llTag = item.dvrBufferSeconds !== null
-    ? formatDvrLowLatencyTag(item.dvrLowLatencyStatus, item.dvrPartTargetSeconds)
+    ? formatDvrLowLatencyTag(item.dvrLowLatencyStatus, item.dvrPartTargetSeconds, item.dvrRetainSeconds)
     : null
   const tone = smoothnessTone(item.smoothness.kind)
   const dropTone = item.recentDropRate !== null && item.recentDropRate >= 0.05 && (item.recentDroppedFrames ?? 0) >= 2
@@ -376,6 +377,7 @@ function PlaybackStatsHudPanel({
     )
   }, [telemetry])
 
+  const openFeedback = useFeedbackEntry()
   const order: SourceRole[] = [mainRole, ...SOURCE_ROLES.filter(role => role !== mainRole)]
 
   return (
@@ -401,6 +403,15 @@ function PlaybackStatsHudPanel({
           >
             {copyStatus === 'copied' ? '已复制' : copyStatus === 'failed' ? '复制失败' : '复制摘要'}
           </button>
+          {openFeedback && (
+            <button
+              type="button"
+              className="stats-hud-copy"
+              onClick={() => openFeedback({ telemetrySummary: formatTelemetrySummaryText(telemetry) })}
+            >
+              反馈问题
+            </button>
+          )}
           <button
             type="button"
             className="stats-hud-close"

@@ -1486,7 +1486,7 @@ function isRetryableUpstreamError(error: unknown): boolean {
   if (error instanceof ProxyError) return false
   if (error instanceof StreamFailureError) {
     if (error.failure.stage === 'resolve' || error.failure.stage === 'http') return false
-    if (['tls-certificate', 'tls-failed', 'proxy-rejected', 'socks4-unsupported', 'proxy-type-unsupported', 'dns-failed', 'connection-timeout'].includes(error.failure.code)) {
+    if (['tls-certificate', 'tls-failed', 'proxy-rejected', 'socks4-unsupported', 'proxy-type-unsupported', 'network-credentials-unavailable', 'dns-failed', 'connection-timeout'].includes(error.failure.code)) {
       return false
     }
   }

@@ -5,7 +5,8 @@ import { EventEmitter } from 'node:events'
 import { PassThrough } from 'node:stream'
 import type { ChildProcess, SpawnOptions } from 'node:child_process'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { ChromeLoginDriver, LoginManager } from './login'
+import { ChromeLoginDriver, LoginError, LoginManager, YOUTUBE_CHROMIUM_DISABLE_DBSC_FLAG, formatChromiumProxyArgs, formatFirefoxProxyPrefs, resolveLoginBrowserProxy } from './login'
+import { DEFAULT_MEDIA_NETWORK } from '../server/mediaNetworkOptions'
 import type { BrowserLoginDriver } from './login'
 import type { BrowserCookie } from './cookies'
 import { CookieStore } from './cookies'
@@ -1054,5 +1055,252 @@ describe('nickname and avatar of in-app logins', () => {
     await manager.logout('youtube')
     expect(fs.existsSync(canonicalProfile)).toBe(false)
     await manager.dispose()
+  })
+
+  it('passes DBSC-disable flag and aligned proxy settings for YouTube standalone login and fails closed on unsupported proxies', async () => {
+    // 1. resolveLoginBrowserProxy / format helpers
+    expect(resolveLoginBrowserProxy({ ...DEFAULT_MEDIA_NETWORK, routing: 'direct' }, 'youtube')).toEqual({ kind: 'direct' })
+    expect(resolveLoginBrowserProxy({ ...DEFAULT_MEDIA_NETWORK, routing: 'direct' }, 'twitch')).toBeUndefined()
+    expect(resolveLoginBrowserProxy({ ...DEFAULT_MEDIA_NETWORK, routing: 'platform', youtubeProxyUrl: 'socks5://127.0.0.1:1080' }, 'youtube'))
+      .toEqual({ kind: 'proxy', proxyUrl: 'socks5://127.0.0.1:1080' })
+    expect(resolveLoginBrowserProxy({ ...DEFAULT_MEDIA_NETWORK, routing: 'custom', proxyUrl: 'http://user:secret@127.0.0.1:8080' }, 'youtube'))
+      .toEqual({ kind: 'unsupported' })
+    expect(formatChromiumProxyArgs({ kind: 'direct' })).toEqual(['--no-proxy-server'])
+    expect(formatChromiumProxyArgs({ kind: 'proxy', proxyUrl: 'http://127.0.0.1:7890' })).toEqual(['--proxy-server=http://127.0.0.1:7890'])
+    expect(() => formatChromiumProxyArgs({ kind: 'unsupported' })).toThrow(LoginError)
+    expect(formatFirefoxProxyPrefs({ kind: 'direct' })).toEqual(['user_pref("network.proxy.type", 0);'])
+    expect(formatFirefoxProxyPrefs({ kind: 'proxy', proxyUrl: 'socks5://127.0.0.1:1080' })).toEqual([
+      'user_pref("network.proxy.type", 1);',
+      'user_pref("network.proxy.socks", "127.0.0.1");',
+      'user_pref("network.proxy.socks_port", 1080);',
+      'user_pref("network.proxy.socks_version", 5);',
+      'user_pref("network.proxy.socks_remote_dns", true);',
+    ])
+    expect(() => formatFirefoxProxyPrefs({ kind: 'proxy', proxyUrl: 'https://proxy.example:8443' })).toThrow(LoginError)
+
+    // 2. ChromeLoginDriver passes DBSC flag + proxy to BOTH interactive login and headless readCookies for YouTube only.
+    const calls: string[][] = []
+    const makeDriver = (resolveProxy: NonNullable<ConstructorParameters<typeof ChromeLoginDriver>[0]>['resolveProxy']) =>
+      new ChromeLoginDriver({
+        platform: 'linux',
+        releaseDelayMs: 0,
+        windowPollMs: 5,
+        gracefulExitTimeoutMs: 5,
+        resolveProxy,
+        spawn: vi.fn((_exec: string, args: string[], _opts: SpawnOptions) => {
+          calls.push(args)
+          const child = new EventEmitter() as ChildProcess
+          Object.assign(child, { pid: 1234, exitCode: null, signalCode: null, kill: vi.fn() })
+          if (args.includes('--remote-debugging-pipe')) {
+            const writer = new PassThrough()
+            const reader = new PassThrough()
+            ;(child as unknown as { stdio: unknown[] }).stdio = [null, null, null, writer, reader]
+            writer.on('data', () => {
+              const payload = JSON.stringify({
+                id: 1,
+                result: {
+                  cookies: [
+                    { domain: '.youtube.com', name: 'LOGIN_INFO', value: 'ok-login', path: '/', secure: true, httpOnly: true, expires: 2_000_000_000 },
+                    { domain: '.youtube.com', name: 'SAPISID', value: 'ok-sapisid', path: '/', secure: true, httpOnly: false, expires: 2_000_000_000 },
+                    { domain: '.twitch.tv', name: 'auth-token', value: 'abcdefghijklmnopqrstuvwx', path: '/', secure: true, httpOnly: false, expires: 2_000_000_000 },
+                  ],
+                },
+              })
+              reader.write(`${payload}\0`)
+            })
+          } else {
+            queueMicrotask(() => {
+              ;(child as unknown as { exitCode: number }).exitCode = 0
+              child.emit('exit', 0)
+            })
+          }
+          return child
+        }),
+        killTree: async () => {},
+      })
+
+    const ytDriver = makeDriver(platform => resolveLoginBrowserProxy({ ...DEFAULT_MEDIA_NETWORK, routing: 'custom', proxyUrl: 'http://127.0.0.1:7890' }, platform))
+    const profileDir = path.join(root, 'yt-proxy-profile')
+    await ytDriver.login('/fake/chrome', profileDir, 'youtube', new AbortController().signal, undefined, 'chrome')
+    expect(calls).toHaveLength(2)
+    expect(calls[0]).toContain(YOUTUBE_CHROMIUM_DISABLE_DBSC_FLAG)
+    expect(calls[0]).toContain('--proxy-server=http://127.0.0.1:7890')
+    expect(calls[1]).toContain(YOUTUBE_CHROMIUM_DISABLE_DBSC_FLAG)
+    expect(calls[1]).toContain('--proxy-server=http://127.0.0.1:7890')
+
+    // Non-YouTube platforms do not receive YouTube DBSC disable flag.
+    calls.length = 0
+    await ytDriver.login('/fake/chrome', path.join(root, 'twitch-profile'), 'twitch', new AbortController().signal, undefined, 'chrome')
+    expect(calls[0]).not.toContain(YOUTUBE_CHROMIUM_DISABLE_DBSC_FLAG)
+    expect(calls[0]?.some(arg => arg.startsWith('--proxy-server='))).toBe(false)
+
+    // 3. Credentialed proxy and Firefox HTTPS proxy fail closed BEFORE spawning browser and never leak credentials.
+    const spawnGuard = vi.fn(() => { throw new Error('browser must not spawn on unsupported proxy') })
+    const credDriver = new ChromeLoginDriver({
+      platform: 'linux',
+      spawn: spawnGuard as never,
+      resolveProxy: platform => resolveLoginBrowserProxy({ ...DEFAULT_MEDIA_NETWORK, routing: 'custom', proxyUrl: 'http://alice:super-secret-pass@127.0.0.1:8080' }, platform),
+    })
+    let credError: unknown
+    try {
+      await credDriver.login('/fake/chrome', path.join(root, 'cred-profile'), 'youtube', new AbortController().signal, undefined, 'chrome')
+    } catch (error) { credError = error }
+    expect(credError).toBeInstanceOf(LoginError)
+    expect((credError as LoginError).code).toBe('proxy-unsupported')
+    expect(JSON.stringify(credError)).not.toContain('super-secret-pass')
+    expect(spawnGuard).not.toHaveBeenCalled()
+
+    const firefoxHttpsDriver = new ChromeLoginDriver({
+      platform: 'linux',
+      spawn: spawnGuard as never,
+      resolveProxy: platform => resolveLoginBrowserProxy({ ...DEFAULT_MEDIA_NETWORK, routing: 'custom', proxyUrl: 'https://proxy.example:8443' }, platform),
+    })
+    await expect(firefoxHttpsDriver.login('/fake/firefox', path.join(root, 'ff-profile'), 'youtube', new AbortController().signal, undefined, 'firefox'))
+      .rejects.toMatchObject({ code: 'proxy-unsupported' })
+    expect(spawnGuard).not.toHaveBeenCalled()
+  })
+
+  it('coordinates youtubeRotator lifecycle across login, importCookies, logout, withTemporaryCookies, and dispose', async () => {
+    const youtubeRotator = {
+      ensureFreshForExtraction: vi.fn(async ({ cookies: current }: { cookies: readonly BrowserCookie[] }) => [
+        ...current,
+        { domain: '.youtube.com', hostOnly: false, path: '/', name: '__Secure-1PSIDTS', value: 'rotated-before-extract', secure: true, httpOnly: true, expirationDate: clock + 3600 },
+      ]),
+      resetState: vi.fn(),
+      abortAndReset: vi.fn(),
+      dispose: vi.fn(),
+    }
+    const ytCookies: BrowserCookie[] = [
+      { domain: '.youtube.com', path: '/', name: 'LOGIN_INFO', value: 'yt-login', secure: true, httpOnly: true, expirationDate: clock + 3600 },
+      { domain: '.youtube.com', path: '/', name: 'SAPISID', value: 'yt-sapisid', secure: true, httpOnly: false, expirationDate: clock + 3600 },
+    ]
+    const manager = new LoginManager(root, {
+      now: () => clock,
+      chromeExecutable: '/fake/chrome',
+      driver: { login: vi.fn(async () => ytCookies) },
+      youtubeRotator,
+    })
+
+    await manager.login('youtube')
+    expect(youtubeRotator.abortAndReset).toHaveBeenCalledTimes(1)
+    expect(youtubeRotator.resetState).toHaveBeenCalledWith(true)
+
+    const materialized = await manager.withTemporaryCookies('youtube', async file => (file ? fs.readFileSync(file, 'utf8') : ''))
+    expect(youtubeRotator.ensureFreshForExtraction).toHaveBeenCalledTimes(1)
+    expect(materialized).toContain('rotated-before-extract')
+
+    await manager.importCookies('youtube', ytCookies, { username: '导入号' })
+    expect(youtubeRotator.abortAndReset).toHaveBeenCalledTimes(3) // start + finish of import
+
+    await manager.importCookies('youtube', ytCookies, { username: '无痕导入号' }, undefined, undefined, 'verified', true)
+    expect(youtubeRotator.abortAndReset).toHaveBeenCalledTimes(4) // aborted prior rotation before write
+    expect(youtubeRotator.resetState).toHaveBeenCalledTimes(2)
+    expect((await manager.loginStatus()).youtube).toMatchObject({
+      loggedIn: true,
+      loginSource: 'browser-import',
+      youtubeKeepalive: true,
+    })
+
+    await manager.logout('youtube')
+    expect(youtubeRotator.abortAndReset).toHaveBeenCalledTimes(5)
+
+    await manager.dispose()
+    expect(youtubeRotator.dispose).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps waiting for manual browser exit when Windows PowerShell window probe fails or is blocked by AV', async () => {
+    const manual = fakeChild(201)
+    const headless = fakeChild(202)
+    headless.writer.on('data', (chunk: Buffer) => {
+      if (chunk.toString().includes('Storage.getCookies')) queueMicrotask(() => headless.reader.write('{"id":1,"result":{"cookies":[{"domain":".youtube.com","name":"LOGIN_INFO","value":"synthetic-login"},{"domain":".youtube.com","name":"SAPISID","value":"synthetic"}]}}\0'))
+      else { Object.assign(headless, { exitCode: 0 }); headless.emit('exit', 0, null) }
+    })
+    let psCalls = 0
+    const spawn = vi.fn((executable: string, args: string[]) => {
+      if (executable.endsWith('powershell.exe')) {
+        psCalls++
+        const blocked = Object.assign(fakeChild(203), { stdout: new PassThrough() })
+        queueMicrotask(() => blocked.emit('error', Object.assign(new Error('EPERM'), { code: 'EPERM' })))
+        return blocked
+      }
+      return args.includes('--headless=new') ? headless : manual
+    })
+    const driver = new ChromeLoginDriver({ spawn, killTree: async () => {}, platform: 'win32', windowPollMs: 5, releaseDelayMs: 0 })
+    const pending = driver.login('chrome', '/private/profile', 'youtube', new AbortController().signal)
+    await new Promise<void>(resolve => setTimeout(resolve, 30))
+    // Failed PowerShell probe disables itself after the first error instead of aborting or polling repeatedly.
+    expect(psCalls).toBe(1)
+    Object.assign(manual, { exitCode: 0 })
+    manual.emit('exit', 0, null)
+    await expect(pending).resolves.toMatchObject([{ name: 'LOGIN_INFO' }, { name: 'SAPISID' }])
+  })
+
+  it('treats empty or garbled exit-0 PowerShell window probe output as indeterminate instead of killing the browser', async () => {
+    const manual = fakeChild(211)
+    const headless = fakeChild(212)
+    headless.writer.on('data', (chunk: Buffer) => {
+      if (chunk.toString().includes('Storage.getCookies')) queueMicrotask(() => headless.reader.write('{"id":1,"result":{"cookies":[{"domain":".youtube.com","name":"LOGIN_INFO","value":"synthetic-login"},{"domain":".youtube.com","name":"SAPISID","value":"synthetic"}]}}\0'))
+      else { Object.assign(headless, { exitCode: 0 }); headless.emit('exit', 0, null) }
+    })
+    const killTree = vi.fn(async () => {})
+    let psCalls = 0
+    const spawn = vi.fn((executable: string, args: string[]) => {
+      if (executable.endsWith('powershell.exe')) {
+        psCalls++
+        const probe = Object.assign(fakeChild(213 + psCalls), { stdout: new PassThrough() })
+        queueMicrotask(() => {
+          if (psCalls === 1) probe.stdout.end('yes\r\n')
+          else probe.stdout.end('') // exit 0 with empty stdout (e.g. AV hook) must degrade, not count as "no"
+          probe.emit('close', 0, null)
+        })
+        return probe
+      }
+      return args.includes('--headless=new') ? headless : manual
+    })
+    const driver = new ChromeLoginDriver({ spawn, killTree, platform: 'win32', windowPollMs: 5, windowCloseGraceMs: 10, releaseDelayMs: 0 })
+    const pending = driver.login('chrome', '/private/profile', 'youtube', new AbortController().signal)
+    await new Promise<void>(resolve => setTimeout(resolve, 40))
+    // Probe saw 'yes', then degraded on empty stdout -> browser must NOT be killed until manual exit.
+    expect(psCalls).toBe(2)
+    expect(killTree).not.toHaveBeenCalled()
+    Object.assign(manual, { exitCode: 0 })
+    manual.emit('exit', 0, null)
+    await expect(pending).resolves.toMatchObject([{ name: 'LOGIN_INFO' }, { name: 'SAPISID' }])
+  })
+
+  it('passes resolved proxy compatibility when selecting the default browser in LoginManager.login', async () => {
+    const originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform')
+    Object.defineProperty(process, 'platform', { value: 'win32', configurable: true })
+    const edgePath = path.win32.join(process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)', 'Microsoft', 'Edge', 'Application', 'msedge.exe')
+    const firefoxPath = path.win32.join(process.env.ProgramFiles || 'C:\\Program Files', 'Mozilla Firefox', 'firefox.exe')
+    const realStatSync = fs.statSync.bind(fs)
+    const statSpy = vi.spyOn(fs, 'statSync').mockImplementation(((target: fs.PathLike, options?: fs.StatSyncOptions) => {
+      const value = String(target)
+      if (value === edgePath || value === firefoxPath) return { isFile: () => true } as fs.Stats
+      if (value.includes('Google\\Chrome') || value.includes('Microsoft\\Edge') || value.includes('Mozilla Firefox')) {
+        throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' })
+      }
+      return realStatSync(target, options as never)
+    }) as typeof fs.statSync)
+    try {
+      const loginSpy = vi.fn(async () => [
+        { domain: '.youtube.com', path: '/', name: 'LOGIN_INFO', value: 'yt-login', secure: true, httpOnly: true, expirationDate: clock + 3600 },
+        { domain: '.youtube.com', path: '/', name: 'SAPISID', value: 'yt-sapisid', secure: true, expirationDate: clock + 3600 },
+      ])
+      const manager = new LoginManager(root, {
+        now: () => clock,
+        detectDefaultBrowser: async () => 'firefox',
+        driver: {
+          login: loginSpy,
+          resolveProxy: async () => ({ kind: 'proxy', proxyUrl: 'https://proxy.example:443' }),
+        },
+      })
+      await manager.login('youtube')
+      expect(loginSpy).toHaveBeenCalledWith(edgePath, expect.any(String), 'youtube', expect.any(AbortSignal), undefined, 'edge')
+      await manager.dispose()
+    } finally {
+      statSpy.mockRestore()
+      if (originalPlatform) Object.defineProperty(process, 'platform', originalPlatform)
+    }
   })
 })

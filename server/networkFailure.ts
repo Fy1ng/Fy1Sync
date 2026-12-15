@@ -40,6 +40,7 @@ const FIXED_FAILURES: Record<string, { stage: StreamFailureStage; message: strin
   'proxy-failed': { stage: 'proxy', message: '取流代理连接失败' },
   'socks4-unsupported': { stage: 'proxy', message: '当前不支持系统代理的 SOCKS4 类型，请改用 SOCKS5 或 HTTP' },
   'proxy-type-unsupported': { stage: 'proxy', message: '系统代理类型或地址不受支持，请检查代理设置' },
+  'network-credentials-unavailable': { stage: 'proxy', message: '已保存的网络凭据当前无法解密，请在网络设置中重新填写或清除' },
   'source-resolve-failed': { stage: 'resolve', message: '无法获取直播地址' },
   'youtube-fallback-exhausted': { stage: 'resolve', message: 'YouTube 省流与兼容直播流均不可用，请切换画质或稍后重试' },
   'huya-no-untried-cdn': { stage: 'resolve', message: '虎牙当前画质暂无其他可用线路' },
@@ -92,6 +93,7 @@ const STREAM_REFUSAL_REASONS: Record<string, { message: string }> = {
 const NON_RETRYABLE_FIXED_CODES = new Set([
   'socks4-unsupported',
   'proxy-type-unsupported',
+  'network-credentials-unavailable',
   'rtmp-encrypted-unsupported',
   'youtube-fallback-exhausted',
 ])
@@ -271,6 +273,10 @@ export function streamFailureHint(code: unknown): string | undefined {
   if (failure.code === 'rtmp-rejected') return '请核对 RTMP 地址中的鉴权参数或服务器访问权限后重试'
   if (failure.code === 'rtmp-encrypted-unsupported') return '请改用未加密的 rtmp:// 或标准 TLS 的 rtmps:// 地址'
   if (failure.code === 'rtmp-handshake-failed' || failure.code === 'rtmp-protocol-error') return '请确认目标服务器支持标准 RTMP/RTMPS 协议后重试'
+  if (failure.code === 'socks4-unsupported') return '系统代理被识别为 SOCKS4（Windows 系统代理里的纯 SOCKS 配置通常会按 SOCKS4 返回），请在「设置 > 通用 > 网络」改用自定义代理或切换代理软件为 HTTP／混合端口'
+  if (failure.code === 'proxy-type-unsupported') return '请在「设置 > 通用 > 网络」检查代理设置，确认系统未残留失效代理配置，或改用「全部直接连接」／「自定义代理」'
+  if (failure.code === 'proxy-resolution-failed') return '请在「设置 > 通用 > 网络」检查系统代理或 PAC 设置，也可直接切换为「全部直接连接」或「自定义代理」'
+  if (failure.code === 'proxy-unreachable') return '请在「设置 > 通用 > 网络」检查代理设置；如已关闭代理软件，请确认系统代理未残留失效地址或改用直连'
   if (failure.stage === 'proxy') return '请在「设置 > 通用 > 网络」检查代理设置'
   if (failure.code === 'dns-failed') return '请检查网络与 DNS 设置后重新载入'
   if (failure.code === 'tls-certificate' || failure.code === 'tls-failed') return '请检查系统时间和网络证书设置后重试'

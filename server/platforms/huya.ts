@@ -188,11 +188,18 @@ export function orderHuyaFallbackQualities<T extends QualityOption>(
   includeRestricted = false,
   allow4k = false,
   preferHigherRes = allow4k,
+  compact = false,
 ): T[] {
+  const isCompactPreferred = (option: T): boolean => {
+    const rate = Number(option.id)
+    return option.videoCodec !== 'hevc' && Number.isFinite(rate) && rate > 0 && rate <= 4000
+  }
   const rankBucket = (items: readonly T[]): T[] => items
     .map((option, index) => ({ option, index }))
     .sort((a, b) =>
-      huyaClarityTier(b.option, preferHigherRes) - huyaClarityTier(a.option, preferHigherRes)
+      (compact ? Number(isCompactPreferred(b.option)) - Number(isCompactPreferred(a.option)) : 0)
+      || (compact ? huyaCodecRank(b.option) - huyaCodecRank(a.option) : 0)
+      || huyaClarityTier(b.option, preferHigherRes) - huyaClarityTier(a.option, preferHigherRes)
       || huyaCodecRank(b.option) - huyaCodecRank(a.option)
       || a.index - b.index,
     )
@@ -458,8 +465,16 @@ export async function resolveHuya(input: string, deps: ResolverDeps): Promise<Re
   } catch (error) { if (error instanceof StreamFailureError) throw error; return failure('upstream-error', '请求虎牙房间页面失败', MANUAL_URL_HINT, error) }
   if (!page.ok) return page
   const displayRoom = inputRoom !== page.room ? inputRoom : undefined
+  const allow4k = deps.preferHighestQuality === true && !deps.compactStream
   const selected = requestedQuality === undefined
-    ? orderHuyaFallbackQualities(page.qualities, undefined, true, deps.preferHighestQuality === true)[0]
+    ? orderHuyaFallbackQualities(
+        page.qualities,
+        undefined,
+        true,
+        allow4k,
+        allow4k,
+        deps.compactStream === true,
+      )[0]
     : page.qualities.find(option => option.id === requestedQuality)
   if (page.qualities.length && !selected) {
     return {

@@ -30,7 +30,12 @@ import { loadSettings, youtubeResolveQuality, type AppSettings } from '../../app
 import { EMPTY_DIRECT_DRAFT, hasDirectDraft, hasDirectOptions, hasExplicitDirectHeaders, parseDirectDraft, type DirectStreamDraft, type DirectStreamOptions } from '../../core/directStream'
 import { parseSourceInput } from '../../core/mediaSources'
 import { isRtmpScheme } from '../../core/rtmpUrl'
-import type { MediaDescriptor, SourceRole } from '../../core/types'
+import {
+  DEFAULT_BUFFER_RETENTION_SECONDS,
+  normalizeBufferRetentionSeconds,
+  type MediaDescriptor,
+  type SourceRole,
+} from '../../core/types'
 import { detectUnsupportedYoutubeCodecs } from '../../media/quality'
 import type { PipState } from '../../../electron/pipManager'
 import { isExtraStreamId } from '../../../electron/streamIdentity'
@@ -193,6 +198,55 @@ function slotPositionStyle(
   }
 }
 
+function sameJsonValue(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true
+  if (a === null || b === null || typeof a !== 'object' || typeof b !== 'object') return false
+  return JSON.stringify(a) === JSON.stringify(b)
+}
+
+function sameStreamSessionView(a: StreamSessionView, b: StreamSessionView): boolean {
+  if (a === b) return true
+  if (
+    a.id !== b.id
+    || a.input !== b.input
+    || a.phase !== b.phase
+    || a.switching !== b.switching
+    || a.bufferGeneration !== b.bufferGeneration
+    || a.error !== b.error
+  ) {
+    return false
+  }
+  return sameJsonValue(a.errorDetail, b.errorDetail)
+    && sameJsonValue(a.stream, b.stream)
+    && sameJsonValue(a.buffer, b.buffer)
+}
+
+/**
+ * Preserve per-stream `StreamSessionView` object identity across IPC snapshots whenever
+ * a stream's own fields are unchanged, so progress ticks on stream A do not re-render
+ * memoized `StreamWindow` siblings B..N.
+ */
+export function reconcileIncomingSnapshot(
+  previous: StreamSessionsSnapshot | null,
+  incoming: StreamSessionsSnapshot,
+): StreamSessionsSnapshot {
+  if (!previous) return incoming
+  const byId = new Map<string, StreamSessionView>()
+  for (const view of previous.sessions) byId.set(view.id, view)
+  let changed = previous.maxExtraStreams !== incoming.maxExtraStreams
+    || previous.sessions.length !== incoming.sessions.length
+  const nextSessions = incoming.sessions.map((view, index) => {
+    const prev = byId.get(view.id)
+    if (prev && sameStreamSessionView(prev, view)) {
+      if (previous.sessions[index] !== prev) changed = true
+      return prev
+    }
+    changed = true
+    return view
+  })
+  return changed ? { ...incoming, sessions: nextSessions } : previous
+}
+
 export interface PrimaryStreamFallback {
   readonly isMainEmpty: () => boolean
   readonly loadIntoMain: (
@@ -296,13 +350,21 @@ export function ExtraStreams({
     let pushedPip = false
     const off = apiClient.subscribeFeatures((event) => {
       if (!live) return
-      if (event.topic === 'streams' && isSnapshot(event.data)) { pushedStreams = true; setSnapshot(event.data); setStreamError(null) }
+      if (event.topic === 'streams' && isSnapshot(event.data)) {
+        pushedStreams = true
+        const next = event.data
+        setSnapshot((prev) => reconcileIncomingSnapshot(prev, next))
+        setStreamError(null)
+      }
       else if (event.topic === 'pip' && isPipState(event.data)) { pushedPip = true; setPip(event.data); setPipError(null) }
     })
     void apiClient.feature('getStreamSessions', undefined).then((result) => {
       if (!live || pushedStreams) return
       if (!result.ok) setStreamError(result)
-      else if (isSnapshot(result.value)) setSnapshot(result.value)
+      else if (isSnapshot(result.value)) {
+        const next = result.value
+        setSnapshot((prev) => reconcileIncomingSnapshot(prev, next))
+      }
       else setStreamError(displayError({ code: 'invalid-stream-snapshot' }, '无法读取同屏播放状态'))
     }).catch(caught => { if (live && !pushedStreams) setStreamError(caught) })
     void apiClient.feature('getEnhancedPip', undefined).then((result) => {
@@ -332,6 +394,7 @@ export function ExtraStreams({
   const sessionsRef = useRef(sessions)
   sessionsRef.current = sessions
   const idsKey = sessions.map((view) => view.id).join(',')
+  const hasSnapshot = snapshot !== null
   const secondaryAvailable = Boolean(secondarySplit?.available)
   const secondaryAvailableRef = useRef(secondaryAvailable)
   secondaryAvailableRef.current = secondaryAvailable
@@ -349,11 +412,11 @@ export function ExtraStreams({
     })
   }, [externalSecondaryInSplit])
 
-  // Reconcile slots, media registry, floating layout, and intents whenever live stream ids change.
+  // Reconcile slots, media registry, floating layout, and intents only when stream membership changes.
   useEffect(() => {
     const liveIds = idsKey ? idsKey.split(',') : []
     const liveSet = new Set(liveIds)
-    if (snapshot) {
+    if (hasSnapshot) {
       const previous = previousIds.current
       previousIds.current = liveSet
       registry.retain(liveSet)
@@ -403,7 +466,7 @@ export function ExtraStreams({
       pendingSlotByStreamId.current,
       { deferAutoPlacement: coordinator.isRestoring() },
     ))
-  }, [coordinator, idsKey, registry, secondaryAvailable, snapshot])
+  }, [coordinator, hasSnapshot, idsKey, registry, secondaryAvailable])
 
   // Record resolved metadata back into `sourceIntentById` so combos capture clean streamer names & qualities.
   useEffect(() => {
@@ -574,7 +637,17 @@ export function ExtraStreams({
       if (intent) sourceIntentById.current.set(view.id, intent)
     }
     if (targetSlotForAdd) {
-      pendingSlotByStreamId.current.set(view.id, targetSlotForAdd)
+      const targetSlot = targetSlotForAdd
+      pendingSlotByStreamId.current.set(view.id, targetSlot)
+      // Explicitly move into the requested empty slot immediately in case an early `opening`
+      // IPC push already auto-placed `view.id` into an earlier empty slot before RPC return.
+      setWorkspace((current) => {
+        const slot = current.slots[targetSlot]
+        if (slot && (slot.kind === 'empty' || (slot.kind === 'extra' && slot.streamId === view.id))) {
+          return assignExtraStreamToSlot(current, targetSlot, view.id)
+        }
+        return current
+      })
       setTargetSlotForAdd(null)
     }
     applyView(view, true)
@@ -1040,6 +1113,10 @@ export function ExtraStreams({
     setComboNotice(null)
   }, [combos, persistCombos])
 
+  const getBufferRetentionSeconds = useCallback(
+    () => normalizeBufferRetentionSeconds((session?.settings ?? loadSettings()).bufferRetentionSeconds),
+    [session],
+  )
   const handleApplyCombo = useCallback((combo: WatchCombo) => {
     setRestoringComboId(combo.id)
     setComboNotice(`正在恢复「${combo.name}」…`)
@@ -1047,9 +1124,12 @@ export function ExtraStreams({
     setFocusedSlotId(null)
 
     const currentSettings = session?.settings ?? loadSettings()
-    const preferHighestQuality = typeof currentSettings.autoHighestQuality === 'boolean'
-      ? currentSettings.autoHighestQuality
-      : undefined
+    const compactStream = currentSettings.performanceMode === true
+    const configuredRetain = normalizeBufferRetentionSeconds(currentSettings.bufferRetentionSeconds)
+    const retainSeconds = configuredRetain !== DEFAULT_BUFFER_RETENTION_SECONDS ? configuredRetain : undefined
+    const preferHighestQuality = compactStream
+      ? false
+      : (typeof currentSettings.autoHighestQuality === 'boolean' ? currentSettings.autoHighestQuality : undefined)
     const excludeYoutubeCodecs = detectUnsupportedYoutubeCodecs()
 
     void coordinator.restore(combo, {
@@ -1066,8 +1146,9 @@ export function ExtraStreams({
       fetchLiveExtraSessions: async () => {
         const result = await apiClient.feature('getStreamSessions', undefined).catch(() => null)
         if (result?.ok && isSnapshot(result.value)) {
-          if (mountedRef.current) setSnapshot(result.value)
-          return result.value.sessions.filter((view) => EXTRA_ID.test(view.id) && !closed.current.has(view.id))
+          const next = result.value
+          if (mountedRef.current) setSnapshot((prev) => reconcileIncomingSnapshot(prev, next))
+          return next.sessions.filter((view) => EXTRA_ID.test(view.id) && !closed.current.has(view.id))
         }
         return sessions
       },
@@ -1084,7 +1165,7 @@ export function ExtraStreams({
       openExtraSession: async (source) => {
         const result = await apiClient.feature(
           'openStreamSession',
-          openInputFromComboSource(source, preferHighestQuality, excludeYoutubeCodecs),
+          openInputFromComboSource(source, preferHighestQuality, excludeYoutubeCodecs, compactStream || undefined, retainSeconds),
         ).catch((caught) => ({ ok: false as const, message: displayError(caught, '打开失败').message }))
         if (result.ok) {
           if (result.value.phase === 'failed') {
@@ -1511,6 +1592,7 @@ export function ExtraStreams({
               selected={selected === view.id}
               pip={pip}
               registry={registry}
+              getBufferRetentionSeconds={getBufferRetentionSeconds}
               onSelect={select}
               onRect={commitRect}
               onView={applyView}
@@ -1674,17 +1756,26 @@ export function openInputFor(
   text: string,
   roomPlatform: RoomPlatform,
   direct?: DirectStreamOptions,
-  qualitySettings?: Partial<Pick<AppSettings, 'autoHighestQuality' | 'youtubeDefaultQuality' | 'preferAdaptive'>>,
+  qualitySettings?: Partial<Pick<AppSettings, 'autoHighestQuality' | 'youtubeDefaultQuality' | 'preferAdaptive' | 'performanceMode' | 'bufferRetentionSeconds'>>,
 ): OpenStreamInput {
-  const preferHighestQuality = typeof qualitySettings?.autoHighestQuality === 'boolean'
-    ? qualitySettings.autoHighestQuality
+  const perfCapped = qualitySettings?.performanceMode === true
+  const configuredRetain = qualitySettings?.bufferRetentionSeconds !== undefined
+    ? normalizeBufferRetentionSeconds(qualitySettings.bufferRetentionSeconds)
     : undefined
+  const retainSeconds = configuredRetain !== undefined && configuredRetain !== DEFAULT_BUFFER_RETENTION_SECONDS
+    ? configuredRetain
+    : undefined
+  const preferHighestQuality = perfCapped
+    ? false
+    : (typeof qualitySettings?.autoHighestQuality === 'boolean' ? qualitySettings.autoHighestQuality : undefined)
   const typed = parseRoomInput(text)
   if (typed) {
     return {
       input: typed.room,
       platform: typed.platform ?? roomPlatform,
       ...(preferHighestQuality !== undefined ? { preferHighestQuality } : {}),
+      ...(perfCapped ? { compactStream: true } : {}),
+      ...(retainSeconds !== undefined ? { retainSeconds } : {}),
     }
   }
   const trimmed = text.trim()
@@ -1699,22 +1790,30 @@ export function openInputFor(
       input: normalized,
       ...(normalized !== trimmed || hasDirectOptions(effectiveDirect) ? { platform: 'direct' } : {}),
       ...(hasDirectOptions(effectiveDirect) ? { direct: effectiveDirect } : {}),
+      ...(perfCapped ? { compactStream: true } : {}),
+      ...(retainSeconds !== undefined ? { retainSeconds } : {}),
     }
   }
   if (parsed.ok && parsed.platform === 'youtube') {
     const excludeVideoCodecs = detectUnsupportedYoutubeCodecs()
-    const resolved = qualitySettings ? youtubeResolveQuality(qualitySettings) : null
+    const resolved = perfCapped
+      ? { quality: '720p', preferAdaptive: false }
+      : (qualitySettings ? youtubeResolveQuality(qualitySettings) : null)
     return {
       input: trimmed,
       ...(resolved?.quality ? { quality: resolved.quality } : {}),
       ...(resolved?.preferAdaptive ? { preferAdaptive: true } : {}),
       ...(preferHighestQuality !== undefined ? { preferHighestQuality } : {}),
+      ...(perfCapped ? { compactStream: true } : {}),
+      ...(retainSeconds !== undefined ? { retainSeconds } : {}),
       ...(excludeVideoCodecs.length > 0 ? { excludeVideoCodecs } : {}),
     }
   }
   return {
     input: trimmed,
     ...(preferHighestQuality !== undefined ? { preferHighestQuality } : {}),
+    ...(perfCapped ? { compactStream: true } : {}),
+    ...(retainSeconds !== undefined ? { retainSeconds } : {}),
   }
 }
 
@@ -2020,6 +2119,9 @@ function AddStreamForm({
         </div>
       )}
       {full && <p className="muted">同屏已满，关闭一路后可继续添加</p>}
+      {loggingInYoutube && (
+        <p className="muted" role="status">请在弹出的浏览器窗口中登录 YouTube，完成后关闭该窗口（独立窗口不加载浏览器代理插件，如页面无内容请确认系统代理或 YouTube 专用代理已开启）</p>
+      )}
       {problem && (
         <div className="form-error" role="alert">
           <p><ErrorText error={problemDetail ?? problem} message={problem} /></p>
