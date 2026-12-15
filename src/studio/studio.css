@@ -6824,9 +6824,41 @@ html[data-titlebar='custom']:not(:has(:fullscreen)) .notice-center {
   flex-direction: column;
   gap: 8px;
   padding: 12px 14px;
+  color: var(--chalk);
+  text-align: left;
   background: linear-gradient(135deg, rgb(255 255 255 / 3.5%), rgb(255 255 255 / 1.5%));
   border: 1px solid var(--line);
   border-radius: var(--r-sm);
+}
+
+.studio .tool-update-card.is-compact {
+  gap: 6px;
+  padding: 10px 12px;
+}
+
+.studio .btn-tool-updating {
+  position: relative;
+  overflow: hidden;
+  font-variant-numeric: tabular-nums;
+}
+
+.studio .btn-tool-label {
+  position: relative;
+  z-index: 1;
+}
+
+.studio .btn-tool-progress-fill {
+  position: absolute;
+  inset: auto auto 0 0;
+  height: 3px;
+  background: color-mix(in srgb, var(--lock) 85%, white);
+  transition: width 240ms var(--ease);
+}
+
+.studio .btn-tool-progress-fill.is-indeterminate {
+  width: 36%;
+  transition: none;
+  animation: tool-progress-slide 1.35s var(--ease) infinite;
 }
 
 .studio .tool-update-head,

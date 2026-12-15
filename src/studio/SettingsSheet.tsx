@@ -33,6 +33,7 @@ import { PipSettings } from './pip/PipSettings'
 import { remember, useRemembered } from '../app/remembered'
 import { MatchMethodSelect } from './sync'
 import { FrameHashSettings } from './FrameHashSettings'
+import { ToolUpdateProgressCard } from './ToolUpdateProgress'
 import { isReadOnlyDanmakuRoom } from '../../server/danmaku/types'
 import { PlatformAccount } from './login/PlatformAccount'
 import { refreshLoginStatus } from './login/status'
@@ -1984,17 +1985,6 @@ function isValidToolsStatus(value: unknown): value is ToolsStatus {
   return true
 }
 
-function formatToolBytes(bytes: number): string {
-  if (bytes < 1_048_576) return `${Math.max(0, Math.round(bytes / 1024))} KB`
-  return `${(bytes / 1_048_576).toFixed(1)} MB`
-}
-
-function formatToolSpeed(bytesPerSecond: number): string {
-  if (bytesPerSecond < 1024) return `${Math.round(bytesPerSecond)} B/s`
-  if (bytesPerSecond < 1_048_576) return `${(bytesPerSecond / 1024).toFixed(1)} KB/s`
-  return `${(bytesPerSecond / 1_048_576).toFixed(2)} MB/s`
-}
-
 export function Tools({ onOpenNetwork }: { onOpenNetwork?: () => void } = {}): React.ReactNode {
   const { playbackDiagnostics } = useSessionSnapshot()
   const mounted = useMounted()
@@ -2154,15 +2144,6 @@ export function Tools({ onOpenNetwork }: { onOpenNetwork?: () => void } = {}): R
   const retryRestoreTarget = lastFailedAction === 'previous' || lastFailedAction === 'bundled' ? lastFailedAction : undefined
   const retryLabel = retryRestoreTarget === 'previous' ? '重试恢复上一版本' : retryRestoreTarget === 'bundled' ? '重试恢复内置版本' : '重试更新'
   const showNetworkShortcut = Boolean(onOpenNetwork && !retryRestoreTarget && isNetworkRelatedUpdateError(update?.errorReason))
-  const determinate = update?.phase === 'verifying' || (update?.phase === 'downloading' && update.totalBytes > 0)
-  const percent = update?.phase === 'verifying'
-    ? 100
-    : update?.phase === 'downloading' && update.totalBytes > 0
-      ? Math.min(100, Math.max(0, Math.floor(update.downloadedBytes * 100 / update.totalBytes)))
-      : undefined
-  const progressTitle = update?.phase === 'downloading'
-    ? (update.downloadedVersion ? `正在下载 yt-dlp ${update.downloadedVersion}` : update.message || '正在下载…')
-    : update?.phase === 'verifying' ? '正在校验 yt-dlp…' : update?.message || '正在检查更新…'
   return (
     <Group title="取流工具">
       {!status && !loadError && <p className="muted" role="status">正在读取取流工具状态</p>}
@@ -2207,35 +2188,7 @@ export function Tools({ onOpenNetwork }: { onOpenNetwork?: () => void } = {}): R
         <button type="button" className="btn-solid small" disabled={running || !status} onClick={() => void act()}>更新 yt-dlp</button>
       </div>
       {updating ? (
-        <div className="tool-update-card">
-          <div className="tool-update-head">
-            <span className="tool-update-title" role="status">{progressTitle}</span>
-            {percent !== undefined && <span className="tool-update-pct num">{percent}%</span>}
-          </div>
-          <div
-            className={`tool-progress-track${determinate ? '' : ' is-indeterminate'}`}
-            role="progressbar"
-            aria-label="yt-dlp 更新进度"
-            aria-valuemin={0}
-            aria-valuemax={100}
-            aria-valuenow={percent}
-          >
-            <div className="tool-progress-fill" style={percent !== undefined ? { width: `${percent}%` } : undefined} />
-          </div>
-          <div className="tool-update-foot">
-            <span className="tool-update-stats num muted">
-              {update?.phase === 'downloading' ? (
-                <>
-                  <span>{formatToolBytes(update.downloadedBytes)}{update.totalBytes > 0 ? ` / ${formatToolBytes(update.totalBytes)}` : ''}</span>
-                  {update.bytesPerSecond && update.bytesPerSecond > 0 ? <span className="tool-update-speed">{formatToolSpeed(update.bytesPerSecond)}</span> : null}
-                </>
-              ) : update?.phase === 'verifying' ? '校验 SHA256 与可执行版本' : '正在连接 GitHub 官方发布源'}
-            </span>
-            <button type="button" className="btn-quiet small" disabled={cancelling} onClick={() => void cancel()}>
-              {cancelling ? '正在取消…' : '取消'}
-            </button>
-          </div>
-        </div>
+        <ToolUpdateProgressCard update={update} cancelling={cancelling} onCancel={() => void cancel()} />
       ) : update && update.phase === 'error' ? (
         <div className="tool-update-card">
           <p className="form-error" role="status">
