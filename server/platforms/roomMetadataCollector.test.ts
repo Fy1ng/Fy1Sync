@@ -144,9 +144,9 @@ describe('YouTube favorite metadata collection', () => {
 describe('Bilibili and Douyu favorite metadata collection', () => {
   const WEBP = Buffer.from('RIFF\x12\x00\x00\x00WEBPVP8 \x00\x00\x00\x00', 'binary')
 
-  it('prefers Bilibili @160w_160h.webp thumbnail and falls back to original image (>256 KB) when thumbnail fails', async () => {
+  it('prefers Bilibili full-resolution original avatar without byte cap and falls back to @.webp when original format is unsupported', async () => {
     const face = 'https://i2.hdslb.com/bfs/face/76a81dad993f71c1551510e19c92278865b1488c.jpg'
-    const thumb = `${face}@160w_160h.webp`
+    const webpFallback = `${face}@.webp`
     const infoUrl = 'https://api.live.bilibili.com/xlive/web-room/v1/index/getInfoByRoom?room_id=13563'
     const payload = JSON.stringify({
       code: 0,
@@ -157,13 +157,12 @@ describe('Bilibili and Douyu favorite metadata collection', () => {
     })
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'youtube-metadata-'))
     roots.push(root)
-    let thumbStatus = 200
-    const largeJpeg = Buffer.alloc(280_505, 0)
+    const largeJpeg = Buffer.alloc(1536 * 1024, 0)
     largeJpeg[0] = 0xff; largeJpeg[1] = 0xd8; largeJpeg[2] = 0xff; largeJpeg[3] = 0xe0
     vi.mocked(safeFetch).mockImplementation(async url => {
       if (url === infoUrl) return { finalUrl: new URL(url), response: new Response(payload) }
-      if (url === thumb) return { finalUrl: new URL(url), response: thumbStatus === 200 ? new Response(WEBP) : new Response(null, { status: thumbStatus }) }
       if (url === face) return { finalUrl: new URL(url), response: new Response(largeJpeg) }
+      if (url === webpFallback) return { finalUrl: new URL(url), response: new Response(WEBP) }
       throw new Error(`Unexpected request: ${url}`)
     })
     const collect = createRoomMetadataCollector({
@@ -174,35 +173,40 @@ describe('Bilibili and Douyu favorite metadata collection', () => {
     })
     const room = new SavedRoomsStore(root).save({ platform: 'bilibili', input: 'https://live.bilibili.com/13563', label: 'B站', role: 'official' })
 
-    const viaThumb = await collect(room, AbortSignal.timeout(1000))
-    expect(viaThumb.avatarUrl).toMatch(/^\/room-image\/[a-f0-9]{64}\.webp$/)
-    expect(vi.mocked(safeFetch).mock.calls.map(call => call[0])).toEqual([infoUrl, thumb])
+    // 1. Original high-resolution image (>1 MB) succeeds directly without requesting @.webp
+    const viaOriginal = await collect(room, AbortSignal.timeout(1000))
+    expect(viaOriginal.avatarUrl).toMatch(/^\/room-image\/[a-f0-9]{64}\.jpg$/)
+    expect(vi.mocked(safeFetch).mock.calls.map(call => call[0])).toEqual([infoUrl, face])
+    expect(new SavedRoomImages(root).response(new Request(`https://local.test${viaOriginal.avatarUrl}`)).status).toBe(200)
 
+    // 2. When original returns an unsupported format (e.g. AVIF), fall back to full-resolution @.webp
     vi.mocked(safeFetch).mockClear()
-    thumbStatus = 404
-    const viaFallback = await collect(room, AbortSignal.timeout(1000))
-    expect(viaFallback.avatarUrl).toMatch(/^\/room-image\/[a-f0-9]{64}\.jpg$/)
-    expect(vi.mocked(safeFetch).mock.calls.map(call => call[0])).toEqual([infoUrl, thumb, face])
-    expect(new SavedRoomImages(root).response(new Request(`https://local.test${viaFallback.avatarUrl}`)).status).toBe(200)
-
-    // If both thumbnail fails and original image exceeds 1 MB, preserve the previous cached avatar without failing metadata refresh.
-    const oversizedFace = Buffer.alloc(1024 * 1024 + 64, 0)
-    oversizedFace[0] = 0xff; oversizedFace[1] = 0xd8; oversizedFace[2] = 0xff; oversizedFace[3] = 0xe0
+    const avif = Buffer.from([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x61, 0x76, 0x69, 0x66])
     vi.mocked(safeFetch).mockImplementation(async url => {
       if (url === infoUrl) return { finalUrl: new URL(url), response: new Response(payload) }
-      if (url === thumb) return { finalUrl: new URL(url), response: new Response(null, { status: 404 }) }
-      if (url === face) return { finalUrl: new URL(url), response: new Response(oversizedFace) }
+      if (url === face) return { finalUrl: new URL(url), response: new Response(avif) }
+      if (url === webpFallback) return { finalUrl: new URL(url), response: new Response(WEBP) }
       throw new Error(`Unexpected request: ${url}`)
     })
-    const preserved = await collect({ ...room, metadata: viaThumb }, AbortSignal.timeout(1000))
-    expect(preserved.avatarUrl).toBe(viaThumb.avatarUrl)
+    const viaFallback = await collect(room, AbortSignal.timeout(1000))
+    expect(viaFallback.avatarUrl).toMatch(/^\/room-image\/[a-f0-9]{64}\.webp$/)
+    expect(vi.mocked(safeFetch).mock.calls.map(call => call[0])).toEqual([infoUrl, face, webpFallback])
+
+    // 3. When both original and fallback fail, preserve previous cached avatar without failing metadata refresh
+    vi.mocked(safeFetch).mockImplementation(async url => {
+      if (url === infoUrl) return { finalUrl: new URL(url), response: new Response(payload) }
+      if (url === face || url === webpFallback) return { finalUrl: new URL(url), response: new Response(null, { status: 404 }) }
+      throw new Error(`Unexpected request: ${url}`)
+    })
+    const preserved = await collect({ ...room, metadata: viaOriginal }, AbortSignal.timeout(1000))
+    expect(preserved.avatarUrl).toBe(viaOriginal.avatarUrl)
     expect(preserved.status).toBe('live')
 
-    // Aborting during thumbnail fetch must not trigger a fallback fetch to the original URL.
+    // 4. Aborting during original avatar fetch must not trigger a fallback fetch to @.webp
     const abortController = new AbortController()
     vi.mocked(safeFetch).mockImplementation(async url => {
       if (url === infoUrl) return { finalUrl: new URL(url), response: new Response(payload) }
-      if (url === thumb) {
+      if (url === face) {
         abortController.abort()
         return { finalUrl: new URL(url), response: new Response(null, { status: 500 }) }
       }

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { bilibiliAvatarThumbnailUrl, bilibiliMetadata, douyinMetadata, douyuMetadata, huyaMetadata, metadataTime, twitchMetadata, youtubeMetadata } from './roomMetadata'
+import { bilibiliAvatarWebpFallbackUrl, bilibiliMetadata, douyinMetadata, douyuMetadata, huyaMetadata, metadataTime, twitchMetadata, youtubeMetadata } from './roomMetadata'
 
 const NOW = Date.parse('2026-11-15T00:00:00Z')
 const CHANNEL = 'UC1234567890123456789012'
@@ -27,14 +27,15 @@ describe('public room metadata normalization', () => {
     expect(() => douyuMetadata({ room: { ...data, room_id: 6979222, show_status: 1, videoLoop: 2 } }, '6979222', NOW)).toThrow()
   })
 
-  it('derives Bilibili avatar thumbnails only for clean BFS hdslb URLs', () => {
-    expect(bilibiliAvatarThumbnailUrl('https://i2.hdslb.com/bfs/face/abc.jpg')).toBe('https://i2.hdslb.com/bfs/face/abc.jpg@160w_160h.webp')
-    expect(bilibiliAvatarThumbnailUrl('https://i2.hdslb.com/bfs/garb/abc.png')).toBe('https://i2.hdslb.com/bfs/garb/abc.png@160w_160h.webp')
-    expect(bilibiliAvatarThumbnailUrl('https://i2.hdslb.com/bfs/face/abc.jpg@128w_128h.webp')).toBeNull()
-    expect(bilibiliAvatarThumbnailUrl('https://i2.hdslb.com/bfs/face/abc%40128w.jpg')).toBeNull()
-    expect(bilibiliAvatarThumbnailUrl('https://i2.hdslb.com/bfs/face/abc.jpg?token=1')).toBeNull()
-    expect(bilibiliAvatarThumbnailUrl('https://attacker.example/bfs/face/abc.jpg')).toBeNull()
-    expect(bilibiliAvatarThumbnailUrl('http://i2.hdslb.com/bfs/face/abc.jpg')).toBeNull()
+  it('derives Bilibili full-resolution WebP fallback URLs only for clean BFS hdslb URLs', () => {
+    expect(bilibiliAvatarWebpFallbackUrl('https://i2.hdslb.com/bfs/face/abc.jpg')).toBe('https://i2.hdslb.com/bfs/face/abc.jpg@.webp')
+    expect(bilibiliAvatarWebpFallbackUrl('https://i2.hdslb.com/bfs/garb/abc.png')).toBe('https://i2.hdslb.com/bfs/garb/abc.png@.webp')
+    expect(bilibiliAvatarWebpFallbackUrl('https://i2.hdslb.com/bfs/face/abc.avif')).toBe('https://i2.hdslb.com/bfs/face/abc.avif@.webp')
+    expect(bilibiliAvatarWebpFallbackUrl('https://i2.hdslb.com/bfs/face/abc.jpg@128w_128h.webp')).toBeNull()
+    expect(bilibiliAvatarWebpFallbackUrl('https://i2.hdslb.com/bfs/face/abc%40128w.jpg')).toBeNull()
+    expect(bilibiliAvatarWebpFallbackUrl('https://i2.hdslb.com/bfs/face/abc.jpg?token=1')).toBeNull()
+    expect(bilibiliAvatarWebpFallbackUrl('https://attacker.example/bfs/face/abc.jpg')).toBeNull()
+    expect(bilibiliAvatarWebpFallbackUrl('http://i2.hdslb.com/bfs/face/abc.jpg')).toBeNull()
   })
 
   it('reads Bilibili canonical rooms and excludes untrusted image URLs', () => {

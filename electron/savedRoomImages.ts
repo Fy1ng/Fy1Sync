@@ -3,8 +3,6 @@ import path from 'node:path'
 import { createHash, randomUUID } from 'node:crypto'
 import { assertRegularPath, containedPath, privateDirectory } from './privateStorage'
 
-const MAX_IMAGE_BYTES = 1024 * 1024
-const MAX_IMAGE_CHUNKS = 4096
 const FILE = /^[a-f0-9]{64}\.(?:png|jpg|gif|webp)$/
 const PNG_MAGIC = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])
 const GIF87A_MAGIC = Buffer.from('GIF87a', 'ascii')
@@ -28,19 +26,14 @@ export class SavedRoomImages {
     if (!url) return null
     const response = await read(url)
     if (!response.ok || !response.body) { await response.body?.cancel(); return null }
-    const size = response.headers.get('content-length')
-    if (size !== null && (!/^\d+$/.test(size) || Number(size) > MAX_IMAGE_BYTES)) { await response.body.cancel(); return null }
     const reader = response.body.getReader()
     const cancel = () => { void reader.cancel().catch(() => undefined) }
     signal.addEventListener('abort', cancel, { once: true })
     const chunks: Uint8Array[] = []
-    let length = 0
     try {
       while (!signal.aborted) {
         const next = await reader.read()
         if (next.done) break
-        length += next.value.byteLength
-        if (length > MAX_IMAGE_BYTES || chunks.length >= MAX_IMAGE_CHUNKS) return null
         chunks.push(next.value)
       }
     } finally { signal.removeEventListener('abort', cancel); cancel(); reader.releaseLock() }
@@ -68,7 +61,6 @@ export class SavedRoomImages {
     try {
       const file = containedPath(this.root, path.join(this.root, 'rooms', 'images', name))
       assertRegularPath(file, false)
-      if (fs.statSync(file).size > MAX_IMAGE_BYTES) return new Response(null, { status: 404 })
       const type = name.endsWith('.jpg') ? 'jpeg' : name.split('.').at(-1)!
       return new Response(new Uint8Array(fs.readFileSync(file)), { headers: { 'Content-Type': `image/${type}`,
         'X-Content-Type-Options': 'nosniff', 'Cache-Control': 'private, max-age=31536000, immutable' } })

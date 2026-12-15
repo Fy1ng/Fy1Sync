@@ -54,13 +54,13 @@ function imageUrl(value: unknown, platform: string): string | null {
   } catch { return null }
 }
 
-export function bilibiliAvatarThumbnailUrl(rawUrl: string): string | null {
+export function bilibiliAvatarWebpFallbackUrl(rawUrl: string): string | null {
   try {
     const url = new URL(rawUrl)
     if (url.protocol !== 'https:' || url.username || url.password || url.port || url.search || url.hash) return null
     if (!hostAllowed(url.hostname, ['*.hdslb.com'])) return null
-    if (/%40/i.test(url.pathname) || !/^\/bfs\/[^@]+\.(?:jpe?g|png|webp|gif)$/i.test(url.pathname)) return null
-    url.pathname += '@160w_160h.webp'
+    if (/%40/i.test(url.pathname) || !/^\/bfs\/[^@]+\.(?:jpe?g|png|webp|gif|avif)$/i.test(url.pathname)) return null
+    url.pathname += '@.webp'
     return url.href
   } catch { return null }
 }
@@ -363,8 +363,8 @@ export function createRoomMetadataCollector(options: { proxy: ProxyConfig; userD
     // Avatar failures preserve the previous local image while other metadata can refresh.
     let avatarUrl = room.metadata?.avatarUrl ?? null
     if (result.avatarUrl) {
-      const thumbnail = platform === 'bilibili' ? bilibiliAvatarThumbnailUrl(result.avatarUrl) : null
-      const candidates = thumbnail ? [thumbnail, result.avatarUrl] : [result.avatarUrl]
+      const fallback = platform === 'bilibili' ? bilibiliAvatarWebpFallbackUrl(result.avatarUrl) : null
+      const candidates = fallback ? [result.avatarUrl, fallback] : [result.avatarUrl]
       for (const candidate of candidates) {
         if (signal.aborted) throw new Error('Metadata request cancelled')
         try {
