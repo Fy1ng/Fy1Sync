@@ -8,6 +8,7 @@ import { safeFetch } from '../safeFetch'
 import { networkContext } from '../networkPolicy'
 import { MAX_PLATFORM_RESPONSE_BYTES, readPlatformText } from '../platformResponse'
 import { parseDouyuRoom, type ResolveDouyuRoom } from './douyuRoom'
+import { parseDouyuRoomStatus } from '../douyu/roomStatus'
 import { parseBilibiliRoom } from './bilibili'
 import { decodeHuyaHtmlEntities, parseHuyaJson, parseHuyaRoom } from './huya'
 import { parseTwitchChannel } from './twitch'
@@ -53,15 +54,32 @@ function imageUrl(value: unknown, platform: string): string | null {
   } catch { return null }
 }
 
+export function bilibiliAvatarWebpFallbackUrl(rawUrl: string): string | null {
+  try {
+    const url = new URL(rawUrl)
+    if (url.protocol !== 'https:' || url.username || url.password || url.port || url.search || url.hash) return null
+    if (!hostAllowed(url.hostname, ['*.hdslb.com'])) return null
+    if (/%40/i.test(url.pathname) || !/^\/bfs\/[^@]+\.(?:jpe?g|png|webp|gif|avif)$/i.test(url.pathname)) return null
+    url.pathname += '@.webp'
+    return url.href
+  } catch { return null }
+}
+
 export function douyuMetadata(raw: unknown, expected: string, now: number): Metadata {
-  const payload = asRecord(raw), data = asRecord(payload.data)
-  if (payload.error !== 0 || id(data.room_id) !== expected) return fail()
-  const flag = String(data.show_status)
-  if (!['0', '1', '2'].includes(flag)) return fail()
-  const replay = [data.videoLoop, data.video_loop, data.is_loop, asRecord(data.room_biz_all).videoLoop].some(value => value === 1 || value === '1')
+  const payload = asRecord(raw)
+  if (Object.hasOwn(payload, 'error') && payload.error !== 0) return fail()
+  const data = Object.hasOwn(payload, 'error')
+    ? asRecord(Object.hasOwn(payload, 'data') ? payload.data : payload.room)
+    : asRecord(payload.room)
+  const status = parseDouyuRoomStatus(data, expected)
+  if (!status || status.live === null || (status.live && status.replay === null)) return fail()
+  const avatar = asRecord(data.avatar)
+  const avatarRaw = typeof data.avatar === 'string' && data.avatar.trim()
+    ? data.avatar
+    : avatar.big || avatar.middle || data.avatar_big || data.owner_avatar
   return { roomId: expected, url: `https://www.douyu.com/${expected}`, nickname: text(data.nickname, 200),
-    title: text(data.room_name), avatarUrl: imageUrl(typeof data.avatar === 'string' ? data.avatar : asRecord(data.avatar).big ?? data.avatar_big ?? data.owner_avatar, 'douyu'), coverUrl: null,
-    status: flag === '1' ? replay ? 'replay' : 'live' : 'offline', lastStartedAt: metadataTime(data.show_time, now) }
+    title: text(data.room_name), avatarUrl: imageUrl(avatarRaw, 'douyu'), coverUrl: null,
+    status: status.live ? status.replay ? 'replay' : 'live' : 'offline', lastStartedAt: metadataTime(data.show_time, now) }
 }
 
 export function bilibiliMetadata(raw: unknown, now: number): Metadata {
@@ -289,7 +307,7 @@ export function createRoomMetadataCollector(options: { proxy: ProxyConfig; userD
     if (platform === 'douyu') {
       const identity = await options.resolveRoom(input)
       if (!identity.ok || !parseDouyuRoom(identity.identity.room)) return fail()
-      result = douyuMetadata(await json(`https://www.douyu.com/swf_api/h5room/${identity.identity.room}`), identity.identity.room, now)
+      result = douyuMetadata(await json(`https://www.douyu.com/betard/${identity.identity.room}`), identity.identity.room, now)
     } else if (platform === 'bilibili') {
       const target = parseBilibiliRoom(input)
       if (!target) return fail()
@@ -345,8 +363,20 @@ export function createRoomMetadataCollector(options: { proxy: ProxyConfig; userD
     // Avatar failures preserve the previous local image while other metadata can refresh.
     let avatarUrl = room.metadata?.avatarUrl ?? null
     if (result.avatarUrl) {
-      try { avatarUrl = await images.cache(result.avatarUrl, async url => (await request(url)).response, signal) ?? avatarUrl }
-      catch { if (signal.aborted) throw new Error('Metadata request cancelled') }
+      const fallback = platform === 'bilibili' ? bilibiliAvatarWebpFallbackUrl(result.avatarUrl) : null
+      const candidates = fallback ? [result.avatarUrl, fallback] : [result.avatarUrl]
+      for (const candidate of candidates) {
+        if (signal.aborted) throw new Error('Metadata request cancelled')
+        try {
+          const cached = await images.cache(candidate, async url => (await request(url, {
+            headers: { Accept: 'image/webp,image/png,image/jpeg,image/gif,*/*;q=0.8' },
+          })).response, signal)
+          if (cached) { avatarUrl = cached; break }
+        } catch {
+          if (signal.aborted) throw new Error('Metadata request cancelled')
+        }
+        if (signal.aborted) throw new Error('Metadata request cancelled')
+      }
     }
     if (signal.aborted) return fail()
     return { ...result, nickname: result.nickname || room.metadata?.nickname || '', title: result.title || room.metadata?.title || '',

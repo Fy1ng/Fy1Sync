@@ -30,9 +30,33 @@ describe('local favorite avatar cache', () => {
     expect(f.images.response(new Request('app://app/room-image/https://evil.test/avatar')).status).toBe(404)
   })
 
-  it('rejects oversized responses, HTML and SVG without writing them', async () => {
+  it('caches high-resolution original images without a fixed byte limit and rejects high-bit spoofed magic or unsupported formats', async () => {
     const f = fixture(), signal = new AbortController().signal
-    for (const response of [new Response('<svg onload="alert(1)"/>'), new Response('<html>验证页面</html>'), new Response(PNG, { headers: { 'Content-Length': '300000' } })]) {
+    const largeJpeg = Buffer.alloc(1536 * 1024, 0)
+    largeJpeg[0] = 0xff; largeJpeg[1] = 0xd8; largeJpeg[2] = 0xff; largeJpeg[3] = 0xe0
+    const jpegUrl = await f.images.cache('https://i2.hdslb.com/bfs/face/large.jpg', async () => new Response(largeJpeg, {
+      headers: { 'Content-Length': String(largeJpeg.byteLength) },
+    }), signal)
+    expect(jpegUrl).toMatch(/^\/room-image\/[a-f0-9]{64}\.jpg$/)
+    const served = new SavedRoomImages(f.root).response(new Request('app://app' + jpegUrl))
+    expect(served.status).toBe(200)
+    expect((await served.arrayBuffer()).byteLength).toBe(largeJpeg.byteLength)
+
+    const highBitWebp = Buffer.from([0xd2, 0x49, 0x46, 0x46, 0, 0, 0, 0, 0x57, 0x45, 0x42, 0x50])
+    const highBitGif = Buffer.from([0xc7, 0x49, 0x46, 0x38, 0x39, 0x61])
+    const avif = Buffer.from([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x61, 0x76, 0x69, 0x66])
+    for (const payload of [highBitWebp, highBitGif, avif]) {
+      expect(await f.images.cache('https://i2.hdslb.com/bfs/face/bad.bin', async () => new Response(payload), signal)).toBeNull()
+    }
+  })
+
+  it('rejects HTML and SVG without writing them', async () => {
+    const f = fixture(), signal = new AbortController().signal
+    for (const response of [
+      new Response('<svg onload="alert(1)"/>'),
+      new Response('<html>验证页面</html>'),
+      new Response(new Uint8Array(0)),
+    ]) {
       expect(await f.images.cache('https://apic.douyucdn.cn/a', async () => response, signal)).toBeNull()
     }
     expect(fs.readdirSync(f.root)).toEqual([])

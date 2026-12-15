@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { bilibiliMetadata, douyinMetadata, douyuMetadata, huyaMetadata, metadataTime, twitchMetadata, youtubeMetadata } from './roomMetadata'
+import { bilibiliAvatarWebpFallbackUrl, bilibiliMetadata, douyinMetadata, douyuMetadata, huyaMetadata, metadataTime, twitchMetadata, youtubeMetadata } from './roomMetadata'
 
 const NOW = Date.parse('2026-11-15T00:00:00Z')
 const CHANNEL = 'UC1234567890123456789012'
@@ -12,6 +12,30 @@ describe('public room metadata normalization', () => {
     expect(() => douyuMetadata({ error: 0, data: { ...data, room_id: 200 } }, '100', NOW)).toThrow()
     expect(() => douyuMetadata({ error: 0, data: { online: 0 } }, '100', NOW)).toThrow()
     expect(douyuMetadata({ error: 0, data: { ...data, show_status: 1, videoLoop: 1 } }, '100', NOW).status).toBe('replay')
+    expect(douyuMetadata({ room: { ...data, room_id: 6979222, show_status: 1, videoLoop: 1, room_biz_all: { videoLoop: 1 } } }, '6979222', NOW)).toMatchObject({
+      roomId: '6979222', status: 'replay', nickname: '主播', title: '标题', avatarUrl: 'https://apic.douyucdn.cn/avatar.jpg',
+    })
+    expect(douyuMetadata({ room: { ...data, room_id: 6979222, show_status: 1, videoLoop: 0, avatar: { big: '' }, owner_avatar: 'https://apic.douyucdn.cn/owner.jpg' } }, '6979222', NOW)).toMatchObject({
+      roomId: '6979222', status: 'live', avatarUrl: 'https://apic.douyucdn.cn/owner.jpg',
+    })
+    expect(douyuMetadata({ room: { ...data, room_id: 6979222, show_status: 2, videoLoop: 0 } }, '6979222', NOW).status).toBe('offline')
+    expect(() => douyuMetadata({ error: 1, room: { ...data, room_id: 6979222, show_status: 1, videoLoop: 0 } }, '6979222', NOW)).toThrow()
+    expect(() => douyuMetadata({ data: { ...data, room_id: 6979222, show_status: 1, videoLoop: 0 } }, '6979222', NOW)).toThrow()
+    expect(() => douyuMetadata({ room: { ...data, room_id: 6979222, show_status: [1], videoLoop: 0 } }, '6979222', NOW)).toThrow()
+    expect(() => douyuMetadata({ room: { ...data, room_id: 6979222, show_status: 1 } }, '6979222', NOW)).toThrow()
+    expect(() => douyuMetadata({ room: { ...data, room_id: 6979222, show_status: 1, videoLoop: 0, room_biz_all: { videoLoop: 1 } } }, '6979222', NOW)).toThrow()
+    expect(() => douyuMetadata({ room: { ...data, room_id: 6979222, show_status: 1, videoLoop: 2 } }, '6979222', NOW)).toThrow()
+  })
+
+  it('derives Bilibili full-resolution WebP fallback URLs only for clean BFS hdslb URLs', () => {
+    expect(bilibiliAvatarWebpFallbackUrl('https://i2.hdslb.com/bfs/face/abc.jpg')).toBe('https://i2.hdslb.com/bfs/face/abc.jpg@.webp')
+    expect(bilibiliAvatarWebpFallbackUrl('https://i2.hdslb.com/bfs/garb/abc.png')).toBe('https://i2.hdslb.com/bfs/garb/abc.png@.webp')
+    expect(bilibiliAvatarWebpFallbackUrl('https://i2.hdslb.com/bfs/face/abc.avif')).toBe('https://i2.hdslb.com/bfs/face/abc.avif@.webp')
+    expect(bilibiliAvatarWebpFallbackUrl('https://i2.hdslb.com/bfs/face/abc.jpg@128w_128h.webp')).toBeNull()
+    expect(bilibiliAvatarWebpFallbackUrl('https://i2.hdslb.com/bfs/face/abc%40128w.jpg')).toBeNull()
+    expect(bilibiliAvatarWebpFallbackUrl('https://i2.hdslb.com/bfs/face/abc.jpg?token=1')).toBeNull()
+    expect(bilibiliAvatarWebpFallbackUrl('https://attacker.example/bfs/face/abc.jpg')).toBeNull()
+    expect(bilibiliAvatarWebpFallbackUrl('http://i2.hdslb.com/bfs/face/abc.jpg')).toBeNull()
   })
 
   it('reads Bilibili canonical rooms and excludes untrusted image URLs', () => {
