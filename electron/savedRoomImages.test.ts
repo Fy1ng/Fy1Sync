@@ -30,9 +30,32 @@ describe('local favorite avatar cache', () => {
     expect(f.images.response(new Request('app://app/room-image/https://evil.test/avatar')).status).toBe(404)
   })
 
+  it('caches images larger than 256 KB up to 1 MB and rejects high-bit spoofed magic or unsupported formats', async () => {
+    const f = fixture(), signal = new AbortController().signal
+    const largeJpeg = Buffer.alloc(300 * 1024, 0)
+    largeJpeg[0] = 0xff; largeJpeg[1] = 0xd8; largeJpeg[2] = 0xff; largeJpeg[3] = 0xe0
+    const jpegUrl = await f.images.cache('https://i2.hdslb.com/bfs/face/large.jpg', async () => new Response(largeJpeg), signal)
+    expect(jpegUrl).toMatch(/^\/room-image\/[a-f0-9]{64}\.jpg$/)
+    expect(f.images.response(new Request('app://app' + jpegUrl)).status).toBe(200)
+
+    const highBitWebp = Buffer.from([0xd2, 0x49, 0x46, 0x46, 0, 0, 0, 0, 0x57, 0x45, 0x42, 0x50])
+    const highBitGif = Buffer.from([0xc7, 0x49, 0x46, 0x38, 0x39, 0x61])
+    const avif = Buffer.from([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x61, 0x76, 0x69, 0x66])
+    for (const payload of [highBitWebp, highBitGif, avif]) {
+      expect(await f.images.cache('https://i2.hdslb.com/bfs/face/bad.bin', async () => new Response(payload), signal)).toBeNull()
+    }
+  })
+
   it('rejects oversized responses, HTML and SVG without writing them', async () => {
     const f = fixture(), signal = new AbortController().signal
-    for (const response of [new Response('<svg onload="alert(1)"/>'), new Response('<html>验证页面</html>'), new Response(PNG, { headers: { 'Content-Length': '300000' } })]) {
+    const oversized = Buffer.alloc(1024 * 1024 + 1, 0)
+    oversized[0] = 0xff; oversized[1] = 0xd8; oversized[2] = 0xff
+    for (const response of [
+      new Response('<svg onload="alert(1)"/>'),
+      new Response('<html>验证页面</html>'),
+      new Response(PNG, { headers: { 'Content-Length': String(1024 * 1024 + 1) } }),
+      new Response(oversized),
+    ]) {
       expect(await f.images.cache('https://apic.douyucdn.cn/a', async () => response, signal)).toBeNull()
     }
     expect(fs.readdirSync(f.root)).toEqual([])
