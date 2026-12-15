@@ -27,6 +27,7 @@
 
 - 远程默认只推 `main`。
 - 发版前先核查 `packaging/tools*-lock.json` 与 `packaging/ffmpeg/build-lock.json` 中的内置第三方工具（`yt-dlp`、`bgutil-ytdlp-pot-provider`、`FFmpeg` 等）是否为上游最新稳定版，若有更新先同步锁文件并校验后再打包。
+- 准备发版、撰写更新日志或推送新版前，先与维护者统一确认本版本的社区致谢名单。
 
 ## 外部贡献者向上游提交 PR 前置检查
 
