@@ -67,7 +67,6 @@ export interface OnboardingController {
   next: () => void
   skip: (info?: { fromEscape?: boolean }) => void
   handleInteractiveAction: (trigger: InteractiveTrigger, token: number) => void
-  notifyIntakeRoleSelected: () => void
   notifyLockedInputClicked: () => void
   notifyScheduleOpened: () => void
   notifyScheduleClosed: () => void
@@ -513,15 +512,6 @@ export function useOnboarding(options: UseOnboardingOptions): OnboardingControll
     next()
   }, [finishTour, next])
 
-  const notifyIntakeRoleSelected = useCallback(() => {
-    const current = runRef.current
-    if (!current) return
-    const step = current.steps[current.index]
-    if (step?.trigger === 'intake-slot') {
-      next()
-    }
-  }, [next])
-
   const notifyLockedInputClicked = useCallback(() => {
     const current = runRef.current
     if (!current) return
@@ -632,7 +622,7 @@ export function useOnboarding(options: UseOnboardingOptions): OnboardingControll
     ? {
         ...rawStep,
         title: '自由添加「画面」与「解说」',
-        body: '输入框已解锁！直接在这里粘贴「画面」和「解说」的直播间链接或房间号；两路都载入完毕会自动进入播放画面，只想看单路点右下角「开始观看 / 跳过」即可。',
+        body: '输入框已解锁！默认已选中「画面」，可直接粘贴直播间链接或房间号，也可点上方「解说」切换槽位；两路都载入完毕会自动进入播放画面，只想看单路点右下角「开始观看 / 跳过」即可。',
         actionHint: '现在可以直接粘贴链接或房间号，也可点按钮留在本页自由操作',
       }
     : rawStep && rawStep.id === 'player-camera' && cameraConfigured
@@ -667,7 +657,6 @@ export function useOnboarding(options: UseOnboardingOptions): OnboardingControll
     next,
     skip,
     handleInteractiveAction,
-    notifyIntakeRoleSelected,
     notifyLockedInputClicked,
     notifyScheduleOpened,
     notifyScheduleClosed,

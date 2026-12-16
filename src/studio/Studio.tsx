@@ -307,7 +307,6 @@ function StudioView({ settingsAt, setSettingsAt, giftOpen, setGiftOpen, giftBusy
   const nudge = useNudge()
   const [intake, setIntake] = useState(false)
   const [intakeTemporarilyHidden, setIntakeTemporarilyHidden] = useState(false)
-  const [intakeHasRole, setIntakeHasRole] = useState(false)
   const [favorites, setFavorites] = useState(false)
   const [searchTarget, setSearchTarget] = useState<LiveSearchTarget | undefined>(undefined)
   const searchOpen = searchTarget !== undefined
@@ -1266,7 +1265,6 @@ function StudioView({ settingsAt, setSettingsAt, giftOpen, setGiftOpen, giftBusy
   const closeIntake = useCallback(() => {
     remember('studio:entered', true)
     setIntakeTemporarilyHidden(false)
-    setIntakeHasRole(false)
     setIntake(false)
   }, [])
   const openStartMenu = useCallback(() => {
@@ -1898,10 +1896,6 @@ function StudioView({ settingsAt, setSettingsAt, giftOpen, setGiftOpen, giftBusy
               tourLockInput={onboarding.lockIntakeInput}
               onTourLockedInputClick={onboarding.notifyLockedInputClicked}
               onStartOnboarding={onboarding.startManualTour}
-              onRoleSelected={() => {
-                setIntakeHasRole(true)
-                onboarding.notifyIntakeRoleSelected()
-              }}
               onSourceSubmitted={onboarding.notifyIntakeSourceSubmitted}
             />
           )}
@@ -1979,7 +1973,6 @@ function StudioView({ settingsAt, setSettingsAt, giftOpen, setGiftOpen, giftBusy
           stepToken={onboarding.stepToken}
           canGoBack={onboarding.canGoBack}
           paused={tourPaused}
-          useNoRoleFallback={!intakeHasRole}
           onPrev={onboarding.prev}
           onNext={onboarding.next}
           onSkip={onboarding.skip}

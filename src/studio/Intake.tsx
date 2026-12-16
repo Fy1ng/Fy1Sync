@@ -1,8 +1,8 @@
 /**
- * The first screen: one field, and under it the two sides. The viewer picks 画面 or 解说
- * first, then types into the field for that side; nothing is sorted by guessing from the
- * link. A bare room number asks for its platform as soon as it is typed, without waiting
- * for Enter.
+ * The first screen: one field, and under it the two sides. 画面 is selected by default so
+ * viewers can paste immediately; they can switch to 解说 at any time and nothing is sorted
+ * by guessing from the link. A bare room number asks for its platform as soon as it is typed,
+ * without waiting for Enter.
  *
  * It steps aside as soon as a source presents a frame, and can always be skipped: settings, the
  * Douyu desk and a single source are all reachable from the player without both links.
@@ -70,8 +70,8 @@ export function Intake({
   const mediaRef = useRef(media)
   mediaRef.current = media
   const standalone = mode === 'window'
-  // The side being filled. None until the viewer picks; the field waits for that.
-  const [role, setRole] = useState<SourceRole | null>(null)
+  // Default to 画面 so viewers can paste or type immediately on arrival.
+  const [role, setRole] = useState<SourceRole>('official')
   const [text, setText] = useState('')
   const [roomPlatform, setRoomPlatform] = useState<RoomPlatform | null>(null)
   const [directDraft, setDirectDraft] = useState<DirectStreamDraft>({ ...EMPTY_DIRECT_DRAFT })
@@ -100,10 +100,10 @@ export function Intake({
     problem: officialProblem,
   })
   const bare = parseRoomInput(text)?.platform === null ? parseRoomInput(text)!.room : null
-  const askVisible = bare !== null && role !== null
+  const askVisible = bare !== null
   const [askExit, setAskExit] = useState<{
     prevVisible: boolean
-    prevRole: SourceRole | null
+    prevRole: SourceRole
     leaving: { bare: string; platform: RoomPlatform | null } | null
     handoffDirect: boolean
   }>({ prevVisible: askVisible, prevRole: role, leaving: null, handoffDirect: false })
@@ -146,7 +146,7 @@ export function Intake({
       event.preventDefault()
     }
   }
-  const canSubmit = role !== null && text.trim() !== '' && (bare === null || roomPlatform !== null)
+  const canSubmit = text.trim() !== '' && (bare === null || roomPlatform !== null)
     && !loader.state[role].busy && !loader.state[role].loggingIn && !loader.state[role].updatingTool
 
   // After 画面 is added externally (e.g. from CS2 赛程 or 收藏夹), always move selection to 解说 regardless of success or failure.
@@ -161,7 +161,7 @@ export function Intake({
       status: officialStatus,
       problem: officialProblem,
     }
-    if (pendingSubmissions === 0 && (started || becameReady || becameError || newProblem) && (role === null || role === 'official')) {
+    if (pendingSubmissions === 0 && (started || becameReady || becameError || newProblem) && role === 'official') {
       draftRevision.current++
       setRole('commentary')
       setText('')
@@ -172,7 +172,13 @@ export function Intake({
     }
   }, [officialBusy, officialStatus, officialProblem, pendingSubmissions, role])
 
-  useEffect(() => { if (role && !temporarilyHidden && !tourLockInput) field.current?.focus() }, [role, temporarilyHidden, tourLockInput])
+  useEffect(() => {
+    if (tourLockInput) {
+      if (document.activeElement === field.current) field.current?.blur()
+      return
+    }
+    if (!temporarilyHidden) field.current?.focus()
+  }, [role, temporarilyHidden, tourLockInput])
   // Escape leaves from anywhere in overlay mode: after a choice button disappears, focus is no longer inside.
   useEffect(() => {
     if (standalone || temporarilyHidden || suppressEscape) return
@@ -198,7 +204,7 @@ export function Intake({
     onRoleSelected?.(next)
   }
   const submit = (): void => {
-    if (!canSubmit || !role) return
+    if (!canSubmit) return
     const parsedDirect = parseDirectDraft(directDraft, text)
     if (!parsedDirect.ok) {
       setDirectProblem(parsedDirect.message)
@@ -250,7 +256,7 @@ export function Intake({
     }).finally(() => setPendingSubmissions(count => count - 1))
   }
 
-  const load = role ? loader.state[role] : null
+  const load = loader.state[role]
   const savedRooms = useSavedRooms()
   const previous = loader.previousSources ?? {}
   const restorable = SOURCE_ROLES.filter(side => previous[side] && !loader.state[side].busy && ['empty', 'error'].includes(media[side].status))
@@ -280,7 +286,7 @@ export function Intake({
         </div>
         {loader.restoreProblem && <p className="intake-error" role="alert">{loader.restoreProblem}</p>}
         <div className="intake-compose" data-tour="intake-compose">
-          <div className="intake-slots" role="radiogroup" aria-label="添加到" data-active={role ?? undefined} data-tour="intake-slots">
+          <div className="intake-slots" role="radiogroup" aria-label="添加到" data-active={role} data-tour="intake-slots">
             {SOURCE_ROLES.map((side) => (
               <Slot
                 key={side}
@@ -290,13 +296,13 @@ export function Intake({
                 onPickMouseDown={!tourLockInput ? keepFieldFocusOnClick : undefined}
               />
             ))}
-            {role && <span className="intake-slot-indicator" aria-hidden="true" />}
+            <span className="intake-slot-indicator" aria-hidden="true" />
           </div>
 
           <div className="intake-input-group" data-tour="intake-input-group">
             <form
               className="intake-field"
-              data-disabled={role === null || tourLockInput}
+              data-disabled={tourLockInput}
               data-tour-locked={tourLockInput || undefined}
               data-tour="intake-field"
               onClick={tourLockInput ? (event) => { event.preventDefault(); onTourLockedInputClick?.() } : undefined}
@@ -306,8 +312,8 @@ export function Intake({
                 submit()
               }}
             >
-              <input ref={field} value={text} disabled={role === null} readOnly={tourLockInput}
-                aria-disabled={role === null || tourLockInput || undefined}
+              <input ref={field} value={text} readOnly={tourLockInput}
+                aria-disabled={tourLockInput || undefined}
                 onChange={(event) => {
                   if (tourLockInput) return
                   const nextText = event.target.value
@@ -317,7 +323,7 @@ export function Intake({
                     setDirectOpen(false)
                   }
                   setDirectProblem(null)
-                  if (role) loader.clearProblem(role)
+                  loader.clearProblem(role)
                 }}
                 onKeyDown={tourLockInput ? (event) => {
                   if (event.key === 'Enter' || event.key === ' ') {
@@ -326,8 +332,8 @@ export function Intake({
                   }
                 } : undefined}
                 aria-label="直播间链接" spellCheck={false} autoComplete="off"
-                placeholder={role === null ? '先选择画面或解说' : SOURCE_HINT} />
-              {role && load?.busy
+                placeholder={SOURCE_HINT} />
+              {load.busy
                 ? <button key="cancel" type="button" className="btn-quiet small" onClick={() => { draftRevision.current++; loader.cancelLoad(role) }}>
                   {media[role].descriptor ? '停止此片源' : '取消载入'}
                 </button>
@@ -337,12 +343,12 @@ export function Intake({
             </form>
 
             <div className="intake-subrow" data-handoff={handoffDirect || undefined}>
-              {role !== null && bare === null && (
+              {bare === null && (
                 <DirectStreamFields
                   input={text}
                   draft={directDraft}
                   open={directOpen}
-                  disabled={Boolean(load?.busy || load?.loggingIn || load?.updatingTool) || tourLockInput}
+                  disabled={Boolean(load.busy || load.loggingIn || load.updatingTool) || tourLockInput}
                   onToggle={() => { if (!tourLockInput) setDirectOpen(open => !open) }}
                   onChange={next => { if (tourLockInput) return; draftRevision.current++; setDirectDraft(next); setDirectProblem(null) }}
                 />
@@ -383,7 +389,7 @@ export function Intake({
         </div>
 
         {directProblem && <p className="intake-error" role="alert">{directProblem}</p>}
-        {(role !== null ? [role, ...SOURCE_ROLES.filter(side => side !== role)] : SOURCE_ROLES).map(side => (
+        {[role, ...SOURCE_ROLES.filter(side => side !== role)].map(side => (
           <SourceIssue key={side} role={side} className="intake-error" />
         ))}
 

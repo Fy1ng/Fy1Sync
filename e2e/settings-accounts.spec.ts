@@ -62,10 +62,12 @@ test('首页卡片点击范围覆盖整卡, 非导航键不误亮焦点框, 且�
       await expect(skip).toBeHidden()
     }
 
-    // 1. Start Menu 画面 / 解说 card hit area covers the full visible card box.
+    // 1. Start Menu defaults to 画面 selected, and card hit area covers the full visible card box.
     const officialCard = running.page.locator('.slot[data-role="official"]')
     const officialBtn = officialCard.locator('.slot-pick')
     await expect(officialCard).toBeVisible()
+    await expect(officialBtn).toHaveAttribute('aria-checked', 'true')
+    await expect(running.page.getByRole('textbox', { name: '直播间链接' })).toBeEnabled()
     const cardBox = await officialCard.boundingBox()
     const btnBox = await officialBtn.boundingBox()
     expect(cardBox).not.toBeNull()
@@ -75,16 +77,16 @@ test('首页卡片点击范围覆盖整卡, 非导航键不误亮焦点框, 且�
     expect(Math.abs(btnBox!.width - cardBox!.width)).toBeLessThanOrEqual(1)
     expect(Math.abs(btnBox!.height - cardBox!.height)).toBeLessThanOrEqual(1)
 
-    // Clicking near the outer top-left corner of the card selects 画面.
-    await running.page.mouse.click(cardBox!.x + 3, cardBox!.y + 3)
-    await expect(officialBtn).toHaveAttribute('aria-checked', 'true')
-
     const commentaryCard = running.page.locator('.slot[data-role="commentary"]')
     const commentaryBox = await commentaryCard.boundingBox()
     expect(commentaryBox).not.toBeNull()
     // Clicking near the bottom-right corner selects 解说.
     await running.page.mouse.click(commentaryBox!.x + commentaryBox!.width - 4, commentaryBox!.y + commentaryBox!.height - 4)
     await expect(commentaryCard.locator('.slot-pick')).toHaveAttribute('aria-checked', 'true')
+
+    // Clicking near the outer top-left corner of the 画面 card switches selection back to 画面.
+    await running.page.mouse.click(cardBox!.x + 3, cardBox!.y + 3)
+    await expect(officialBtn).toHaveAttribute('aria-checked', 'true')
 
     await mkdir('.runtime-cache', { recursive: true })
     await mkdir(testInfo.outputDir, { recursive: true })

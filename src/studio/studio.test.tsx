@@ -529,9 +529,11 @@ describe('the studio', () => {
     await flush()
     const field = screen.getByLabelText('直播间链接')
     const add = screen.getByRole('button', { name: '添加' })
-    // Nothing to type into until a side is picked.
-    expect(field).toBeDisabled()
+    // 画面 is selected by default so the input is ready immediately.
+    expect(screen.getByRole('radio', { name: /画面/ })).toBeChecked()
+    expect(field).toBeEnabled()
     fireEvent.click(screen.getByRole('radio', { name: /解说/ }))
+    expect(screen.getByRole('radio', { name: /解说/ })).toBeChecked()
     expect(field).toBeEnabled()
     fireEvent.change(field, { target: { value: '6979222' } })
     const ask = screen.getByRole('radiogroup', { name: '选择房间号所属平台' })

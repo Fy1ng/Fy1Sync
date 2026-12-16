@@ -183,12 +183,16 @@ test.describe('双窗口分离（开始菜单 + 播放画面）', () => {
       await start.getByRole('tablist', { name: '通用', exact: true }).getByRole('tab', { name: '网络', exact: true }).click()
       const player = await openSettings(playerPage, '网络')
 
+      // 播放窗切到「为 YouTube / Twitch 单独指定代理」，开始菜单实时同步，再在播放窗输入未失焦的草稿
+      await player.getByRole('combobox', { name: '取流连接方式' }).selectOption('platform-proxy')
+      await expect(start.getByRole('combobox', { name: '取流连接方式' })).toHaveValue('platform-proxy')
       const playerYt = player.getByRole('textbox', { name: 'YouTube 专用代理地址' })
       await playerYt.fill('http://127.0.0.1:17891')
 
       // 开始菜单切换开关自动保存，播放窗实时同步开关状态，同时保留尚未提交的 YouTube 代理输入
+      await expect(start.getByRole('switch', { name: /^Twitch 视频分片尝试直连/ })).toBeChecked()
       await start.getByRole('switch', { name: /^Twitch 视频分片尝试直连/ }).locator('..').click()
-      await expect(player.getByRole('switch', { name: /^Twitch 视频分片尝试直连/ })).toBeChecked()
+      await expect(player.getByRole('switch', { name: /^Twitch 视频分片尝试直连/ })).not.toBeChecked()
       await expect(playerYt).toHaveValue('http://127.0.0.1:17891')
 
       // 播放窗按回车提交 YouTube 代理，开始菜单同步显示
@@ -196,7 +200,7 @@ test.describe('双窗口分离（开始菜单 + 播放画面）', () => {
       await expect(start.getByRole('textbox', { name: 'YouTube 专用代理地址' })).toHaveValue('http://127.0.0.1:17891')
       expect(await invoke(startPage, 'getNetworkPreferences', undefined)).toMatchObject({
         ok: true,
-        value: { media: { twitchDirectSegments: true, youtubeProxyUrl: 'http://127.0.0.1:17891' } },
+        value: { media: { platformProxyEnabled: true, twitchDirectSegments: false, youtubeProxyUrl: 'http://127.0.0.1:17891' } },
       })
     } finally {
       await running.close()

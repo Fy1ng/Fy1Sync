@@ -137,7 +137,6 @@ export function OnboardingTour({
   stepToken,
   canGoBack,
   paused = false,
-  useNoRoleFallback = false,
   onPrev,
   onNext,
   onSkip,
@@ -149,7 +148,6 @@ export function OnboardingTour({
   stepToken: number
   canGoBack: boolean
   paused?: boolean
-  useNoRoleFallback?: boolean
   onPrev: () => void
   onNext: () => void
   onSkip: (info?: { fromEscape?: boolean }) => void
@@ -174,9 +172,7 @@ export function OnboardingTour({
   const [cardSize, setCardSize] = useState({ width: 360, height: 190 })
 
   const active = step !== null && !paused && !domModalOpen && (!step.dialogLabel || portalHost !== null)
-  const selectors = step
-    ? (useNoRoleFallback && step.fallbackTargetsWhenNoRole?.length ? step.fallbackTargetsWhenNoRole : step.targets)
-    : []
+  const selectors = step ? step.targets : []
   const selectorKey = selectors.join('|')
 
   // Track native <dialog open> (e.g. StartupUpdatePrompt, ScheduleSheet, SettingsSheet) and portal target.
@@ -436,8 +432,7 @@ export function OnboardingTour({
     if (!active || !step?.interactive || !step.trigger || !onInteractiveAction) return
     const trigger = step.trigger
     if (
-      trigger === 'intake-slot'
-      || trigger === 'intake-locked-input'
+      trigger === 'intake-locked-input'
       || trigger === 'intake-schedule'
       || trigger === 'schedule-watch'
       || trigger === 'intake-submit-commentary'

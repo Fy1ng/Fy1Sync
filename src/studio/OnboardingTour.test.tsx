@@ -230,17 +230,16 @@ describe('interactive onboarding tour (extended Variant B) & two-stream Intake f
       const session = makeSession()
       render(<StrictMode><SessionProvider session={session}><Studio /></SessionProvider></StrictMode>)
 
-      // Step 1: click real 画面 slot -> advances to Step 2 with input temporarily locked.
-      expect(await screen.findByText('第 1 步：点一下「画面」槽位')).toBeInTheDocument()
-      fireEvent.click(screen.getByRole('radio', { name: /画面/ }))
-      expect(await screen.findByText('第 2 步：准备粘贴比赛链接？')).toBeInTheDocument()
+      // Step 1: 画面 is selected by default and input is temporarily locked for the CS2 赛程 teaser.
+      expect(await screen.findByText('第 1 步：准备添加比赛「画面」？')).toBeInTheDocument()
+      expect(screen.getByRole('radio', { name: /画面/ })).toBeChecked()
 
       const input = screen.getByRole('textbox', { name: '直播间链接' }) as HTMLInputElement
       expect(input).toHaveAttribute('readonly')
       fireEvent.change(input, { target: { value: '6979222' } })
       expect(input.value).toBe('')
 
-      // Clicking the locked input jumps straight to Step 3: "或许……还可以更简单：" pointing at CS2 赛程.
+      // Clicking the locked input jumps straight to Step 2: "或许……还可以更简单：" pointing at CS2 赛程.
       fireEvent.click(input)
       expect(await screen.findByText('或许……还可以更简单：')).toBeInTheDocument()
 
@@ -392,14 +391,13 @@ describe('interactive onboarding tour (extended Variant B) & two-stream Intake f
     await act(async () => { await Promise.resolve() })
     expect(screen.queryByRole('region', { name: /新手引导/ })).toBeNull()
 
-    // Type a draft before starting manual replay from Intake footer.
-    fireEvent.click(screen.getByRole('radio', { name: /画面/ }))
+    // 画面 is selected by default; type a draft directly without clicking 画面 first before starting manual replay.
+    expect(screen.getByRole('radio', { name: /画面/ })).toBeChecked()
     fireEvent.change(screen.getByRole('textbox', { name: '直播间链接' }), { target: { value: 'https://www.douyu.com/9999' } })
     fireEvent.click(screen.getByRole('button', { name: '新手引导' }))
-    expect(await screen.findByText('第 1 步：点一下「画面」槽位')).toBeInTheDocument()
+    expect(await screen.findByText('第 1 步：准备添加比赛「画面」？')).toBeInTheDocument()
 
     // Walk all Stage 1 steps into Stage 2 -> Intake hides cleanly without losing draft.
-    fireEvent.click(screen.getByRole('button', { name: '下一步' }))
     fireEvent.click(screen.getByRole('button', { name: '下一步' }))
     fireEvent.click(screen.getByRole('button', { name: '下一步' }))
     fireEvent.click(screen.getByRole('button', { name: '看播放控制栏' }))
@@ -422,14 +420,14 @@ describe('interactive onboarding tour (extended Variant B) & two-stream Intake f
     fireEvent.click(await within(settings).findByRole('button', { name: '重新查看新手引导' }))
 
     expect(screen.queryByRole('dialog', { name: '设置' })).toBeNull()
-    expect(await screen.findByText('第 1 步：点一下「画面」槽位')).toBeInTheDocument()
+    expect(await screen.findByText('第 1 步：准备添加比赛「画面」？')).toBeInTheDocument()
 
     const nativeDialog = document.createElement('dialog')
     nativeDialog.setAttribute('open', '')
     document.body.appendChild(nativeDialog)
     await waitFor(() => expect(screen.queryByRole('region', { name: /新手引导/ })).toBeNull())
     nativeDialog.remove()
-    expect(await screen.findByText('第 1 步：点一下「画面」槽位')).toBeInTheDocument()
+    expect(await screen.findByText('第 1 步：准备添加比赛「画面」？')).toBeInTheDocument()
   })
 
   it('hands off split-window manual replay cleanly between /start and /player with priority over pending-player', async () => {
@@ -438,8 +436,7 @@ describe('interactive onboarding tour (extended Variant B) & two-stream Intake f
     const startView = render(<SessionProvider session={startSession}><StartWindow /></SessionProvider>)
 
     fireEvent.click(screen.getByRole('button', { name: '新手引导' }))
-    expect(await screen.findByText('第 1 步：点一下「画面」槽位')).toBeInTheDocument()
-    fireEvent.click(screen.getByRole('button', { name: '下一步' }))
+    expect(await screen.findByText('第 1 步：准备添加比赛「画面」？')).toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: '下一步' }))
     fireEvent.click(screen.getByRole('button', { name: '下一步' }))
     fireEvent.click(screen.getByRole('button', { name: '看播放控制栏' }))
@@ -532,8 +529,8 @@ describe('interactive onboarding tour (extended Variant B) & two-stream Intake f
     try {
       const session = makeSession()
       render(<SessionProvider session={session}><Studio /></SessionProvider>)
-      // Walk to Step 4 inside 赛程 dialog.
-      fireEvent.click(await screen.findByRole('radio', { name: /画面/ }))
+      // Walk to Step 3 inside 赛程 dialog (Step 1 is already the locked input teaser with 画面 pre-selected).
+      expect(await screen.findByText('第 1 步：准备添加比赛「画面」？')).toBeInTheDocument()
       fireEvent.click(await screen.findByRole('textbox', { name: '直播间链接' }))
       fireEvent.click(await screen.findByRole('button', { name: /^CS2 赛程/ }))
       const dialog = await screen.findByRole('dialog', { name: '赛程' })
@@ -616,7 +613,7 @@ describe('interactive onboarding tour (extended Variant B) & two-stream Intake f
     try {
       const session = makeSession()
       render(<SessionProvider session={session}><Studio /></SessionProvider>)
-      fireEvent.click(await screen.findByRole('radio', { name: /画面/ }))
+      expect(await screen.findByText('第 1 步：准备添加比赛「画面」？')).toBeInTheDocument()
       fireEvent.click(await screen.findByRole('textbox', { name: '直播间链接' }))
       fireEvent.click(await screen.findByRole('button', { name: /^CS2 赛程/ }))
       const dialog = await screen.findByRole('dialog', { name: '赛程' })

@@ -1,7 +1,6 @@
 export type TourStage = 'intake' | 'player'
 
 export type InteractiveTrigger =
-  | 'intake-slot'
   | 'intake-locked-input'
   | 'intake-schedule'
   | 'schedule-watch'
@@ -18,8 +17,6 @@ export interface OnboardingStep {
   stage: TourStage
   /** Ordered selector list; the first visible/interactable element is spotlighted. */
   targets: readonly string[]
-  /** Optional alternate selectors used when no role has been selected yet. */
-  fallbackTargetsWhenNoRole?: readonly string[]
   title: string
   body: string
   /** Short interactive action prompt shown under body copy. */
@@ -40,22 +37,11 @@ export interface OnboardingStep {
 
 const STAGE1_STEPS: readonly OnboardingStep[] = [
   {
-    id: 'pick-official',
-    stage: 'intake',
-    targets: ['[data-tour="intake-slot-official"]', '[data-tour="intake-slots"]'],
-    title: '第 1 步：点一下「画面」槽位',
-    body: '「画面」用来放官方高清比赛流，「解说」用来放喜欢的解说间。先选中「画面」展开输入框。',
-    actionHint: '直接点击高亮的「画面」即可进入下一步',
-    interactive: true,
-    trigger: 'intake-slot',
-  },
-  {
     id: 'add-official-teaser',
     stage: 'intake',
     targets: ['[data-tour="intake-field"]', '[data-tour="intake-input-group"]'],
-    fallbackTargetsWhenNoRole: ['[data-tour="intake-field"]', '[data-tour="intake-compose"]'],
-    title: '第 2 步：准备粘贴比赛链接？',
-    body: '平时可以在这里粘贴任意平台直播间链接、直链或房间号来载入「画面」——不过看 CS2 赛事前，先看一个更省事的办法。',
+    title: '第 1 步：准备添加比赛「画面」？',
+    body: '默认已选中「画面」用于放官方比赛流，「解说」用于放喜欢的解说间。平时可直接在这里粘贴直播间链接、直链或房间号——不过看 CS2 赛事前，先看一个更省事的办法。',
     actionHint: '点一下输入框，或点「下一步」继续',
     interactive: true,
     trigger: 'intake-locked-input',
@@ -88,7 +74,7 @@ const STAGE1_STEPS: readonly OnboardingStep[] = [
     stage: 'intake',
     targets: ['[data-tour="intake-compose"]', '[data-tour="intake-slot-commentary"]'],
     title: '再加一路「解说」间',
-    body: '选中「解说」并填入解说直播间链接或房间号。画面与解说都载入完毕后会自动进入播放画面；只想看单路时，点右下角「开始观看 / 跳过」按钮即可直接进入。',
+    body: '确认上方选中「解说」后，填入解说直播间链接或房间号即可。画面与解说都载入完毕后会自动进入播放画面；只想看单路时，点右下角「开始观看 / 跳过」按钮即可直接进入。',
     actionHint: '直接添加解说间，或点按钮留在本页自由操作',
     interactive: true,
     trigger: 'intake-submit-commentary',
