@@ -4,7 +4,7 @@ import type { Acquisition } from './acquisition'
 import { StreamSessions } from './streamSessions'
 import { isStreamId, type StreamId } from './streamIdentity'
 import { PipManager, type PipWindowPort } from './pipManager'
-import { MediaCapture, encodeGifWithFfmpeg, type CaptureSettings } from './mediaCapture'
+import { MediaCapture, encodeGifWithFfmpeg, type CaptureDestinationKind, type CaptureSettings } from './mediaCapture'
 import { AppUpdateService, type AppUpdateSource } from './appUpdateService'
 import { AutomationManager, type AutomationStorage } from './automationManager'
 import type { ActivityPreferencesStore } from './activityPreferences'
@@ -77,7 +77,7 @@ export interface BackendRuntimeOptions {
   maxExtraStreams?: number | (() => number)
   updateSource?: AppUpdateSource | null
   createPipWindow: () => PipWindowPort
-  chooseCaptureDestination: (kind: 'png' | 'gif') => Promise<string | null>
+  chooseCaptureDestination: (kind: CaptureDestinationKind) => Promise<string | null>
   validatePng: (bytes: Buffer) => boolean
   ffmpegPath: () => Promise<string>
   ffprobePath?: () => Promise<string>
@@ -504,10 +504,17 @@ export function createBackendRuntime(options: BackendRuntimeOptions) {
     getCaptureState: args => { noArgs(args); return capture.state() },
     setCaptureEnabled: args => { fields(args, ['enabled']); return captureChanged(() => capture.configure(args.enabled)) },
     savePlaybackScreenshot: args => { fields(args, ['png']); return capture.screenshot(args.png) },
-    beginGifRecording: args => capture.begin(args),
-    appendGifFrame: args => { fields(args, ['id', 'index', 'png']); return capture.append(string(args.id, 128), args.index, args.png) },
-    finishGifRecording: args => captureChanged(() => capture.finish(string(fields(args, ['id']).id, 128))),
-    cancelGifRecording: args => captureChanged(() => capture.cancel(string(fields(args, ['id']).id, 128))),
+    beginGifRecording: (args, context) => captureChanged(() => capture.begin(args, context.senderId)),
+    appendGifFrame: (args, context) => { fields(args, ['id', 'index', 'png']); return capture.append(string(args.id, 128), args.index, args.png, context.senderId) },
+    finishGifRecording: (args, context) => captureChanged(() => capture.finish(string(fields(args, ['id']).id, 128), context.senderId)),
+    cancelGifRecording: (args, context) => captureChanged(() => capture.cancel(string(fields(args, ['id']).id, 128), context.senderId)),
+    beginVideoRecording: (args, context) => captureChanged(() => capture.beginVideo(args, context.senderId)),
+    appendVideoChunk: (args, context) => {
+      const value = fields(args, ['id', 'index', 'chunk'])
+      return capture.appendVideoChunk(string(value.id, 128), value.index as number, value.chunk as Uint8Array, context.senderId)
+    },
+    finishVideoRecording: (args, context) => captureChanged(() => capture.finishVideo(string(fields(args, ['id']).id, 128), context.senderId)),
+    cancelVideoRecording: (args, context) => captureChanged(() => capture.cancelVideo(string(fields(args, ['id']).id, 128), context.senderId)),
     getDouyuAutomations: args => { noArgs(args); return required(automations).snapshot() },
     createDouyuAutomation: args => {
       if (!args || !isDouyuAccountId(args.accountId) || !accounts().hasAccount(args.accountId)) throw new FeatureApiError('invalid-arguments')

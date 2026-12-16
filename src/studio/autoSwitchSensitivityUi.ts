@@ -4,11 +4,10 @@ import {
   type AutoSwitchSensitivitySettings,
 } from '../sync/autoSwitchCommentary'
 
-export const AUTO_SWITCH_SENSITIVITY_OPTIONS: { value: AutoSwitchSensitivityPreset; label: string }[] = [
+export const AUTO_SWITCH_SENSITIVITY_OPTIONS: { value: Exclude<AutoSwitchSensitivityPreset, 'custom'>; label: string }[] = [
   { value: 'conservative', label: '保守' },
   { value: 'balanced', label: '标准' },
   { value: 'sensitive', label: '灵敏' },
-  { value: 'custom', label: '自定义' },
 ]
 
 export function formatSensitivitySeconds(seconds: number): string {

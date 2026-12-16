@@ -36,7 +36,7 @@ export function PipSettings(): React.ReactNode {
       if (mounted.current) setProblem(caught)
     } finally { if (mounted.current) setBusy(false) }
   }
-  const setOption = (patch: Partial<Pick<PipOptions, 'lowPower' | 'recoverStalls'>>): void => {
+  const setOption = (patch: Partial<Pick<PipOptions, 'lowPower'>>): void => {
     void run(() => apiClient.feature('setEnhancedPipOptions', patch))
   }
 
@@ -53,9 +53,6 @@ export function PipSettings(): React.ReactNode {
       <Switch label="低功耗" detail="暂停主窗口识别、自动对齐和小窗弹幕"
         checked={options?.lowPower ?? false} disabled={unavailable}
         onChange={(lowPower) => setOption({ lowPower })} />
-      <Switch label="卡顿时自动恢复"
-        checked={options?.recoverStalls ?? true} disabled={unavailable}
-        onChange={(recoverStalls) => setOption({ recoverStalls })} />
       {phase === 'ready' && (
         <div className="row-split">
           <span className="muted">{state && state.recoveryAttempts > 0 ? `已恢复 ${state.recoveryAttempts} 次，剩余 ${Math.max(0, 3 - state.recoveryAttempts)} 次` : '剩余 3 次'}</span>

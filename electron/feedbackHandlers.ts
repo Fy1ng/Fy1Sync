@@ -4,6 +4,7 @@ import type { FeatureCallContext } from './featureContracts'
 import type { AcquisitionDiagnosticsService } from './diagnosticContracts'
 import type { DecoderPreferenceState } from './decoderPreferences'
 import type { LoginStatus } from './login'
+import { activePlatformProxyUrl } from '../server/mediaNetworkOptions'
 import type { NetworkPreferenceState } from './networkPreferences'
 import type { HardwareAccelerationState } from './startupGuard'
 import {
@@ -122,7 +123,10 @@ function toNetworkSummary(network: NetworkPreferenceState | undefined): Feedback
     systemProxyType: systemProxyType === 'direct' || systemProxyType === 'HTTP' || systemProxyType === 'SOCKS' || systemProxyType === 'PAC'
       ? systemProxyType : 'unknown',
     hasCustomProxy: Boolean(network.media?.proxyUrl),
-    hasPlatformProxy: Boolean(network.media?.youtubeProxyUrl || network.media?.twitchProxyUrl),
+    hasPlatformProxy: Boolean(
+      activePlatformProxyUrl(network.media, 'youtube')
+      || activePlatformProxyUrl(network.media, 'twitch'),
+    ),
   }
 }
 

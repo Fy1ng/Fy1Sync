@@ -5870,9 +5870,25 @@ html[data-titlebar='custom']:not(:has(:fullscreen)) .notice-center {
 
 .studio .pip-menu {
   margin: 10px 0;
-  width: 220px;
+  width: 268px;
   gap: 2px;
   padding: 6px;
+}
+
+.studio .pip-menu-options {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 6px 8px 4px;
+}
+
+.studio .pip-menu-recover {
+  font-size: 12px;
+}
+
+.studio .pip-menu-error {
+  margin: 4px 8px 2px;
+  font-size: 12px;
 }
 
 .studio .cast-control {

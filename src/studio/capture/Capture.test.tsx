@@ -1,6 +1,6 @@
 /**
- * Capture only exists while switched on, and a GIF is fed to the main process one frame at a
- * time with consecutive indexes; cancel and unmount both cancel the recording there.
+ * Capture only exists while switched on, consolidates screenshot, video recording, and GIF
+ * under one dock button, and cancels active recordings on user cancel or unmount.
  */
 
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
@@ -24,7 +24,7 @@ let hangAppend = false
 let inFlight = 0
 let maxInFlight = 0
 
-const state = () => ({ settings: { version: 1, enabled }, recordings: [] })
+const state = () => ({ settings: { version: 1, enabled }, recordings: [], videoRecordings: [] })
 
 beforeEach(() => {
   calls = []
@@ -53,6 +53,13 @@ beforeEach(() => {
         }
         case 'finishGifRecording': return { ok: true, value: { status: 'saved', path: 'C:/x.gif' } }
         case 'cancelGifRecording': return { ok: true, value: { cancelled: true } }
+        case 'beginVideoRecording': return { ok: true, value: { id: 'v1', format: (args as { format: string }).format, chunks: 0, bytes: 0, phase: 'recording' } }
+        case 'appendVideoChunk': {
+          const { index, chunk } = args as { index: number; chunk: Uint8Array }
+          return { ok: true, value: { id: 'v1', format: 'mp4', chunks: index + 1, bytes: chunk.byteLength, phase: 'recording' } }
+        }
+        case 'finishVideoRecording': return { ok: true, value: { status: 'saved', path: 'C:/rec.mp4' } }
+        case 'cancelVideoRecording': return { ok: true, value: { cancelled: true } }
         default: return { ok: false, code: 'unknown', message: method }
       }
     }) as StreamSyncerBridge['invoke'],
@@ -67,14 +74,24 @@ beforeEach(() => {
 afterEach(() => {
   cleanup()
   vi.unstubAllGlobals()
+  vi.restoreAllMocks()
 })
 
 const video = document.createElement('video')
+Object.defineProperty(video, 'videoWidth', { value: 1280, configurable: true })
+Object.defineProperty(video, 'videoHeight', { value: 720, configurable: true })
+Object.defineProperty(video, 'readyState', { value: 4, configurable: true })
 const methods = () => calls.map((call) => call.method)
 
+async function openCaptureMenu(): Promise<HTMLElement> {
+  const trigger = await screen.findByRole('button', { name: '录制与截图' })
+  fireEvent.click(trigger)
+  return trigger
+}
+
 async function startGif(): Promise<void> {
-  await screen.findByRole('button', { name: '截图' })
-  fireEvent.click(screen.getByRole('button', { name: 'GIF 录制' }))
+  await openCaptureMenu()
+  fireEvent.click(screen.getByRole('radio', { name: 'GIF' }))
   fireEvent.change(screen.getByLabelText('帧率'), { target: { value: '15' } })
   fireEvent.change(screen.getByLabelText('时长'), { target: { value: '1' } })
   fireEvent.click(screen.getByRole('button', { name: '开始录制' }))
@@ -83,7 +100,8 @@ async function startGif(): Promise<void> {
 describe('CaptureControls', () => {
   it('displays screenshot failure fields without adding details to successful or cancelled saves', async () => {
     render(<CaptureControls source={() => video} />)
-    const shoot = await screen.findByRole('button', { name: '截图' })
+    await openCaptureMenu()
+    const shoot = screen.getByRole('button', { name: /截取当前画面/ })
     expect(screen.queryByRole('button', { name: '查看原始错误' })).toBeNull()
     vi.mocked(window.streamSyncer!.invoke).mockResolvedValueOnce({ ok: false, code: 'write-failed', message: '截图保存失败', detail: { errno: 'ENOSPC', exitCode: 28, stderr: 'disk full' } } as never)
     fireEvent.click(shoot)
@@ -94,22 +112,31 @@ describe('CaptureControls', () => {
     expect(original).toHaveTextContent('ENOSPC')
     expect(original).toHaveTextContent('exitCode')
     expect(original).toHaveTextContent('disk full')
-    fireEvent.click(shoot)
+    fireEvent.click(screen.getByRole('button', { name: '录制与截图' }))
+    fireEvent.click(screen.getByRole('button', { name: /截取当前画面/ }))
     expect(await screen.findByText('已取消保存')).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: '查看原始错误' })).toBeNull()
   })
-  it('renders nothing while capture is disabled and follows the capture topic', async () => {
+
+  it('renders nothing while capture is disabled and follows the capture topic with a single unified button', async () => {
     enabled = false
     const { container } = render(<CaptureControls source={() => video} />)
     await waitFor(() => expect(methods()).toContain('getCaptureState'))
     expect(container).toBeEmptyDOMElement()
-    act(() => { for (const listener of listeners) listener({ topic: 'capture', data: { settings: { version: 1, enabled: true }, recordings: [] } }) })
-    expect(await screen.findByRole('button', { name: '截图' })).toBeInTheDocument()
+    act(() => {
+      for (const listener of listeners) {
+        listener({ topic: 'capture', data: { settings: { version: 1, enabled: true }, recordings: [], videoRecordings: [] } })
+      }
+    })
+    expect(await screen.findByRole('button', { name: '录制与截图' })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: '截图' })).toBeNull()
+    expect(screen.queryByRole('button', { name: 'GIF 录制' })).toBeNull()
   })
 
   it('treats a cancelled screenshot dialog as not an error', async () => {
     render(<CaptureControls source={() => video} />)
-    fireEvent.click(await screen.findByRole('button', { name: '截图' }))
+    await openCaptureMenu()
+    fireEvent.click(screen.getByRole('button', { name: /截取当前画面/ }))
     expect(await screen.findByText('已取消保存')).toBeInTheDocument()
     expect(calls.find((call) => call.method === 'savePlaybackScreenshot')?.args).toEqual({ png: 'data:image/png;base64,full' })
     expect(screen.queryByRole('alert')).toBeNull()
@@ -129,34 +156,87 @@ describe('CaptureControls', () => {
     expect(await screen.findByText('GIF 已保存')).toBeInTheDocument()
   })
 
-  it('rejects out-of-range form values without contacting the main process', async () => {
+  it('rejects out-of-range GIF form values without contacting the main process', async () => {
     render(<CaptureControls source={() => video} />)
-    await screen.findByRole('button', { name: '截图' })
-    fireEvent.click(screen.getByRole('button', { name: 'GIF 录制' }))
+    await openCaptureMenu()
+    fireEvent.click(screen.getByRole('radio', { name: 'GIF' }))
     fireEvent.change(screen.getByLabelText('帧率'), { target: { value: '30' } })
     fireEvent.click(screen.getByRole('button', { name: '开始录制' }))
     expect(await screen.findByRole('alert')).toHaveTextContent('帧率须为 1 至 15 之间的整数')
     expect(methods()).not.toContain('beginGifRecording')
   })
 
-  it('cancels the recording from the popover', async () => {
+  it('cancels GIF recording from the popover and on unmount', async () => {
     hangAppend = true
     render(<CaptureControls source={() => video} />)
     await startGif()
-    await screen.findByText('录制中 1/3', {}, { timeout: 2000 })
+    await screen.findByText('GIF 1/3', {}, { timeout: 2000 })
     fireEvent.click(screen.getByRole('button', { name: '取消' }))
     await waitFor(() => expect(calls).toContainEqual({ method: 'cancelGifRecording', args: { id: 'g1' } }))
     expect(methods()).not.toContain('finishGifRecording')
-    expect(screen.queryByText(/录制中/)).toBeNull()
-  })
+    expect(screen.queryByText(/GIF 1\/3/)).toBeNull()
 
-  it('cancels the recording on unmount', async () => {
-    hangAppend = true
+    cleanup()
+    calls = []
     const view = render(<CaptureControls source={() => video} />)
     await startGif()
-    await screen.findByText('录制中 1/3', {}, { timeout: 2000 })
+    await screen.findByText('GIF 1/3', {}, { timeout: 2000 })
     view.unmount()
     await waitFor(() => expect(calls).toContainEqual({ method: 'cancelGifRecording', args: { id: 'g1' } }))
+  })
+
+  it('starts, streams, stops and saves video recording with optional camera overlay toggle', async () => {
+    class FakeMediaStream {
+      private tracks: MediaStreamTrack[]
+      constructor(tracks: MediaStreamTrack[] = []) { this.tracks = tracks }
+      getTracks() { return this.tracks }
+      getVideoTracks() { return this.tracks }
+      getAudioTracks() { return [] }
+      addEventListener() {}
+      removeEventListener() {}
+    }
+    class FakeMediaRecorder {
+      static isTypeSupported = (mime: string) => mime === 'video/mp4;codecs=avc1.42E01E,mp4a.40.2'
+      state: 'inactive' | 'recording' = 'inactive'
+      ondataavailable: ((event: BlobEvent) => void) | null = null
+      onerror: (() => void) | null = null
+      private stopListeners: Array<() => void> = []
+      start() { this.state = 'recording' }
+      stop() {
+        this.state = 'inactive'
+        const payload = new Uint8Array([0, 0, 0, 24, 102, 116, 121, 112, 109, 112, 52, 50, 0, 0, 0, 0, 1, 2, 3, 4])
+        this.ondataavailable?.({ data: { size: payload.byteLength, arrayBuffer: async () => payload.buffer } } as unknown as BlobEvent)
+        for (const listener of this.stopListeners.splice(0)) listener()
+      }
+      addEventListener(type: string, listener: () => void) { if (type === 'stop') this.stopListeners.push(listener) }
+      removeEventListener(_type: string, listener: () => void) { this.stopListeners = this.stopListeners.filter(item => item !== listener) }
+    }
+    vi.stubGlobal('MediaStream', FakeMediaStream)
+    vi.stubGlobal('MediaRecorder', FakeMediaRecorder)
+    vi.stubGlobal('AudioContext', undefined)
+    const createElement = document.createElement.bind(document)
+    vi.spyOn(document, 'createElement').mockImplementation(((tag: string, options?: ElementCreationOptions) => {
+      const el = createElement(tag, options)
+      if (tag === 'canvas') {
+        Object.assign(el, {
+          getContext: () => ({ fillStyle: '', fillRect: vi.fn(), drawImage: vi.fn() }),
+          captureStream: () => new FakeMediaStream([{ stop: vi.fn(), readyState: 'live' } as unknown as MediaStreamTrack]),
+        })
+      }
+      return el
+    }) as typeof document.createElement)
+
+    render(<CaptureControls source={() => video} cameraOverlayActive />)
+    await openCaptureMenu()
+    const cameraToggle = screen.getByRole('switch', { name: '包含主播摄像头小窗' })
+    expect(cameraToggle).toBeChecked()
+    fireEvent.click(screen.getByRole('button', { name: '开始录屏' }))
+    await screen.findByText('录屏中')
+    fireEvent.click(screen.getByRole('button', { name: '停止并保存' }))
+    await waitFor(() => expect(methods()).toContain('finishVideoRecording'))
+    expect(calls.find(c => c.method === 'beginVideoRecording')?.args).toEqual({ format: 'mp4' })
+    expect(calls.filter(c => c.method === 'appendVideoChunk')).toHaveLength(1)
+    expect(await screen.findByText('录屏已保存')).toBeInTheDocument()
   })
 
   it('routes screenshot and closed-popover GIF completions once to Session notices without rendering dock .capture-note', async () => {
@@ -169,16 +249,16 @@ describe('CaptureControls', () => {
           <CaptureControls source={() => video} />
         </SessionProvider>,
       )
-      const shoot = await screen.findByRole('button', { name: '截图' })
+      await openCaptureMenu()
       vi.mocked(window.streamSyncer!.invoke).mockResolvedValueOnce({ ok: true, value: { status: 'saved', path: 'C:/shot.png' } } as never)
-      fireEvent.click(shoot)
+      fireEvent.click(screen.getByRole('button', { name: /截取当前画面/ }))
       await waitFor(() => expect(noticeSpy).toHaveBeenCalledWith('info', '截图已保存', undefined))
       expect(container.querySelector('.capture-note')).toBeNull()
 
       noticeSpy.mockClear()
       await startGif()
-      // Close the GIF popover while recording is still in flight; completion must route once to Session notices.
-      fireEvent.click(screen.getByRole('button', { name: 'GIF 录制' }))
+      // Close the popover while recording is still in flight; completion must route once to Session notices.
+      fireEvent.click(screen.getByRole('button', { name: '录制与截图' }))
       await waitFor(() => expect(methods()).toContain('finishGifRecording'), { timeout: 2000 })
       expect(noticeSpy).toHaveBeenCalledWith('info', 'GIF 已保存', undefined)
       expect(noticeSpy).toHaveBeenCalledTimes(1)
@@ -194,14 +274,14 @@ describe('CaptureSettings', () => {
     const invoke = vi.mocked(window.streamSyncer!.invoke)
     if (failure === 'rejected') invoke.mockRejectedValueOnce(new Error('read failed'))
     else invoke.mockResolvedValueOnce((failure === 'failure'
-      ? { ok: false, code: 'unavailable', message: '截图状态读取失败' }
+      ? { ok: false, code: 'unavailable', message: '录制与截图状态读取失败' }
       : { ok: true, value: {} }) as never)
     render(<CaptureSettings />)
-    expect(screen.getByText('正在读取截图状态')).toBeInTheDocument()
-    const toggle = screen.getByRole('switch', { name: /启用截图与 GIF/ })
+    expect(screen.getByText('正在读取录制与截图状态')).toBeInTheDocument()
+    const toggle = screen.getByRole('switch', { name: /启用录制与截图/ })
     expect(toggle).toBeDisabled()
-    expect(await screen.findByRole('alert')).toHaveTextContent(failure === 'rejected' ? '无法连接 Fy1Sync' : '截图状态读取失败')
-    expect(screen.queryByText('正在读取截图状态')).toBeNull()
+    expect(await screen.findByRole('alert')).toHaveTextContent(failure === 'rejected' ? '无法连接 Fy1Sync' : '录制与截图状态读取失败')
+    expect(screen.queryByText('正在读取录制与截图状态')).toBeNull()
     expect(toggle).toBeDisabled()
     fireEvent.click(screen.getByRole('button', { name: '重试' }))
     await waitFor(() => expect(toggle).toBeEnabled())
@@ -219,19 +299,19 @@ describe('CaptureSettings', () => {
     invoke.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }) as never)
     fireEvent.click(screen.getByRole('button', { name: '重试' }))
     act(() => { for (const listener of listeners) listener({ topic: 'capture', data: state() }) })
-    await act(async () => finish({ ok: true, value: { settings: { version: 1, enabled: false }, recordings: [] } }))
-    expect(screen.getByRole('switch', { name: /启用截图与 GIF/ })).toBeChecked()
+    await act(async () => finish({ ok: true, value: { settings: { version: 1, enabled: false }, recordings: [], videoRecordings: [] } }))
+    expect(screen.getByRole('switch', { name: /启用录制与截图/ })).toBeChecked()
     expect(screen.queryByRole('alert')).toBeNull()
   })
 
   it('switches capture on through setCaptureEnabled', async () => {
     enabled = false
     render(<CaptureSettings />)
-    const toggle = await screen.findByRole('switch', { name: /启用截图与 GIF/ })
+    const toggle = await screen.findByRole('switch', { name: /启用录制与截图/ })
     await waitFor(() => expect(toggle).not.toBeDisabled())
     fireEvent.click(toggle)
     await waitFor(() => expect(calls).toContainEqual({ method: 'setCaptureEnabled', args: { enabled: true } }))
     await waitFor(() => expect(toggle).toBeChecked())
-    expect(screen.getByText('只截取视频，不截取桌面')).toBeInTheDocument()
+    expect(screen.getByText(/只录制播放画面与声音，不录制桌面/)).toBeInTheDocument()
   })
 })

@@ -54,7 +54,27 @@
 
 .studio .capture-pop {
   margin: 10px 0;
-  width: 260px;
+  width: 276px;
+}
+
+.studio .capture-menu-body,
+.studio .capture-live-panel,
+.studio .capture-video-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.studio .capture-video-panel p,
+.studio .capture-live-panel p {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.studio .capture-shot-btn {
+  width: 100%;
+  justify-content: space-between;
 }
 
 .studio .capture-form {

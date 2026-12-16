@@ -87,7 +87,7 @@ test('工具更新失败可查看原始异常且保留普通提示', async ({ el
     const hook = (globalThis as typeof globalThis & { __streamSyncerTest: { setToolUpdateFixture(bytes: Uint8Array, outcome: 'network-error'): void } }).__streamSyncerTest
     hook.setToolUpdateFixture(new Uint8Array([1]), 'network-error')
   })
-  const settings = await openSettings(page, '取流工具')
+  const settings = await openSettings(page, '关于与维护')
   const section = settings.getByRole('region', { name: '取流工具' })
   const update = section.getByRole('button', { name: '更新 yt-dlp', exact: true })
   await expect(update).toBeEnabled()

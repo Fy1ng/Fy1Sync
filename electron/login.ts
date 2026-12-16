@@ -13,7 +13,7 @@ import { assertRegularPath, containedPath, powershellEnvironment } from './priva
 import type { EmbeddedLoginDriver } from './embeddedLoginContracts'
 import { diagnosticDetails } from '../server/errorDetails'
 import { douyinCookieFingerprint, parseDouyinSigningSnapshot, type DouyinSigningLookup, type DouyinSigningMaterial, type DouyinSigningSnapshot } from '../server/douyin/signingMaterial'
-import { proxyUrlHasCredentials, validMediaProxyUrl, type MediaNetworkOptions } from '../server/mediaNetworkOptions'
+import { activePlatformProxyUrl, proxyUrlHasCredentials, validMediaProxyUrl, type MediaNetworkOptions } from '../server/mediaNetworkOptions'
 import type { DouyinSigningStore } from './douyinSigningStore'
 import type { YouTubeCookieRotatorLike } from './youtubeCookieRotator'
 
@@ -478,9 +478,7 @@ export function resolveLoginBrowserProxy(
   if (media.routing === 'direct') return { kind: 'direct' }
   const explicit = media.routing === 'custom'
     ? media.proxyUrl
-    : media.routing === 'platform' && media.youtubeProxyUrl
-      ? media.youtubeProxyUrl
-      : undefined
+    : activePlatformProxyUrl(media, 'youtube')
   if (explicit === undefined) return undefined
   if (!validMediaProxyUrl(explicit) || proxyUrlHasCredentials(explicit)) return { kind: 'unsupported' }
   return { kind: 'proxy', proxyUrl: explicit }

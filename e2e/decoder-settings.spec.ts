@@ -1,7 +1,7 @@
 import { mkdir, writeFile } from 'node:fs/promises'
 import { test } from '@playwright/test'
 import { expect, launchApplication } from './electron'
-import { decodingStartup, selectSoftwareDecoding } from './decoderSettings'
+import { decodingStartup, openCompatDetails, selectSoftwareDecoding } from './decoderSettings'
 import { closeSourceDialog, loadSource, openPlayer, openSettings, setPlaying } from './helpers'
 
 test('decoder preference survives restarts through UI and does not interrupt current playback', async ({}, testInfo) => {
@@ -15,7 +15,7 @@ test('decoder preference survives restarts through UI and does not interrupt cur
     await closeSourceDialog(running.page)
     // Verify top-right notifications stay visibly clear of the Settings sheet close button on taller 1280x960 viewports.
     await running.page.setViewportSize({ width: 1280, height: 960 })
-    const settingsAt960 = await openSettings(running.page, '解码')
+    const settingsAt960 = await openSettings(running.page, '播放与对齐')
     const loadToast = running.page.locator('.notice-center .toast').first()
     await expect(loadToast).toBeVisible()
     const closeAt960 = settingsAt960.getByRole('button', { name: '关闭', exact: true })
@@ -39,20 +39,22 @@ test('decoder preference survives restarts through UI and does not interrupt cur
     await closeBtn.click()
     await expect(running.page.getByRole('dialog', { name: '设置', exact: true })).toBeHidden()
     await running.page.setViewportSize({ width: 1280, height: 720 })
-    await openSettings(running.page, '解码')
+    await openSettings(running.page, '播放与对齐')
     await expect(running.page.getByRole('switch', { name: /^软件解码/ })).toBeChecked()
     await mkdir(testInfo.outputDir, { recursive: true })
     await running.page.screenshot({ path: testInfo.outputPath('decoder-pending-desktop.png'), fullPage: true, animations: 'disabled' })
     await running.page.setViewportSize({ width: 1024, height: 700 })
-    await running.page.getByRole('heading', { name: '解码', exact: true }).scrollIntoViewIfNeeded()
+    await running.page.getByText('兼容与排障', { exact: true }).scrollIntoViewIfNeeded()
     await running.page.screenshot({ path: testInfo.outputPath('decoder-pending-narrow.png'), fullPage: true, animations: 'disabled' })
     await running.restart()
     await openPlayer(running.page)
     evidence.push(await decodingStartup(running))
     expect(evidence[2]).toMatchObject({ preferences: { ok: true, value: { mode: 'software', effectiveMode: 'software', restartRequired: false, forcedByCommandLine: false } }, switches: { videoDisabled: true, gpuDisabled: false, gpuCompositingDisabled: false } })
-    const settings = await openSettings(running.page, '解码')
-    await expect(settings.getByRole('switch', { name: /^软件解码/ })).toBeChecked()
-    await expect(settings.getByRole('region', { name: '解码', exact: true }).locator('.note-warn')).toHaveCount(0)
+    const settings = await openSettings(running.page, '播放与对齐')
+    const compat = settings.locator('details').filter({ hasText: '兼容与排障' })
+    await expect(compat).toHaveAttribute('open', '')
+    await expect(compat.getByRole('switch', { name: /^软件解码/ })).toBeChecked()
+    await expect(compat.locator('.note-warn')).toHaveCount(0)
     await selectSoftwareDecoding(running, false)
     evidence.push(await decodingStartup(running))
     expect(evidence[3]).toMatchObject({ preferences: { ok: true, value: { mode: 'auto', effectiveMode: 'software', restartRequired: true } } })
@@ -104,8 +106,9 @@ test('Windows disables DirectComposition video overlays by default and persists 
       expect(initial.switches.overlayInfo).toMatchObject({ supportsOverlays: false })
     }
 
-    const dialog = await openSettings(running.page, '解码')
-    const compat = dialog.getByRole('switch', { name: /^防全屏闪烁兼容模式/ })
+    const dialog = await openSettings(running.page, '播放与对齐')
+    const compatDetails = await openCompatDetails(dialog)
+    const compat = compatDetails.getByRole('switch', { name: /^防全屏闪烁兼容模式/ })
     await expect(compat).toBeEnabled()
     await expect(compat).not.toBeChecked()
     await compat.locator('..').click()
@@ -140,8 +143,10 @@ test('Windows disables DirectComposition video overlays by default and persists 
       expect(compatBoot.switches.overlayInfo).toMatchObject({ directComposition: false, supportsOverlays: false })
     }
 
-    const reopened = await openSettings(running.page, '解码')
-    const compatAfter = reopened.getByRole('switch', { name: /^防全屏闪烁兼容模式/ })
+    const reopened = await openSettings(running.page, '播放与对齐')
+    const compatReopened = reopened.locator('details').filter({ hasText: '兼容与排障' })
+    await expect(compatReopened).toHaveAttribute('open', '')
+    const compatAfter = compatReopened.getByRole('switch', { name: /^防全屏闪烁兼容模式/ })
     await expect(compatAfter).toBeChecked()
     await compatAfter.locator('..').click()
     await expect(compatAfter).not.toBeChecked()

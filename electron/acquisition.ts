@@ -14,6 +14,7 @@ import { hasExplicitDirectHeaders, type DirectStreamOptions } from '../src/core/
 import { isRtmpScheme, parseRtmpUrl } from '../src/core/rtmpUrl'
 import { isValidBufferRetentionSeconds } from '../src/core/types'
 import { checkUrlSyntax, ProxyError, type Resolver } from '../server/safeFetch'
+import { activePlatformProxyUrl } from '../server/mediaNetworkOptions'
 import { directNetwork, networkContext, parseCustomProxyRoute, type NetworkContext } from '../server/networkPolicy'
 import { StreamFailureError, classifyNetworkFailure, sanitizeRefusalDetail, streamFailureForCode, type StreamFailure } from '../server/networkFailure'
 import { isExtraStreamId, isStreamId, type StreamId } from './streamIdentity'
@@ -3534,7 +3535,7 @@ function mediaNetworkConfigKey(network: NetworkContext, extra?: MediaConfigKeyEx
     .update(JSON.stringify([
       network.media?.routing ?? 'platform',
       network.media?.proxyUrl ?? '',
-      network.media?.youtubeProxyUrl ?? '',
+      activePlatformProxyUrl(network.media, 'youtube') ?? '',
       Boolean(network.media?.fallbackDirect),
       Boolean(network.media?.youtubePreferLowBitrate),
       extra?.preferHardwareCodecs ?? true,
@@ -3566,9 +3567,7 @@ function fixedPolicyRouteDigest(network: NetworkContext): string | null {
   if (network.media?.routing === 'direct') return DIRECT_ROUTE_DIGEST
   const fixedProxy = network.media?.routing === 'custom'
     ? network.media.proxyUrl
-    : network.media?.routing === 'platform'
-      ? network.media.youtubeProxyUrl
-      : undefined
+    : activePlatformProxyUrl(network.media, 'youtube')
   if (fixedProxy) {
     try {
       return youtubeSingleRouteDigest(parseCustomProxyRoute(fixedProxy))

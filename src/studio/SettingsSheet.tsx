@@ -15,7 +15,7 @@ import type { DecoderPreferenceState, DecoderPreferenceUpdate } from '../../elec
 import type { HardwareAccelerationDisableReason, HardwareAccelerationState } from '../../electron/startupGuard'
 import { isWindows } from '../app/platform'
 import type { NetworkPreferencePatch, NetworkPreferenceState } from '../../electron/networkPreferences'
-import { DEFAULT_MEDIA_NETWORK, isMaskedProxyUrl, MASKED_PROXY_PREFIX, PROXY_URL_KEYS, proxyUrlHasCredentials, validMediaProxyUrl, type MediaNetworkOptions, type ProxyUrlKey } from '../../server/mediaNetworkOptions'
+import { DEFAULT_MEDIA_NETWORK, isMaskedProxyUrl, isPlatformProxyEnabled, MASKED_PROXY_PREFIX, PROXY_URL_KEYS, proxyUrlHasCredentials, validMediaProxyUrl, type MediaNetworkOptions, type ProxyUrlKey } from '../../server/mediaNetworkOptions'
 import type { LoginPlatform, LoginStatus } from '../../electron/login'
 import type { ToolsStatus } from '../../electron/toolsService'
 import { DOUYIN_LOGIN_CHANGED_EVENT, type DouyinSendState } from '../core/douyinMessage'
@@ -29,9 +29,7 @@ import { PlatformRoomInsights } from './insights/PlatformRoomInsights'
 import { DanmakuRecords, type RecordsTab } from './records/DanmakuRecords'
 import { Range, Segmented, Sheet, SideTabs, Switch, useSlidingIndicator } from './kit'
 import { canAnimateElement, EASE_OUT } from './motion'
-import { PipSettings } from './pip/PipSettings'
 import { remember, useRemembered } from '../app/remembered'
-import { MatchMethodSelect } from './sync'
 import { FrameHashSettings } from './FrameHashSettings'
 import { ToolUpdateProgressCollapse } from './ToolUpdateProgress'
 import { isReadOnlyDanmakuRoom } from '../../server/danmaku/types'
@@ -49,26 +47,9 @@ import {
   SOURCE_ROLES,
 } from '../core/types'
 import { ShortcutSettings } from './ShortcutSettings'
-import {
-  AUTO_SWITCH_DIVERGE_MAX_SECONDS,
-  AUTO_SWITCH_DIVERGE_MIN_SECONDS,
-  AUTO_SWITCH_RECOVER_MAX_SECONDS,
-  AUTO_SWITCH_RECOVER_MIN_SECONDS,
-  AUTO_SWITCH_SECONDS_STEP,
-  AUTO_SWITCH_SENSITIVITY_PRESETS,
-  AUTO_SWITCH_VISUAL_MAX,
-  AUTO_SWITCH_VISUAL_MIN,
-  AUTO_SWITCH_VISUAL_STEP,
-} from '../sync/autoSwitchCommentary'
-import {
-  AUTO_SWITCH_SENSITIVITY_OPTIONS,
-  describeSensitivityPreset,
-  describeVisualSensitivity,
-  formatSensitivitySeconds,
-} from './autoSwitchSensitivityUi'
 
 export type SettingsSection = 'accounts' | 'records' | 'insights' | 'frame-matching' | 'general'
-export type GeneralPage = 'align' | 'quality' | 'shortcuts' | 'network' | 'decoding' | 'pip' | 'capture' | 'tools' | 'about'
+export type GeneralPage = 'playback' | 'network' | 'shortcuts' | 'about'
 
 /** Where 设置 opens, and for 弹幕记录 which page and user. */
 export interface SettingsTarget {
@@ -78,6 +59,7 @@ export interface SettingsTarget {
   records?: { tab: RecordsTab; uid?: string }
   focusFeedback?: number
   feedbackTrigger?: FeedbackTrigger | null
+  focusCompat?: number
 }
 
 const SECTIONS: { id: SettingsSection; label: string }[] = [
@@ -100,8 +82,9 @@ export function SettingsSheet({ target, room, onClose, onWatch, onFill, onStartO
   const [section, setSection] = useState<SettingsSection>(target.section)
   const [feedbackScrollToken, setFeedbackScrollToken] = useState<number>(() => target.focusFeedback ?? 0)
   const [feedbackTrigger, setFeedbackTrigger] = useState<FeedbackTrigger | null>(() => target.feedbackTrigger ?? null)
+  const [compatFocusToken, setCompatFocusToken] = useState<number>(() => target.focusCompat ?? 0)
   const [generalOverride, setGeneralOverride] = useState<{ page: GeneralPage; token: number } | null>(() => (
-    target.general ? { page: target.general, token: target.focusFeedback ?? 1 } : null
+    target.general ? { page: target.general, token: target.focusFeedback ?? target.focusCompat ?? 1 } : null
   ))
   const tabsRef = useRef<HTMLElement | null>(null)
   const bodyRef = useRef<HTMLDivElement | null>(null)
@@ -113,6 +96,9 @@ export function SettingsSheet({ target, room, onClose, onWatch, onFill, onStartO
     setSection(target.section)
     if (target.general) {
       setGeneralOverride(current => ({ page: target.general!, token: (current?.token ?? 0) + 1 }))
+    }
+    if (target.focusCompat !== undefined) {
+      setCompatFocusToken(current => Math.max(current + 1, target.focusCompat!))
     }
     if (target.focusFeedback !== undefined) {
       setFeedbackScrollToken(current => Math.max(current + 1, target.focusFeedback!))
@@ -190,6 +176,7 @@ export function SettingsSheet({ target, room, onClose, onWatch, onFill, onStartO
               target={target}
               generalOverride={generalOverride}
               onConsumeGeneralOverride={() => setGeneralOverride(null)}
+              compatFocusToken={compatFocusToken}
               feedbackScrollToken={feedbackScrollToken}
               onConsumeFeedbackScroll={() => setFeedbackScrollToken(0)}
               feedbackTrigger={feedbackTrigger}
@@ -243,21 +230,17 @@ function AccountPages({ target, onWatch }: { target: SettingsTarget; onWatch: (r
 }
 
 const GENERAL: { id: GeneralPage; label: string }[] = [
-  { id: 'align', label: '对齐' },
-  { id: 'quality', label: '画质' },
-  { id: 'shortcuts', label: '快捷键' },
+  { id: 'playback', label: '播放与对齐' },
   { id: 'network', label: '网络' },
-  { id: 'decoding', label: '解码' },
-  { id: 'pip', label: '画中画' },
-  { id: 'capture', label: '截图与 GIF' },
-  { id: 'tools', label: '取流工具' },
-  { id: 'about', label: '关于' },
+  { id: 'shortcuts', label: '快捷键' },
+  { id: 'about', label: '关于与维护' },
 ]
 
 function General({
   target,
   generalOverride,
   onConsumeGeneralOverride,
+  compatFocusToken,
   feedbackScrollToken,
   onConsumeFeedbackScroll,
   feedbackTrigger,
@@ -267,14 +250,16 @@ function General({
   target: SettingsTarget
   generalOverride: { page: GeneralPage; token: number } | null
   onConsumeGeneralOverride: () => void
+  compatFocusToken: number
   feedbackScrollToken: number
   onConsumeFeedbackScroll: () => void
   feedbackTrigger: FeedbackTrigger | null
   onClearFeedbackTrigger: () => void
   onStartOnboarding?: () => void
 }): React.ReactNode {
-  const [saved, setPage] = useRemembered<GeneralPage>('settings:general', generalOverride?.page ?? target.general ?? 'align')
-  const page = GENERAL.some(item => item.id === saved) ? saved : 'align'
+  const [saved, setPage] = useRemembered<GeneralPage>('settings:general', generalOverride?.page ?? target.general ?? 'playback')
+  const page = GENERAL.some(item => item.id === saved) ? saved : 'playback'
+  const [feedbackOpen, setFeedbackOpen] = useState<boolean>(() => feedbackScrollToken > 0 || feedbackTrigger !== null)
   const consumeOverrideRef = useRef(onConsumeGeneralOverride)
   consumeOverrideRef.current = onConsumeGeneralOverride
   useEffect(() => {
@@ -282,26 +267,40 @@ function General({
     setPage(generalOverride.page)
     consumeOverrideRef.current()
   }, [generalOverride, setPage])
+  useEffect(() => {
+    if (feedbackScrollToken > 0 || feedbackTrigger !== null) setFeedbackOpen(true)
+  }, [feedbackScrollToken, feedbackTrigger])
   return (
     <SideTabs label="通用" value={page} onChange={setPage} tabs={GENERAL}>
       <div className="settings-page">
-        {page === 'align' && <AlignPrefs />}
-        {page === 'quality' && <QualityPrefs />}
-        {page === 'shortcuts' && <ShortcutSettings />}
+        {page === 'playback' && <PlaybackAndAlign compatFocusToken={compatFocusToken} />}
         {page === 'network' && <Network />}
-        {page === 'decoding' && <Decoding />}
-        {page === 'pip' && <Group title="画中画"><PipSettings /></Group>}
-        {page === 'capture' && <Group title="截图与 GIF"><CaptureSettings /></Group>}
-        {page === 'tools' && <Tools onOpenNetwork={() => setPage('network')} />}
+        {page === 'shortcuts' && <ShortcutSettings />}
         {page === 'about' && <>
           <Group title="关于"><AppUpdateSettings onStartOnboarding={onStartOnboarding} /></Group>
+          <Tools onOpenNetwork={() => setPage('network')} />
           <Group title="反馈问题">
-            <FeedbackReport
-              trigger={feedbackTrigger}
-              onClearTrigger={onClearFeedbackTrigger}
-              scrollToken={feedbackScrollToken}
-              onScrollConsumed={onConsumeFeedbackScroll}
-            />
+            <details
+              className="fh-details"
+              open={feedbackOpen}
+              onToggle={(event) => {
+                const isOpen = event.currentTarget.open
+                setFeedbackOpen(isOpen)
+                if (!isOpen && feedbackScrollToken > 0) onConsumeFeedbackScroll()
+              }}
+            >
+              <summary className="fh-summary">展开反馈表单与脱敏诊断日志</summary>
+              {feedbackOpen && (
+                <div className="fh-details-body">
+                  <FeedbackReport
+                    trigger={feedbackTrigger}
+                    onClearTrigger={onClearFeedbackTrigger}
+                    scrollToken={feedbackScrollToken}
+                    onScrollConsumed={onConsumeFeedbackScroll}
+                  />
+                </div>
+              )}
+            </details>
           </Group>
         </>}
       </div>
@@ -629,27 +628,6 @@ function DouyinAccount(): React.ReactNode {
   )
 }
 
-function QualityPrefs(): React.ReactNode {
-  const session = useSession()
-  const { settings } = useSessionSnapshot()
-  return (
-    <Group title="画质">
-      <Switch
-        label="自动使用最高画质"
-        detail="关闭后优先 1080p 或常规原画，兼顾流畅与省流"
-        checked={settings.autoHighestQuality}
-        onChange={(autoHighestQuality) => session.updateSettings({ autoHighestQuality })}
-      />
-      <Switch
-        label="极端流畅模式（低配 / 多路分屏）"
-        detail="新增分屏优先轻量画质，并简化弹幕与模糊效果（不影响主画面）"
-        checked={settings.performanceMode}
-        onChange={(performanceMode) => session.updateSettings({ performanceMode })}
-      />
-    </Group>
-  )
-}
-
 type BufferRetentionMode = `${(typeof BUFFER_RETENTION_PRESETS)[number]}` | 'custom'
 
 const BUFFER_RETENTION_OPTIONS: { value: BufferRetentionMode; label: string }[] = [
@@ -670,17 +648,16 @@ function isBufferRetentionPreset(seconds: number): boolean {
   return (BUFFER_RETENTION_PRESETS as readonly number[]).includes(seconds)
 }
 
-function AlignPrefs(): React.ReactNode {
+function PlaybackAndAlign({ compatFocusToken = 0 }: { compatFocusToken?: number }): React.ReactNode {
   const session = useSession()
   const { settings, media, offsetLimits } = useSessionSnapshot()
-  const sensitivity = settings.autoSwitchSensitivity
-  const audioMode = settings.recognitionMode === 'audio'
-  const autoSwitchOn = settings.autoSwitchCommentary
-  const autoSwitchActive = autoSwitchOn && !audioMode
-  const balancedDefaults = AUTO_SWITCH_SENSITIVITY_PRESETS.balanced
-  const customAtDefault = sensitivity.visual === balancedDefaults.visual
-    && sensitivity.divergeSeconds === balancedDefaults.divergeSeconds
-    && sensitivity.recoverSeconds === balancedDefaults.recoverSeconds
+  const [compatOpen, setCompatOpen] = useState(() => compatFocusToken > 0)
+  const compatRef = useRef<HTMLDetailsElement | null>(null)
+  useEffect(() => {
+    if (compatFocusToken <= 0) return
+    setCompatOpen(true)
+    compatRef.current?.scrollIntoView?.({ behavior: 'auto', block: 'nearest' })
+  }, [compatFocusToken])
   const retentionSeconds = settings.bufferRetentionSeconds
   const [customRetentionOpen, setCustomRetentionOpen] = useState(() => !isBufferRetentionPreset(retentionSeconds))
   const [retentionDraft, setRetentionDraft] = useState(() => String(retentionSeconds))
@@ -727,173 +704,103 @@ function AlignPrefs(): React.ReactNode {
     }
   }
   return (
-    <Group title="对齐">
-      <div className="field-stack"><span className="field-label">匹配方式</span><MatchMethodSelect /></div>
-      <div className="field-stack">
-        <span className="field-label">本地回看缓存</span>
-        <Segmented
-          label="本地回看缓存"
-          value={retentionMode}
-          onChange={handleRetentionMode}
-          options={BUFFER_RETENTION_OPTIONS}
+    <>
+      <Group title="画质与录制">
+        <Switch
+          label="自动使用最高画质"
+          detail="关闭后优先 1080p 或常规原画，兼顾流畅与省流"
+          checked={settings.autoHighestQuality}
+          onChange={(autoHighestQuality) => session.updateSettings({ autoHighestQuality })}
         />
-        {retentionMode === 'custom' && (
-          <div className="auto-switch-custom">
-            <Range
-              label="缓存时长"
-              value={retentionSeconds}
-              min={MIN_BUFFER_RETENTION_SECONDS}
-              max={MAX_BUFFER_RETENTION_SECONDS}
-              step={10}
-              format={formatBufferRetentionLabel}
-              onChange={(value) => {
-                setRetentionDraft(String(value))
-                session.updateSettings({ bufferRetentionSeconds: value })
-              }}
-            />
-            <div className="buffer-retention-input-row">
-              <label className="buffer-retention-input">
-                <span className="muted">精确秒数</span>
-                <input
-                  type="number"
-                  className="text-input"
-                  inputMode="numeric"
-                  aria-label="自定义本地回看缓存秒数"
-                  aria-invalid={!retentionDraftValid}
-                  min={MIN_BUFFER_RETENTION_SECONDS}
-                  max={MAX_BUFFER_RETENTION_SECONDS}
-                  step={1}
-                  value={retentionDraft}
-                  onChange={(event) => handleRetentionInput(event.target.value)}
-                  onBlur={handleRetentionBlur}
-                />
-                <span className="muted">秒</span>
-              </label>
-              <button
-                type="button"
-                className="btn-quiet small"
-                disabled={retentionSeconds === DEFAULT_BUFFER_RETENTION_SECONDS}
-                onClick={() => {
-                  setRetentionDraft(String(DEFAULT_BUFFER_RETENTION_SECONDS))
-                  session.updateSettings({ bufferRetentionSeconds: DEFAULT_BUFFER_RETENTION_SECONDS })
+        <Switch
+          label="极端流畅模式（低配 / 多路分屏）"
+          detail="新增分屏优先轻量画质，并简化弹幕与模糊效果（不影响主画面）"
+          checked={settings.performanceMode}
+          onChange={(performanceMode) => session.updateSettings({ performanceMode })}
+        />
+        <CaptureSettings />
+      </Group>
+      <Group title="本地回看缓存">
+        <div className="field-stack">
+          <Segmented
+            label="本地回看缓存"
+            value={retentionMode}
+            onChange={handleRetentionMode}
+            options={BUFFER_RETENTION_OPTIONS}
+          />
+          {retentionMode === 'custom' && (
+            <div className="auto-switch-custom">
+              <Range
+                label="缓存时长"
+                value={retentionSeconds}
+                min={MIN_BUFFER_RETENTION_SECONDS}
+                max={MAX_BUFFER_RETENTION_SECONDS}
+                step={10}
+                format={formatBufferRetentionLabel}
+                onChange={(value) => {
+                  setRetentionDraft(String(value))
+                  session.updateSettings({ bufferRetentionSeconds: value })
                 }}
-              >
-                恢复默认（3 分钟）
-              </button>
+              />
+              <div className="buffer-retention-input-row">
+                <label className="buffer-retention-input">
+                  <span className="muted">精确秒数</span>
+                  <input
+                    type="number"
+                    className="text-input"
+                    inputMode="numeric"
+                    aria-label="自定义本地回看缓存秒数"
+                    aria-invalid={!retentionDraftValid}
+                    min={MIN_BUFFER_RETENTION_SECONDS}
+                    max={MAX_BUFFER_RETENTION_SECONDS}
+                    step={1}
+                    value={retentionDraft}
+                    onChange={(event) => handleRetentionInput(event.target.value)}
+                    onBlur={handleRetentionBlur}
+                  />
+                  <span className="muted">秒</span>
+                </label>
+                <button
+                  type="button"
+                  className="btn-quiet small"
+                  disabled={retentionSeconds === DEFAULT_BUFFER_RETENTION_SECONDS}
+                  onClick={() => {
+                    setRetentionDraft(String(DEFAULT_BUFFER_RETENTION_SECONDS))
+                    session.updateSettings({ bufferRetentionSeconds: DEFAULT_BUFFER_RETENTION_SECONDS })
+                  }}
+                >
+                  恢复默认（3 分钟）
+                </button>
+              </div>
+              {!retentionDraftValid && (
+                <p className="form-error">请输入 {MIN_BUFFER_RETENTION_SECONDS} 到 {MAX_BUFFER_RETENTION_SECONDS} 之间的整数秒</p>
+              )}
             </div>
-            {!retentionDraftValid && (
-              <p className="form-error">请输入 {MIN_BUFFER_RETENTION_SECONDS} 到 {MAX_BUFFER_RETENTION_SECONDS} 之间的整数秒</p>
-            )}
-          </div>
-        )}
-        <p className="muted">
-          {retentionSeconds > autoAlignCap
-            ? `手动回退上限随缓存放宽至 ±${retentionSeconds} 秒，自动画面匹配最高支持 ${autoAlignCap} 秒；修改后下次载入直播生效（高码率长缓存会占用更多临时磁盘空间）`
-            : `同时决定最大对齐与回退范围（当前 ±${retentionSeconds} 秒）；修改后下次载入直播生效`}
-        </p>
-        {pendingReloadRetentions.length > 0 && (
-          <p className="muted" role="status">
-            当前播放中的直播仍沿用 {pendingReloadRetentions.map((value) => `${value} 秒`).join(' / ')}缓存，重新载入后将使用新的 {retentionSeconds} 秒设置
+          )}
+          <p className="muted">
+            {retentionSeconds > autoAlignCap
+              ? `手动回退上限随缓存放宽至 ±${retentionSeconds} 秒，自动画面匹配最高支持 ${autoAlignCap} 秒；修改后下次载入直播生效（高码率长缓存会占用更多临时磁盘空间）`
+              : `同时决定最大对齐与回退范围（当前 ±${retentionSeconds} 秒）；修改后下次载入直播生效`}
           </p>
-        )}
-      </div>
-      <Switch label="画面不一致时自动切解说"
-        detail={audioMode ? '音频匹配模式下已暂停，切回「画面指纹」自动恢复' : undefined}
-        disabled={audioMode}
-        checked={autoSwitchActive}
-        onChange={(checked) => session.setAutoSwitchCommentary(checked)} />
-      <Switch label="画面恢复后自动切回主画面"
-        disabled={!autoSwitchActive}
-        checked={settings.autoSwitchBackToOfficial}
-        onChange={(checked) => session.updateSettings({ autoSwitchBackToOfficial: checked })} />
-      <div className="field-stack">
-        <span className="field-label">切换灵敏度</span>
-        <Segmented
-          label="切换灵敏度"
-          disabled={!autoSwitchActive}
-          value={sensitivity.preset}
-          onChange={(preset) => session.updateSettings({ autoSwitchSensitivity: { preset } })}
-          options={AUTO_SWITCH_SENSITIVITY_OPTIONS}
-        />
-        <p className="muted">{describeSensitivityPreset(sensitivity)}</p>
-        {sensitivity.preset === 'custom' && (
-          <div className={`auto-switch-custom ${!autoSwitchActive ? 'is-disabled' : ''}`.trim()}>
-            <Range
-              label="画面差异灵敏度"
-              value={sensitivity.visual}
-              min={AUTO_SWITCH_VISUAL_MIN}
-              max={AUTO_SWITCH_VISUAL_MAX}
-              step={AUTO_SWITCH_VISUAL_STEP}
-              disabled={!autoSwitchActive}
-              format={(value) => `${value}%（${describeVisualSensitivity(value)}）`}
-              onChange={(visual) => session.updateSettings({ autoSwitchSensitivity: { preset: 'custom', visual } })}
-            />
-            <Range
-              label="切至解说等待"
-              value={sensitivity.divergeSeconds}
-              min={AUTO_SWITCH_DIVERGE_MIN_SECONDS}
-              max={AUTO_SWITCH_DIVERGE_MAX_SECONDS}
-              step={AUTO_SWITCH_SECONDS_STEP}
-              disabled={!autoSwitchActive}
-              format={(value) => `${formatSensitivitySeconds(value)} 秒`}
-              onChange={(divergeSeconds) => session.updateSettings({ autoSwitchSensitivity: { preset: 'custom', divergeSeconds } })}
-            />
-            <Range
-              label="切回主画面等待"
-              value={sensitivity.recoverSeconds}
-              min={AUTO_SWITCH_RECOVER_MIN_SECONDS}
-              max={AUTO_SWITCH_RECOVER_MAX_SECONDS}
-              step={AUTO_SWITCH_SECONDS_STEP}
-              disabled={!autoSwitchActive || !settings.autoSwitchBackToOfficial}
-              format={(value) => `${formatSensitivitySeconds(value)} 秒`}
-              onChange={(recoverSeconds) => session.updateSettings({ autoSwitchSensitivity: { preset: 'custom', recoverSeconds } })}
-            />
-            <div className="auto-switch-custom-foot">
-              <p className="muted">灵敏度越高越容易触发切换；等待秒数越短响应越快</p>
-              <button
-                type="button"
-                className="btn-quiet small"
-                disabled={!autoSwitchActive || customAtDefault}
-                onClick={() => session.updateSettings({
-                  autoSwitchSensitivity: {
-                    preset: 'custom',
-                    visual: balancedDefaults.visual,
-                    divergeSeconds: balancedDefaults.divergeSeconds,
-                    recoverSeconds: balancedDefaults.recoverSeconds,
-                  },
-                })}
-              >
-                恢复标准值
-              </button>
-            </div>
-          </div>
-        )}
-      </div>
-      <Switch label="直播自动防漂移" detail="直播略微落后时后台静默微调速度追平，不影响双路对齐与手动回看"
-        checked={settings.liveAutoDriftCatchup}
-        onChange={(checked) => session.updateSettings({ liveAutoDriftCatchup: checked })} />
-      <Switch label="显示手动调整按钮" detail="在底栏显示「回退画面」、偏移数值与「回退解说」；关闭后仍可使用快捷键微调"
-        checked={settings.showManualAdjustControls}
-        onChange={(checked) => session.updateSettings({ showManualAdjustControls: checked })} />
-      <div className="field-stack">
-        <span className="field-label">单击步长</span>
-        <Segmented label="单击步长" value={settings.largeStepSeconds}
-          onChange={(seconds) => session.updateSettings({ largeStepSeconds: Math.max(seconds, settings.smallStepSeconds) })}
-          options={[2, 5, 10].map((value) => ({ value, label: `${value} 秒` }))} />
-      </div>
-      <div className="field-stack">
-        <span className="field-label">按住 Shift 步长</span>
-        <Segmented label="按住 Shift 步长" value={settings.smallStepSeconds}
-          onChange={(seconds) => session.updateSettings({ smallStepSeconds: seconds, largeStepSeconds: Math.max(seconds, settings.largeStepSeconds) })}
-          options={[0.1, 0.25, 0.5, 1].map((value) => ({ value, label: `${value} 秒` }))} />
-      </div>
-      <div className="field-stack">
-        <span className="field-label">保持对齐的跳转门槛</span>
-        <Segmented label="保持对齐的跳转门槛" value={settings.seekThresholdSeconds} onChange={(seconds) => session.setSeekThreshold(seconds)}
-          options={[0.5, 1, 1.5, 2].map((value) => ({ value, label: `${value} 秒` }))} />
-        <p className="muted">定时对齐时，偏差不超过此值会变速，不直接跳转</p>
-      </div>
-    </Group>
+          {pendingReloadRetentions.length > 0 && (
+            <p className="muted" role="status">
+              当前播放中的直播仍沿用 {pendingReloadRetentions.map((value) => `${value} 秒`).join(' / ')}缓存，重新载入后将使用新的 {retentionSeconds} 秒设置
+            </p>
+          )}
+        </div>
+      </Group>
+      <details
+        ref={compatRef}
+        className="fh-details"
+        open={compatOpen}
+        onToggle={(event) => setCompatOpen(event.currentTarget.open)}
+      >
+        <summary className="fh-summary">兼容与排障</summary>
+        <div className="fh-details-body">
+          <Decoding embedded onAttention={() => setCompatOpen(true)} />
+        </div>
+      </details>
+    </>
   )
 }
 
@@ -1409,6 +1316,27 @@ function Network(): React.ReactNode {
   const showClearCustomProxyAction = effectiveMedia.routing === 'custom'
     && savedMedia.proxyUrl !== ''
     && proxyDrafts.proxyUrl === ''
+  const platformProxyEnabled = isPlatformProxyEnabled(effectiveMedia, credentialsUnavailable?.proxyKeys)
+  const hasStoredPlatformProxy = Boolean(
+    savedMedia.youtubeProxyUrl
+    || savedMedia.twitchProxyUrl
+    || credentialsUnavailable?.proxyKeys.includes('youtubeProxyUrl')
+    || credentialsUnavailable?.proxyKeys.includes('twitchProxyUrl'),
+  )
+  const legacyAdvancedIssues = [
+    ...(effectiveMedia.fallbackDirect ? ['代理连接失败后允许直连'] : []),
+    ...(!effectiveMedia.allowPrivate ? ['已禁止访问本机和局域网'] : []),
+  ]
+  const handlePlatformProxyToggle = (enabled: boolean): void => {
+    if (!savedRef.current) return
+    if (!enabled) {
+      setFieldError('youtubeProxyUrl', undefined)
+      setFieldError('twitchProxyUrl', undefined)
+      updateProxyDraft('youtubeProxyUrl', undefined)
+      updateProxyDraft('twitchProxyUrl', undefined)
+    }
+    enqueuePatch({ media: { platformProxyEnabled: enabled } })
+  }
   return (
     <Group title="网络">
       <div className="row-split">
@@ -1491,28 +1419,39 @@ function Network(): React.ReactNode {
             />
           )}
           {effectiveMedia.routing === 'platform' && <>
-            <ProxyAddressField
-              label="YouTube 专用代理地址"
-              value={proxyValue('youtubeProxyUrl')}
-              savedValue={savedMedia.youtubeProxyUrl}
-              placeholder="留空则跟随系统代理，如 http://127.0.0.1:7890"
-              hint="用于 YouTube 与取流工具更新，支持 HTTP/HTTPS/SOCKS5"
-              disabled={false}
-              error={fieldErrors.youtubeProxyUrl}
-              onChange={value => handleProxyChange('youtubeProxyUrl', value)}
-              onCommit={() => commitProxy('youtubeProxyUrl')}
+            <Switch
+              label="为 YouTube / Twitch 单独指定代理"
+              detail="开启后可分别为 YouTube 与 Twitch 指定独立代理，关闭时跟随系统代理并保留已填地址"
+              checked={platformProxyEnabled}
+              onChange={handlePlatformProxyToggle}
             />
-            <ProxyAddressField
-              label="Twitch 专用代理地址"
-              value={proxyValue('twitchProxyUrl')}
-              savedValue={savedMedia.twitchProxyUrl}
-              placeholder="留空则跟随系统代理，如 http://127.0.0.1:7890"
-              hint="用于 Twitch 解析与拉流，支持 HTTP/HTTPS/SOCKS5"
-              disabled={false}
-              error={fieldErrors.twitchProxyUrl}
-              onChange={value => handleProxyChange('twitchProxyUrl', value)}
-              onCommit={() => commitProxy('twitchProxyUrl')}
-            />
+            {!platformProxyEnabled && hasStoredPlatformProxy && (
+              <p className="muted">已暂存专用代理地址，重新开启后自动恢复</p>
+            )}
+            {platformProxyEnabled && <>
+              <ProxyAddressField
+                label="YouTube 专用代理地址"
+                value={proxyValue('youtubeProxyUrl')}
+                savedValue={savedMedia.youtubeProxyUrl}
+                placeholder="留空则跟随系统代理，如 http://127.0.0.1:7890"
+                hint="用于 YouTube 与取流工具更新，支持 HTTP/HTTPS/SOCKS5"
+                disabled={false}
+                error={fieldErrors.youtubeProxyUrl}
+                onChange={value => handleProxyChange('youtubeProxyUrl', value)}
+                onCommit={() => commitProxy('youtubeProxyUrl')}
+              />
+              <ProxyAddressField
+                label="Twitch 专用代理地址"
+                value={proxyValue('twitchProxyUrl')}
+                savedValue={savedMedia.twitchProxyUrl}
+                placeholder="留空则跟随系统代理，如 http://127.0.0.1:7890"
+                hint="用于 Twitch 解析与拉流，支持 HTTP/HTTPS/SOCKS5"
+                disabled={false}
+                error={fieldErrors.twitchProxyUrl}
+                onChange={value => handleProxyChange('twitchProxyUrl', value)}
+                onCommit={() => commitProxy('twitchProxyUrl')}
+              />
+            </>}
           </>}
           <Switch
             label="Twitch 视频分片尝试直连"
@@ -1526,21 +1465,23 @@ function Network(): React.ReactNode {
             checked={effectiveMedia.youtubePreferLowBitrate}
             onChange={value => enqueuePatch({ media: { youtubePreferLowBitrate: value } })}
           />
-          <details className="fh-details">
-            <summary className="fh-summary">高级选项</summary>
-            <div className="fh-details-body">
-              <Switch
-                label="代理连接失败后允许直连"
-                checked={effectiveMedia.fallbackDirect}
-                onChange={value => enqueuePatch({ media: { fallbackDirect: value } })}
-              />
-              <Switch
-                label="允许媒体访问本机和局域网"
-                checked={effectiveMedia.allowPrivate}
-                onChange={value => enqueuePatch({ media: { allowPrivate: value } })}
-              />
+          {legacyAdvancedIssues.length > 0 && (
+            <div className="field-stack">
+              <p className="note-warn">
+                当前沿用旧版网络策略（{legacyAdvancedIssues.join('、')}）。如需切回标准默认行为，可点击恢复默认。
+              </p>
+              <div>
+                <button
+                  className="btn-quiet small"
+                  type="button"
+                  disabled={networkSaveQueue.saving}
+                  onClick={() => enqueuePatch({ media: { fallbackDirect: false, allowPrivate: true } })}
+                >
+                  恢复默认网络策略
+                </button>
+              </div>
             </div>
-          </details>
+          )}
         </div>
       )}
       {statusMessage && <p className="muted" role="status">{statusMessage}</p>}
@@ -1747,7 +1688,7 @@ function HardwareAccelerationSection({ state, verified, loadError, loadErrorDeta
   )
 }
 
-function Decoding(): React.ReactNode {
+function Decoding({ embedded = false, onAttention }: { embedded?: boolean; onAttention?: () => void } = {}): React.ReactNode {
   const windows = isWindows()
   const mounted = useMounted()
   const [state, setState] = useRemembered<DecoderPreferenceState | null>('decoder', null)
@@ -1757,6 +1698,25 @@ function Decoding(): React.ReactNode {
   const [error, setError, errorDetail] = useErrorState()
   const [loadError, setLoadError, loadErrorDetail] = useErrorState()
   const [hwLoadError, setHwLoadError, hwLoadErrorDetail] = useErrorState()
+  const onAttentionRef = useRef(onAttention)
+  onAttentionRef.current = onAttention
+  const needsAttention = Boolean(
+    state?.mode === 'software'
+    || state?.restartRequired
+    || state?.forcedByCommandLine
+    || state?.directComposition === 'disabled'
+    || state?.directCompositionRestartRequired
+    || state?.directCompositionForcedByCommandLine
+    || hwState?.safeModeActive
+    || hwState?.forcedByCommandLine
+    || hwState?.persistedSafeMode
+    || hwState?.recoveryPending
+    || loadError
+    || hwLoadError,
+  )
+  useLayoutEffect(() => {
+    if (needsAttention) onAttentionRef.current?.()
+  }, [needsAttention])
   const refresh = async (): Promise<void> => {
     setPending(true)
     setHwVerified(false)
@@ -1838,8 +1798,8 @@ function Decoding(): React.ReactNode {
     } finally { if (mounted.current) setPending(false) }
   }
   const hwDisabled = hwState?.enabled === false
-  return (
-    <Group title="解码">
+  const body = (
+    <>
       {!state && !loadError && <p className="muted" role="status">正在读取解码设置</p>}
       <Switch label="软件解码" detail="画面出现花屏、绿屏或黑屏时启用，重启应用后生效"
         checked={state?.mode === 'software'} disabled={pending || !state} onChange={(on) => void save({ mode: on ? 'software' : 'auto' })} />
@@ -1881,8 +1841,9 @@ function Decoding(): React.ReactNode {
       />
       {loadError && <ReadError error={loadError} detail={loadErrorDetail} onRetry={() => void refresh()} />}
       {error && <p className="form-error" role="alert"><ErrorText error={errorDetail ?? error} message={error} /></p>}
-    </Group>
+    </>
   )
+  return embedded ? body : <Group title="解码">{body}</Group>
 }
 
 const SOURCE_NAME = { external: '自定义', managed: '已更新', bundled: '内置', PATH: '系统' } as const
@@ -2130,7 +2091,17 @@ export function Tools({ onOpenNetwork }: { onOpenNetwork?: () => void } = {}): R
   }
   const update = status?.update
   const egress = status?.updateEgress
+  const ytdlpTool = status?.tools.find((tool) => tool.name === 'yt-dlp')
+  const secondaryTools = status?.tools.filter((tool) => tool.name !== 'yt-dlp') ?? []
   const showProvider = Boolean(status?.provider && (status.tools.length > 0 || status.provider.version))
+  const hasExternalFfmpeg = Boolean(status?.tools.some((tool) => tool.name === 'ffmpeg' && tool.source !== 'bundled'))
+  const hasStallDiagnostics = Boolean(playbackDiagnostics.official || playbackDiagnostics.commentary)
+  const hasSecondaryDetails = secondaryTools.length > 0 || showProvider || Boolean(egress) || hasExternalFfmpeg || hasStallDiagnostics
+  const secondaryNeedsAttention = Boolean(egress?.problem || hasExternalFfmpeg || hasStallDiagnostics)
+  const [detailsOpen, setDetailsOpen] = useState(secondaryNeedsAttention)
+  useLayoutEffect(() => {
+    if (secondaryNeedsAttention) setDetailsOpen(true)
+  }, [secondaryNeedsAttention])
   const rollbackSummary = status?.externalYtdlp
     ? '当前使用自定义 yt-dlp，在线更新与版本回滚不会覆盖自定义路径'
     : update?.activeVersion
@@ -2141,48 +2112,33 @@ export function Tools({ onOpenNetwork }: { onOpenNetwork?: () => void } = {}): R
   const retryRestoreTarget = lastFailedAction === 'previous' || lastFailedAction === 'bundled' ? lastFailedAction : undefined
   const retryLabel = retryRestoreTarget === 'previous' ? '重试恢复上一版本' : retryRestoreTarget === 'bundled' ? '重试恢复内置版本' : '重试更新'
   const showNetworkShortcut = Boolean(onOpenNetwork && !retryRestoreTarget && isNetworkRelatedUpdateError(update?.errorReason))
+  const showRestorePrevious = Boolean(update?.previousVersion)
+  const showRestoreBundled = Boolean(update?.activeVersion && status?.canRestoreBundled !== false)
   return (
     <Group title="取流工具">
       {!status && !loadError && <p className="muted" role="status">正在读取取流工具状态</p>}
       {status?.tools.length === 0 && !loadError && <p className="muted">暂无取流工具</p>}
-      <dl className="facts">
-        {status?.tools.map((tool) => (
-          <div key={tool.name}><dt>{tool.name}</dt><dd className="num">{tool.version}<span className="muted"> · {SOURCE_NAME[tool.source]}</span></dd></div>
-        ))}
-        {showProvider && status?.provider && (
+      {ytdlpTool && (
+        <dl className="facts">
           <div>
-            <dt>bgutil-ytdlp-pot-provider</dt>
-            <dd className="num">
-              {status.provider.available ? (
-                status.provider.source === 'external'
-                  ? <>{status.provider.version && status.provider.version !== '外部配置' ? status.provider.version : '已启用'}<span className="muted"> · 外部配置</span></>
-                  : <>{status.provider.version || '已就绪'}<span className="muted"> · 内置</span></>
-              ) : '不可用'}
-            </dd>
+            <dt>{ytdlpTool.name}</dt>
+            <dd className="num">{ytdlpTool.version}<span className="muted"> · {SOURCE_NAME[ytdlpTool.source]}</span></dd>
           </div>
-        )}
-        {egress && (
-          <div>
-            <dt>更新代理出口</dt>
-            <dd className={egress.problem ? 'note-warn' : undefined}>{egress.label}</dd>
-          </div>
-        )}
-      </dl>
-      {status?.tools.some((tool) => tool.name === 'ffmpeg' && tool.source !== 'bundled') && (
-        <p className="note-warn">正在使用外部 ffmpeg，请确认它会校验 HTTPS 证书</p>
-      )}
-      {egress?.detail && (
-        <p className={egress.problem ? 'note-warn' : 'muted'}>{egress.detail}</p>
+        </dl>
       )}
       {rollbackSummary && <p className="muted">{rollbackSummary}</p>}
       <div className="tool-update-slot">
         <div className="row-end">
-          <button type="button" className="btn-quiet small" disabled={running || !update?.previousVersion}
-            title={update?.previousVersion ? `恢复至上一版本 ${update.previousVersion}` : undefined}
-            onClick={() => void act('previous')}>恢复上一版本</button>
-          <button type="button" className="btn-quiet small" disabled={running || !update?.activeVersion || status?.canRestoreBundled === false}
-            title={status?.bundledYtdlpVersion ? `恢复至内置版本 ${status.bundledYtdlpVersion}` : undefined}
-            onClick={() => void act('bundled')}>恢复内置版本</button>
+          {showRestorePrevious && (
+            <button type="button" className="btn-quiet small" disabled={running}
+              title={`恢复至上一版本 ${update!.previousVersion}`}
+              onClick={() => void act('previous')}>恢复上一版本</button>
+          )}
+          {showRestoreBundled && (
+            <button type="button" className="btn-quiet small" disabled={running}
+              title={status?.bundledYtdlpVersion ? `恢复至内置版本 ${status.bundledYtdlpVersion}` : undefined}
+              onClick={() => void act('bundled')}>恢复内置版本</button>
+          )}
           <button type="button" className="btn-solid small" disabled={running || !status} onClick={() => void act()}>更新 yt-dlp</button>
         </div>
         <ToolUpdateProgressCollapse
@@ -2219,15 +2175,55 @@ export function Tools({ onOpenNetwork }: { onOpenNetwork?: () => void } = {}): R
       )}
       {loadError && <ReadError error={loadError} detail={loadErrorDetail} onRetry={() => void refresh()} />}
       {error && <p className="form-error" role="alert"><ErrorText error={errorDetail ?? error} message={error} /></p>}
-      {(playbackDiagnostics.official || playbackDiagnostics.commentary) && <dl className="facts">
-        {(['official', 'commentary'] as const).map(role => {
-          const stall = playbackDiagnostics[role]
-          return stall && <div key={role}>
-            <dt>{role === 'official' ? '画面' : '解说'}最近卡顿</dt>
-            <dd>{(stall.durationMs / 1000).toFixed(1)} 秒{stall.ongoing ? '（尚未恢复）' : ''}，{stall.hint}</dd>
+      {hasSecondaryDetails && (
+        <details
+          className="fh-details"
+          open={detailsOpen}
+          onToggle={(event) => setDetailsOpen(event.currentTarget.open)}
+        >
+          <summary className="fh-summary">组件与诊断详情</summary>
+          <div className="fh-details-body">
+            <dl className="facts">
+              {secondaryTools.map((tool) => (
+                <div key={tool.name}><dt>{tool.name}</dt><dd className="num">{tool.version}<span className="muted"> · {SOURCE_NAME[tool.source]}</span></dd></div>
+              ))}
+              {showProvider && status?.provider && (
+                <div>
+                  <dt>bgutil-ytdlp-pot-provider</dt>
+                  <dd className="num">
+                    {status.provider.available ? (
+                      status.provider.source === 'external'
+                        ? <>{status.provider.version && status.provider.version !== '外部配置' ? status.provider.version : '已启用'}<span className="muted"> · 外部配置</span></>
+                        : <>{status.provider.version || '已就绪'}<span className="muted"> · 内置</span></>
+                    ) : '不可用'}
+                  </dd>
+                </div>
+              )}
+              {egress && (
+                <div>
+                  <dt>更新代理出口</dt>
+                  <dd className={egress.problem ? 'note-warn' : undefined}>{egress.label}</dd>
+                </div>
+              )}
+            </dl>
+            {hasExternalFfmpeg && (
+              <p className="note-warn">正在使用外部 ffmpeg，请确认它会校验 HTTPS 证书</p>
+            )}
+            {egress?.detail && (
+              <p className={egress.problem ? 'note-warn' : 'muted'}>{egress.detail}</p>
+            )}
+            {hasStallDiagnostics && <dl className="facts">
+              {(['official', 'commentary'] as const).map(role => {
+                const stall = playbackDiagnostics[role]
+                return stall && <div key={role}>
+                  <dt>{role === 'official' ? '画面' : '解说'}最近卡顿</dt>
+                  <dd>{(stall.durationMs / 1000).toFixed(1)} 秒{stall.ongoing ? '（尚未恢复）' : ''}，{stall.hint}</dd>
+                </div>
+              })}
+            </dl>}
           </div>
-        })}
-      </dl>}
+        </details>
+      )}
     </Group>
   )
 }

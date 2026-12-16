@@ -2,7 +2,7 @@ import type { StreamId } from './streamIdentity'
 import type { ResolvedStream, YouTubeLowBitrateCodec } from '../server/platforms'
 import type { OpenStreamInput, StreamSessionView, StreamSessionsSnapshot } from './streamSessions'
 import type { PipOptions, PipReport, PipState } from './pipManager'
-import type { CaptureExport, GifOptions, GifRecording, MediaCapture } from './mediaCapture'
+import type { CaptureExport, GifOptions, GifRecording, MediaCapture, VideoRecording, VideoRecordingOptions } from './mediaCapture'
 import type { AutomationSnapshot, CreateAutomation } from './automationManager'
 import type { ActivityPreferences } from './activityPreferences'
 import type { DouyuRenewalPlan } from '../server/douyu/renewalTypes'
@@ -31,6 +31,10 @@ export interface BackendMethods {
   appendGifFrame: { args: { id: string; index: number; png: string }; result: GifRecording }
   finishGifRecording: { args: { id: string }; result: CaptureExport }
   cancelGifRecording: { args: { id: string }; result: { cancelled: boolean } }
+  beginVideoRecording: { args: VideoRecordingOptions; result: VideoRecording }
+  appendVideoChunk: { args: { id: string; index: number; chunk: Uint8Array }; result: VideoRecording }
+  finishVideoRecording: { args: { id: string }; result: CaptureExport }
+  cancelVideoRecording: { args: { id: string }; result: { cancelled: boolean } }
   getDouyuAutomations: { args: undefined; result: AutomationSnapshot }
   createDouyuAutomation: { args: CreateAutomation; result: AutomationSnapshot }
   startDouyuAutomation: { args: { id: string }; result: AutomationSnapshot }
@@ -59,7 +63,9 @@ export const BACKEND_METHODS = [
   'openAppReleasePage',
   'getStreamSessions', 'openStreamSession', 'closeStreamSession', 'switchStreamSessionQuality', 'restartStreamSession', 'getStreamPlayback',
   'getEnhancedPip', 'openEnhancedPip', 'setEnhancedPipOptions', 'closeEnhancedPip', 'recoverEnhancedPip', 'reportEnhancedPip',
-  'getCaptureState', 'setCaptureEnabled', 'savePlaybackScreenshot', 'beginGifRecording', 'appendGifFrame', 'finishGifRecording', 'cancelGifRecording',
+  'getCaptureState', 'setCaptureEnabled', 'savePlaybackScreenshot',
+  'beginGifRecording', 'appendGifFrame', 'finishGifRecording', 'cancelGifRecording',
+  'beginVideoRecording', 'appendVideoChunk', 'finishVideoRecording', 'cancelVideoRecording',
   'getDouyuAutomations', 'createDouyuAutomation', 'startDouyuAutomation', 'pauseDouyuAutomation', 'removeDouyuAutomation',
   'getDouyuActivityOptions', 'setDouyuActivityOptions', 'previewDouyuRenewalEqual',
   'getDouyuInventory', 'getDouyuGiftCatalog', 'previewDouyuInventoryGift', 'previewDouyuPurchaseGift', 'executeDouyuGiftPlan', 'cancelDouyuGiftPlan',

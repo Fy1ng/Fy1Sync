@@ -21,10 +21,23 @@ test('网络设置精简自动保存，并在重启后保留', async () => {
     await expect(settings.getByRole('switch', { name: '校验取流服务器证书' })).toHaveCount(0)
     await expect(settings.getByRole('spinbutton', { name: '请求超时秒数' })).toHaveCount(0)
 
-    // 展开高级选项核对默认开关
-    await settings.getByText('高级选项', { exact: true }).click()
-    await expect(settings.getByRole('switch', { name: /^代理连接失败后允许直连/ })).not.toBeChecked()
-    await expect(settings.getByRole('switch', { name: /^允许媒体访问本机和局域网/ })).toBeChecked()
+    // 已移除高级选项折叠区；平台专用代理默认收起
+    await expect(settings.getByText('高级选项', { exact: true })).toHaveCount(0)
+    await expect(settings.getByRole('switch', { name: /^代理连接失败后允许直连/ })).toHaveCount(0)
+    await expect(settings.getByRole('switch', { name: /^允许媒体访问本机和局域网/ })).toHaveCount(0)
+    await expect(settings.getByRole('switch', { name: /^为 YouTube \/ Twitch 单独指定代理/ })).not.toBeChecked()
+    await expect(settings.getByRole('textbox', { name: 'YouTube 专用代理地址' })).toHaveCount(0)
+
+    // 开启平台专用代理、填地址后关闭开关，验证地址保留在磁盘且重启后可恢复
+    await settings.getByRole('switch', { name: /^为 YouTube \/ Twitch 单独指定代理/ }).locator('..').click()
+    const ytProxy = settings.getByRole('textbox', { name: 'YouTube 专用代理地址' })
+    await expect(ytProxy).toBeVisible()
+    await ytProxy.fill('http://127.0.0.1:17891')
+    await ytProxy.press('Enter')
+    await expect(settings.getByText('已自动保存', { exact: true })).toBeVisible()
+    await settings.getByRole('switch', { name: /^为 YouTube \/ Twitch 单独指定代理/ }).locator('..').click()
+    await expect(settings.getByRole('textbox', { name: 'YouTube 专用代理地址' })).toHaveCount(0)
+    await expect(settings.getByText('已暂存专用代理地址，重新开启后自动恢复', { exact: true })).toBeVisible()
 
     // 切换开关立即自动保存
     await settings.getByRole('switch', { name: /^国内平台直接连接/ }).locator('..').click()
@@ -34,7 +47,6 @@ test('网络设置精简自动保存，并在重启后保留', async () => {
     })).toBe('system')
 
     await settings.getByRole('switch', { name: /^Twitch 视频分片尝试直连/ }).locator('..').click()
-    await settings.getByRole('switch', { name: /^代理连接失败后允许直连/ }).locator('..').click()
 
     // 切换自定义代理并填写地址后失焦自动保存
     await settings.getByRole('combobox', { name: '取流连接方式' }).selectOption('custom')
@@ -48,21 +60,22 @@ test('网络设置精简自动保存，并在重启后保留', async () => {
     })).toMatchObject({
       routing: 'custom',
       proxyUrl: 'http://127.0.0.1:17890',
+      platformProxyEnabled: false,
+      youtubeProxyUrl: 'http://127.0.0.1:17891',
       twitchDirectSegments: true,
-      fallbackDirect: true,
-      allowPrivate: true,
     })
 
-    // 重启应用后核对全部已自动保存的配置
+    // 重启应用后核对全部已自动保存的配置，并验证平台专用代理重开后自动恢复
     await running.restart()
     const restored = await openSettings(running.page, '网络')
     await expect(restored.getByRole('combobox', { name: '取流连接方式' })).toHaveValue('custom')
     await expect(restored.getByRole('switch', { name: /^国内平台直接连接/ })).not.toBeChecked()
     await expect(restored.getByRole('textbox', { name: '取流代理地址' })).toHaveValue('http://127.0.0.1:17890')
     await expect(restored.getByRole('switch', { name: /^Twitch 视频分片尝试直连/ })).toBeChecked()
-    await restored.getByText('高级选项', { exact: true }).click()
-    await expect(restored.getByRole('switch', { name: /^代理连接失败后允许直连/ })).toBeChecked()
-    await expect(restored.getByRole('switch', { name: /^允许媒体访问本机和局域网/ })).toBeChecked()
+    await restored.getByRole('combobox', { name: '取流连接方式' }).selectOption('platform')
+    await expect(restored.getByText('已暂存专用代理地址，重新开启后自动恢复', { exact: true })).toBeVisible()
+    await restored.getByRole('switch', { name: /^为 YouTube \/ Twitch 单独指定代理/ }).locator('..').click()
+    await expect(restored.getByRole('textbox', { name: 'YouTube 专用代理地址' })).toHaveValue('http://127.0.0.1:17891')
     await running.page.screenshot({ path: '.runtime-cache/media-network-settings.png' })
   } finally { await running.close() }
 })
@@ -72,6 +85,7 @@ test('网络设置校验非法代理地址不落盘，且切页与关闭不再�
   try {
     await dismissOnboarding(running.page)
     const settings = await openSettings(running.page, '网络')
+    await settings.getByRole('switch', { name: /^为 YouTube \/ Twitch 单独指定代理/ }).locator('..').click()
     const ytProxy = settings.getByRole('textbox', { name: 'YouTube 专用代理地址' })
     await ytProxy.fill('socks4://127.0.0.1:1080')
     await ytProxy.press('Enter')
@@ -81,9 +95,9 @@ test('网络设置校验非法代理地址不落盘，且切页与关闭不再�
     expect(savedBefore.ok && savedBefore.value.media?.youtubeProxyUrl).toBeUndefined()
 
     // 切换分页与关闭设置窗口无任何未保存弹窗拦截
-    await settings.getByRole('tablist', { name: '通用', exact: true }).getByRole('tab', { name: '解码', exact: true }).click()
+    await settings.getByRole('tablist', { name: '通用', exact: true }).getByRole('tab', { name: '播放与对齐', exact: true }).click()
     await expect(settings.getByRole('alertdialog')).toHaveCount(0)
-    await expect(settings.getByRole('tabpanel', { name: '解码', exact: true })).toBeVisible()
+    await expect(settings.getByRole('tabpanel', { name: '播放与对齐', exact: true })).toBeVisible()
     await settings.getByRole('button', { name: '关闭', exact: true }).click()
     await expect(settings).not.toBeVisible()
   } finally { await running.close() }

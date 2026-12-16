@@ -305,10 +305,8 @@ export function MatchMethodSelect(): React.ReactNode {
 
 export function AutoAlign({
   onOpenFrameSettings,
-  onOpenAlignSettings,
 }: {
   onOpenFrameSettings?: () => void
-  onOpenAlignSettings?: () => void
 } = {}): React.ReactNode {
   const session = useSession()
   const snapshot = useSessionSnapshot()
@@ -389,21 +387,12 @@ export function AutoAlign({
               <div className="align-sensitivity">
                 <Segmented
                   label="切换灵敏度"
-                  value={settings.autoSwitchSensitivity.preset}
+                  value={settings.autoSwitchSensitivity.preset === 'custom' ? 'balanced' : settings.autoSwitchSensitivity.preset}
                   onChange={(preset) => session.updateSettings({ autoSwitchSensitivity: { preset } })}
                   options={AUTO_SWITCH_SENSITIVITY_OPTIONS}
                 />
                 <div className="align-sensitivity-meta">
                   <span>{formatCompactSensitivitySummary(settings.autoSwitchSensitivity, settings.autoSwitchBackToOfficial)}</span>
-                  {settings.autoSwitchSensitivity.preset === 'custom' && onOpenAlignSettings && (
-                    <button
-                      type="button"
-                      className="btn-quiet small"
-                      onClick={() => { menu.close(); onOpenAlignSettings() }}
-                    >
-                      微调参数
-                    </button>
-                  )}
                 </div>
               </div>
             )}

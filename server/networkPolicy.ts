@@ -1,6 +1,6 @@
 import { StreamFailureError } from './networkFailure'
 import type { PlatformKind } from './platforms/types'
-import { DEFAULT_MEDIA_NETWORK, validMediaProxyUrl, type MediaNetworkOptions, type UnavailableMediaCredentials } from './mediaNetworkOptions'
+import { activePlatformProxyUrl, DEFAULT_MEDIA_NETWORK, isPlatformProxyEnabled, validMediaProxyUrl, type MediaNetworkOptions, type UnavailableMediaCredentials } from './mediaNetworkOptions'
 import { SCHEDULE_RELAY_HOST, SYNC_RELAY_HOST } from './config'
 import type { HlsResourceKind } from './hlsRewrite'
 
@@ -174,7 +174,8 @@ export class NetworkPolicy {
           nonRetryable: true,
         })
       }
-      if (media.routing === 'platform' && platform === 'youtube' && (unavailable.all || unavailable.proxyKeys.includes('youtubeProxyUrl'))) {
+      const platformProxyOn = isPlatformProxyEnabled(media, unavailable.proxyKeys)
+      if (media.routing === 'platform' && platformProxyOn && platform === 'youtube' && (unavailable.all || unavailable.proxyKeys.includes('youtubeProxyUrl'))) {
         return new StreamFailureError({
           stage: 'proxy',
           code: 'network-credentials-unavailable',
@@ -182,7 +183,7 @@ export class NetworkPolicy {
           nonRetryable: true,
         })
       }
-      if (media.routing === 'platform' && platform === 'twitch' && (unavailable.all || unavailable.proxyKeys.includes('twitchProxyUrl'))) {
+      if (media.routing === 'platform' && platformProxyOn && platform === 'twitch' && (unavailable.all || unavailable.proxyKeys.includes('twitchProxyUrl'))) {
         return new StreamFailureError({
           stage: 'proxy',
           code: 'network-credentials-unavailable',
@@ -205,7 +206,9 @@ export class NetworkPolicy {
     const platformNetwork = this.context(platform)
     const memo = new Map<string, Promise<NetworkRoute>>()
     const directCooldown = new Map<string, number>()
-    const platformProxy = platform === 'youtube' ? media.youtubeProxyUrl : platform === 'twitch' ? media.twitchProxyUrl : undefined
+    const platformProxy = platform === 'youtube' || platform === 'twitch'
+      ? activePlatformProxyUrl(media, platform)
+      : undefined
     const baseRouteFor = (url: string): Promise<NetworkRoute> => {
       let route = memo.get(url)
       if (!route) {

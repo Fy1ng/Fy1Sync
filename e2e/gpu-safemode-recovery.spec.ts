@@ -50,8 +50,9 @@ test('StartupGuard safe mode is visible in Decoding settings and recovers hardwa
       },
     })
 
-    const settings = await openSettings(running.page, '解码')
-    const region = settings.getByRole('region', { name: '解码', exact: true })
+    const settings = await openSettings(running.page, '播放与对齐')
+    const region = settings.locator('details').filter({ hasText: '兼容与排障' })
+    await expect(region).toHaveAttribute('open', '')
     await expect(region.getByText('当前处于安全兼容模式（已禁用硬件加速），可能导致高 CPU 占用或播放卡顿')).toBeVisible()
     await expect(region.getByText(/此前检测到 GPU 进程多次异常退出/)).toBeVisible()
 
@@ -77,8 +78,10 @@ test('StartupGuard safe mode is visible in Decoding settings and recovers hardwa
       },
     })
 
-    const settingsAfter = await openSettings(running.page, '解码')
-    const regionAfter = settingsAfter.getByRole('region', { name: '解码', exact: true })
+    const settingsAfter = await openSettings(running.page, '播放与对齐')
+    const regionAfter = settingsAfter.locator('details').filter({ hasText: '兼容与排障' })
+    await expect(regionAfter).not.toHaveAttribute('open', '')
+    await regionAfter.locator('summary').click()
     await expect(regionAfter.getByText('已启用', { exact: true })).toBeVisible({ timeout: 8_000 })
     await expect(regionAfter.locator('.note-warn')).toHaveCount(0)
   } finally {

@@ -23,6 +23,7 @@ export interface MediaNetworkOptions {
   maxExtraStreams?: number
   youtubeProxyUrl?: string
   twitchProxyUrl?: string
+  platformProxyEnabled?: boolean
   twitchDirectSegments?: boolean
   youtubePreferLowBitrate?: boolean
   /** Experimental opt-in: sub-second CMAF/LL-HLS local DVR buffering for continuous streams (default false). */
@@ -38,7 +39,7 @@ export const DEFAULT_MEDIA_NETWORK: Readonly<MediaNetworkOptions> = Object.freez
 
 export const OPTIONAL_MEDIA_PROXY_KEYS = ['youtubeProxyUrl', 'twitchProxyUrl'] as const
 export type OptionalMediaProxyKey = (typeof OPTIONAL_MEDIA_PROXY_KEYS)[number]
-export const OPTIONAL_MEDIA_BOOLEAN_KEYS = ['twitchDirectSegments', 'youtubePreferLowBitrate', 'lowLatencyLocalBuffer'] as const
+export const OPTIONAL_MEDIA_BOOLEAN_KEYS = ['twitchDirectSegments', 'youtubePreferLowBitrate', 'lowLatencyLocalBuffer', 'platformProxyEnabled'] as const
 export type OptionalMediaBooleanKey = (typeof OPTIONAL_MEDIA_BOOLEAN_KEYS)[number]
 export const PROXY_URL_KEYS = ['proxyUrl', 'youtubeProxyUrl', 'twitchProxyUrl'] as const
 export type ProxyUrlKey = (typeof PROXY_URL_KEYS)[number]
@@ -60,7 +61,29 @@ export function isOptionalMediaProxyKey(key: string): key is OptionalMediaProxyK
 }
 
 export function isOptionalMediaBooleanKey(key: string): key is OptionalMediaBooleanKey {
-  return key === 'twitchDirectSegments' || key === 'youtubePreferLowBitrate' || key === 'lowLatencyLocalBuffer'
+  return key === 'twitchDirectSegments' || key === 'youtubePreferLowBitrate' || key === 'lowLatencyLocalBuffer' || key === 'platformProxyEnabled'
+}
+
+export function isPlatformProxyEnabled(
+  media: Readonly<MediaNetworkOptions> | undefined,
+  unavailableProxyKeys?: readonly ProxyUrlKey[],
+): boolean {
+  if (!media) return false
+  if (typeof media.platformProxyEnabled === 'boolean') return media.platformProxyEnabled
+  return Boolean(
+    media.youtubeProxyUrl
+    || media.twitchProxyUrl
+    || unavailableProxyKeys?.some(key => key === 'youtubeProxyUrl' || key === 'twitchProxyUrl'),
+  )
+}
+
+export function activePlatformProxyUrl(
+  media: Readonly<MediaNetworkOptions> | undefined,
+  platform: 'youtube' | 'twitch',
+): string | undefined {
+  if (!media || media.routing !== 'platform' || !isPlatformProxyEnabled(media)) return undefined
+  const value = platform === 'youtube' ? media.youtubeProxyUrl : media.twitchProxyUrl
+  return value || undefined
 }
 
 export function isOptionalMediaOptionKey(key: string): key is OptionalMediaProxyKey | OptionalMediaBooleanKey {
@@ -108,6 +131,10 @@ export function normalizeMediaNetwork(media: MediaNetworkOptions): MediaNetworkO
     if (normalized[key] === '' || normalized[key] === undefined) delete normalized[key]
   }
   for (const key of OPTIONAL_MEDIA_BOOLEAN_KEYS) {
+    if (key === 'platformProxyEnabled') {
+      if (normalized[key] === undefined) delete normalized[key]
+      continue
+    }
     if (normalized[key] === false || normalized[key] === undefined) delete normalized[key]
   }
   return normalized

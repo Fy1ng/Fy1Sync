@@ -12,7 +12,6 @@
 
 import type { DanmakuArea } from '../core/danmakuLanes'
 import { DEFAULT_FILTER_SETTINGS, type DanmakuFilterSettings } from '../core/danmakuFilter'
-import { normalizeSteps } from '../ui/controls/manualOffset'
 import type { RoiRect } from '../core/profileSchema'
 import {
   DEFAULT_BUFFER_RETENTION_SECONDS,
@@ -187,12 +186,10 @@ function maxLines(value: unknown): number {
   return Math.min(500, rounded)
 }
 
-function steps(stored: Partial<AppSettings>): Pick<AppSettings, 'smallStepSeconds' | 'largeStepSeconds'> {
-  const { small, large } = normalizeSteps(stored.smallStepSeconds, stored.largeStepSeconds, {
-    small: DEFAULT_SETTINGS.smallStepSeconds,
-    large: DEFAULT_SETTINGS.largeStepSeconds,
-  })
-  return { smallStepSeconds: small, largeStepSeconds: large }
+function normalizedAutoSwitchPreset(raw: unknown): AutoSwitchSensitivitySettings {
+  const normalized = normalizeAutoSwitchSensitivity(raw)
+  if (normalized.preset === 'custom') return { ...DEFAULT_AUTO_SWITCH_SENSITIVITY }
+  return normalized
 }
 
 /** Fill in whatever a stored blob does not supply, field by field. */
@@ -225,7 +222,9 @@ export function mergeSettings(raw: unknown): AppSettings {
       commentary: boolean(stored.muted?.commentary, defaults.muted.commentary),
     },
     audioRole: stored.audioRole === 'official' ? 'official' : 'commentary',
-    ...steps(stored),
+    // Fixed best defaults for removed alignment fine-tuning UI controls.
+    smallStepSeconds: defaults.smallStepSeconds,
+    largeStepSeconds: defaults.largeStepSeconds,
     shortcutsEnabled: boolean(stored.shortcutsEnabled, defaults.shortcutsEnabled),
     shortcuts: normalizeShortcuts(stored.shortcuts),
     danmaku: {
@@ -249,9 +248,9 @@ export function mergeSettings(raw: unknown): AppSettings {
     // The sync design fixes the interval choices at 15/30/60 s.
     autoSyncIntervalSeconds: clamp(stored.autoSyncIntervalSeconds, 10, 600, 30),
     autoSwitchCommentary: boolean(stored.autoSwitchCommentary, defaults.autoSwitchCommentary),
-    autoSwitchBackToOfficial: boolean(stored.autoSwitchBackToOfficial, defaults.autoSwitchBackToOfficial),
-    autoSwitchSensitivity: normalizeAutoSwitchSensitivity(stored.autoSwitchSensitivity),
-    liveAutoDriftCatchup: boolean(stored.liveAutoDriftCatchup, defaults.liveAutoDriftCatchup),
+    autoSwitchBackToOfficial: defaults.autoSwitchBackToOfficial,
+    autoSwitchSensitivity: normalizedAutoSwitchPreset(stored.autoSwitchSensitivity),
+    liveAutoDriftCatchup: defaults.liveAutoDriftCatchup,
     showManualAdjustControls: boolean(stored.showManualAdjustControls, defaults.showManualAdjustControls),
     savedRoomSystemNotice: boolean(stored.savedRoomSystemNotice, defaults.savedRoomSystemNotice),
     recognitionMode: stored.recognitionMode === 'audio' ? 'audio' : 'frame-hash',
@@ -265,7 +264,7 @@ export function mergeSettings(raw: unknown): AppSettings {
     basicClockMemory: normalizeBasicClockMemory(stored.basicClockMemory),
     // Only 2 s and 3 s windows are offered; anything else came from a bad blob.
     detectWindowSeconds: stored.detectWindowSeconds === 2 ? 2 : 3,
-    seekThresholdSeconds: clamp(stored.seekThresholdSeconds, 0.2, 2, 0.5),
+    seekThresholdSeconds: defaults.seekThresholdSeconds,
     bufferRetentionSeconds: normalizeBufferRetentionSeconds(stored.bufferRetentionSeconds, defaults.bufferRetentionSeconds),
     sidebarVisible: boolean(stored.sidebarVisible, defaults.sidebarVisible),
     autoHighestQuality,

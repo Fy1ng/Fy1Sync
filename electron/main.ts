@@ -1,5 +1,6 @@
 import { systemProxyMode } from './systemProxy'
 import { DEBUG_BUILD } from '../src/core/buildMode'
+import { isPlatformProxyEnabled } from '../server/mediaNetworkOptions'
 import { NetworkPolicy, installNetworkPolicy } from '../server/networkPolicy'
 import { NetworkPreferences } from './networkPreferences'
 import { installExternalNavigation } from './externalNavigation'
@@ -571,7 +572,8 @@ async function start(): Promise<void> {
       const media = preferences.mediaOptions()
       const unavailable = preferences.unavailableCredentials()
       if ((media.routing === 'custom' && (unavailable.all || unavailable.proxyKeys.includes('proxyUrl')))
-        || (media.routing === 'platform' && (unavailable.all || unavailable.proxyKeys.includes('youtubeProxyUrl')))) {
+        || (media.routing === 'platform' && isPlatformProxyEnabled(media, unavailable.proxyKeys)
+          && (unavailable.all || unavailable.proxyKeys.includes('youtubeProxyUrl')))) {
         return { kind: 'unsupported' }
       }
       return resolveLoginBrowserProxy(media, platform)
@@ -1119,8 +1121,10 @@ async function start(): Promise<void> {
       const scope = senderContext.getStore()
       const owner = resolveOwnerWindow(scope)
       if (scope !== undefined && !owner) return null
-      const dialogOptions = { title: kind === 'png' ? '保存播放截图' : '保存 GIF',
-        defaultPath: `Fy1Sync-${Date.now()}.${kind}`, filters: [{ name: kind.toUpperCase(), extensions: [kind] }] }
+      const title = kind === 'png' ? '保存播放截图' : kind === 'gif' ? '保存 GIF' : '保存录屏'
+      const filterName = kind === 'mp4' ? 'MP4 视频' : kind === 'webm' ? 'WebM 视频' : kind.toUpperCase()
+      const dialogOptions = { title,
+        defaultPath: `Fy1Sync-${Date.now()}.${kind}`, filters: [{ name: filterName, extensions: [kind] }] }
       const result = owner ? await dialog.showSaveDialog(owner, dialogOptions) : await dialog.showSaveDialog(dialogOptions)
       return result.canceled || !result.filePath ? null : result.filePath
     },
@@ -1585,7 +1589,11 @@ async function start(): Promise<void> {
       },
     } : {}),
     windowForContents: sender => BrowserWindow.fromWebContents(sender),
-    onWindowReleased: id => { backend?.watch.releaseSender(id); platformRooms?.releaseSender(id) },
+    onWindowReleased: id => {
+      backend?.watch.releaseSender(id)
+      platformRooms?.releaseSender(id)
+      void backend?.capture.releaseSender(id).catch(() => {})
+    },
     onMainRoomChanged: room => platformRooms?.select(room),
     resolveBilibiliRoom: async room => {
       if (bilibiliSendFixture?.enabled) return bilibiliSendFixture.resolveRoomNumber(room)

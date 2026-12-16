@@ -1537,8 +1537,8 @@ export function SourceIssue({ role, className }: { role: SourceRole; className?:
             </button>
           )}
           {actions.canOpenDecoding && (
-            <button type="button" className="btn-quiet small" onClick={() => loader.openSettings?.({ section: 'general', general: 'decoding' })}>
-              解码设置
+            <button type="button" className="btn-quiet small" onClick={() => loader.openSettings?.({ section: 'general', general: 'playback', focusCompat: Date.now() })}>
+              兼容与解码设置
             </button>
           )}
           {actions.canRetryPlain && (

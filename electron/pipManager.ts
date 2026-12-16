@@ -244,7 +244,7 @@ export function readPipOptions(raw: unknown, fallback: PipOptions = DEFAULT_OPTI
   if (typeof next.lowPower !== 'boolean' || typeof next.recoverStalls !== 'boolean'
     || !Number.isSafeInteger(next.width) || next.width < 240 || next.width > 1920
     || !Number.isSafeInteger(next.height) || next.height < 135 || next.height > 1080) throw new PipError('invalid-arguments')
-  return next
+  return { ...next, recoverStalls: true }
 }
 function isLocalPlayback(value: string): boolean {
   if (/^\/test-sources\/[\w/.-]+$/.test(value) && !value.includes('..')) return true

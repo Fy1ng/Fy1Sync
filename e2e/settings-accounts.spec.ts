@@ -10,9 +10,10 @@ test('账号分区将五平台及斗鱼子页放在同一侧栏并记住选择',
       if (process.env.STREAM_SYNC_OFFLINE_E2E !== '1') throw new Error('Account navigation requires a disposable offline profile')
     })
     await openPlayer(running.page)
-    const general = await openSettings(running.page, '对齐')
+    const general = await openSettings(running.page, '播放与对齐')
     const sections = general.getByRole('tablist', { name: '设置分区', exact: true })
     await expect(sections.getByRole('tab')).toHaveText(['通用', '账号', '弹幕记录', '房间数据', '画面匹配'])
+    await expect(general.getByRole('tablist', { name: '通用', exact: true }).getByRole('tab')).toHaveText(['播放与对齐', '网络', '快捷键', '关于与维护'])
     for (const name of ['斗鱼', '哔哩哔哩', '虎牙', '抖音', 'YouTube', 'Twitch']) {
       await expect(general.getByRole('tablist', { name: '通用', exact: true }).getByRole('tab', { name, exact: true })).toHaveCount(0)
     }
@@ -48,6 +49,6 @@ test('账号分区将五平台及斗鱼子页放在同一侧栏并记住选择',
     await expect(sections.getByRole('tab', { name: '账号', exact: true })).toHaveAttribute('aria-selected', 'true')
     await expect(platforms.getByRole('tab', { name: '虎牙', exact: true })).toHaveAttribute('aria-selected', 'true')
     await openSettingsSection(running.page, '通用')
-    await expect(settings.getByRole('tablist', { name: '通用', exact: true }).getByRole('tab', { name: '对齐', exact: true })).toHaveAttribute('aria-selected', 'true')
+    await expect(settings.getByRole('tablist', { name: '通用', exact: true }).getByRole('tab', { name: '播放与对齐', exact: true })).toHaveAttribute('aria-selected', 'true')
   } finally { await running.close() }
 })

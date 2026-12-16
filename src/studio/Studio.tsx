@@ -876,6 +876,16 @@ function StudioView({ settingsAt, setSettingsAt, giftOpen, setGiftOpen, giftBusy
   const showCameraOverlay = camera.available
     && camera.config !== null
     && !(mainRole === 'commentary' && (quickSwitch.phase !== 'idle' || officialMedia.status !== 'empty'))
+  const recordingCameraRef = useRef({
+    visible: false,
+    config: camera.config,
+    safeInsets: chromeInsets,
+  })
+  recordingCameraRef.current = {
+    visible: showCameraOverlay && Boolean(camera.config?.enabled),
+    config: camera.config,
+    safeInsets: chromeInsets,
+  }
   const cameraQuickSwitchHint = canCameraQuickSwitch
     ? (officialHealth.degraded ? officialHealth.cameraHint : '点击切到解说')
     : null
@@ -1777,7 +1787,6 @@ function StudioView({ settingsAt, setSettingsAt, giftOpen, setGiftOpen, giftBusy
                 {snapshot.settings.showManualAdjustControls && <SyncCapsule />}
                 <AutoAlign
                   onOpenFrameSettings={() => openSettings('frame-matching')}
-                  onOpenAlignSettings={() => setSettingsAt({ section: 'general', general: 'align' })}
                 />
                 <PeerSyncControl />
               </div>
@@ -1793,7 +1802,35 @@ function StudioView({ settingsAt, setSettingsAt, giftOpen, setGiftOpen, giftBusy
                   stageRef={primary}
                   safeInsets={chromeInsets}
                 />
-                <CaptureControls source={() => session.engine.element(session.snapshot.mainRole)} />
+                <CaptureControls
+                  source={() => session.engine.element(session.snapshot.mainRole)}
+                  cameraOverlayActive={showCameraOverlay && Boolean(camera.config?.enabled)}
+                  getFrameState={() => {
+                    const current = session.snapshot
+                    const cam = recordingCameraRef.current
+                    const stageNode = primary.current
+                    return {
+                      mainRole: current.mainRole,
+                      mainStatus: current.media[current.mainRole].status,
+                      mainVideo: session.engine.element(current.mainRole),
+                      commentaryStatus: current.media.commentary.status,
+                      commentaryVideo: session.engine.element('commentary'),
+                      videos: {
+                        official: session.engine.element('official'),
+                        commentary: session.engine.element('commentary'),
+                      },
+                      camera: {
+                        visible: cam.visible,
+                        config: cam.config,
+                        stageSize: {
+                          width: stageNode?.clientWidth ?? 0,
+                          height: stageNode?.clientHeight ?? 0,
+                        },
+                        safeInsets: cam.safeInsets,
+                      },
+                    }
+                  }}
+                />
                 <PipButton />
                 <CastButton />
                 {douyuRoom && (

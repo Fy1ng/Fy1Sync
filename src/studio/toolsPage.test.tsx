@@ -42,7 +42,7 @@ describe('取流工具', () => {
   it('shows no stall text and no legacy export buttons after diagnostics moved to About feedback', async () => {
     stub('bundled')
     render(<Tools />)
-    await screen.findByText('内置', { exact: false })
+    await screen.findByText('8.1.3', { exact: false })
     expect(screen.queryByText(/最近卡顿|暂未记录到卡顿/)).toBeNull()
     expect(screen.queryByRole('button', { name: '导出播放诊断' })).toBeNull()
     expect(screen.queryByRole('button', { name: '导出诊断报告' })).toBeNull()
@@ -52,7 +52,7 @@ describe('取流工具', () => {
     stub('bundled')
     playbackDiagnostics[role] = { durationMs: 2500, category: 'fetch', hint: '播放器未收到新数据', ongoing: false }
     render(<Tools />)
-    await screen.findByText('内置', { exact: false })
+    await screen.findByText('8.1.3', { exact: false })
     const label = role === 'official' ? '画面最近卡顿' : '解说最近卡顿'
     const otherLabel = role === 'official' ? '解说最近卡顿' : '画面最近卡顿'
     expect(screen.getByText(label).closest('div')).toHaveTextContent('2.5 秒，播放器未收到新数据')
@@ -65,7 +65,7 @@ describe('取流工具', () => {
     playbackDiagnostics.official = { durationMs: 2500, category: 'fetch', hint: '播放器未收到新数据', ongoing: false }
     playbackDiagnostics.commentary = { durationMs: 4100, category: 'playback', hint: '已收到数据但画面未更新', ongoing: true }
     const view = render(<Tools />)
-    await screen.findByText('内置', { exact: false })
+    await screen.findByText('8.1.3', { exact: false })
     expect(screen.getByText('画面最近卡顿').closest('div')).toHaveTextContent('2.5 秒，播放器未收到新数据')
     expect(screen.getByText('解说最近卡顿').closest('div')).toHaveTextContent('4.1 秒（尚未恢复），已收到数据但画面未更新')
     playbackDiagnostics.commentary = { ...playbackDiagnostics.commentary, durationMs: 5200, ongoing: false }
@@ -110,7 +110,7 @@ describe('取流工具', () => {
   it('says nothing extra for the bundled ffmpeg', async () => {
     stub('bundled')
     render(<Tools />)
-    expect(await screen.findByText('内置', { exact: false })).toBeInTheDocument()
+    expect(await screen.findByText('8.1.3', { exact: false })).toBeInTheDocument()
     expect(screen.queryByText(/外部 ffmpeg/)).toBeNull()
   })
 
@@ -324,8 +324,8 @@ describe('取流工具', () => {
 
     const view = render(<Tools onOpenNetwork={onOpenNetwork} />)
     await waitFor(() => expect(screen.getByRole('button', { name: '恢复上一版本' })).toBeEnabled())
-    // canRestoreBundled=false keeps 恢复内置版本 disabled even when activeVersion exists.
-    expect(screen.getByRole('button', { name: '恢复内置版本' })).toBeDisabled()
+    // canRestoreBundled=false hides 恢复内置版本 even when activeVersion exists.
+    expect(screen.queryByRole('button', { name: '恢复内置版本' })).toBeNull()
 
     fireEvent.click(screen.getByRole('button', { name: '恢复上一版本' }))
     expect(await screen.findByRole('button', { name: '重试恢复上一版本' })).toBeEnabled()
@@ -438,7 +438,7 @@ describe('取流工具', () => {
     // Remounting with a COMPLETED getToolsStatus() that returns the persisted error preserves the error & retry target.
     render(<Tools />)
     await waitFor(() => expect(statusCalls).toBe(5))
-    expect(screen.getByRole('button', { name: '恢复内置版本' })).toBeDisabled()
+    expect(screen.queryByRole('button', { name: '恢复内置版本' })).toBeNull()
     expect(await screen.findByRole('button', { name: '重试恢复内置版本' })).toBeEnabled()
     expect(screen.getByText('当前运行环境没有可用的内置 yt-dlp，已保留当前版本。')).toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: '重试恢复内置版本' }))

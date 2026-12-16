@@ -2,9 +2,19 @@ import { expect, type RunningApplication } from './electron'
 import { invoke, openSettings, setCheckedByLabel } from './helpers'
 
 /** The production UI/IPC is the only writer; restart retains one disposable profile. */
+export async function openCompatDetails(dialog: ReturnType<RunningApplication['page']['getByRole']>) {
+  const details = dialog.locator('details').filter({ hasText: '兼容与排障' })
+  if (!(await details.evaluate(node => (node as HTMLDetailsElement).open))) {
+    await details.locator('summary').click()
+  }
+  await expect(details).toHaveAttribute('open', '')
+  return details
+}
+
 export async function selectSoftwareDecoding(running: RunningApplication, enabled: boolean) {
-  const dialog = await openSettings(running.page, '解码')
-  const checkbox = dialog.getByRole('switch', { name: /^软件解码/ })
+  const dialog = await openSettings(running.page, '播放与对齐')
+  const details = await openCompatDetails(dialog)
+  const checkbox = details.getByRole('switch', { name: /^软件解码/ })
   await expect(checkbox).toBeEnabled()
   await setCheckedByLabel(checkbox, enabled)
   await expect(checkbox).toBeEnabled()

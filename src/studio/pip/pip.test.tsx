@@ -14,6 +14,9 @@ import type { PipState } from '../../../electron/pipManager'
 import { primeMediaElement } from '../../test/setup'
 import { SETTINGS_KEY } from '../../app/settings'
 import { DEFAULT_DANMAKU_PREFERENCES } from '../../core/danmakuProcessing'
+import { Session } from '../../app/session'
+import { SessionProvider } from '../../app/SessionContext'
+import { PipButton } from '../PipButton'
 import PipPage, { sendBlock } from './PipPage'
 import { PipSettings } from './PipSettings'
 
@@ -538,9 +541,7 @@ describe('PiP settings', () => {
     fireEvent.click(lowPower)
     await waitFor(() => expect(lowPower).toBeChecked())
     expect(invoked('setEnhancedPipOptions')[0]!.args).toEqual({ lowPower: true })
-    fireEvent.click(screen.getByRole('switch', { name: /卡顿时自动恢复/ }))
-    await waitFor(() => expect(invoked('setEnhancedPipOptions')).toHaveLength(2))
-    expect(invoked('setEnhancedPipOptions')[1]!.args).toEqual({ recoverStalls: false })
+    expect(screen.queryByRole('switch', { name: /卡顿时自动恢复/ })).toBeNull()
     fireEvent.click(screen.getByRole('button', { name: '恢复画面' }))
     await waitFor(() => expect(invoked('recoverEnhancedPip')).toHaveLength(1))
   })
@@ -551,5 +552,45 @@ describe('PiP settings', () => {
     await flush()
     expect(screen.getByText('未打开')).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: '恢复画面' })).toBeNull()
+  })
+})
+
+describe('PipButton dock popover', () => {
+  it('exposes 低功耗 toggle and 恢复画面 action inside the dock PiP popover', async () => {
+    install(pipState({ phase: 'ready' }), {
+      setEnhancedPipOptions: (args) => pipState({ phase: 'ready', options: { ...pipState().options, ...(args as object) } }),
+    })
+    const session = new Session({ createSampler: () => null })
+    try {
+      await act(async () => {
+        await session.loadSource('official', {
+          kind: 'progressive',
+          url: '/test-sources/official.mp4',
+          input: '/test-sources/official.mp4',
+          label: '测试',
+          loop: true,
+          viaProxy: false,
+          platform: 'douyu',
+        })
+      })
+      render(<SessionProvider session={session}><div className="studio"><PipButton /></div></SessionProvider>)
+      await flush()
+      fireEvent.click(screen.getByRole('button', { name: '画中画' }))
+      const menu = screen.getByRole('dialog', { name: '画中画' })
+      const lowPower = within(menu).getByRole('switch', { name: /低功耗/ })
+      expect(lowPower).not.toBeChecked()
+      fireEvent.click(lowPower)
+      await waitFor(() => expect(lowPower).toBeChecked())
+      expect(invoked('setEnhancedPipOptions')[0]!.args).toEqual({ lowPower: true })
+
+      fireEvent.click(within(menu).getByRole('button', { name: '恢复画面' }))
+      await waitFor(() => expect(invoked('recoverEnhancedPip')).toHaveLength(1))
+
+      push(pipState({ phase: 'closed', streamId: null, source: null }))
+      await flush()
+      expect(within(menu).queryByRole('button', { name: '恢复画面' })).toBeNull()
+    } finally {
+      session.dispose()
+    }
   })
 })

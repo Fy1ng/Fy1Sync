@@ -414,11 +414,11 @@ describe('interactive onboarding tour (extended Variant B) & two-stream Intake f
     expect(screen.getByRole('dialog', { name: '添加直播间' })).toBeInTheDocument()
     expect((screen.getByRole('textbox', { name: '直播间链接' }) as HTMLInputElement).value).toBe('https://www.douyu.com/9999')
 
-    // Reopen from Settings > 通用 > 关于 > 重新查看新手引导 and verify native <dialog open> pauses tour.
+    // Reopen from Settings > 通用 > 关于与维护 > 重新查看新手引导 and verify native <dialog open> pauses tour.
     fireEvent.click(screen.getByRole('button', { name: '跳过' }))
     fireEvent.click(screen.getByRole('button', { name: '设置' }))
     const settings = await screen.findByRole('dialog', { name: '设置' })
-    fireEvent.click(within(settings).getByRole('tab', { name: '关于' }))
+    fireEvent.click(within(settings).getByRole('tab', { name: '关于与维护' }))
     fireEvent.click(await within(settings).findByRole('button', { name: '重新查看新手引导' }))
 
     expect(screen.queryByRole('dialog', { name: '设置' })).toBeNull()
