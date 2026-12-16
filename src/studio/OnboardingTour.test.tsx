@@ -475,4 +475,94 @@ describe('interactive onboarding tour (extended Variant B) & two-stream Intake f
     expect(h.version).toBe(1)
     expect(localStorage.getItem(ONBOARDING_HANDOFF_KEY)).toContain(h.id)
   })
+
+  it('re-measures floating ring inside 赛程 after tab-switch panel animation settles so the ring never stays shifted downward', async () => {
+    const now = Date.now()
+    const multiTabSchedule = {
+      fetchedAt: now,
+      source: 'liquipedia' as const,
+      attribution: '赛程数据来自 Liquipedia（CC-BY-SA 3.0）',
+      matches: [
+        {
+          id: 'tab1-match',
+          startsAt: now - 300_000,
+          state: 'live' as const,
+          teams: [{ name: 'Alliance', short: null, logo: null }, { name: 'Coinstep', short: null, logo: null }],
+          score: [1, 0] as [number, number],
+          bestOf: 3,
+          tournament: { name: 'Event Alpha', stage: null, tier: 1 as const, url: 'https://liquipedia.net/counterstrike/Event_Alpha', logo: null },
+          streams: [{ platform: 'twitch' as const, entry: 'Alpha', channel: 'alpha', url: 'https://www.twitch.tv/alpha', missing: null, videoId: null }],
+        },
+        {
+          id: 'tab2-match',
+          startsAt: now + 3_600_000,
+          state: 'upcoming' as const,
+          teams: [{ name: 'Lynn Vision', short: null, logo: null }, { name: 'Ex-Alter Ego', short: null, logo: null }],
+          score: null,
+          bestOf: 3,
+          tournament: { name: 'Event Beta', stage: null, tier: 3 as const, url: 'https://liquipedia.net/counterstrike/Event_Beta', logo: null },
+          streams: [{ platform: 'twitch' as const, entry: 'Beta', channel: 'beta', url: 'https://www.twitch.tv/beta', missing: null, videoId: null }],
+        },
+      ],
+    }
+
+    let tab2AnimOffset = 0
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      if (this.hasAttribute('hidden') || this.classList.contains('is-tour-hidden') || this.closest('[hidden], .is-tour-hidden')) {
+        return { top: 0, left: 0, right: 0, bottom: 0, width: 0, height: 0, x: 0, y: 0, toJSON: () => ({}) } as DOMRect
+      }
+      if (this.getAttribute('data-tour') === 'schedule-watch') {
+        const top = 220.4 + tab2AnimOffset
+        return { top, left: 600.3, right: 720.3, bottom: top + 28, width: 120, height: 28, x: 600.3, y: top, toJSON: () => ({}) } as DOMRect
+      }
+      return { top: 60, left: 60, right: 1000, bottom: 760, width: 940, height: 700, x: 60, y: 60, toJSON: () => ({}) } as DOMRect
+    })
+
+    const featureSpy = vi.spyOn(apiClient, 'feature').mockImplementation((async (method: string) => {
+      if (method === 'getOnboardingBootstrap') return { ok: true, value: mockBootstrap }
+      if (method === 'getCs2Schedule') return { ok: true, value: multiTabSchedule }
+      if (method === 'getStreamTitles') return { ok: true, value: [] }
+      if (method === 'getOnlineUpdateState') {
+        return { ok: true, value: { enabled: false, activePrompt: null, application: { kind: 'application', phase: 'idle', downloadedBytes: 0, totalBytes: 0 } } }
+      }
+      if (method === 'getDanmakuFeatures') return { ok: true, value: { affixes: { enabled: false, prefix: '', suffix: '' }, preferences: {} } }
+      return { ok: true, value: {} }
+    }) as typeof apiClient.feature)
+
+    try {
+      const session = makeSession()
+      render(<SessionProvider session={session}><Studio /></SessionProvider>)
+      // Walk to Step 4 inside 赛程 dialog.
+      fireEvent.click(await screen.findByRole('radio', { name: /画面/ }))
+      fireEvent.click(await screen.findByRole('textbox', { name: '直播间链接' }))
+      fireEvent.click(await screen.findByRole('button', { name: /^CS2 赛程/ }))
+      const dialog = await screen.findByRole('dialog', { name: '赛程' })
+      expect(await within(dialog).findByText('挑选一路想看的比赛直播')).toBeInTheDocument()
+
+      // Wait for initial mount settle loop (>360ms) to finish before switching tabs.
+      await new Promise(resolve => setTimeout(resolve, 420))
+
+      // Simulate SideTabs 150ms translateY(4px -> 0) WAAPI animation on switching to Event Beta.
+      tab2AnimOffset = 4
+      fireEvent.click(within(dialog).getByRole('tab', { name: /Event Beta/ }))
+      await waitFor(() => {
+        const ring = dialog.querySelector('.onboarding-ring') as HTMLElement | null
+        expect(ring?.style.top).toBe('221px') // Math.round(220.4 + 4 - 3) while panel is at translateY(4px)
+      })
+
+      // Step through mid-frame to final translateY(0) immediately on next animation frames without slow-CI sleep races.
+      tab2AnimOffset = 1.6
+      await new Promise(resolve => requestAnimationFrame(() => resolve(undefined)))
+      tab2AnimOffset = 0
+      await waitFor(() => {
+        const ring = dialog.querySelector('.onboarding-ring') as HTMLElement | null
+        expect(ring?.style.top).toBe('217px') // Math.round(220.4 - 3)
+        expect(ring?.style.left).toBe('597px') // Math.round(600.3 - 3)
+        expect(ring?.style.width).toBe('126px')
+        expect(ring?.style.height).toBe('34px')
+      }, { timeout: 600 })
+    } finally {
+      featureSpy.mockRestore()
+    }
+  })
 })

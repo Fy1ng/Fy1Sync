@@ -158,6 +158,8 @@ export function OnboardingTour({
   const cardRef = useRef<HTMLDivElement | null>(null)
   const nextBtnRef = useRef<HTMLButtonElement | null>(null)
   const targetRef = useRef<HTMLElement | null>(null)
+  const observedTargetRef = useRef<HTMLElement | null>(null)
+  const resizeObserverRef = useRef<ResizeObserver | null>(null)
   const previousFocusRef = useRef<HTMLElement | null>(null)
   const wasActiveRef = useRef(false)
   const triggeredTokenRef = useRef<number>(-1)
@@ -209,6 +211,11 @@ export function OnboardingTour({
     const topBound = readTitlebarBottom()
     const target = resolveTourTarget(selectors)
     targetRef.current = target
+    if (resizeObserverRef.current && observedTargetRef.current !== target) {
+      if (observedTargetRef.current) resizeObserverRef.current.unobserve(observedTargetRef.current)
+      if (target) resizeObserverRef.current.observe(target)
+      observedTargetRef.current = target
+    }
     if (!target) {
       setGeometry(prev => (prev.hole === null && prev.topBound === topBound && prev.vw === vw && prev.vh === vh
         ? prev
@@ -229,10 +236,10 @@ export function OnboardingTour({
     }
     // Floating dialog guide rings and compact controls use tighter breathing room so small buttons don't get boxed in oversized padding.
     const pad = step.floatingInDialog ? 3 : (raw.height <= 80 || raw.width <= 80 ? 4 : 6)
-    const left = clamp(Math.floor(raw.left - pad), 4, vw - 4)
-    const top = clamp(Math.floor(raw.top - pad), topBound + 2, vh - 4)
-    const right = clamp(Math.ceil(raw.right + pad), left + 12, vw - 4)
-    const bottom = clamp(Math.ceil(raw.bottom + pad), top + 12, vh - 4)
+    const left = clamp(Math.round(raw.left - pad), 4, vw - 4)
+    const top = clamp(Math.round(raw.top - pad), topBound + 2, vh - 4)
+    const right = clamp(Math.round(raw.right + pad), left + 12, vw - 4)
+    const bottom = clamp(Math.round(raw.bottom + pad), top + 12, vh - 4)
     const nextHole: SpotlightRect = {
       left,
       top,
@@ -252,49 +259,86 @@ export function OnboardingTour({
         : { hole: nextHole, topBound, vw, vh }
     ))
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [active, step, selectorKey])
+  }, [active, step, selectorKey, portalHost])
 
   useLayoutEffect(() => {
     if (!active) {
       targetRef.current = null
+      observedTargetRef.current = null
       return
     }
-    measure()
-    // Re-measure briefly while topbar/dock opacity or transform transitions settle.
     let rafId = 0
-    const started = performance.now()
+    let settleUntil = 0
+    let hardStopAt = 0
+    const hasActiveTargetMotion = (): boolean => {
+      const target = targetRef.current
+      if (!target) return false
+      for (let el: HTMLElement | null = target; el && el !== document.body; el = el.parentElement) {
+        if (typeof el.getAnimations !== 'function') continue
+        const running = el.getAnimations().some((anim) => {
+          if (anim.playState !== 'running') return false
+          const timing = anim.effect?.getTiming?.()
+          return timing ? timing.iterations !== Infinity : false
+        })
+        if (running) return true
+      }
+      return false
+    }
     const tick = (): void => {
+      rafId = 0
       measure()
-      if (performance.now() - started < 360) {
+      const now = performance.now()
+      if (now < settleUntil || (now < hardStopAt && hasActiveTargetMotion())) {
         rafId = requestAnimationFrame(tick)
       }
     }
-    rafId = requestAnimationFrame(tick)
+    // Re-measure across short CSS/WAAPI transitions (e.g. SideTabs 150ms translateY(4px -> 0) on tab switch).
+    const scheduleSettle = (durationMs: number): void => {
+      measure()
+      const now = performance.now()
+      const nextUntil = now + durationMs
+      if (nextUntil > settleUntil) settleUntil = nextUntil
+      const nextHardStop = now + Math.max(durationMs, 1000)
+      if (nextHardStop > hardStopAt) hardStopAt = nextHardStop
+      if (!rafId) rafId = requestAnimationFrame(tick)
+    }
+
+    let resizeObserver: ResizeObserver | null = null
+    if (typeof ResizeObserver !== 'undefined') {
+      resizeObserver = new ResizeObserver(() => measure())
+      resizeObserverRef.current = resizeObserver
+      if (portalHost) resizeObserver.observe(portalHost)
+      if (document.body) resizeObserver.observe(document.body)
+    }
+
+    scheduleSettle(360)
 
     const onViewportChange = (): void => measure()
     window.addEventListener('resize', onViewportChange)
     window.addEventListener('scroll', onViewportChange, true)
 
-    let resizeObserver: ResizeObserver | null = null
-    if (typeof ResizeObserver !== 'undefined') {
-      resizeObserver = new ResizeObserver(() => measure())
-      if (targetRef.current) resizeObserver.observe(targetRef.current)
-      if (portalHost) resizeObserver.observe(portalHost)
-      if (document.body) resizeObserver.observe(document.body)
-    }
-
-    // Inside an async dialog (e.g. 赛程 loading matches), re-measure when match stream buttons arrive.
+    // Inside an async dialog (e.g. 赛程 loading matches or switching event tabs), settle past panel animations.
     let mutationObserver: MutationObserver | null = null
     if (portalHost && typeof MutationObserver !== 'undefined') {
-      mutationObserver = new MutationObserver(() => measure())
-      mutationObserver.observe(portalHost, { childList: true, subtree: true })
+      mutationObserver = new MutationObserver((records) => {
+        const isExternal = records.some((record) => !(record.target instanceof Element && record.target.closest('.onboarding-layer')))
+        if (isExternal) scheduleSettle(260)
+      })
+      mutationObserver.observe(portalHost, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: ['aria-selected', 'aria-labelledby', 'data-tour'],
+      })
     }
 
     return () => {
-      cancelAnimationFrame(rafId)
+      if (rafId) cancelAnimationFrame(rafId)
       window.removeEventListener('resize', onViewportChange)
       window.removeEventListener('scroll', onViewportChange, true)
       resizeObserver?.disconnect()
+      resizeObserverRef.current = null
+      observedTargetRef.current = null
       mutationObserver?.disconnect()
     }
   }, [active, measure, portalHost, stepToken])
