@@ -52,3 +52,67 @@ test('账号分区将五平台及斗鱼子页放在同一侧栏并记住选择',
     await expect(settings.getByRole('tablist', { name: '通用', exact: true }).getByRole('tab', { name: '播放与对齐', exact: true })).toHaveAttribute('aria-selected', 'true')
   } finally { await running.close() }
 })
+
+test('首页卡片点击范围覆盖整卡, 非导航键不误亮焦点框, 且通用设置分页渲染清晰', async ({}, testInfo) => {
+  const running = await launchApplication('settings-ui-polish')
+  try {
+    const skip = running.page.getByRole('button', { name: '跳过引导', exact: true })
+    if (await skip.isVisible({ timeout: 1_500 }).catch(() => false)) {
+      await skip.click()
+      await expect(skip).toBeHidden()
+    }
+
+    // 1. Start Menu 画面 / 解说 card hit area covers the full visible card box.
+    const officialCard = running.page.locator('.slot[data-role="official"]')
+    const officialBtn = officialCard.locator('.slot-pick')
+    await expect(officialCard).toBeVisible()
+    const cardBox = await officialCard.boundingBox()
+    const btnBox = await officialBtn.boundingBox()
+    expect(cardBox).not.toBeNull()
+    expect(btnBox).not.toBeNull()
+    expect(Math.abs(btnBox!.x - cardBox!.x)).toBeLessThanOrEqual(1)
+    expect(Math.abs(btnBox!.y - cardBox!.y)).toBeLessThanOrEqual(1)
+    expect(Math.abs(btnBox!.width - cardBox!.width)).toBeLessThanOrEqual(1)
+    expect(Math.abs(btnBox!.height - cardBox!.height)).toBeLessThanOrEqual(1)
+
+    // Clicking near the outer top-left corner of the card selects 画面.
+    await running.page.mouse.click(cardBox!.x + 3, cardBox!.y + 3)
+    await expect(officialBtn).toHaveAttribute('aria-checked', 'true')
+
+    const commentaryCard = running.page.locator('.slot[data-role="commentary"]')
+    const commentaryBox = await commentaryCard.boundingBox()
+    expect(commentaryBox).not.toBeNull()
+    // Clicking near the bottom-right corner selects 解说.
+    await running.page.mouse.click(commentaryBox!.x + commentaryBox!.width - 4, commentaryBox!.y + commentaryBox!.height - 4)
+    await expect(commentaryCard.locator('.slot-pick')).toHaveAttribute('aria-checked', 'true')
+
+    await mkdir('.runtime-cache', { recursive: true })
+    await mkdir(testInfo.outputDir, { recursive: true })
+    await running.page.screenshot({ path: '.runtime-cache/phase2-verify-start.png', animations: 'disabled' })
+
+    // 2. Non-navigation keys (CapsLock, Shift, Enter) do not surface keyboard focus rings after pointer clicks.
+    const settings = await openSettings(running.page, '播放与对齐')
+    const playbackTab = settings.getByRole('tablist', { name: '通用', exact: true }).getByRole('tab', { name: '播放与对齐', exact: true })
+    await playbackTab.click()
+    for (const key of ['CapsLock', 'Shift', 'Enter']) {
+      await running.page.keyboard.press(key)
+      expect(await running.page.evaluate(() => document.documentElement.dataset.keyboardNav ?? null)).toBeNull()
+      expect(await playbackTab.evaluate(el => getComputedStyle(el).outlineStyle)).toBe('none')
+    }
+    await running.page.screenshot({ path: '.runtime-cache/phase2-verify-playback.png', animations: 'disabled' })
+
+    // Tab activates keyboard-nav outlines; a pointer click clears them immediately.
+    await running.page.keyboard.press('Tab')
+    expect(await running.page.evaluate(() => document.documentElement.dataset.keyboardNav ?? null)).toBe('true')
+    await settings.getByRole('tablist', { name: '通用', exact: true }).getByRole('tab', { name: '网络', exact: true }).click()
+    expect(await running.page.evaluate(() => document.documentElement.dataset.keyboardNav ?? null)).toBeNull()
+    await expect(settings.getByRole('combobox', { name: '取流连接方式' })).toBeVisible()
+    await running.page.screenshot({ path: '.runtime-cache/phase2-verify-network.png', animations: 'disabled' })
+
+    // 3. Shortcut settings render structured keycaps and clear/add controls cleanly.
+    await settings.getByRole('tablist', { name: '通用', exact: true }).getByRole('tab', { name: '快捷键', exact: true }).click()
+    await expect(settings.locator('.shortcut-chip')).toHaveCount(16)
+    await expect(settings.locator('.shortcut-add').first()).toBeVisible()
+    await running.page.screenshot({ path: '.runtime-cache/phase2-verify-shortcuts.png', animations: 'disabled' })
+  } finally { await running.close() }
+})

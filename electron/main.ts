@@ -30,7 +30,7 @@ import { formatWindowTitle, getWindowState, resolveWindowMode, resolveWindowTitl
 import { applicationMenu, mainWindowChrome } from './applicationMenu'
 import { installContextMenu } from './contextMenu'
 import { LocalLoginCard } from './loginCardView'
-import { ApplicationLifecycle, ProcessExitCoordinator, createStartupFailureReporter } from './applicationLifecycle'
+import { ApplicationLifecycle, ProcessExitCoordinator, createRestartApplicationHandler, createStartupFailureReporter } from './applicationLifecycle'
 import { createWorkspaceHandlers, stopPlayerConnections, WindowWorkspace, type ManagedWindowPort } from './windowWorkspace'
 import { BufferManager } from './bufferManager'
 import { pullAdaptive, AdaptivePullError } from './adaptivePuller'
@@ -1424,6 +1424,17 @@ async function start(): Promise<void> {
     showItemInFolder: target => shell.showItemInFolder(target),
     openPath: target => shell.openPath(target),
   }))
+  features.register('restartApplication', createRestartApplicationHandler({
+    isPrimary: id => workspace.isPrimarySender(id),
+    isQuitting: () => quitting,
+    hasActiveCapture: () => Boolean(backend?.capture.hasActiveWork()),
+    exitCoordinator,
+    quit: () => app.quit(),
+    onRequested: () => {
+      backend?.capture.beginShutdown()
+      crashLogger.info('user-application-restart-requested', { reason: 'decoder-preferences' })
+    },
+  }))
   const service = createDesktopService({
     dataDir: process.env.STREAM_SYNC_DATA_DIR || userDataDir, proxy, relay, resolveDouyuRoom: roomResolver.resolve, resolveHuyaRoom,
     registerMedia: (url, access, headers) => media.register(url, headers, undefined, access), acquisition, decoderPreferences: effectiveDecoderPreferences, hardwareAcceleration, networkPreferences: preferences, tools, diagnostics, douyuAccounts, douyuTasks, douyuRenewal,
@@ -2289,7 +2300,7 @@ if (shouldBoot) {
       await lifecycle.quit()
       if (!fatalSessionCrash) startupGuard?.markCleanExit()
       if (!fatalSessionCrash && !bootCrashObserved && coreBoot?.phase === 'verifying') {
-        if (intent?.kind === 'relaunch' && intent.reason === 'hardware-acceleration-recovery') {
+        if (intent?.kind === 'relaunch' && (intent.reason === 'hardware-acceleration-recovery' || intent.reason === 'decoder-preferences')) {
           coreBoot.markSafeRestartHandoff(app.getPath('userData'))
         } else if (intent?.kind !== 'relaunch') {
           coreBoot.markCleanClose()

@@ -1,7 +1,7 @@
 import { mkdir, writeFile } from 'node:fs/promises'
 import { test } from '@playwright/test'
 import { expect, launchApplication } from './electron'
-import { decodingStartup, openCompatDetails, selectSoftwareDecoding } from './decoderSettings'
+import { decodingRegion, decodingStartup, selectSoftwareDecoding } from './decoderSettings'
 import { closeSourceDialog, loadSource, openPlayer, openSettings, setPlaying } from './helpers'
 
 test('decoder preference survives restarts through UI and does not interrupt current playback', async ({}, testInfo) => {
@@ -32,6 +32,7 @@ test('decoder preference survives restarts through UI and does not interrupt cur
     const before = await video.evaluate((node: HTMLVideoElement) => ({ time: node.currentTime, src: node.currentSrc }))
     await selectSoftwareDecoding(running, true)
     await expect(running.page.getByText('重启后改为软件解码，当前仍是硬件解码', { exact: true })).toBeVisible()
+    await expect(running.page.getByRole('button', { name: '立即重启生效', exact: true })).toBeVisible()
     await expect.poll(() => video.evaluate((node: HTMLVideoElement) => node.currentTime)).toBeGreaterThan(before.time)
     expect(await video.evaluate((node: HTMLVideoElement) => ({ paused: node.paused, src: node.currentSrc }))).toEqual({ paused: false, src: before.src })
     evidence.push(await decodingStartup(running))
@@ -39,22 +40,24 @@ test('decoder preference survives restarts through UI and does not interrupt cur
     await closeBtn.click()
     await expect(running.page.getByRole('dialog', { name: '设置', exact: true })).toBeHidden()
     await running.page.setViewportSize({ width: 1280, height: 720 })
-    await openSettings(running.page, '播放与对齐')
-    await expect(running.page.getByRole('switch', { name: /^软件解码/ })).toBeChecked()
+    const pendingDialog = await openSettings(running.page, '播放与对齐')
+    await expect(pendingDialog.getByText('兼容与排障', { exact: true })).toHaveCount(0)
+    await expect(pendingDialog.getByRole('switch', { name: /^软件解码/ })).toBeChecked()
+    await expect(pendingDialog.getByRole('button', { name: '立即重启生效', exact: true })).toBeVisible()
     await mkdir(testInfo.outputDir, { recursive: true })
     await running.page.screenshot({ path: testInfo.outputPath('decoder-pending-desktop.png'), fullPage: true, animations: 'disabled' })
     await running.page.setViewportSize({ width: 1024, height: 700 })
-    await running.page.getByText('兼容与排障', { exact: true }).scrollIntoViewIfNeeded()
+    await decodingRegion(pendingDialog).scrollIntoViewIfNeeded()
     await running.page.screenshot({ path: testInfo.outputPath('decoder-pending-narrow.png'), fullPage: true, animations: 'disabled' })
     await running.restart()
     await openPlayer(running.page)
     evidence.push(await decodingStartup(running))
     expect(evidence[2]).toMatchObject({ preferences: { ok: true, value: { mode: 'software', effectiveMode: 'software', restartRequired: false, forcedByCommandLine: false } }, switches: { videoDisabled: true, gpuDisabled: false, gpuCompositingDisabled: false } })
     const settings = await openSettings(running.page, '播放与对齐')
-    const compat = settings.locator('details').filter({ hasText: '兼容与排障' })
-    await expect(compat).toHaveAttribute('open', '')
-    await expect(compat.getByRole('switch', { name: /^软件解码/ })).toBeChecked()
-    await expect(compat.locator('.note-warn')).toHaveCount(0)
+    const region = decodingRegion(settings)
+    await expect(region.getByRole('switch', { name: /^软件解码/ })).toBeChecked()
+    await expect(region.locator('.note-warn')).toHaveCount(0)
+    await expect(region.getByRole('button', { name: '立即重启生效', exact: true })).toHaveCount(0)
     await selectSoftwareDecoding(running, false)
     evidence.push(await decodingStartup(running))
     expect(evidence[3]).toMatchObject({ preferences: { ok: true, value: { mode: 'auto', effectiveMode: 'software', restartRequired: true } } })
@@ -107,13 +110,14 @@ test('Windows disables DirectComposition video overlays by default and persists 
     }
 
     const dialog = await openSettings(running.page, '播放与对齐')
-    const compatDetails = await openCompatDetails(dialog)
-    const compat = compatDetails.getByRole('switch', { name: /^防全屏闪烁兼容模式/ })
+    const region = decodingRegion(dialog)
+    const compat = region.getByRole('switch', { name: /^防全屏闪烁兼容模式/ })
     await expect(compat).toBeEnabled()
     await expect(compat).not.toBeChecked()
     await compat.locator('..').click()
     await expect(compat).toBeChecked()
     await expect(dialog.getByText('重启后启用防全屏闪烁兼容模式，当前仍是默认合成模式', { exact: true })).toBeVisible()
+    await expect(region.getByRole('button', { name: '立即重启生效', exact: true })).toBeVisible()
 
     await running.restart()
     await openPlayer(running.page)
@@ -144,13 +148,13 @@ test('Windows disables DirectComposition video overlays by default and persists 
     }
 
     const reopened = await openSettings(running.page, '播放与对齐')
-    const compatReopened = reopened.locator('details').filter({ hasText: '兼容与排障' })
-    await expect(compatReopened).toHaveAttribute('open', '')
-    const compatAfter = compatReopened.getByRole('switch', { name: /^防全屏闪烁兼容模式/ })
+    const regionReopened = decodingRegion(reopened)
+    const compatAfter = regionReopened.getByRole('switch', { name: /^防全屏闪烁兼容模式/ })
     await expect(compatAfter).toBeChecked()
     await compatAfter.locator('..').click()
     await expect(compatAfter).not.toBeChecked()
     await expect(reopened.getByText('重启后恢复默认合成模式，当前仍是防全屏闪烁兼容模式', { exact: true })).toBeVisible()
+    await expect(regionReopened.getByRole('button', { name: '立即重启生效', exact: true })).toBeVisible()
 
     await running.restart()
     await openPlayer(running.page)

@@ -35,6 +35,7 @@ export const DEFAULT_MEDIA_NETWORK: Readonly<MediaNetworkOptions> = Object.freez
   verifyTls: false, verifyProxyTls: false, allowPrivate: true,
   maxRedirects: 0, requestTimeoutMs: 0, startupTimeoutMs: 0, stallTimeoutMs: 0, reconnectAttempts: 0,
   sourceRules: [], maxExtraStreams: 0,
+  twitchDirectSegments: true, youtubePreferLowBitrate: true,
 })
 
 export const OPTIONAL_MEDIA_PROXY_KEYS = ['youtubeProxyUrl', 'twitchProxyUrl'] as const
@@ -86,6 +87,14 @@ export function activePlatformProxyUrl(
   return value || undefined
 }
 
+export function isTwitchDirectSegmentsEnabled(media: Readonly<MediaNetworkOptions> | undefined): boolean {
+  return media ? (media.twitchDirectSegments ?? true) : false
+}
+
+export function isYouTubePreferLowBitrateEnabled(media: Readonly<MediaNetworkOptions> | undefined): boolean {
+  return media ? (media.youtubePreferLowBitrate ?? true) : false
+}
+
 export function isOptionalMediaOptionKey(key: string): key is OptionalMediaProxyKey | OptionalMediaBooleanKey {
   return isOptionalMediaProxyKey(key) || isOptionalMediaBooleanKey(key)
 }
@@ -135,6 +144,10 @@ export function normalizeMediaNetwork(media: MediaNetworkOptions): MediaNetworkO
       if (normalized[key] === undefined) delete normalized[key]
       continue
     }
+    if (key === 'twitchDirectSegments' || key === 'youtubePreferLowBitrate') {
+      if (normalized[key] === undefined) normalized[key] = true
+      continue
+    }
     if (normalized[key] === false || normalized[key] === undefined) delete normalized[key]
   }
   return normalized
@@ -144,7 +157,7 @@ export function validMediaNetwork(value: unknown, options: { allowMaskedProxy?: 
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false
   const item = value as Record<string, unknown>
   if (Object.keys(item).some(key => !Object.hasOwn(DEFAULT_MEDIA_NETWORK, key) && !isOptionalMediaOptionKey(key))
-    || !Object.keys(DEFAULT_MEDIA_NETWORK).filter(key => !['sourceRules', 'maxExtraStreams'].includes(key)).every(key => Object.hasOwn(item, key))) return false
+    || !Object.keys(DEFAULT_MEDIA_NETWORK).filter(key => !['sourceRules', 'maxExtraStreams', ...OPTIONAL_MEDIA_BOOLEAN_KEYS].includes(key)).every(key => Object.hasOwn(item, key))) return false
   if (typeof item.routing !== 'string' || !['platform', 'system', 'direct', 'custom'].includes(item.routing)
     || typeof item.proxyUrl !== 'string') return false
   const validProxy = (raw: string): boolean => validMediaProxyUrl(raw) || (options.allowMaskedProxy === true && isMaskedProxyUrl(raw))

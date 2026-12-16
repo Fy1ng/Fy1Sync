@@ -403,4 +403,22 @@ describe('video recording lifecycle and IPC binary validation', () => {
       await f.capture.dispose()
     }
   })
+
+  it('reports hasActiveWork while a video recording is active and blocks new work after beginShutdown', async () => {
+    const f = await fixture(); await f.capture.configure(true)
+    try {
+      expect(f.capture.hasActiveWork()).toBe(false)
+      const job = await f.capture.beginVideo({ format: 'mp4' }, 9)
+      expect(f.capture.hasActiveWork()).toBe(true)
+      await f.capture.cancelVideo(job.id, 9)
+      expect(f.capture.hasActiveWork()).toBe(false)
+
+      f.capture.beginShutdown()
+      expect(() => f.capture.begin({ fps: 8, seconds: 5, width: 640 }, 9)).toThrow(/已取消/)
+      await expect(f.capture.beginVideo({ format: 'mp4' }, 9)).rejects.toMatchObject({ code: 'cancelled' })
+      expect(f.capture.hasActiveWork()).toBe(false)
+    } finally {
+      await f.capture.dispose()
+    }
+  })
 })

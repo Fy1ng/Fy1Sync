@@ -140,7 +140,7 @@ export function Intake({
     }, 270)
     return () => clearTimeout(timer)
   }, [handoffDirect])
-  const keepFieldFocusOnClick = (event: React.MouseEvent<HTMLButtonElement>): void => {
+  const keepFieldFocusOnClick = (event: React.MouseEvent): void => {
     // Prevent primary pointer clicks on platform/slot buttons from blurring the active input and blinking its underline.
     if (event.button === 0 && document.activeElement === field.current) {
       event.preventDefault()
@@ -448,7 +448,7 @@ function Slot({ role, selected, onPick, onPickMouseDown }: {
   role: SourceRole
   selected: boolean
   onPick: () => void
-  onPickMouseDown?: React.MouseEventHandler<HTMLButtonElement>
+  onPickMouseDown?: React.MouseEventHandler
 }): React.ReactNode {
   const snapshot = useSessionSnapshot()
   const loader = useSourceLoader()
@@ -457,7 +457,22 @@ function Slot({ role, selected, onPick, onPickMouseDown }: {
   const descriptor = state.descriptor
   const status = load.busy ? 'loading' : (!descriptor && load.problem) ? 'error' : state.status
   return (
-    <div className="slot" data-role={role} data-status={status} data-selected={selected} data-slide-active={selected ? 'true' : undefined} data-tour={`intake-slot-${role}`}>
+    <div
+      className="slot"
+      data-role={role}
+      data-status={status}
+      data-selected={selected}
+      data-slide-active={selected ? 'true' : undefined}
+      data-tour={`intake-slot-${role}`}
+      onMouseDown={(event) => {
+        if (event.target instanceof Element && event.target.closest('button, a, input, select, textarea')) return
+        onPickMouseDown?.(event)
+      }}
+      onClick={(event) => {
+        if (event.target instanceof Element && event.target.closest('button, a, input, select, textarea')) return
+        onPick()
+      }}
+    >
       <button type="button" className="slot-pick" role="radio" aria-checked={selected} onMouseDown={onPickMouseDown} onClick={onPick}>
         <span className="slot-role">{ROLE_LABEL[role]}</span>
         <span className="slot-what">

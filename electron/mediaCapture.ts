@@ -160,6 +160,7 @@ export class MediaCapture {
   private readonly videoJobs = new Map<string, VideoJob>()
   private readonly settling = new Set<Promise<void>>()
   private disposed = false
+  private shuttingDown = false
   private screenshotBusy = false
 
   constructor(private readonly options: MediaCaptureOptions) {
@@ -195,6 +196,7 @@ export class MediaCapture {
 
   async screenshot(png: string): Promise<CaptureExport> {
     this.enabled()
+    if (this.shuttingDown) throw new CaptureError('cancelled')
     if (this.screenshotBusy) throw new CaptureError('capture-busy')
     const bytes = this.png(png)
     this.screenshotBusy = true
@@ -211,6 +213,7 @@ export class MediaCapture {
 
   begin(raw: GifOptions, ownerSenderId?: number): GifRecording {
     this.enabled()
+    if (this.shuttingDown) throw new CaptureError('cancelled')
     if (this.hasActiveRecording()) throw new CaptureError('capture-busy')
     if (!raw || Object.keys(raw).sort().join(',') !== 'fps,seconds,width'
       || !Number.isInteger(raw.fps) || raw.fps < 1 || raw.fps > 15
@@ -305,6 +308,7 @@ export class MediaCapture {
 
   async beginVideo(raw: VideoRecordingOptions, ownerSenderId?: number): Promise<VideoRecording> {
     this.enabled()
+    if (this.shuttingDown) throw new CaptureError('cancelled')
     if (this.hasActiveRecording()) throw new CaptureError('capture-busy')
     if (!raw || typeof raw !== 'object' || Object.keys(raw).sort().join(',') !== 'format'
       || (raw.format !== 'mp4' && raw.format !== 'webm')) {
@@ -486,6 +490,16 @@ export class MediaCapture {
   async dispose(): Promise<void> {
     this.disposed = true
     await this.cancelAll()
+  }
+
+  /** True while any screenshot, GIF/video recording, encoding, or final save/cleanup settlement is active. */
+  hasActiveWork(): boolean {
+    return this.screenshotBusy || this.jobs.size > 0 || this.videoJobs.size > 0 || this.settling.size > 0
+  }
+
+  /** Reject any new screenshot or recording once process restart/shutdown has been committed. */
+  beginShutdown(): void {
+    this.shuttingDown = true
   }
 
   private hasActiveRecording(): boolean {

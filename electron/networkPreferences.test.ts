@@ -903,25 +903,24 @@ describe('persistent domestic network preferences', () => {
     expect(reconstructed).toBe('2026-12-12T10:00:00.000Z [WARN] network-preferences-storage {"stage":"parse","reason":"invalid-json"}')
   })
 
-  it('persists twitchDirectSegments and youtubePreferLowBitrate in the single atomic file and omits false defaults', async () => {
+  it('defaults twitchDirectSegments and youtubePreferLowBitrate to true and persists explicit false across reloads', async () => {
     const location = await directory()
     const preferences = await NetworkPreferences.open(location)
-    const saved = await preferences.patch({
-      media: { twitchDirectSegments: true, youtubePreferLowBitrate: true },
+    expect(preferences.mediaOptions()).toMatchObject({ twitchDirectSegments: true, youtubePreferLowBitrate: true })
+
+    const disabled = await preferences.patch({
+      media: { twitchDirectSegments: false, youtubePreferLowBitrate: false },
     })
-    expect(saved.media).toMatchObject({ twitchDirectSegments: true, youtubePreferLowBitrate: true })
+    expect(disabled.media).toMatchObject({ twitchDirectSegments: false, youtubePreferLowBitrate: false })
     expect(await readdir(location)).toEqual(['network-preferences.json'])
     const onDisk = JSON.parse(await readFile(path.join(location, 'network-preferences.json'), 'utf8'))
-    expect(onDisk.media).toMatchObject({ twitchDirectSegments: true, youtubePreferLowBitrate: true })
+    expect(onDisk.media).toMatchObject({ twitchDirectSegments: false, youtubePreferLowBitrate: false })
 
     const reloaded = await NetworkPreferences.open(location)
-    expect(reloaded.mediaOptions()).toMatchObject({ twitchDirectSegments: true, youtubePreferLowBitrate: true })
+    expect(reloaded.mediaOptions()).toMatchObject({ twitchDirectSegments: false, youtubePreferLowBitrate: false })
 
-    await reloaded.patch({ media: { twitchDirectSegments: false, youtubePreferLowBitrate: false } })
+    await reloaded.patch({ media: { twitchDirectSegments: true, youtubePreferLowBitrate: true } })
     expect(reloaded.mediaOptions()).toEqual(DEFAULT_MEDIA_NETWORK)
-    const cleared = JSON.parse(await readFile(path.join(location, 'network-preferences.json'), 'utf8'))
-    expect('twitchDirectSegments' in cleared.media).toBe(false)
-    expect('youtubePreferLowBitrate' in cleared.media).toBe(false)
     expect(await readdir(location)).toEqual(['network-preferences.json'])
   })
 
@@ -962,9 +961,9 @@ describe('persistent domestic network preferences', () => {
       allowPrivate: false,
       verifyTls: true,
       verifyProxyTls: true,
+      twitchDirectSegments: false,
       youtubePreferLowBitrate: true,
     })
-    expect(loaded.mediaOptions().twitchDirectSegments).toBeUndefined()
   })
 
   it('preserves saved encrypted platform proxies when platformProxyEnabled is toggled off and does not re-enable on corrupt core recovery', async () => {

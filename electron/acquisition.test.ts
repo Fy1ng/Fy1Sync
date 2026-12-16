@@ -4501,7 +4501,7 @@ describe('audit regressions: signal isolation, release hygiene, YouTube fallback
           if (url.includes('&v=2')) return { kind: 'http', proxyUrl: 'http://127.0.0.1:7777/' }
           return { kind: 'http', proxyUrl: 'http://127.0.0.1:8888/' }
         },
-        media: { ...DEFAULT_MEDIA_NETWORK, routing: 'platform', proxyUrl: '' },
+        media: { ...DEFAULT_MEDIA_NETWORK, routing: 'platform', proxyUrl: '', youtubePreferLowBitrate: false },
       }),
     })
     try {

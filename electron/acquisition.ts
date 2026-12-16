@@ -14,7 +14,7 @@ import { hasExplicitDirectHeaders, type DirectStreamOptions } from '../src/core/
 import { isRtmpScheme, parseRtmpUrl } from '../src/core/rtmpUrl'
 import { isValidBufferRetentionSeconds } from '../src/core/types'
 import { checkUrlSyntax, ProxyError, type Resolver } from '../server/safeFetch'
-import { activePlatformProxyUrl } from '../server/mediaNetworkOptions'
+import { activePlatformProxyUrl, isYouTubePreferLowBitrateEnabled } from '../server/mediaNetworkOptions'
 import { directNetwork, networkContext, parseCustomProxyRoute, type NetworkContext } from '../server/networkPolicy'
 import { StreamFailureError, classifyNetworkFailure, sanitizeRefusalDetail, streamFailureForCode, type StreamFailure } from '../server/networkFailure'
 import { isExtraStreamId, isStreamId, type StreamId } from './streamIdentity'
@@ -304,14 +304,16 @@ export class Acquisition implements AcquisitionService {
     const routeNetwork = this.deps.network?.(detected) ?? networkContext(detected)
     const preferHardwareCodecs = this.deps.preferHardwareCodecs?.() ?? true
     const excludedCodecs = new Set<YouTubeLowBitrateCodec>(options.excludeVideoCodecs ?? [])
-    const effectiveLowBitrate = Boolean(routeNetwork.media?.youtubePreferLowBitrate)
+    const effectiveLowBitrate = isYouTubePreferLowBitrateEnabled(routeNetwork.media)
       && !(excludedCodecs.has('av1') && excludedCodecs.has('vp9'))
     const cacheExtra = { preferHardwareCodecs, excludeVideoCodecs: options.excludeVideoCodecs }
     // Skip PO provider and supplementary web extraction on initial <=1080p HLS-capped requests
-    // (or switching to a known non-adaptive HLS tier) unless explicit low-bitrate codec preference
-    // needs adaptive AV1/VP9 candidates; higher/adaptive tiers extract on demand.
-    const fastHlsOnlyProbe = detected === 'youtube' && !preferAdaptive && !effectiveLowBitrate && !requestedAdaptive
-      && (isYouTubeHlsCappedQuality(quality) || requestedNonAdaptiveOption)
+    // (unless low-bitrate codec preference needs adaptive AV1/VP9 candidates) or when explicitly
+    // switching to a known non-adaptive HLS tier; higher/adaptive tiers extract on demand.
+    const fastHlsOnlyProbe = detected === 'youtube' && !preferAdaptive && !requestedAdaptive && (
+      (!effectiveLowBitrate && isYouTubeHlsCappedQuality(quality))
+      || requestedNonAdaptiveOption
+    )
     const needsAdaptiveExtraction = detected === 'youtube' && !fastHlsOnlyProbe
     let fallbackHeight: number | undefined
     let network = routeNetwork
@@ -2974,7 +2976,7 @@ export class Acquisition implements AcquisitionService {
     const resolver = createResolverDeps(this.deps.proxy, (url) => url, this.deps.fetchImpl, network)
     const detected = detectPlatform(input, platform)
     const adaptiveExtraction = extra.youtubeAdaptive ?? !hlsOnly
-    const preferLowBitrateCodec = Boolean(network.media?.youtubePreferLowBitrate)
+    const preferLowBitrateCodec = isYouTubePreferLowBitrateEnabled(network.media)
     const result = await resolveStream(input, {
       ...resolver, quality, preferAdaptive, hlsOnly,
       ...(extra.preferHighestQuality !== undefined ? { preferHighestQuality: extra.preferHighestQuality } : {}),
@@ -3537,7 +3539,7 @@ function mediaNetworkConfigKey(network: NetworkContext, extra?: MediaConfigKeyEx
       network.media?.proxyUrl ?? '',
       activePlatformProxyUrl(network.media, 'youtube') ?? '',
       Boolean(network.media?.fallbackDirect),
-      Boolean(network.media?.youtubePreferLowBitrate),
+      isYouTubePreferLowBitrateEnabled(network.media),
       extra?.preferHardwareCodecs ?? true,
       excluded,
     ]))

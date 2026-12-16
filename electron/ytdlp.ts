@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
 import { lstat, readdir, rm } from 'node:fs/promises'
 import { cleanProxyEnvironment, networkContext, routeCandidates, type NetworkContext, type NetworkRoute } from '../server/networkPolicy'
-import { credentialedHttpsProxy, mediaTlsPolicy, proxyUrlHasCredentials, type MediaNetworkOptions } from '../server/mediaNetworkOptions'
+import { credentialedHttpsProxy, isYouTubePreferLowBitrateEnabled, mediaTlsPolicy, proxyUrlHasCredentials, type MediaNetworkOptions } from '../server/mediaNetworkOptions'
 import { StreamFailureError, classifyFfmpegStderr, classifyNetworkFailure } from '../server/networkFailure'
 import { diagnosticDetails } from '../server/errorDetails'
 import { spawn, type ChildProcess } from 'node:child_process'
@@ -485,7 +485,7 @@ export class YtDlpRunner {
                 try {
                   const adaptiveInfo = await extract('web', 'adaptive', supplementaryContext)
                   finishCheckpoint?.({ keep: !supplementaryInvalidated, allowAuthLoss: false })
-                  info = mergeAdaptiveFormats(info, adaptiveInfo, Boolean(context.media?.youtubePreferLowBitrate))
+                  info = mergeAdaptiveFormats(info, adaptiveInfo, isYouTubePreferLowBitrateEnabled(context.media))
                 } catch (error) {
                   supplementaryFailed = true
                   if (finishCheckpoint) finishCheckpoint({ keep: false })
@@ -576,7 +576,7 @@ export class YtDlpRunner {
         '--extractor-args', 'youtube:player_client=web_safari']
       const recovered = await this.runChild(executable, [...args.slice(0, -2), ...fallbackArgs, ...args.slice(-2)], 'hls-fallback', proxyUrl, supplementaryContext)
       finishCheckpoint?.({ keep: !supplementaryInvalidated, allowAuthLoss: false })
-      return mergeAdaptiveFormats(info, recovered, Boolean(context.media?.youtubePreferLowBitrate))
+      return mergeAdaptiveFormats(info, recovered, isYouTubePreferLowBitrateEnabled(context.media))
     } catch (error) {
       finishCheckpoint?.({ keep: false })
       if (this.disposed || context.signal?.aborted) throw error

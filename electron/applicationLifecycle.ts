@@ -1,4 +1,6 @@
 import { errorDetails, redactErrorText } from '../src/core/errorDetails'
+import { FeatureApiError } from '../server/featureApiError'
+import type { FeatureCallContext } from './featureContracts'
 
 interface MainWindow {
   isDestroyed(): boolean
@@ -87,7 +89,7 @@ export class ApplicationLifecycle {
 }
 
 export type ProcessExitIntent =
-  | { kind: 'relaunch'; reason: 'hardware-acceleration-recovery' | 'core-update' }
+  | { kind: 'relaunch'; reason: 'hardware-acceleration-recovery' | 'core-update' | 'decoder-preferences' }
   | {
     kind: 'installer'
     userDataDir: string
@@ -144,6 +146,32 @@ export class ProcessExitCoordinator {
     const intent = this.committed
     this.committed = null
     return intent
+  }
+}
+
+export interface RestartApplicationHandlerOptions {
+  isPrimary: (senderId?: number) => boolean
+  isQuitting: () => boolean
+  hasActiveCapture?: () => boolean
+  exitCoordinator: ProcessExitCoordinator
+  quit: () => void
+  onRequested?: () => void
+}
+
+export function createRestartApplicationHandler(options: RestartApplicationHandlerOptions) {
+  return (args: unknown, context: FeatureCallContext): { restarting: boolean } => {
+    if (args !== undefined) throw new FeatureApiError('invalid-arguments')
+    if (!options.isPrimary(context.senderId)) throw new FeatureApiError('forbidden')
+    if (options.hasActiveCapture?.()) throw new FeatureApiError('capture-active')
+    if (
+      options.isQuitting()
+      || !options.exitCoordinator.canBegin()
+      || !options.exitCoordinator.commit({ kind: 'relaunch', reason: 'decoder-preferences' }, options.quit)
+    ) {
+      throw new FeatureApiError('busy')
+    }
+    options.onRequested?.()
+    return { restarting: true }
   }
 }
 

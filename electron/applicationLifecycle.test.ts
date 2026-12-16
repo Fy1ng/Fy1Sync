@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
-import { ApplicationLifecycle, ProcessExitCoordinator, createStartupFailureReporter, formatStartupFailureDialog } from './applicationLifecycle'
+import { ApplicationLifecycle, ProcessExitCoordinator, createRestartApplicationHandler, createStartupFailureReporter, formatStartupFailureDialog } from './applicationLifecycle'
+import { FeatureApiError } from '../server/featureApiError'
 
 function deferred() {
   let resolve!: () => void
@@ -261,6 +262,84 @@ describe('application window lifecycle', () => {
       expect(coordinator.beginQuit()).toEqual({ kind: 'relaunch', reason: 'hardware-acceleration-recovery' })
       expect(coordinator.beginQuit()).toBeNull()
       expect(coordinator.commit({ kind: 'relaunch', reason: 'hardware-acceleration-recovery' }, quit, 100)).toBe(false)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('enforces primary sender, argument validation, and exclusive exit reservation in restartApplication handler', () => {
+    vi.useFakeTimers()
+    try {
+      const coordinator = new ProcessExitCoordinator()
+      const quit = vi.fn()
+      const onRequested = vi.fn()
+      let quitting = false
+      let activeCapture = false
+      const handler = createRestartApplicationHandler({
+        isPrimary: id => id === 1,
+        isQuitting: () => quitting,
+        hasActiveCapture: () => activeCapture,
+        exitCoordinator: coordinator,
+        quit,
+        onRequested,
+      })
+
+      expect(() => handler({}, { senderId: 1 })).toThrow(FeatureApiError)
+      expect(() => handler(null, { senderId: 1 })).toThrow(FeatureApiError)
+      try {
+        handler({}, { senderId: 1 })
+      } catch (err) {
+        expect((err as FeatureApiError).code).toBe('invalid-arguments')
+      }
+
+      try {
+        handler(undefined, { senderId: 2 })
+        expect.unreachable('non-primary must be rejected')
+      } catch (err) {
+        expect(err).toBeInstanceOf(FeatureApiError)
+        expect((err as FeatureApiError).code).toBe('forbidden')
+      }
+
+      // Active recording/saving work must block restartApplication without consuming exitCoordinator.
+      activeCapture = true
+      try {
+        handler(undefined, { senderId: 1 })
+        expect.unreachable('active capture must return capture-active')
+      } catch (err) {
+        expect(err).toBeInstanceOf(FeatureApiError)
+        expect((err as FeatureApiError).code).toBe('capture-active')
+      }
+      expect(coordinator.canBegin()).toBe(true)
+      expect(quit).not.toHaveBeenCalled()
+      activeCapture = false
+
+      // Reserved update apply must block restartApplication without clearing the reservation.
+      expect(coordinator.reserve()).toBe(true)
+      try {
+        handler(undefined, { senderId: 1 })
+        expect.unreachable('reserved exit coordinator must return busy')
+      } catch (err) {
+        expect(err).toBeInstanceOf(FeatureApiError)
+        expect((err as FeatureApiError).code).toBe('busy')
+      }
+      expect(coordinator.canBegin()).toBe(false)
+      coordinator.release()
+
+      quitting = true
+      try {
+        handler(undefined, { senderId: 1 })
+        expect.unreachable('quitting state must return busy')
+      } catch (err) {
+        expect(err).toBeInstanceOf(FeatureApiError)
+        expect((err as FeatureApiError).code).toBe('busy')
+      }
+      quitting = false
+
+      expect(handler(undefined, { senderId: 1 })).toEqual({ restarting: true })
+      expect(onRequested).toHaveBeenCalledTimes(1)
+      vi.advanceTimersByTime(100)
+      expect(quit).toHaveBeenCalledTimes(1)
+      expect(coordinator.beginQuit()).toEqual({ kind: 'relaunch', reason: 'decoder-preferences' })
     } finally {
       vi.useRealTimers()
     }

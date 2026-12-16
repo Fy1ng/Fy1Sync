@@ -308,9 +308,9 @@ function General({
   )
 }
 
-function Group({ title, children }: { title: string; children: React.ReactNode }): React.ReactNode {
+function Group({ title, sectionRef, children }: { title: string; sectionRef?: React.RefObject<HTMLElement | null>; children: React.ReactNode }): React.ReactNode {
   return (
-    <section className="group" aria-label={title}>
+    <section ref={sectionRef} className="group" aria-label={title}>
       <h3>{title}</h3>
       {children}
     </section>
@@ -651,13 +651,6 @@ function isBufferRetentionPreset(seconds: number): boolean {
 function PlaybackAndAlign({ compatFocusToken = 0 }: { compatFocusToken?: number }): React.ReactNode {
   const session = useSession()
   const { settings, media, offsetLimits } = useSessionSnapshot()
-  const [compatOpen, setCompatOpen] = useState(() => compatFocusToken > 0)
-  const compatRef = useRef<HTMLDetailsElement | null>(null)
-  useEffect(() => {
-    if (compatFocusToken <= 0) return
-    setCompatOpen(true)
-    compatRef.current?.scrollIntoView?.({ behavior: 'auto', block: 'nearest' })
-  }, [compatFocusToken])
   const retentionSeconds = settings.bufferRetentionSeconds
   const [customRetentionOpen, setCustomRetentionOpen] = useState(() => !isBufferRetentionPreset(retentionSeconds))
   const [retentionDraft, setRetentionDraft] = useState(() => String(retentionSeconds))
@@ -789,17 +782,7 @@ function PlaybackAndAlign({ compatFocusToken = 0 }: { compatFocusToken?: number 
           )}
         </div>
       </Group>
-      <details
-        ref={compatRef}
-        className="fh-details"
-        open={compatOpen}
-        onToggle={(event) => setCompatOpen(event.currentTarget.open)}
-      >
-        <summary className="fh-summary">兼容与排障</summary>
-        <div className="fh-details-body">
-          <Decoding embedded onAttention={() => setCompatOpen(true)} />
-        </div>
-      </details>
+      <Decoding focusToken={compatFocusToken} />
     </>
   )
 }
@@ -822,10 +805,12 @@ function withNetworkDefaults(media?: Partial<MediaNetworkOptions>): MediaNetwork
     ...media,
     youtubeProxyUrl: media?.youtubeProxyUrl ?? '',
     twitchProxyUrl: media?.twitchProxyUrl ?? '',
-    twitchDirectSegments: media?.twitchDirectSegments ?? false,
-    youtubePreferLowBitrate: media?.youtubePreferLowBitrate ?? false,
+    twitchDirectSegments: media?.twitchDirectSegments ?? true,
+    youtubePreferLowBitrate: media?.youtubePreferLowBitrate ?? true,
   }
 }
+
+type NetworkRoutingChoice = 'platform' | 'platform-proxy' | 'system' | 'direct' | 'custom'
 
 function mergeNetworkPatch(
   base: NetworkPreferencePatch | null,
@@ -874,9 +859,10 @@ class NetworkSaveCoordinator {
   }
 
   clearQueuedRouting(): void {
-    if (!this.queued?.media || !Object.hasOwn(this.queued.media, 'routing')) return
+    if (!this.queued?.media || (!Object.hasOwn(this.queued.media, 'routing') && !Object.hasOwn(this.queued.media, 'platformProxyEnabled'))) return
     const restMedia = { ...this.queued.media }
     delete restMedia.routing
+    delete restMedia.platformProxyEnabled
     if (restMedia.proxyUrl === '') delete restMedia.proxyUrl
     const hasMedia = Object.keys(restMedia).length > 0
     if (this.queued.domesticRouting !== undefined || hasMedia || this.queued.resetUnavailableCredentials) {
@@ -1046,7 +1032,6 @@ function Network(): React.ReactNode {
   const [proxyDrafts, setProxyDraftsState] = useState<Partial<Record<ProxyUrlKey, string>>>({})
   const [fieldErrors, setFieldErrorsState] = useState<Partial<Record<ProxyUrlKey, string>>>({})
   const [pendingCustomRouting, setPendingCustomRoutingState] = useState(false)
-  const [statusMessage, setStatusMessage] = useState('')
   const [refreshingProxy, setRefreshingProxy] = useState(false)
   const [error, setError, errorDetail] = useErrorState()
   const [loadError, setLoadError, loadErrorDetail] = useErrorState()
@@ -1120,7 +1105,6 @@ function Network(): React.ReactNode {
       if (!mounted.current) return
       setQueueTick(tick => tick + 1)
       if (event.kind === 'state') {
-        if (networkSaveQueue.saving) setStatusMessage('正在保存…')
         return
       }
       if (event.kind === 'saved') {
@@ -1141,8 +1125,6 @@ function Network(): React.ReactNode {
         setLoadError('')
         if (!event.hadError) setError('')
         if (event.drained) {
-          const hasFieldError = Object.keys(fieldErrorsRef.current).length > 0
-          setStatusMessage(event.hadError || hasFieldError ? '' : '已自动保存')
           if (refreshAfterSaveRef.current) {
             refreshAfterSaveRef.current = false
             void refresh()
@@ -1151,7 +1133,6 @@ function Network(): React.ReactNode {
         return
       }
       setError(event.error as Parameters<typeof setError>[0])
-      setStatusMessage('')
       if (event.drained && refreshAfterSaveRef.current) {
         refreshAfterSaveRef.current = false
         void refresh()
@@ -1193,7 +1174,6 @@ function Network(): React.ReactNode {
     updateProxyDraft(key, next)
     setFieldError(key, undefined)
     setError('')
-    setStatusMessage('')
   }
 
   const commitProxy = (key: ProxyUrlKey, options?: { forceRoutingCustom?: boolean }): void => {
@@ -1227,7 +1207,6 @@ function Network(): React.ReactNode {
     const problem = validateProxyValue(key, rawValue, requireNonEmpty, key === 'proxyUrl' && currentSavedMedia.proxyUrl !== '')
     if (problem) {
       setFieldError(key, problem)
-      setStatusMessage('')
       return
     }
 
@@ -1249,18 +1228,36 @@ function Network(): React.ReactNode {
     setPendingCustomRouting(false)
     setFieldError('proxyUrl', undefined)
     updateProxyDraft('proxyUrl', '')
-    enqueuePatch({ media: { routing: 'platform', proxyUrl: '' } })
+    enqueuePatch({ media: { routing: 'platform', platformProxyEnabled: false, proxyUrl: '' } })
   }
 
-  const handleRoutingChange = (nextRouting: MediaNetworkOptions['routing']): void => {
+  const clearPlatformProxyDrafts = (): void => {
+    setFieldError('youtubeProxyUrl', undefined)
+    setFieldError('twitchProxyUrl', undefined)
+    updateProxyDraft('youtubeProxyUrl', undefined)
+    updateProxyDraft('twitchProxyUrl', undefined)
+  }
+
+  const handleRoutingChange = (nextChoice: NetworkRoutingChoice): void => {
     if (!savedRef.current) return
     const currentSavedMedia = withNetworkDefaults(savedRef.current.media)
-    const committedOrPendingRouting =
-      networkSaveQueue.queued?.media?.routing
-      ?? networkSaveQueue.inFlight?.media?.routing
-      ?? currentSavedMedia.routing
+    const committedOrPendingMedia = withNetworkDefaults({
+      ...currentSavedMedia,
+      ...networkSaveQueue.inFlight?.media,
+      ...networkSaveQueue.queued?.media,
+    })
+    const savedPlatformProxy = isPlatformProxyEnabled(
+      currentSavedMedia,
+      savedRef.current.credentialsUnavailable?.proxyKeys,
+    )
+    const committedOrPendingRouting = committedOrPendingMedia.routing
+    const committedOrPendingPlatformProxy = isPlatformProxyEnabled(
+      committedOrPendingMedia,
+      savedRef.current.credentialsUnavailable?.proxyKeys,
+    )
 
-    if (nextRouting === 'custom') {
+    if (nextChoice === 'custom') {
+      clearPlatformProxyDrafts()
       const pendingProxy = networkSaveQueue.queued?.media?.proxyUrl ?? networkSaveQueue.inFlight?.media?.proxyUrl
       const currentProxy = proxyDraftsRef.current.proxyUrl ?? pendingProxy ?? currentSavedMedia.proxyUrl
       if (!currentProxy) {
@@ -1268,7 +1265,6 @@ function Network(): React.ReactNode {
         setPendingCustomRouting(true)
         setFieldError('proxyUrl', undefined)
         setError('')
-        setStatusMessage('')
         return
       }
       if (proxyDraftsRef.current.proxyUrl !== undefined && proxyDraftsRef.current.proxyUrl !== currentSavedMedia.proxyUrl) {
@@ -1286,7 +1282,25 @@ function Network(): React.ReactNode {
     setFieldError('proxyUrl', undefined)
     const shouldClearSavedProxy = proxyDraftsRef.current.proxyUrl === '' && currentSavedMedia.proxyUrl !== ''
     const mediaPatch: Partial<Omit<MediaNetworkOptions, 'sourceRules'>> = {}
-    if (committedOrPendingRouting !== nextRouting) mediaPatch.routing = nextRouting
+
+    if (nextChoice === 'platform' || nextChoice === 'platform-proxy') {
+      const wantPlatformProxy = nextChoice === 'platform-proxy'
+      if (!wantPlatformProxy) clearPlatformProxyDrafts()
+      // Always pair routing: 'platform' whenever persisted OR pending routing is not 'platform'
+      // so an earlier failed routing write cannot leave platformProxyEnabled stranded on direct/system.
+      if (currentSavedMedia.routing !== 'platform' || committedOrPendingRouting !== 'platform') {
+        mediaPatch.routing = 'platform'
+      }
+      if (savedPlatformProxy !== wantPlatformProxy || committedOrPendingPlatformProxy !== wantPlatformProxy) {
+        mediaPatch.platformProxyEnabled = wantPlatformProxy
+      }
+    } else {
+      clearPlatformProxyDrafts()
+      if (currentSavedMedia.routing !== nextChoice || committedOrPendingRouting !== nextChoice) {
+        mediaPatch.routing = nextChoice
+      }
+    }
+
     if (shouldClearSavedProxy) mediaPatch.proxyUrl = ''
     if (Object.keys(mediaPatch).length > 0) {
       enqueuePatch({ media: mediaPatch })
@@ -1317,26 +1331,13 @@ function Network(): React.ReactNode {
     && savedMedia.proxyUrl !== ''
     && proxyDrafts.proxyUrl === ''
   const platformProxyEnabled = isPlatformProxyEnabled(effectiveMedia, credentialsUnavailable?.proxyKeys)
-  const hasStoredPlatformProxy = Boolean(
-    savedMedia.youtubeProxyUrl
-    || savedMedia.twitchProxyUrl
-    || credentialsUnavailable?.proxyKeys.includes('youtubeProxyUrl')
-    || credentialsUnavailable?.proxyKeys.includes('twitchProxyUrl'),
-  )
+  const selectedRouting: NetworkRoutingChoice = effectiveMedia.routing === 'platform'
+    ? (platformProxyEnabled ? 'platform-proxy' : 'platform')
+    : effectiveMedia.routing
   const legacyAdvancedIssues = [
     ...(effectiveMedia.fallbackDirect ? ['代理连接失败后允许直连'] : []),
     ...(!effectiveMedia.allowPrivate ? ['已禁止访问本机和局域网'] : []),
   ]
-  const handlePlatformProxyToggle = (enabled: boolean): void => {
-    if (!savedRef.current) return
-    if (!enabled) {
-      setFieldError('youtubeProxyUrl', undefined)
-      setFieldError('twitchProxyUrl', undefined)
-      updateProxyDraft('youtubeProxyUrl', undefined)
-      updateProxyDraft('twitchProxyUrl', undefined)
-    }
-    enqueuePatch({ media: { platformProxyEnabled: enabled } })
-  }
   return (
     <Group title="网络">
       <div className="row-split">
@@ -1381,7 +1382,6 @@ function Network(): React.ReactNode {
           </div>
         </div>
       )}
-      <p className="muted">修改自动保存，下次载入生效；「按平台连接」默认仅海外平台走系统代理。</p>
       {saved && (
         <div className="field-stack">
           <Switch
@@ -1392,66 +1392,60 @@ function Network(): React.ReactNode {
           <label className="field-stack">
             <span>取流连接方式</span>
             <select
-              value={effectiveMedia.routing}
-              onChange={event => handleRoutingChange(event.target.value as MediaNetworkOptions['routing'])}
+              value={selectedRouting}
+              onChange={event => handleRoutingChange(event.target.value as NetworkRoutingChoice)}
             >
-              <option value="platform">按平台连接</option>
+              <option value="platform">
+                {effectiveDomesticRouting === 'direct'
+                  ? '自动分流（国内直连，海外走系统代理）'
+                  : '自动分流（已关闭国内直连，均走系统代理）'}
+              </option>
+              <option value="platform-proxy">为 YouTube / Twitch 单独指定代理</option>
               <option value="system">全部使用系统代理</option>
               <option value="direct">全部直接连接</option>
               <option value="custom">自定义代理</option>
             </select>
           </label>
-          {effectiveMedia.routing === 'custom' && (
+          {selectedRouting === 'custom' && (
             <ProxyAddressField
               label="取流代理地址"
               value={proxyValue('proxyUrl')}
               savedValue={savedMedia.proxyUrl}
               placeholder="http://127.0.0.1:7890"
               hint={customWaitingForAddress
-                ? '填写代理地址后按回车或移开焦点自动保存；支持 HTTP、HTTPS 和 SOCKS5，可在地址中指定代理账号'
-                : '支持 HTTP、HTTPS 和 SOCKS5，可在地址中指定代理账号；按回车或移开焦点自动保存'}
+                ? '填写代理地址后按回车或移开焦点生效；支持 HTTP、HTTPS 和 SOCKS5，可在地址中指定代理账号'
+                : '支持 HTTP、HTTPS 和 SOCKS5，可在地址中指定代理账号'}
               maskedHint="已保存带账号凭据的代理地址；未修改将保留原凭据，清空并切换连接方式可移除"
               disabled={false}
               error={fieldErrors.proxyUrl}
-              clearAction={showClearCustomProxyAction ? { label: '清除代理并切回按平台连接', onClick: clearSavedCustomProxy } : undefined}
+              clearAction={showClearCustomProxyAction ? { label: '清除代理并切回自动分流', onClick: clearSavedCustomProxy } : undefined}
               onChange={value => handleProxyChange('proxyUrl', value)}
               onCommit={() => commitProxy('proxyUrl')}
             />
           )}
-          {effectiveMedia.routing === 'platform' && <>
-            <Switch
-              label="为 YouTube / Twitch 单独指定代理"
-              detail="开启后可分别为 YouTube 与 Twitch 指定独立代理，关闭时跟随系统代理并保留已填地址"
-              checked={platformProxyEnabled}
-              onChange={handlePlatformProxyToggle}
+          {selectedRouting === 'platform-proxy' && <>
+            <ProxyAddressField
+              label="YouTube 专用代理地址"
+              value={proxyValue('youtubeProxyUrl')}
+              savedValue={savedMedia.youtubeProxyUrl}
+              placeholder="留空则跟随系统代理，如 http://127.0.0.1:7890"
+              hint="用于 YouTube 与取流工具更新，支持 HTTP/HTTPS/SOCKS5"
+              disabled={false}
+              error={fieldErrors.youtubeProxyUrl}
+              onChange={value => handleProxyChange('youtubeProxyUrl', value)}
+              onCommit={() => commitProxy('youtubeProxyUrl')}
             />
-            {!platformProxyEnabled && hasStoredPlatformProxy && (
-              <p className="muted">已暂存专用代理地址，重新开启后自动恢复</p>
-            )}
-            {platformProxyEnabled && <>
-              <ProxyAddressField
-                label="YouTube 专用代理地址"
-                value={proxyValue('youtubeProxyUrl')}
-                savedValue={savedMedia.youtubeProxyUrl}
-                placeholder="留空则跟随系统代理，如 http://127.0.0.1:7890"
-                hint="用于 YouTube 与取流工具更新，支持 HTTP/HTTPS/SOCKS5"
-                disabled={false}
-                error={fieldErrors.youtubeProxyUrl}
-                onChange={value => handleProxyChange('youtubeProxyUrl', value)}
-                onCommit={() => commitProxy('youtubeProxyUrl')}
-              />
-              <ProxyAddressField
-                label="Twitch 专用代理地址"
-                value={proxyValue('twitchProxyUrl')}
-                savedValue={savedMedia.twitchProxyUrl}
-                placeholder="留空则跟随系统代理，如 http://127.0.0.1:7890"
-                hint="用于 Twitch 解析与拉流，支持 HTTP/HTTPS/SOCKS5"
-                disabled={false}
-                error={fieldErrors.twitchProxyUrl}
-                onChange={value => handleProxyChange('twitchProxyUrl', value)}
-                onCommit={() => commitProxy('twitchProxyUrl')}
-              />
-            </>}
+            <ProxyAddressField
+              label="Twitch 专用代理地址"
+              value={proxyValue('twitchProxyUrl')}
+              savedValue={savedMedia.twitchProxyUrl}
+              placeholder="留空则跟随系统代理，如 http://127.0.0.1:7890"
+              hint="用于 Twitch 解析与拉流，支持 HTTP/HTTPS/SOCKS5"
+              disabled={false}
+              error={fieldErrors.twitchProxyUrl}
+              onChange={value => handleProxyChange('twitchProxyUrl', value)}
+              onCommit={() => commitProxy('twitchProxyUrl')}
+            />
           </>}
           <Switch
             label="Twitch 视频分片尝试直连"
@@ -1484,7 +1478,6 @@ function Network(): React.ReactNode {
           )}
         </div>
       )}
-      {statusMessage && <p className="muted" role="status">{statusMessage}</p>}
       {loadError && <ReadError error={loadError} detail={loadErrorDetail} onRetry={() => void refresh()} />}
       {error && <p className="form-error" role="alert"><ErrorText error={errorDetail ?? error} message={error} /></p>}
     </Group>
@@ -1584,7 +1577,7 @@ function HardwareAccelerationSection({ state, verified, loadError, loadErrorDeta
     return (
       <div className="field-stack" ref={rootRef}>
         <div className="row-split">
-          <span>硬件加速</span>
+          <span>GPU 硬件加速</span>
           <span className="muted">读取失败</span>
         </div>
         <ReadError error={loadError} detail={loadErrorDetail} onRetry={onRetry} />
@@ -1603,12 +1596,13 @@ function HardwareAccelerationSection({ state, verified, loadError, loadErrorDeta
           ? '已启用（正在验证稳定性）'
           : '已启用'
   const showCard = state.safeModeActive || state.forcedByCommandLine || state.persistedSafeMode || state.recoveryPending
+  if (!showCard && !loadError) return null
   const disabled = busy || restarting || !verified
 
   return (
     <div className="field-stack" ref={rootRef}>
       <div className="row-split">
-        <span>硬件加速</span>
+        <span>GPU 硬件加速</span>
         <span className={showCard ? 'note-warn' : 'muted'}>{statusLabel}</span>
       </div>
       {showCard && (
@@ -1688,35 +1682,22 @@ function HardwareAccelerationSection({ state, verified, loadError, loadErrorDeta
   )
 }
 
-function Decoding({ embedded = false, onAttention }: { embedded?: boolean; onAttention?: () => void } = {}): React.ReactNode {
+function Decoding({ focusToken = 0 }: { focusToken?: number } = {}): React.ReactNode {
   const windows = isWindows()
   const mounted = useMounted()
+  const sectionRef = useRef<HTMLElement | null>(null)
   const [state, setState] = useRemembered<DecoderPreferenceState | null>('decoder', null)
   const [hwState, setHwState] = useRemembered<HardwareAccelerationState | null>('hardware-acceleration', null)
   const [hwVerified, setHwVerified] = useState(false)
   const [pending, setPending] = useState(() => state === null)
+  const [restarting, setRestarting] = useState(false)
   const [error, setError, errorDetail] = useErrorState()
   const [loadError, setLoadError, loadErrorDetail] = useErrorState()
   const [hwLoadError, setHwLoadError, hwLoadErrorDetail] = useErrorState()
-  const onAttentionRef = useRef(onAttention)
-  onAttentionRef.current = onAttention
-  const needsAttention = Boolean(
-    state?.mode === 'software'
-    || state?.restartRequired
-    || state?.forcedByCommandLine
-    || state?.directComposition === 'disabled'
-    || state?.directCompositionRestartRequired
-    || state?.directCompositionForcedByCommandLine
-    || hwState?.safeModeActive
-    || hwState?.forcedByCommandLine
-    || hwState?.persistedSafeMode
-    || hwState?.recoveryPending
-    || loadError
-    || hwLoadError,
-  )
-  useLayoutEffect(() => {
-    if (needsAttention) onAttentionRef.current?.()
-  }, [needsAttention])
+  useEffect(() => {
+    if (focusToken <= 0) return
+    sectionRef.current?.scrollIntoView?.({ behavior: 'auto', block: 'nearest' })
+  }, [focusToken])
   const refresh = async (): Promise<void> => {
     setPending(true)
     setHwVerified(false)
@@ -1785,7 +1766,7 @@ function Decoding({ embedded = false, onAttention }: { embedded?: boolean; onAtt
     return () => clearInterval(timer)
   }, [hwVerified, hwState?.probing, mounted, setHwState, setHwLoadError])
   const save = async (update: DecoderPreferenceUpdate): Promise<void> => {
-    if (pending || !state) return
+    if (pending || restarting || !state) return
     setPending(true)
     setError('')
     try {
@@ -1797,53 +1778,88 @@ function Decoding({ embedded = false, onAttention }: { embedded?: boolean; onAtt
       if (mounted.current) setError(displayError(caught, '解码设置保存失败，请重试'))
     } finally { if (mounted.current) setPending(false) }
   }
+  const restartApp = async (): Promise<void> => {
+    if (pending || restarting) return
+    setRestarting(true)
+    setError('')
+    try {
+      const result = await apiClient.restartApplication()
+      if (!mounted.current) return
+      if (!result.ok) {
+        setRestarting(false)
+        setError(result)
+      } else if (!result.value?.restarting) {
+        setRestarting(false)
+        setError('重启应用失败，请手动重启')
+      }
+    } catch (caught) {
+      if (mounted.current) {
+        setRestarting(false)
+        setError(displayError(caught, '重启应用失败，请手动重启'))
+      }
+    }
+  }
   const hwDisabled = hwState?.enabled === false
-  const body = (
-    <>
-      {!state && !loadError && <p className="muted" role="status">正在读取解码设置</p>}
-      <Switch label="软件解码" detail="画面出现花屏、绿屏或黑屏时启用，重启应用后生效"
-        checked={state?.mode === 'software'} disabled={pending || !state} onChange={(on) => void save({ mode: on ? 'software' : 'auto' })} />
-      {state?.forcedByCommandLine ? (
-        <p className="muted cli-hint">本次启动通过命令行参数强制使用软件解码，移除 --disable-accelerated-video-decode 并重启后按上方设置生效</p>
-      ) : state?.restartRequired && (
-        <p className="note-warn">重启后改为{modeName(state.mode)}，当前仍是{modeName(state.effectiveMode)}</p>
-      )}
-      {hwDisabled && state?.mode === 'software' && !state.restartRequired && !state.forcedByCommandLine && (
-        <p className="muted">已启用软件解码；即使后续恢复硬件加速，也会保持软件解码</p>
-      )}
-      {windows && (
-        <>
-          <Switch
-            label="防全屏闪烁兼容模式"
-            detail="全屏闪烁或刷新率异常时启用，关闭 DirectComposition 合成（重启生效）"
-            checked={state?.directComposition === 'disabled'}
-            disabled={pending || !state}
-            onChange={(on) => void save({ directComposition: on ? 'disabled' : 'auto' })}
-          />
-          {state?.directCompositionForcedByCommandLine ? (
-            <p className="muted cli-hint">本次启动通过命令行参数 --disable-direct-composition 禁用了 DirectComposition 合成，移除该启动参数并重启后按上方设置生效</p>
-          ) : state?.directCompositionRestartRequired && (
-            <p className="note-warn">
-              {state.directComposition === 'disabled'
-                ? '重启后启用防全屏闪烁兼容模式，当前仍是默认合成模式'
-                : '重启后恢复默认合成模式，当前仍是防全屏闪烁兼容模式'}
-            </p>
-          )}
-        </>
-      )}
-      <HardwareAccelerationSection
-        state={hwState}
-        verified={hwVerified}
-        loadError={loadError ? '' : hwLoadError}
-        loadErrorDetail={loadError ? undefined : hwLoadErrorDetail}
-        onRetry={() => void refresh()}
-        onStateChange={(next) => { setHwState(next); setHwVerified(true); setHwLoadError('') }}
-      />
-      {loadError && <ReadError error={loadError} detail={loadErrorDetail} onRetry={() => void refresh()} />}
-      {error && <p className="form-error" role="alert"><ErrorText error={errorDetail ?? error} message={error} /></p>}
-    </>
+  const decoderRestartPending = Boolean(
+    (state?.restartRequired && !state.forcedByCommandLine)
+    || (windows && state?.directCompositionRestartRequired && !state.directCompositionForcedByCommandLine),
   )
-  return embedded ? body : <Group title="解码">{body}</Group>
+  return (
+    <Group title="解码与显示" sectionRef={sectionRef}>
+        {!state && !loadError && <p className="muted" role="status">正在读取解码设置</p>}
+        <Switch label="软件解码" detail="仅切换视频解码方式，画面出现花屏、绿屏或黑屏时启用（不影响界面 GPU 加速），重启应用后生效"
+          checked={state?.mode === 'software'} disabled={pending || restarting || !state} onChange={(on) => void save({ mode: on ? 'software' : 'auto' })} />
+        {state?.forcedByCommandLine ? (
+          <p className="muted cli-hint">本次启动通过命令行参数强制使用软件解码，移除 --disable-accelerated-video-decode 并重启后按上方设置生效</p>
+        ) : state?.restartRequired && (
+          <p className="note-warn">重启后改为{modeName(state.mode)}，当前仍是{modeName(state.effectiveMode)}</p>
+        )}
+        {hwDisabled && state?.mode === 'software' && !state.restartRequired && !state.forcedByCommandLine && (
+          <p className="muted">已启用软件解码；即使后续恢复硬件加速，也会保持软件解码</p>
+        )}
+        {windows && (
+          <>
+            <Switch
+              label="防全屏闪烁兼容模式"
+              detail="全屏闪烁或刷新率异常时启用，关闭 DirectComposition 合成（重启生效）"
+              checked={state?.directComposition === 'disabled'}
+              disabled={pending || restarting || !state}
+              onChange={(on) => void save({ directComposition: on ? 'disabled' : 'auto' })}
+            />
+            {state?.directCompositionForcedByCommandLine ? (
+              <p className="muted cli-hint">本次启动通过命令行参数 --disable-direct-composition 禁用了 DirectComposition 合成，移除该启动参数并重启后按上方设置生效</p>
+            ) : state?.directCompositionRestartRequired && (
+              <p className="note-warn">
+                {state.directComposition === 'disabled'
+                  ? '重启后启用防全屏闪烁兼容模式，当前仍是默认合成模式'
+                  : '重启后恢复默认合成模式，当前仍是防全屏闪烁兼容模式'}
+              </p>
+            )}
+          </>
+        )}
+        {decoderRestartPending && (
+          restarting ? (
+            <p className="muted" role="status">正在重启应用以应用解码设置…</p>
+          ) : (
+            <div className="row-end">
+              <button type="button" className="btn-solid small" disabled={pending} onClick={() => void restartApp()}>
+                立即重启生效
+              </button>
+            </div>
+          )
+        )}
+        <HardwareAccelerationSection
+          state={hwState}
+          verified={hwVerified}
+          loadError={loadError ? '' : hwLoadError}
+          loadErrorDetail={loadError ? undefined : hwLoadErrorDetail}
+          onRetry={() => void refresh()}
+          onStateChange={(next) => { setHwState(next); setHwVerified(true); setHwLoadError('') }}
+        />
+        {loadError && <ReadError error={loadError} detail={loadErrorDetail} onRetry={() => void refresh()} />}
+        {error && <p className="form-error" role="alert"><ErrorText error={errorDetail ?? error} message={error} /></p>}
+      </Group>
+  )
 }
 
 const SOURCE_NAME = { external: '自定义', managed: '已更新', bundled: '内置', PATH: '系统' } as const

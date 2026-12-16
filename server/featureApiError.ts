@@ -14,6 +14,7 @@ export const ERROR_TEXT = {
   'verification-required': '请在斗鱼官方页面完成账号验证', unavailable: '暂时无法安全读取或操作斗鱼数据',
   'invalid-data': '斗鱼返回的数据不完整或无法确认', busy: '已有操作正在执行，请稍后重试',
   disabled: '截图和 GIF 功能已关闭', 'capture-busy': '已有 GIF 录制任务',
+  'capture-active': '当前正在录制视频或 GIF，请先停止并保存后再重启应用',
   'recording-not-found': '本次 GIF 录制已结束', 'capture-failed': '保存截图或 GIF 失败，请重试',
   'stream-limit': '同时播放的直播太多，请关闭一路再试', 'stream-not-found': '此直播已关闭',
   'stream-cancelled': '直播会话已关闭', 'source-unavailable': '直播源尚未就绪',

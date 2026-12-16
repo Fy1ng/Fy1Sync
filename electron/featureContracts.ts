@@ -165,6 +165,7 @@ export interface FeatureMethods extends BackendMethods, BilibiliLotteryMethods, 
   getFeedbackContext: { args: undefined; result: FeedbackContext }
   openFeedbackIssue: { args: OpenFeedbackIssueInput; result: OpenFeedbackIssueResult }
   openFeedbackLogFolder: { args: undefined; result: OpenFeedbackLogFolderResult }
+  restartApplication: { args: undefined; result: { restarting: boolean } }
 }
 
 export type FeatureMethod = keyof FeatureMethods
@@ -192,5 +193,5 @@ export const FEATURE_METHODS = [
   'getSecondaryPopoutWindowState', 'controlSecondaryPopoutWindow',
   'getChatPopoutWindowState', 'controlChatPopoutWindow',
   'getOnboardingBootstrap',
-  'getFeedbackContext', 'openFeedbackIssue', 'openFeedbackLogFolder',
+  'getFeedbackContext', 'openFeedbackIssue', 'openFeedbackLogFolder', 'restartApplication',
 ] as const satisfies readonly FeatureMethod[]
