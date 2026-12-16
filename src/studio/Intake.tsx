@@ -280,7 +280,7 @@ export function Intake({
         </div>
         {loader.restoreProblem && <p className="intake-error" role="alert">{loader.restoreProblem}</p>}
         <div className="intake-compose" data-tour="intake-compose">
-          <div className="intake-slots" role="radiogroup" aria-label="添加到" data-tour="intake-slots">
+          <div className="intake-slots" role="radiogroup" aria-label="添加到" data-active={role ?? undefined} data-tour="intake-slots">
             {SOURCE_ROLES.map((side) => (
               <Slot
                 key={side}
@@ -290,6 +290,7 @@ export function Intake({
                 onPickMouseDown={!tourLockInput ? keepFieldFocusOnClick : undefined}
               />
             ))}
+            {role && <span className="intake-slot-indicator" aria-hidden="true" />}
           </div>
 
           <div className="intake-input-group" data-tour="intake-input-group">
