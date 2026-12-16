@@ -226,4 +226,79 @@ describe('schedule streams', () => {
     fireEvent.click(within(liveRow).getByRole('button', { name: /虎牙/ }))
     expect(onWatch).toHaveBeenCalledWith('https://www.huya.com/825802')
   })
+
+  it('does not attach a shared Twitch channel rerun title to upcoming rows, while keeping live Twitch and dedicated YouTube video titles', async () => {
+    const upcomingTwitchOnly: Cs2Match = {
+      id: 'upcoming-twitch-rerun',
+      startsAt: NOW + 3_600_000,
+      state: 'upcoming',
+      teams: [{ name: 'Lynn Vision', short: null, logo: null }, { name: 'Ex-Alter Ego', short: null, logo: null }],
+      score: null,
+      bestOf: 3,
+      tournament: {
+        name: 'ECL Season 52: Asia-Pacific',
+        stage: null,
+        tier: 3,
+        url: 'https://liquipedia.net/counterstrike/ECL/Season_52/Asia',
+        logo: null,
+      },
+      streams: [
+        { platform: 'twitch', entry: 'ESL_CS2', channel: 'esl_cs2_rerun', url: 'https://www.twitch.tv/esl_cs2_rerun', missing: null, videoId: null },
+      ],
+    }
+    const upcomingDedicatedYoutube: Cs2Match = {
+      id: 'upcoming-yt-video',
+      startsAt: NOW + 7_200_000,
+      state: 'upcoming',
+      teams: [{ name: 'NEXVOID', short: null, logo: null }, { name: 'TYLOO', short: null, logo: null }],
+      score: null,
+      bestOf: 3,
+      tournament: upcomingTwitchOnly.tournament,
+      streams: [
+        { platform: 'youtube', entry: 'ESL', channel: 'ESL', url: 'https://www.youtube.com/watch?v=eclVideo123', missing: null, videoId: 'eclVideo123' },
+        { platform: 'twitch', entry: 'ESL_CS2', channel: 'esl_cs2_rerun', url: 'https://www.twitch.tv/esl_cs2_rerun', missing: null, videoId: null },
+      ],
+    }
+    const liveTwitch: Cs2Match = {
+      id: 'live-twitch-row',
+      startsAt: NOW - 600_000,
+      state: 'live',
+      teams: [{ name: 'Alliance', short: null, logo: null }, { name: 'Coinstep United', short: null, logo: null }],
+      score: [1, 0],
+      bestOf: 3,
+      tournament: upcomingTwitchOnly.tournament,
+      streams: [
+        { platform: 'twitch', entry: 'ESL_CS2', channel: 'esl_cs2_rerun', url: 'https://www.twitch.tv/esl_cs2_rerun', missing: null, videoId: null },
+      ],
+    }
+    reply = schedule([liveTwitch, upcomingTwitchOnly, upcomingDedicatedYoutube])
+    invoke.mockImplementation(async (method: string) => {
+      if (method === 'getCs2Schedule') return { ok: true, value: reply }
+      if (method === 'getStreamTitles') {
+        return {
+          ok: true,
+          value: [
+            { platform: 'twitch', channel: 'esl_cs2_rerun', videoId: null, title: 'RERUN: MOUZ vs. PVISION - IEM Beijing 2026', stage: 'A', live: true },
+            { platform: 'youtube', channel: 'ESL', videoId: 'eclVideo123', title: '[B] NEXVOID vs TYLOO Scheduled Stream', stage: 'B', live: null },
+          ],
+        }
+      }
+      return { ok: true, value: [] }
+    })
+
+    render(<ScheduleSheet onClose={() => {}} onWatch={() => {}} />)
+    await settle()
+
+    const upcomingRow = screen.getByRole('listitem', { name: 'Lynn Vision 对 Ex-Alter Ego' })
+    expect(within(upcomingRow).queryByText(/RERUN:/)).toBeNull()
+    expect(within(upcomingRow).queryByText('A 舞台')).toBeNull()
+
+    const upcomingYtRow = screen.getByRole('listitem', { name: 'NEXVOID 对 TYLOO' })
+    expect(within(upcomingYtRow).getByText('[B] NEXVOID vs TYLOO Scheduled Stream')).toBeInTheDocument()
+    expect(within(upcomingYtRow).getByText('B 舞台')).toBeInTheDocument()
+    expect(within(upcomingYtRow).queryByText(/RERUN:/)).toBeNull()
+
+    const liveRow = screen.getByRole('listitem', { name: 'Alliance 对 Coinstep United' })
+    expect(within(liveRow).getByText('RERUN: MOUZ vs. PVISION - IEM Beijing 2026')).toBeInTheDocument()
+  })
 })

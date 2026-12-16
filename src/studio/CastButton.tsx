@@ -584,7 +584,6 @@ export function CastButton(): React.ReactNode {
 
         <Switch
           label="投屏时静音本机"
-          detail="避免电脑与电视/平板回声叠音"
           checked={muteLocalOnCast}
           onChange={checked => {
             muteLocalOnCastRef.current = checked
@@ -698,7 +697,6 @@ export function CastButton(): React.ReactNode {
                 </div>
                 <Switch
                   label="自动跟随投屏进度"
-                  detail="自动调整本机画面与弹幕，贴近投屏端播放位置"
                   checked={followCastProgress}
                   onChange={setFollowCastProgress}
                 />

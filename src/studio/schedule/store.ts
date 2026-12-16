@@ -31,36 +31,50 @@ const readers = new Set<(schedule: Cs2Schedule) => void>()
 let prefetchEnabled = false
 const timedTitles = new Map<string, TimedStreamTitle>()
 const titleReaders = new Set<(titles: Map<string, TimedStreamTitle>) => void>()
-const titleInFlight = new Map<string, Promise<void>>()
-const prefetchedTitleAt = new Map<string, number>()
+const streamInFlight = new Map<string, Promise<void>>()
+const streamFetchedAt = new Map<string, number>()
 const warmedImages = new Set<string>()
 const MAX_WARMED_IMAGES = 200
+const MAX_STREAM_TITLE_BATCH = 12
+const MAX_SECONDARY_PREFETCH_STREAMS = 24
 
 function emitTitles(): void {
   const snapshot = new Map(timedTitles)
   for (const reader of titleReaders) reader(snapshot)
 }
 
+function isStreamFresh(key: string, now: number): boolean {
+  const at = streamFetchedAt.get(key)
+  return at !== undefined && now >= at && now - at < TITLE_REFRESH_MS
+}
+
 function pruneStaleTitles(now: number): void {
   for (const [key, entry] of timedTitles) {
     if (now < entry.at || now - entry.at > TITLE_FRESH_MS) timedTitles.delete(key)
   }
+  for (const [key, at] of streamFetchedAt) {
+    if (now < at || now - at > TITLE_FRESH_MS) streamFetchedAt.delete(key)
+  }
 }
 
-/** Silently decode locally cached tournament & top-event team crests into the browser image cache. */
+/** Silently decode locally cached tournament & active-event team crests into the browser image cache. */
 function warmScheduleImages(schedule: Cs2Schedule): void {
   if (typeof Image === 'undefined') return
   const events = groupEvents(schedule)
   if (events.length === 0) return
   const savedEvent = remembered<string | null>('schedule:event')
   const primary = events.find((group) => group.key === savedEvent) ?? events[0]!
+  const ordered = [primary, ...events.filter((group) => group.key !== primary.key)]
   const urls: string[] = []
-  for (const group of events) {
+  for (const group of ordered) {
     if (group.logo) urls.push(group.logo)
   }
-  for (const match of [...primary.live, ...primary.upcoming, ...primary.finished]) {
-    for (const team of match.teams) {
-      if (team.logo) urls.push(team.logo)
+  for (const group of ordered) {
+    if (group.key !== primary.key && group.live.length === 0 && group.upcoming.length === 0) continue
+    for (const match of [...group.live, ...group.upcoming, ...group.finished]) {
+      for (const team of match.teams) {
+        if (team.logo) urls.push(team.logo)
+      }
     }
   }
   for (const url of urls) {
@@ -76,39 +90,58 @@ function warmScheduleImages(schedule: Cs2Schedule): void {
   }
 }
 
-/** Fetch live stream titles with in-flight deduplication and update the shared store. */
+/** Fetch live stream titles with per-stream deduplication and update the shared store. */
 export function loadStreamTitles(
   streams: readonly StreamTitleInput[],
   options: { force?: boolean; fromPrefetch?: boolean } = {},
 ): Promise<void> {
   if (streams.length === 0) return Promise.resolve()
-  const key = JSON.stringify(streams)
-  const existing = titleInFlight.get(key)
-  if (existing) return existing
   const now = Date.now()
-  const prefetchedAt = prefetchedTitleAt.get(key)
-  if (!options.force && prefetchedAt !== undefined && now >= prefetchedAt && now - prefetchedAt < TITLE_REFRESH_MS) {
-    return Promise.resolve()
+  const waiting = new Set<Promise<void>>()
+  const toFetch = new Map<string, StreamTitleInput>()
+  for (const stream of streams) {
+    const key = titleKey(stream)
+    const active = streamInFlight.get(key)
+    if (active) {
+      waiting.add(active)
+      continue
+    }
+    if (!options.force && isStreamFresh(key, now)) continue
+    if (!toFetch.has(key)) toFetch.set(key, stream)
   }
-  const run = apiClient.feature('getStreamTitles', { streams: [...streams] }).then((result) => {
-    if (!result.ok || !Array.isArray(result.value)) return
-    const fetchedAt = Date.now()
-    pruneStaleTitles(fetchedAt)
-    for (const title of result.value) {
-      timedTitles.set(titleKey(title), { value: title, at: fetchedAt })
-    }
-    if (options.fromPrefetch || prefetchEnabled) {
-      prefetchedTitleAt.set(key, fetchedAt)
-    }
-    emitTitles()
-  }).catch(() => undefined).finally(() => {
-    if (titleInFlight.get(key) === run) titleInFlight.delete(key)
-  })
-  titleInFlight.set(key, run)
-  return run
+
+  const pendingEntries = [...toFetch.entries()]
+  const chunkRuns: Promise<void>[] = []
+  for (let offset = 0; offset < pendingEntries.length; offset += MAX_STREAM_TITLE_BATCH) {
+    const chunk = pendingEntries.slice(offset, offset + MAX_STREAM_TITLE_BATCH)
+    const chunkKeys = chunk.map(([key]) => key)
+    const chunkStreams = chunk.map(([, stream]) => stream)
+    const run = apiClient.feature('getStreamTitles', { streams: chunkStreams }).then((result) => {
+      if (!result.ok || !Array.isArray(result.value)) return
+      const fetchedAt = Date.now()
+      pruneStaleTitles(fetchedAt)
+      for (const title of result.value) {
+        timedTitles.set(titleKey(title), { value: title, at: fetchedAt })
+      }
+      if (options.fromPrefetch || prefetchEnabled) {
+        for (const key of chunkKeys) streamFetchedAt.set(key, fetchedAt)
+        for (const title of result.value) streamFetchedAt.set(titleKey(title), fetchedAt)
+      }
+      emitTitles()
+    }).catch(() => undefined).finally(() => {
+      for (const key of chunkKeys) {
+        if (streamInFlight.get(key) === run) streamInFlight.delete(key)
+      }
+    })
+    for (const key of chunkKeys) streamInFlight.set(key, run)
+    chunkRuns.push(run)
+  }
+
+  const all = [...waiting, ...chunkRuns]
+  return all.length === 0 ? Promise.resolve() : Promise.all(all).then(() => undefined)
 }
 
-/** Pre-warm stream titles and cached crest images for the event the sheet will open onto. */
+/** Pre-warm stream titles and cached crest images for the primary event first, then remaining active tabs. */
 function warmSchedulePresentation(schedule: Cs2Schedule): void {
   const now = Date.now()
   if (isScheduleOvernight(schedule, now)) return
@@ -117,9 +150,30 @@ function warmSchedulePresentation(schedule: Cs2Schedule): void {
   if (events.length === 0) return
   const savedEvent = remembered<string | null>('schedule:event')
   const primary = events.find((group) => group.key === savedEvent) ?? events[0]!
-  const streams = titleRequests(primary)
-  if (streams.length > 0) {
-    void loadStreamTitles(streams, { fromPrefetch: true })
+  const primaryStreams = titleRequests(primary)
+  const seen = new Set(primaryStreams.map((stream) => titleKey(stream)))
+  const secondaryStreams: StreamTitleInput[] = []
+  for (const group of events) {
+    if (group.key === primary.key) continue
+    if (group.live.length === 0 && group.upcoming.length === 0) continue
+    for (const stream of titleRequests(group)) {
+      const key = titleKey(stream)
+      if (seen.has(key)) continue
+      seen.add(key)
+      secondaryStreams.push(stream)
+      if (secondaryStreams.length >= MAX_SECONDARY_PREFETCH_STREAMS) break
+    }
+    if (secondaryStreams.length >= MAX_SECONDARY_PREFETCH_STREAMS) break
+  }
+
+  const primaryWork = primaryStreams.length > 0
+    ? loadStreamTitles(primaryStreams, { fromPrefetch: true })
+    : Promise.resolve()
+  if (secondaryStreams.length > 0) {
+    void primaryWork.finally(() => {
+      if (!prefetchEnabled || latest !== schedule) return
+      void loadStreamTitles(secondaryStreams, { fromPrefetch: true })
+    })
   }
 }
 
@@ -174,9 +228,31 @@ export function snapshotStreamTitles(): Map<string, TimedStreamTitle> {
   return new Map(timedTitles)
 }
 
-export function hasFreshPrefetchedTitles(requestKey: string, now = Date.now()): boolean {
-  const fetchedAt = prefetchedTitleAt.get(requestKey)
-  return fetchedAt !== undefined && now >= fetchedAt && now - fetchedAt < TITLE_REFRESH_MS
+function isStreamTitleInput(value: unknown): value is StreamTitleInput {
+  if (!value || typeof value !== 'object') return false
+  const record = value as Record<string, unknown>
+  return (record.platform === 'youtube' || record.platform === 'twitch' || record.platform === 'huya')
+    && typeof record.channel === 'string'
+    && (record.videoId === null || typeof record.videoId === 'string')
+}
+
+export function hasFreshPrefetchedTitles(
+  streamsOrKey: readonly StreamTitleInput[] | string,
+  now = Date.now(),
+): boolean {
+  let streams: readonly unknown[]
+  if (typeof streamsOrKey === 'string') {
+    try {
+      const parsed = JSON.parse(streamsOrKey)
+      if (!Array.isArray(parsed)) return false
+      streams = parsed
+    } catch {
+      return false
+    }
+  } else {
+    streams = streamsOrKey
+  }
+  return streams.length > 0 && streams.every((stream) => isStreamTitleInput(stream) && isStreamFresh(titleKey(stream), now))
 }
 
 let listening = false

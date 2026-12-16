@@ -39,6 +39,7 @@ import { bufferStatusText } from '../ui/bufferStatus'
 import { refreshLoginStatus } from './login/status'
 import { BrowserImportButton } from './login/BrowserLoginImport'
 import type { SettingsTarget } from './SettingsSheet'
+import { deriveToolUpdateProgress, ToolUpdateProgressCollapse, useLiveYtdlpUpdateState } from './ToolUpdateProgress'
 
 export interface RoleProblem {
   message: string
@@ -776,17 +777,22 @@ export function SourceLoaderProvider({ children, onOpenSettings, onSourceAttachi
     }
     try {
       patch(role, { loggingIn: true, problem: null })
+      let loggedInNow = false
       try {
         const result = await apiClient.login(platform)
         if (!result.ok) {
           if (stillCurrent()) patch(role, { problem: result.code === 'login-cancelled' ? null : { ...displayError(result), code: result.code, platform } })
           return
         }
+        loggedInNow = true
+        patch(role, { loggingIn: false })
         void refreshLoginStatus()
       } catch (error) {
         if (stillCurrent()) patch(role, { problem: { ...displayError(error, '登录暂时失败，请重试'), code: 'login-failed', platform } })
         return
-      } finally { patch(role, { loggingIn: false }) }
+      } finally {
+        if (!loggedInNow) patch(role, { loggingIn: false })
+      }
       if (again && stillCurrent()) await loadInput(role, again.input, again.platform, ...(again.direct ? [again.direct] : []))
     } finally {
       loginGuards.current[role] = false
@@ -876,6 +882,7 @@ export function SourceLoaderProvider({ children, onOpenSettings, onSourceAttachi
         patch(role, {
           problem: {
             message: update.message || '更新 yt-dlp 失败，请检查代理后重试',
+            ...(update.errorHint ? { hint: update.errorHint } : {}),
             code: 'upstream-error',
             platform: 'youtube',
             detail: update.errorDetail,
@@ -1162,6 +1169,17 @@ export function SourceLoaderProvider({ children, onOpenSettings, onSourceAttachi
         ready.push(platform)
       }
     }
+    if (deferredVerifyPlatforms.current.size > 0) {
+      const stillReferenced = new Set<LoginPlatform>()
+      for (const role of SOURCE_ROLES) {
+        const currentLoad = live.current[role]
+        if (currentLoad.login) stillReferenced.add(currentLoad.login)
+        if (currentLoad.qualityDowngrade) stillReferenced.add(currentLoad.qualityDowngrade.platform)
+      }
+      for (const platform of [...deferredVerifyPlatforms.current]) {
+        if (!stillReferenced.has(platform)) deferredVerifyPlatforms.current.delete(platform)
+      }
+    }
     if (ready.length > 0) scheduleVerifyRef.current?.(ready, false)
   }, [
     state.official.busy,
@@ -1180,9 +1198,10 @@ export function SourceLoaderProvider({ children, onOpenSettings, onSourceAttachi
 
   const clearProblem = useCallback((role: SourceRole) => {
     const hasLoadedStream = session.snapshot.media[role].status !== 'empty'
+    const isLoggingIn = live.current[role].loggingIn
     patch(role, {
       problem: null,
-      ...(!hasLoadedStream ? { login: null, signedIn: false } : {}),
+      ...(!hasLoadedStream && !isLoggingIn ? { login: null, signedIn: false } : {}),
     })
   }, [patch, session])
 
@@ -1388,13 +1407,60 @@ export function SourceIssue({ role, className }: { role: SourceRole; className?:
   const problem = load.problem
   const buffer = snapshot.buffers[role]
   const openFeedback = useFeedbackEntry()
+  const { update: liveToolUpdate, finished: liveToolFinished } = useLiveYtdlpUpdateState(load.updatingTool)
+  const showToolProgress = load.updatingTool && !liveToolFinished
+  const toolProgress = deriveToolUpdateProgress(liveToolUpdate)
+  const [cancellingToolUpdate, setCancellingToolUpdate] = useState(false)
+  const cancelInFlightRef = useRef(false)
+  const mountedRef = useRef(true)
+  useEffect(() => {
+    mountedRef.current = true
+    return () => { mountedRef.current = false }
+  }, [])
+  useEffect(() => {
+    if (!load.updatingTool) {
+      cancelInFlightRef.current = false
+      setCancellingToolUpdate(false)
+    }
+  }, [load.updatingTool])
+  const cancelToolUpdate = useCallback(async (): Promise<void> => {
+    if (!showToolProgress || cancellingToolUpdate || cancelInFlightRef.current) return
+    cancelInFlightRef.current = true
+    setCancellingToolUpdate(true)
+    try {
+      const result = await apiClient.cancelYtdlpUpdate()
+      if (!mountedRef.current) return
+      const phase = result.ok ? result.value?.update?.phase : undefined
+      if (!result.ok || (phase !== undefined && (phase === 'checking' || phase === 'downloading' || phase === 'verifying'))) {
+        setCancellingToolUpdate(false)
+      }
+    } catch {
+      if (mountedRef.current) setCancellingToolUpdate(false)
+    } finally {
+      cancelInFlightRef.current = false
+    }
+  }, [showToolProgress, cancellingToolUpdate])
   const currentBuffer = buffer && (!load.busy || buffer !== load.staleBuffer) ? buffer : null
   const activeLoginPlatform = load.login ?? load.qualityDowngrade?.platform ?? null
   const browserLoginHint = load.loggingIn && (activeLoginPlatform === 'youtube' || activeLoginPlatform === 'twitch')
     ? activeLoginPlatform === 'youtube'
-      ? '请在弹出的浏览器窗口中登录 YouTube，完成后关闭该窗口（独立窗口不加载浏览器代理插件，如页面无内容请确认系统代理或 YouTube 专用代理已开启）'
+      ? '请在弹出的浏览器窗口中登录 YouTube，登录完成后将自动关闭窗口并继续载入（如未自动关闭请手动关闭；独立窗口不加载浏览器代理插件，如页面无内容请确认系统代理或 YouTube 专用代理已开启）'
       : '请在弹出的浏览器窗口中登录 Twitch，完成后关闭该窗口'
     : null
+  if (!problem && !mediaError && showToolProgress) {
+    return (
+      <div className="source-issue">
+        <ToolUpdateProgressCollapse
+          open
+          update={liveToolUpdate}
+          cancelling={cancellingToolUpdate}
+          onCancel={() => void cancelToolUpdate()}
+          compact
+          spaced={false}
+        />
+      </div>
+    )
+  }
   if (!problem && !mediaError && browserLoginHint) {
     return (
       <div className="source-issue muted" role="status">
@@ -1436,41 +1502,64 @@ export function SourceIssue({ role, className }: { role: SourceRole; className?:
   return (
     <div className={className ? `source-issue ${className}` : 'source-issue'} role="alert">
       <p className="source-issue-text">{text}</p>
-      <ErrorActionRow error={rawError} summary={text}>
-        {actions.canLoginRetry && load.login && (
-          <>
-            <button type="button" className="btn-solid small" disabled={busy} onClick={() => void loader.login(role)}>
-              {load.signedIn ? `重新登录${loginName}并重试` : `登录${loginName}并重试`}
+      <div className="tool-update-slot">
+        <ErrorActionRow error={rawError} summary={text}>
+          {actions.canLoginRetry && load.login && (
+            <>
+              <button type="button" className="btn-solid small" disabled={busy} onClick={() => void loader.login(role)}>
+                {load.signedIn ? `重新登录${loginName}并重试` : `登录${loginName}并重试`}
+              </button>
+              <BrowserImportButton platform={load.login} disabled={busy} hideWhenUnavailable />
+            </>
+          )}
+          {actions.canUpdateYtDlp && (
+            <button
+              type="button"
+              className={`btn-solid small${showToolProgress ? ' btn-tool-updating' : ''}`}
+              disabled={busy}
+              onClick={() => void loader.updateToolAndRetry(role)}
+            >
+              {showToolProgress && (
+                <span
+                  className={`btn-tool-progress-fill${toolProgress.determinate ? '' : ' is-indeterminate'}`}
+                  aria-hidden="true"
+                  style={toolProgress.percent !== undefined ? { width: `${toolProgress.percent}%` } : undefined}
+                />
+              )}
+              <span className="btn-tool-label">
+                {showToolProgress ? toolProgress.buttonLabel : load.updatingTool ? '正在重试…' : '更新 yt-dlp 并重试'}
+              </span>
             </button>
-            <BrowserImportButton platform={load.login} disabled={busy} hideWhenUnavailable />
-          </>
-        )}
-        {actions.canUpdateYtDlp && (
-          <button type="button" className="btn-solid small" disabled={busy} onClick={() => void loader.updateToolAndRetry(role)}>
-            {load.updatingTool ? '正在更新 yt-dlp…' : '更新 yt-dlp 并重试'}
-          </button>
-        )}
-        {actions.canOpenNetwork && (
-          <button type="button" className="btn-quiet small" onClick={() => loader.openSettings?.({ section: 'general', general: 'network' })}>
-            网络设置
-          </button>
-        )}
-        {actions.canOpenDecoding && (
-          <button type="button" className="btn-quiet small" onClick={() => loader.openSettings?.({ section: 'general', general: 'decoding' })}>
-            解码设置
-          </button>
-        )}
-        {actions.canRetryPlain && (
-          <button type="button" className="btn-quiet small" disabled={busy} onClick={() => void loader.retry(role)}>
-            重试
-          </button>
-        )}
-        {canReport && (
-          <button type="button" className="btn-quiet small" onClick={() => openFeedback?.({ summary: text, detail: rawError })}>
-            反馈问题
-          </button>
-        )}
-      </ErrorActionRow>
+          )}
+          {actions.canOpenNetwork && (
+            <button type="button" className="btn-quiet small" onClick={() => loader.openSettings?.({ section: 'general', general: 'network' })}>
+              网络设置
+            </button>
+          )}
+          {actions.canOpenDecoding && (
+            <button type="button" className="btn-quiet small" onClick={() => loader.openSettings?.({ section: 'general', general: 'decoding' })}>
+              解码设置
+            </button>
+          )}
+          {actions.canRetryPlain && (
+            <button type="button" className="btn-quiet small" disabled={busy} onClick={() => void loader.retry(role)}>
+              重试
+            </button>
+          )}
+          {canReport && (
+            <button type="button" className="btn-quiet small" onClick={() => openFeedback?.({ summary: text, detail: rawError })}>
+              反馈问题
+            </button>
+          )}
+        </ErrorActionRow>
+        <ToolUpdateProgressCollapse
+          open={showToolProgress}
+          update={liveToolUpdate}
+          cancelling={cancellingToolUpdate}
+          onCancel={() => void cancelToolUpdate()}
+          compact
+        />
+      </div>
       {browserLoginHint && <p className="muted" role="status">{browserLoginHint}</p>}
     </div>
   )

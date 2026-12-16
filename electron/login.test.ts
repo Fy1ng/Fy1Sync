@@ -5,7 +5,7 @@ import { EventEmitter } from 'node:events'
 import { PassThrough } from 'node:stream'
 import type { ChildProcess, SpawnOptions } from 'node:child_process'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { ChromeLoginDriver, LoginError, LoginManager, YOUTUBE_CHROMIUM_DISABLE_DBSC_FLAG, formatChromiumProxyArgs, formatFirefoxProxyPrefs, resolveLoginBrowserProxy } from './login'
+import { ChromeLoginDriver, CHROMIUM_DO_NOT_DE_ELEVATE_FLAG, EDGE_SKIP_COMPAT_RELAUNCH_FLAG, LoginError, LoginManager, YOUTUBE_CHROMIUM_DISABLE_DBSC_FLAG, formatChromiumProxyArgs, formatFirefoxProxyPrefs, resolveLoginBrowserProxy, type LiveCdpSession } from './login'
 import { DEFAULT_MEDIA_NETWORK } from '../server/mediaNetworkOptions'
 import type { BrowserLoginDriver } from './login'
 import type { BrowserCookie } from './cookies'
@@ -515,7 +515,7 @@ describe('embedded platform LoginManager', () => {
 
 describe('system Chrome pipe login', () => {
   it.each([
-    { platform: 'youtube', destination: undefined, url: 'https://www.youtube.com' },
+    { platform: 'youtube', destination: undefined, url: 'https://www.youtube.com/account' },
     { platform: 'douyu', destination: undefined, url: 'https://www.douyu.com' },
     { platform: 'douyin', destination: undefined, url: 'https://live.douyin.com/' },
     { platform: 'douyu', destination: 'yuba', url: 'https://yuba.douyu.com/' },
@@ -543,7 +543,7 @@ describe('system Chrome pipe login', () => {
       return manual
     })
     const killTree = vi.fn(async (child: ChildProcess) => { Object.assign(child, { exitCode: 0 }); child.emit('exit', 0, null) })
-    const driver = new ChromeLoginDriver({ spawn, killTree, platform: 'win32', windowPollMs: 1, releaseDelayMs: 0 })
+    const driver = new ChromeLoginDriver({ spawn, killTree, platform: 'win32', windowPollMs: 1, releaseDelayMs: 0, allocateDebugPort: async () => null })
     const result = await driver.login('chrome', '/private/profile', platform, new AbortController().signal, destination)
     expect(result).toEqual([{ domain, path: '/', name, value: 'secret', expirationDate: 2_000_000_000,
       secure: true, httpOnly: false, hostOnly: false, session: false },
@@ -556,6 +556,7 @@ describe('system Chrome pipe login', () => {
     expect(manualArgs.at(-1)).toBe(url)
     expect(manualArgs).toContain('--new-window')
     expect(manualArgs).toContain('--disable-sync')
+    expect(manualArgs).toContain(CHROMIUM_DO_NOT_DE_ELEVATE_FLAG)
     expect(manualArgs.some(argument => argument.includes('remote-debugging'))).toBe(false)
     const exportArgs = spawn.mock.calls[1]![1]
     expect(exportArgs).toContain('--remote-debugging-pipe')
@@ -609,7 +610,7 @@ describe('system Chrome pipe login', () => {
           queueMicrotask(() => { Object.assign(manual, { exitCode: 0 }); manual.emit('exit', 0, null) })
           return manual
         })
-        const driver = new ChromeLoginDriver({ spawn, killTree: async () => {}, platform: 'win32', windowPollMs: 1, releaseDelayMs: 0, cookieRetryMs: 100 })
+        const driver = new ChromeLoginDriver({ spawn, killTree: async () => {}, platform: 'win32', windowPollMs: 1, releaseDelayMs: 0, cookieRetryMs: 100, allocateDebugPort: async () => null })
         const pending = expect(driver.login('chrome', '/private/profile', 'youtube', new AbortController().signal)).rejects.toMatchObject({ code: 'login-incomplete' })
         await vi.advanceTimersByTimeAsync(500)
         await pending
@@ -636,7 +637,7 @@ describe('system Chrome pipe login', () => {
       queueMicrotask(() => { Object.assign(manual, { exitCode: 0 }); manual.emit('exit', 0, null) })
       return manual
     })
-    const driver = new ChromeLoginDriver({ spawn, killTree: async () => {}, platform: 'win32', windowPollMs: 1, releaseDelayMs: 0, cookieRetryMs: 1 })
+    const driver = new ChromeLoginDriver({ spawn, killTree: async () => {}, platform: 'win32', windowPollMs: 1, releaseDelayMs: 0, cookieRetryMs: 1, allocateDebugPort: async () => null })
     await expect(driver.login('chrome', '/private/profile', 'youtube', new AbortController().signal)).resolves.toMatchObject([{ name: 'LOGIN_INFO' }, { name: 'SAPISID' }])
     expect(ids).toEqual([1, 2, 3])
     expect(spawn).toHaveBeenCalledTimes(2)
@@ -656,7 +657,7 @@ describe('system Chrome pipe login', () => {
         queueMicrotask(() => { Object.assign(manual, { exitCode: 0 }); manual.emit('exit', 0, null) })
         return manual
       })
-      const driver = new ChromeLoginDriver({ spawn, killTree, platform: 'win32', windowPollMs: 1, releaseDelayMs: 0, gracefulExitTimeoutMs: 500 })
+      const driver = new ChromeLoginDriver({ spawn, killTree, platform: 'win32', windowPollMs: 1, releaseDelayMs: 0, gracefulExitTimeoutMs: 500, allocateDebugPort: async () => null })
       const pending = driver.login('chrome', '/private/profile', 'youtube', new AbortController().signal)
       await vi.advanceTimersByTimeAsync(100)
       expect(killTree).not.toHaveBeenCalledWith(headless)
@@ -680,7 +681,7 @@ describe('system Chrome pipe login', () => {
       if (executable.endsWith('powershell.exe')) { queryStarted(); return query }
       return args.includes('--headless=new') ? headless : manual
     })
-    const driver = new ChromeLoginDriver({ spawn, killTree: async () => {}, platform: 'win32', windowPollMs: 1, releaseDelayMs: 0 })
+    const driver = new ChromeLoginDriver({ spawn, killTree: async () => {}, platform: 'win32', windowPollMs: 1, releaseDelayMs: 0, allocateDebugPort: async () => null })
     const pending = driver.login('chrome', '/private/profile', 'youtube', new AbortController().signal)
     await started
     // The query remains pending while the main event loop can process other work.
@@ -708,7 +709,7 @@ describe('system Chrome pipe login', () => {
         child.emit('exit', 1, null)
       })
       const spawn = vi.fn((_executable: string, args: string[]) => args.includes('--headless=new') ? headless : manual)
-      const driver = new ChromeLoginDriver({ spawn, killTree, hasWindow, platform: 'win32', windowPollMs: 1000, releaseDelayMs: 0 })
+      const driver = new ChromeLoginDriver({ spawn, killTree, hasWindow, platform: 'win32', windowPollMs: 1000, releaseDelayMs: 0, allocateDebugPort: async () => null })
       const pending = driver.login('chrome', '/private/profile', 'youtube', new AbortController().signal)
       await vi.advanceTimersByTimeAsync(8_000)
       expect(killTree).not.toHaveBeenCalled()
@@ -722,9 +723,17 @@ describe('system Chrome pipe login', () => {
   it('kills the manual browser tree when login is cancelled', async () => {
     const manual = fakeChild(101)
     const killTree = vi.fn(async () => {})
-    const driver = new ChromeLoginDriver({ spawn: () => manual, killTree, windowPollMs: 1 })
+    let spawned!: () => void
+    const spawnedPromise = new Promise<void>(resolve => { spawned = resolve })
+    const driver = new ChromeLoginDriver({
+      spawn: () => { spawned(); return manual },
+      killTree,
+      windowPollMs: 1,
+      allocateDebugPort: async () => null,
+    })
     const controller = new AbortController()
     const pending = driver.login('chrome', '/private/profile', 'youtube', controller.signal)
+    await spawnedPromise
     controller.abort()
     await expect(pending).rejects.toMatchObject({ code: 'login-cancelled' })
     expect(killTree).toHaveBeenCalledWith(manual)
@@ -748,12 +757,338 @@ describe('system Chrome pipe login', () => {
     })
     const driver = new ChromeLoginDriver({ spawn, killTree: async () => {}, platform: 'win32', windowPollMs: 1, releaseDelayMs: 0 })
     const result = await driver.login('firefox.exe', profile, 'youtube', new AbortController().signal, undefined, 'firefox')
-    expect(spawn).toHaveBeenCalledExactlyOnceWith('firefox.exe', ['-profile', profile, '-no-remote', 'https://www.youtube.com'], expect.objectContaining({ shell: false }))
+    expect(spawn).toHaveBeenCalledExactlyOnceWith('firefox.exe', ['-profile', profile, '-no-remote', '-wait-for-browser', 'https://www.youtube.com/account'], expect.objectContaining({ shell: false }))
     expect(fs.readFileSync(path.join(profile, 'user.js'), 'utf8')).toContain('browser.shell.checkDefaultBrowser')
+    expect(fs.readFileSync(path.join(profile, 'user.js'), 'utf8')).toContain('network.cookie.db.flushIntervalMs')
     expect(result).toEqual([
       { domain: '.youtube.com', name: 'LOGIN_INFO', value: 'firefox-login-info', path: '/', httpOnly: true, secure: true, hostOnly: false, session: false, expirationDate: expirySeconds, sameSite: 'lax' },
       { domain: '.youtube.com', name: 'SAPISID', value: 'firefox-sapisid', path: '/', httpOnly: false, secure: true, hostOnly: false, session: false, expirationDate: expirySeconds, sameSite: 'strict' },
     ])
+  })
+
+  it('detects YouTube login live on Edge over a fixed loopback port, waits past channel_switcher, and auto-closes without headless export', async () => {
+    const manual = fakeChild(301)
+    const commands: string[] = []
+    let stage = 0
+    let sessionClosed = false
+    const session: LiveCdpSession = {
+      isClosed: () => sessionClosed,
+      close: () => { sessionClosed = true },
+      send: vi.fn(async (method: string) => {
+        commands.push(method)
+        if (method === 'Browser.close') {
+          sessionClosed = true
+          Object.assign(manual, { exitCode: 0 })
+          manual.emit('exit', 0, null)
+          return {}
+        }
+        if (method === 'Target.getTargets') {
+          stage++
+          if (stage === 1) return { targetInfos: [{ type: 'page', url: 'https://accounts.google.com/v3/signin/identifier' }] }
+          if (stage === 2) return { targetInfos: [{ type: 'page', url: 'https://www.youtube.com/channel_switcher' }] }
+          return { targetInfos: [{ type: 'page', url: 'https://www.youtube.com/account' }] }
+        }
+        if (method === 'Storage.getCookies') {
+          if (stage === 0) return { cookies: [] }
+          return {
+            cookies: [
+              { domain: '.youtube.com', name: 'LOGIN_INFO', value: 'live-edge-login', path: '/', secure: true, httpOnly: true, expires: 2_000_000_000 },
+              { domain: '.youtube.com', name: 'SAPISID', value: 'live-edge-sapisid', path: '/', secure: true, httpOnly: false, expires: 2_000_000_000 },
+            ],
+          }
+        }
+        return {}
+      }),
+    }
+    const spawn = vi.fn((_executable: string, _args: string[]) => manual)
+    const killTree = vi.fn(async () => {})
+    const driver = new ChromeLoginDriver({
+      spawn,
+      killTree,
+      platform: 'win32',
+      allocateDebugPort: async () => 51234,
+      connectDebugSession: async (port, browser) => {
+        expect(port).toBe(51234)
+        expect(browser).toBe('edge')
+        return session
+      },
+      livePollMs: 10,
+      liveSettleMs: 15,
+      releaseDelayMs: 0,
+    })
+
+    const cookies = await driver.login('msedge.exe', '/private/edge-profile', 'youtube', new AbortController().signal, undefined, 'edge')
+    expect(spawn).toHaveBeenCalledOnce()
+    const launchArgs = spawn.mock.calls[0]![1] as string[]
+    expect(launchArgs).toContain(EDGE_SKIP_COMPAT_RELAUNCH_FLAG)
+    expect(launchArgs).toContain(CHROMIUM_DO_NOT_DE_ELEVATE_FLAG)
+    expect(launchArgs).toContain('--remote-debugging-port=51234')
+    expect(launchArgs).not.toContain('--disable-blink-features=AutomationControlled')
+    expect(launchArgs.at(-1)).toBe('https://www.youtube.com/account')
+    expect(commands).toContain('Browser.close')
+    expect(commands).not.toContain('Target.attachToTarget')
+    expect(stage).toBeGreaterThanOrEqual(4)
+    expect(cookies).toMatchObject([{ name: 'LOGIN_INFO', value: 'live-edge-login' }, { name: 'SAPISID', value: 'live-edge-sapisid' }])
+  })
+
+  it('closes live CDP session and kills browser tree if YouTube login is cancelled mid-poll', async () => {
+    const manual = fakeChild(305)
+    let sessionClosed = false
+    const closeSpy = vi.fn(() => { sessionClosed = true })
+    let polled!: () => void
+    const polledPromise = new Promise<void>(resolve => { polled = resolve })
+    const session: LiveCdpSession = {
+      isClosed: () => sessionClosed,
+      close: closeSpy,
+      send: vi.fn(async (method: string) => {
+        if (method === 'Target.getTargets') {
+          polled()
+          return { targetInfos: [{ type: 'page', url: 'https://accounts.google.com/v3/signin/identifier' }] }
+        }
+        return { cookies: [] }
+      }),
+    }
+    const killTree = vi.fn(async () => {})
+    const driver = new ChromeLoginDriver({
+      spawn: () => manual,
+      killTree,
+      platform: 'win32',
+      allocateDebugPort: async () => 51235,
+      connectDebugSession: async () => session,
+      livePollMs: 50,
+    })
+    const controller = new AbortController()
+    const pending = driver.login('chrome.exe', '/private/chrome-profile', 'youtube', controller.signal, undefined, 'chrome')
+    await polledPromise
+    controller.abort()
+    await expect(pending).rejects.toMatchObject({ code: 'login-cancelled' })
+    expect(closeSpy).toHaveBeenCalled()
+    expect(killTree).toHaveBeenCalledWith(manual)
+  })
+
+  it('fails closed to manual-close pipe fallback if loopback debug port ownership cannot be verified for the spawned browser PID', async () => {
+    const manual = fakeChild(308)
+    const headless = fakeChild(309)
+    headless.writer.on('data', (chunk: Buffer) => {
+      if (chunk.toString().includes('Storage.getCookies')) {
+        queueMicrotask(() => headless.reader.write('{"id":1,"result":{"cookies":[{"domain":".youtube.com","name":"LOGIN_INFO","value":"verified-pipe-login"},{"domain":".youtube.com","name":"SAPISID","value":"verified-pipe-sapisid"}]}}\0'))
+      } else {
+        Object.assign(headless, { exitCode: 0 })
+        headless.emit('exit', 0, null)
+      }
+    })
+    const spawn = vi.fn((_exec: string, args: string[]) => {
+      if (args.includes('--headless=new')) return headless
+      return manual
+    })
+    const verifyDebugPortOwner = vi.fn(async () => false)
+    const driver = new ChromeLoginDriver({
+      spawn,
+      killTree: async () => {},
+      platform: 'win32',
+      allocateDebugPort: async () => 53456,
+      verifyDebugPortOwner,
+      liveConnectTimeoutMs: 40,
+      windowPollMs: 1,
+      releaseDelayMs: 0,
+    })
+    const pending = driver.login('msedge.exe', '/private/edge-profile', 'youtube', new AbortController().signal, undefined, 'edge')
+    setTimeout(() => {
+      Object.assign(manual, { exitCode: 0 })
+      manual.emit('exit', 0, null)
+    }, 80)
+    const cookies = await pending
+    expect(verifyDebugPortOwner).toHaveBeenCalledWith(53456, 308, expect.any(AbortSignal))
+    expect(spawn).toHaveBeenCalledTimes(2)
+    expect(cookies).toMatchObject([{ name: 'LOGIN_INFO', value: 'verified-pipe-login' }, { name: 'SAPISID', value: 'verified-pipe-sapisid' }])
+  })
+
+  it('does not treat Chromium login as successful if final CDP confirmation fails after signal termination (SIGSEGV)', async () => {
+    const manual = fakeChild(310)
+    let sessionClosed = false
+    let cookieReads = 0
+    const session: LiveCdpSession = {
+      isClosed: () => sessionClosed,
+      close: () => { sessionClosed = true },
+      send: vi.fn(async (method: string) => {
+        if (method === 'Target.getTargets') {
+          return { targetInfos: [{ type: 'page', url: 'https://www.youtube.com/account' }] }
+        }
+        if (method === 'Storage.getCookies') {
+          cookieReads++
+          if (cookieReads >= 3) {
+            sessionClosed = true
+            Object.assign(manual, { exitCode: null, signalCode: 'SIGSEGV' })
+            manual.emit('exit', null, 'SIGSEGV')
+            throw new Error('cdp-closed')
+          }
+          return {
+            cookies: [
+              { domain: '.youtube.com', name: 'LOGIN_INFO', value: 'crash-login', path: '/', secure: true, httpOnly: true, expires: 2_000_000_000 },
+              { domain: '.youtube.com', name: 'SAPISID', value: 'crash-sapisid', path: '/', secure: true, httpOnly: false, expires: 2_000_000_000 },
+            ],
+          }
+        }
+        return {}
+      }),
+    }
+    const driver = new ChromeLoginDriver({
+      spawn: () => manual,
+      killTree: async () => {},
+      platform: 'win32',
+      allocateDebugPort: async () => 53457,
+      connectDebugSession: async () => session,
+      livePollMs: 10,
+      liveSettleMs: 10,
+      releaseDelayMs: 0,
+    })
+    await expect(driver.login('msedge.exe', '/private/edge-profile', 'youtube', new AbortController().signal, undefined, 'edge'))
+      .rejects.toMatchObject({ code: 'login-failed' })
+  })
+
+  it('passes Edge compat-layer relaunch flag to headless fallback when live CDP cannot connect', async () => {
+    const manual = fakeChild(311)
+    const headless = fakeChild(312)
+    headless.writer.on('data', (chunk: Buffer) => {
+      if (chunk.toString().includes('Storage.getCookies')) {
+        queueMicrotask(() => headless.reader.write('{"id":1,"result":{"cookies":[{"domain":".youtube.com","name":"LOGIN_INFO","value":"fallback-login"},{"domain":".youtube.com","name":"SAPISID","value":"fallback-sapisid"}]}}\0'))
+      } else {
+        Object.assign(headless, { exitCode: 0 })
+        headless.emit('exit', 0, null)
+      }
+    })
+    const spawn = vi.fn((_exec: string, args: string[]) => {
+      if (args.includes('--headless=new')) return headless
+      queueMicrotask(() => { Object.assign(manual, { exitCode: 0 }); manual.emit('exit', 0, null) })
+      return manual
+    })
+    const driver = new ChromeLoginDriver({
+      spawn,
+      killTree: async () => {},
+      platform: 'win32',
+      allocateDebugPort: async () => 52345,
+      connectDebugSession: async () => null,
+      windowPollMs: 1,
+      releaseDelayMs: 0,
+    })
+    const cookies = await driver.login('msedge.exe', '/private/edge-profile', 'youtube', new AbortController().signal, undefined, 'edge')
+    expect(spawn).toHaveBeenCalledTimes(2)
+    expect(spawn.mock.calls[0]![1]).toContain(EDGE_SKIP_COMPAT_RELAUNCH_FLAG)
+    expect(spawn.mock.calls[1]![1]).toContain(EDGE_SKIP_COMPAT_RELAUNCH_FLAG)
+    expect(spawn.mock.calls[1]![1]).toContain(CHROMIUM_DO_NOT_DE_ELEVATE_FLAG)
+    expect(spawn.mock.calls[1]![1]).toContain('--remote-debugging-pipe')
+    expect(cookies).toMatchObject([{ name: 'LOGIN_INFO' }, { name: 'SAPISID' }])
+  })
+
+  it('detects YouTube login live on Firefox only after places.sqlite leaves channel_switcher via from_visit chain and ignores unrelated tabs', async () => {
+    const { DatabaseSync } = await import('node:sqlite')
+    const profile = path.join(root, 'firefox-live-wal-profile')
+    const manual = fakeChild(321)
+    const expirySeconds = Math.floor(Date.now() / 1000) + 3600
+    let writerDb: InstanceType<typeof DatabaseSync> | undefined
+    let placesDb: InstanceType<typeof DatabaseSync> | undefined
+    const spawn = vi.fn(() => {
+      writerDb = new DatabaseSync(path.join(profile, 'cookies.sqlite'))
+      writerDb.exec('PRAGMA journal_mode=WAL; PRAGMA user_version=17; CREATE TABLE moz_cookies(host TEXT,name TEXT,value TEXT,path TEXT,expiry INTEGER,isSecure INTEGER,isHttpOnly INTEGER,sameSite INTEGER,originAttributes TEXT)')
+      placesDb = new DatabaseSync(path.join(profile, 'places.sqlite'))
+      placesDb.exec('PRAGMA journal_mode=WAL; CREATE TABLE moz_places(id INTEGER PRIMARY KEY, url TEXT); CREATE TABLE moz_historyvisits(id INTEGER PRIMARY KEY, from_visit INTEGER, place_id INTEGER, visit_date INTEGER)')
+      // Auth cookies arrive while Tab 1 is on channel_switcher AND Tab 2 opens an unrelated YouTube page (from_visit=0): must NOT close yet.
+      const insertCookie = writerDb.prepare('INSERT INTO moz_cookies VALUES(?,?,?,?,?,?,?,?,?)')
+      insertCookie.run('.youtube.com', 'LOGIN_INFO', 'ff-live-login', '/', BigInt(expirySeconds) * 1000n, 1, 1, 1, '')
+      insertCookie.run('.youtube.com', 'SAPISID', 'ff-live-sapisid', '/', BigInt(expirySeconds) * 1000n, 1, 0, 2, '')
+      placesDb.prepare('INSERT INTO moz_places VALUES(1, ?)').run('https://www.youtube.com/channel_switcher')
+      placesDb.prepare('INSERT INTO moz_places VALUES(2, ?)').run('https://www.youtube.com/')
+      placesDb.prepare('INSERT INTO moz_historyvisits VALUES(1, 0, 1, 1000)').run()
+      placesDb.prepare('INSERT INTO moz_historyvisits VALUES(2, 0, 2, 1500)').run()
+      setTimeout(() => {
+        expect(requestGracefulClose).not.toHaveBeenCalled()
+        // Tab 1 completes channel_switcher -> lands on /account with from_visit=1.
+        placesDb?.prepare('INSERT INTO moz_places VALUES(3, ?)').run('https://www.youtube.com/account')
+        placesDb?.prepare('INSERT INTO moz_historyvisits VALUES(3, 1, 3, 2000)').run()
+      }, 60)
+      return manual
+    })
+    const requestGracefulClose = vi.fn(async (child: ChildProcess) => {
+      // Simulate Firefox flushing an extra cookie on graceful shutdown.
+      writerDb?.prepare('INSERT INTO moz_cookies VALUES(?,?,?,?,?,?,?,?,?)')
+        .run('.youtube.com', '__Secure-3PSID', 'ff-flushed-on-exit', '/', BigInt(expirySeconds) * 1000n, 1, 1, 0, '')
+      writerDb?.close()
+      writerDb = undefined
+      placesDb?.close()
+      placesDb = undefined
+      Object.assign(child, { exitCode: 0 })
+      child.emit('exit', 0, null)
+    })
+    const killTree = vi.fn(async () => {})
+    const driver = new ChromeLoginDriver({
+      spawn,
+      requestGracefulClose,
+      killTree,
+      platform: 'win32',
+      firefoxLivePollMs: 15,
+      firefoxLiveSettleMs: 25,
+      releaseDelayMs: 0,
+    })
+    try {
+      const cookies = await driver.login('firefox.exe', profile, 'youtube', new AbortController().signal, undefined, 'firefox')
+      expect(requestGracefulClose).toHaveBeenCalledWith(manual)
+      expect(cookies.map(c => c.name)).toEqual(['LOGIN_INFO', 'SAPISID', '__Secure-3PSID'])
+    } finally {
+      writerDb?.close()
+      placesDb?.close()
+    }
+  })
+
+  it('rejects Firefox live login as incomplete if LOGIN_INFO is removed before shutdown completes', async () => {
+    const { DatabaseSync } = await import('node:sqlite')
+    const profile = path.join(root, 'firefox-live-invalidated-profile')
+    const manual = fakeChild(322)
+    const expirySeconds = Math.floor(Date.now() / 1000) + 3600
+    let writerDb: InstanceType<typeof DatabaseSync> | undefined
+    let placesDb: InstanceType<typeof DatabaseSync> | undefined
+    const spawn = vi.fn(() => {
+      writerDb = new DatabaseSync(path.join(profile, 'cookies.sqlite'))
+      writerDb.exec('PRAGMA journal_mode=WAL; PRAGMA user_version=17; CREATE TABLE moz_cookies(host TEXT,name TEXT,value TEXT,path TEXT,expiry INTEGER,isSecure INTEGER,isHttpOnly INTEGER,sameSite INTEGER,originAttributes TEXT)')
+      const insertCookie = writerDb.prepare('INSERT INTO moz_cookies VALUES(?,?,?,?,?,?,?,?,?)')
+      insertCookie.run('.youtube.com', 'LOGIN_INFO', 'ff-revoked-login', '/', BigInt(expirySeconds) * 1000n, 1, 1, 1, '')
+      insertCookie.run('.youtube.com', 'SAPISID', 'ff-revoked-sapisid', '/', BigInt(expirySeconds) * 1000n, 1, 0, 2, '')
+      placesDb = new DatabaseSync(path.join(profile, 'places.sqlite'))
+      placesDb.exec('PRAGMA journal_mode=WAL; CREATE TABLE moz_places(id INTEGER PRIMARY KEY, url TEXT); CREATE TABLE moz_historyvisits(id INTEGER PRIMARY KEY, from_visit INTEGER, place_id INTEGER, visit_date INTEGER)')
+      placesDb.prepare('INSERT INTO moz_places VALUES(1, ?)').run('https://www.youtube.com/signin?action_handle_signin=true')
+      placesDb.prepare('INSERT INTO moz_places VALUES(2, ?)').run('https://www.youtube.com/account')
+      placesDb.prepare('INSERT INTO moz_historyvisits VALUES(1, 0, 1, 1000)').run()
+      placesDb.prepare('INSERT INTO moz_historyvisits VALUES(2, 1, 2, 2000)').run()
+      return manual
+    })
+    const requestGracefulClose = vi.fn(async (child: ChildProcess) => {
+      // Simulate Firefox removing LOGIN_INFO right before shutdown finishes.
+      writerDb?.exec("DELETE FROM moz_cookies WHERE name = 'LOGIN_INFO'")
+      writerDb?.close()
+      writerDb = undefined
+      placesDb?.close()
+      placesDb = undefined
+      Object.assign(child, { exitCode: 0 })
+      child.emit('exit', 0, null)
+    })
+    const driver = new ChromeLoginDriver({
+      spawn,
+      requestGracefulClose,
+      killTree: async () => {},
+      platform: 'win32',
+      firefoxLivePollMs: 15,
+      firefoxLiveSettleMs: 20,
+      cookieReadAttempts: 1,
+      cookieRetryMs: 1,
+      releaseDelayMs: 0,
+    })
+    try {
+      await expect(driver.login('firefox.exe', profile, 'youtube', new AbortController().signal, undefined, 'firefox'))
+        .rejects.toMatchObject({ code: 'login-incomplete' })
+      expect(requestGracefulClose).toHaveBeenCalledWith(manual)
+    } finally {
+      writerDb?.close()
+      placesDb?.close()
+    }
   })
 
   it('rejects an incomplete Firefox login when cookies.sqlite was not populated', async () => {
@@ -1225,7 +1560,7 @@ describe('nickname and avatar of in-app logins', () => {
       }
       return args.includes('--headless=new') ? headless : manual
     })
-    const driver = new ChromeLoginDriver({ spawn, killTree: async () => {}, platform: 'win32', windowPollMs: 5, releaseDelayMs: 0 })
+    const driver = new ChromeLoginDriver({ spawn, killTree: async () => {}, platform: 'win32', windowPollMs: 5, releaseDelayMs: 0, allocateDebugPort: async () => null })
     const pending = driver.login('chrome', '/private/profile', 'youtube', new AbortController().signal)
     await new Promise<void>(resolve => setTimeout(resolve, 30))
     // Failed PowerShell probe disables itself after the first error instead of aborting or polling repeatedly.
@@ -1257,7 +1592,7 @@ describe('nickname and avatar of in-app logins', () => {
       }
       return args.includes('--headless=new') ? headless : manual
     })
-    const driver = new ChromeLoginDriver({ spawn, killTree, platform: 'win32', windowPollMs: 5, windowCloseGraceMs: 10, releaseDelayMs: 0 })
+    const driver = new ChromeLoginDriver({ spawn, killTree, platform: 'win32', windowPollMs: 5, windowCloseGraceMs: 10, releaseDelayMs: 0, allocateDebugPort: async () => null })
     const pending = driver.login('chrome', '/private/profile', 'youtube', new AbortController().signal)
     await new Promise<void>(resolve => setTimeout(resolve, 40))
     // Probe saw 'yes', then degraded on empty stdout -> browser must NOT be killed until manual exit.

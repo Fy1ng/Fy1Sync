@@ -6,6 +6,7 @@ import { Session } from '../app/session'
 import { SessionProvider } from '../app/SessionContext'
 import { Intake } from './Intake'
 import { deriveProblemActions, SourceIssue, SourceLoaderProvider, useSourceLoader } from './sources'
+import { ToolUpdateProgressCollapse } from './ToolUpdateProgress'
 import { FeedbackEntryProvider } from '../ui/feedbackEntry'
 import { translateHlsError } from '../media/hlsController'
 
@@ -110,7 +111,7 @@ describe('source failure explanations', () => {
         </SourceLoaderProvider>
       </SessionProvider>,
     )
-    expect(screen.getByText('支持一键选择直播间')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'CS2 赛程' })).toBeInTheDocument()
     fireEvent.click(screen.getByRole('radio', { name: /画面/ }))
     const field = screen.getByLabelText('直播间链接')
     fireEvent.change(field, { target: { value: 'https://www.youtube.com/watch?v=abcdefghijk' } })
@@ -234,5 +235,191 @@ describe('source failure explanations', () => {
       summary: '解析服务返回异常',
       detail: expect.objectContaining({ code: 'upstream-error', detail: expect.objectContaining({ detail: { status: 502 } }) }),
     })
+  })
+
+  it('renders live yt-dlp progress bar, transfer speed, and cancel control when updating from a load failure', async () => {
+    const session = new Session({ createSampler: () => null })
+    sessions.push(session)
+    vi.spyOn(apiClient, 'loginStatus').mockResolvedValue({
+      ok: true,
+      value: {
+        youtube: { loggedIn: true, cookieCount: 4, authKeysPresent: ['LOGIN_INFO'], expiresAt: null, hasSessionCookies: false },
+      } as never,
+    })
+    const resolve = vi.spyOn(apiClient, 'resolve')
+      .mockResolvedValueOnce({
+        ok: true,
+        value: {
+          ok: false,
+          failure: {
+            code: 'upstream-error',
+            stage: 'resolve',
+            reason: 'upstream-error',
+            message: '暂时无法获取 YouTube 直播',
+            hint: '请确认代理可用，也可更新 yt-dlp 或登录 YouTube 后重试',
+          },
+        },
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        value: {
+          ok: true,
+          stream: {
+            platform: 'youtube',
+            kind: 'hls',
+            url: 'app://app/media/yt',
+            label: 'YouTube 直播',
+            channel: 'abcdefghijk',
+            requiresProxy: false,
+          },
+        },
+      })
+    let finishUpdate!: () => void
+    vi.spyOn(apiClient, 'updateYtdlp').mockImplementation(() => new Promise(res => {
+      finishUpdate = () => res({
+        ok: true,
+        value: {
+          tools: [],
+          provider: { available: false, source: 'none', version: '' },
+          externalYtdlp: false,
+          fixturesAvailable: false,
+          bundledAvailable: true,
+          update: { phase: 'ready', downloadedBytes: 20_971_520, totalBytes: 20_971_520, downloadedVersion: '2026.12.06', message: '已更新' },
+        },
+      })
+    }))
+    let pollPhase: 'downloading' | 'ready' = 'downloading'
+    vi.spyOn(apiClient, 'getToolsStatus').mockImplementation(async () => ({
+      ok: true,
+      value: {
+        tools: [],
+        provider: { available: false, source: 'none', version: '' },
+        externalYtdlp: false,
+        fixturesAvailable: false,
+        bundledAvailable: true,
+        update: pollPhase === 'downloading'
+          ? {
+              phase: 'downloading',
+              downloadedBytes: 10_485_760,
+              totalBytes: 20_971_520,
+              bytesPerSecond: 2_621_440,
+              downloadedVersion: '2026.12.06',
+              message: '正在下载并校验…',
+            }
+          : {
+              phase: 'ready',
+              downloadedBytes: 20_971_520,
+              totalBytes: 20_971_520,
+              downloadedVersion: '2026.12.06',
+              message: '已更新',
+            },
+      },
+    }))
+    const cancelSpy = vi.spyOn(apiClient, 'cancelYtdlpUpdate')
+      .mockResolvedValueOnce({ ok: false, code: 'ipc-failed', message: 'IPC 暂时不可用' })
+      .mockResolvedValueOnce({
+        ok: true,
+        value: {
+          tools: [],
+          provider: { available: false, source: 'none', version: '' },
+          externalYtdlp: false,
+          fixturesAvailable: false,
+          bundledAvailable: true,
+          update: { phase: 'cancelled', downloadedBytes: 0, totalBytes: 0, message: '已取消' },
+        },
+      })
+
+    render(
+      <SessionProvider session={session}>
+        <SourceLoaderProvider>
+          <Intake onClose={() => {}} onSchedule={() => {}} />
+        </SourceLoaderProvider>
+      </SessionProvider>,
+    )
+    fireEvent.click(screen.getByRole('radio', { name: /画面/ }))
+    const field = screen.getByLabelText('直播间链接')
+    fireEvent.change(field, { target: { value: 'https://www.youtube.com/watch?v=abcdefghijk' } })
+    fireEvent.submit(field.closest('form')!)
+
+    const updateBtn = await screen.findByRole('button', { name: '更新 yt-dlp 并重试' })
+    fireEvent.click(updateBtn)
+
+    const progressbar = await screen.findByRole('progressbar', { name: 'yt-dlp 更新进度' })
+    await waitFor(() => expect(progressbar).toHaveAttribute('aria-valuenow', '50'))
+    expect(screen.getByText('正在下载 yt-dlp 2026.12.06')).toBeInTheDocument()
+    expect(screen.getByText('10.0 MB / 20.0 MB')).toBeInTheDocument()
+    expect(screen.getByText('2.50 MB/s')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '正在更新 yt-dlp…' })).toBeDisabled()
+
+    // First cancel returns { ok: false }: button must re-enable so the user can retry cancellation.
+    fireEvent.click(screen.getByRole('button', { name: '取消' }))
+    await waitFor(() => expect(cancelSpy).toHaveBeenCalledTimes(1))
+    await waitFor(() => expect(screen.getByRole('button', { name: '取消' })).toBeEnabled())
+
+    fireEvent.click(screen.getByRole('button', { name: '取消' }))
+    await waitFor(() => expect(cancelSpy).toHaveBeenCalledTimes(2))
+
+    // Once polling sees a terminal phase, progress UI and cancel control must hide immediately even before updateYtdlp resolves.
+    pollPhase = 'ready'
+    await waitFor(() => expect(screen.queryByRole('progressbar', { name: 'yt-dlp 更新进度' })).toBeNull())
+    expect(screen.queryByRole('button', { name: /取消/ })).toBeNull()
+    expect(screen.getByRole('button', { name: '正在重试…' })).toBeDisabled()
+
+    finishUpdate()
+    await waitFor(() => expect(resolve).toHaveBeenCalledTimes(2))
+    await waitFor(() => expect(screen.queryByRole('progressbar', { name: 'yt-dlp 更新进度' })).toBeNull())
+  })
+
+  it('keeps an inert non-semantic ghost while collapsing with motion enabled and cleans up on transitionend', () => {
+    const origAnimate = HTMLElement.prototype.animate
+    Object.defineProperty(HTMLElement.prototype, 'animate', {
+      configurable: true,
+      writable: true,
+      value: vi.fn(),
+    })
+    try {
+      const update = {
+        phase: 'downloading' as const,
+        downloadedBytes: 5_242_880,
+        totalBytes: 10_485_760,
+        bytesPerSecond: 1_048_576,
+        downloadedVersion: '2026.12.12',
+        message: '正在下载…',
+      }
+      const { container, rerender } = render(
+        <ToolUpdateProgressCollapse open={false} update={null} compact />,
+      )
+      const collapse = container.querySelector('.tool-update-collapse') as HTMLElement
+      expect(collapse).toHaveAttribute('data-open', 'false')
+      expect(collapse.querySelector('.tool-update-card')).toBeNull()
+
+      rerender(<ToolUpdateProgressCollapse open update={update} onCancel={() => {}} compact />)
+      expect(collapse).toHaveAttribute('data-open', 'true')
+      expect(screen.getByRole('progressbar', { name: 'yt-dlp 更新进度' })).toHaveAttribute('aria-valuenow', '50')
+      expect(screen.getByRole('button', { name: '取消' })).toBeEnabled()
+
+      rerender(<ToolUpdateProgressCollapse open={false} update={update} onCancel={() => {}} compact />)
+      expect(collapse).toHaveAttribute('data-open', 'false')
+      // Interactive roles disappear immediately, while the inert decorative card holds height during collapse.
+      expect(screen.queryByRole('progressbar', { name: 'yt-dlp 更新进度' })).toBeNull()
+      expect(screen.queryByRole('button', { name: /取消/ })).toBeNull()
+      expect(collapse.querySelector('.tool-update-card')).not.toBeNull()
+      expect(collapse.querySelector('.tool-update-collapse-inner')).toHaveAttribute('aria-hidden', 'true')
+
+      const transitionEnd = new Event('transitionend', { bubbles: true })
+      Object.defineProperty(transitionEnd, 'propertyName', { value: 'grid-template-rows' })
+      fireEvent(collapse, transitionEnd)
+      expect(collapse.querySelector('.tool-update-card')).toBeNull()
+    } finally {
+      if (origAnimate === undefined) {
+        Reflect.deleteProperty(HTMLElement.prototype, 'animate')
+      } else {
+        Object.defineProperty(HTMLElement.prototype, 'animate', {
+          configurable: true,
+          writable: true,
+          value: origAnimate,
+        })
+      }
+    }
   })
 })

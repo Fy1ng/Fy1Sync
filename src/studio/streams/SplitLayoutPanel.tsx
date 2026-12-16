@@ -211,7 +211,7 @@ export function SplitLayoutPanel({
                 />
                 <Switch
                   label="同步副画面并入分屏"
-                  detail={secondaryAvailable ? '将已载入的同步副画面放入分屏格（默认不并入）' : '载入两路同步画面后可并入分屏'}
+                  detail={secondaryAvailable ? undefined : '载入两路同步画面后可并入分屏'}
                   checked={workspace.secondaryInSplit && secondaryAvailable}
                   disabled={!secondaryAvailable}
                   onChange={onToggleSecondaryInSplit}

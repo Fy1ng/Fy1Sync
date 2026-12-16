@@ -146,7 +146,8 @@ export function Intake({
       event.preventDefault()
     }
   }
-  const canSubmit = role !== null && text.trim() !== '' && (bare === null || roomPlatform !== null) && !loader.state[role].busy
+  const canSubmit = role !== null && text.trim() !== '' && (bare === null || roomPlatform !== null)
+    && !loader.state[role].busy && !loader.state[role].loggingIn && !loader.state[role].updatingTool
 
   // After 画面 is added externally (e.g. from CS2 赛程 or 收藏夹), always move selection to 解说 regardless of success or failure.
   useEffect(() => {
@@ -279,7 +280,7 @@ export function Intake({
         </div>
         {loader.restoreProblem && <p className="intake-error" role="alert">{loader.restoreProblem}</p>}
         <div className="intake-compose" data-tour="intake-compose">
-          <div className="intake-slots" role="radiogroup" aria-label="添加到" data-tour="intake-slots">
+          <div className="intake-slots" role="radiogroup" aria-label="添加到" data-active={role ?? undefined} data-tour="intake-slots">
             {SOURCE_ROLES.map((side) => (
               <Slot
                 key={side}
@@ -289,6 +290,7 @@ export function Intake({
                 onPickMouseDown={!tourLockInput ? keepFieldFocusOnClick : undefined}
               />
             ))}
+            {role && <span className="intake-slot-indicator" aria-hidden="true" />}
           </div>
 
           <div className="intake-input-group" data-tour="intake-input-group">
@@ -340,7 +342,7 @@ export function Intake({
                   input={text}
                   draft={directDraft}
                   open={directOpen}
-                  disabled={Boolean(load?.busy) || tourLockInput}
+                  disabled={Boolean(load?.busy || load?.loggingIn || load?.updatingTool) || tourLockInput}
                   onToggle={() => { if (!tourLockInput) setDirectOpen(open => !open) }}
                   onChange={next => { if (tourLockInput) return; draftRevision.current++; setDirectDraft(next); setDirectProblem(null) }}
                 />
@@ -389,16 +391,14 @@ export function Intake({
           <button type="button" className="intake-find" data-tour="intake-schedule" onClick={onSchedule}>
             <Icon name="trophy" />
             <span>CS2 赛程</span>
-            <small>支持一键选择直播间</small>
           </button>
           {onSearch && (
             <button type="button" className="intake-find" onClick={() => onSearch(role)}>
               <Icon name="search" />
               <span>搜索直播间</span>
-              <small>多平台搜主播和直播</small>
             </button>
           )}
-          {onFavorites && <button type="button" className="intake-find intake-find-single" onClick={onFavorites}><Icon name="star" /><span>收藏夹</span></button>}
+          {onFavorites && <button type="button" className="intake-find" onClick={onFavorites}><Icon name="star" /><span>收藏夹</span></button>}
         </div>
 
         <p className="intake-foot">

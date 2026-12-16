@@ -18,7 +18,7 @@ import { apiClient } from '../../app/apiClient'
 import type { Cs2Match, Cs2Schedule, Cs2Stream, StreamTitle } from '../../../electron/featureContracts'
 import { Icon, Sheet, SideTabs } from '../kit'
 import { createRefreshThrottle, eventPath, formatFullStart, formatStart, formatUtcOffset, groupEvents, isBeijingTimeZone, isScheduleOvernight, isScheduleStale, matchStage, MISSING_TEXT, PLATFORM_NAME, resolvedMatchStreams, streamKey, streamTitle, tierLabel, titleRequests, type EventGroup } from './model'
-import { hasFreshPrefetchedTitles, lastSchedule, loadStreamTitles, onSchedule, onStreamTitles, readSchedule, refreshScheduleAfterVerification, scheduleChanged, snapshotStreamTitles, TITLE_FRESH_MS, TITLE_REFRESH_MS, type TimedStreamTitle } from './store'
+import { lastSchedule, loadStreamTitles, onSchedule, onStreamTitles, readSchedule, refreshScheduleAfterVerification, scheduleChanged, snapshotStreamTitles, TITLE_FRESH_MS, TITLE_REFRESH_MS, type TimedStreamTitle } from './store'
 import './schedule.css'
 import { useRemembered } from '../../app/remembered'
 import { ErrorText, useErrorState } from '../../ui/ErrorDetails'
@@ -44,7 +44,6 @@ export function ScheduleSheet({ onClose, onWatch }: {
   // The chosen event and prefetched titles survive closing the sheet; stale titles expire automatically.
   const [eventKey, setEventKey] = useRemembered<string | null>('schedule:event', null)
   const [timedTitles, setTimedTitles] = useState<Map<string, TimedStreamTitle>>(() => snapshotStreamTitles())
-  const [titleTick, setTitleTick] = useState(0)
   const [now, setNow] = useState(Date.now)
   const alive = useRef(true)
   const refreshingRef = useRef(false)
@@ -139,23 +138,25 @@ export function ScheduleSheet({ onClose, onWatch }: {
   useEffect(() => () => { void apiClient.feature('setCs2ScheduleFocus', { eventPath: null }) }, [])
 
   // Titles for the chosen event's live and next streams, reused from background prefetch and refreshed while open.
-  useEffect(() => onStreamTitles((next) => {
-    if (!alive.current) return
-    setNow(Date.now())
-    setTimedTitles(next)
-  }), [])
-  const requestKey = JSON.stringify(titleRequests(current))
   useEffect(() => {
-    if (requestKey === '[]') return
-    const timer = window.setInterval(() => setTitleTick((tick) => tick + 1), TITLE_REFRESH_MS)
-    return () => window.clearInterval(timer)
-  }, [requestKey])
+    const off = onStreamTitles((next) => {
+      if (!alive.current) return
+      setNow(Date.now())
+      setTimedTitles(next)
+    })
+    setTimedTitles(snapshotStreamTitles())
+    return off
+  }, [])
+  const requestKey = JSON.stringify(titleRequests(current))
   useEffect(() => {
     const streams = JSON.parse(requestKey) as ReturnType<typeof titleRequests>
     if (streams.length === 0) return
-    const force = titleTick > 0 || !hasFreshPrefetchedTitles(requestKey, Date.now())
-    void loadStreamTitles(streams, { force })
-  }, [requestKey, titleTick])
+    void loadStreamTitles(streams)
+    const timer = window.setInterval(() => {
+      void loadStreamTitles(streams, { force: true })
+    }, TITLE_REFRESH_MS)
+    return () => window.clearInterval(timer)
+  }, [requestKey])
 
   const titles = useMemo(() => {
     const fresh = new Map<string, StreamTitle>()
@@ -336,10 +337,12 @@ function MatchRow({ match, group, titles, now, onWatch, tourWatchTarget = false 
   const streams = resolvedMatchStreams(match, group, titles)
   const nonHuyaStreams = match.streams.filter((stream) => stream.platform !== 'huya')
   const resolvedHuya = streams.filter((stream) => stream.platform === 'huya')
-  // Only live rows may fall back to a Huya room's live title/stage; upcoming/finished rows keep the Huya button without borrowing another live match's title.
-  const stageStreams = match.state === 'live' ? [...nonHuyaStreams, ...resolvedHuya] : nonHuyaStreams
+  // Shared channels (Twitch/Huya, videoId === null) show whatever is live right now (often a rerun or another match);
+  // only live rows may derive stage/title from them, while upcoming/finished rows only use match-specific videos (e.g. YouTube videoId).
+  const dedicatedStreams = nonHuyaStreams.filter((stream) => stream.videoId !== null)
+  const stageStreams = match.state === 'live' ? [...nonHuyaStreams, ...resolvedHuya] : dedicatedStreams
   const stage = matchStage({ ...match, streams: stageStreams }, titles, group.live.length)
-  const titleSources = match.state === 'live' ? streams : streams.filter((stream) => stream.platform !== 'huya')
+  const titleSources = match.state === 'live' ? streams : streams.filter((stream) => stream.videoId !== null)
   const title = titleSources.map((stream) => streamTitle(titles, stream)?.title).find(Boolean)
   const label = `${left.name} 对 ${right.name}`
   const winner = match.state === 'finished' && match.score ? (match.score[0] > match.score[1] ? 0 : match.score[1] > match.score[0] ? 1 : -1) : -1
@@ -375,7 +378,7 @@ function MatchRow({ match, group, titles, now, onWatch, tourWatchTarget = false 
       {(stage || match.tournament.stage || title || waiting) && (
         <div className="match-meta">
           {stage && <span className="match-stage" data-from={stage.from}>{stage.label}</span>}
-          {match.tournament.stage && <span>{match.tournament.stage}</span>}
+          {match.tournament.stage && <span className="match-tournament-stage">{match.tournament.stage}</span>}
           {title && <span className="match-title" title={title}>{title}</span>}
           {waiting && <span className="match-missing" data-missing={waiting}>{waiting === 'failed'
             ? <ErrorText error={streams.find(stream => stream.missing === 'failed')?.errorDetail ?? { code: 'stream-channel-failed', message: MISSING_TEXT.failed }} message={MISSING_TEXT.failed} /> : MISSING_TEXT[waiting]}</span>}

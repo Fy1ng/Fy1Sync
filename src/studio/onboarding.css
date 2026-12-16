@@ -47,6 +47,18 @@
   animation: onboarding-pulse 2.2s ease-in-out infinite;
 }
 
+.studio .onboarding-layer.is-floating .onboarding-ring {
+  border-radius: 9px;
+  box-shadow:
+    0 0 0 1px rgb(0 0 0 / 45%),
+    0 0 0 2px rgb(111 211 168 / 18%),
+    0 4px 14px rgb(0 0 0 / 35%);
+}
+
+.studio .onboarding-layer.is-floating .onboarding-ring.is-interactive {
+  animation: onboarding-pulse-tight 2.2s ease-in-out infinite;
+}
+
 @keyframes onboarding-pulse {
   0%, 100% {
     box-shadow:
@@ -59,6 +71,21 @@
       0 0 0 1px rgb(0 0 0 / 55%),
       0 0 0 6px rgb(111 211 168 / 30%),
       0 8px 32px rgb(0 0 0 / 50%);
+  }
+}
+
+@keyframes onboarding-pulse-tight {
+  0%, 100% {
+    box-shadow:
+      0 0 0 1px rgb(0 0 0 / 45%),
+      0 0 0 2px rgb(111 211 168 / 18%),
+      0 4px 14px rgb(0 0 0 / 35%);
+  }
+  50% {
+    box-shadow:
+      0 0 0 1px rgb(0 0 0 / 45%),
+      0 0 0 4px rgb(111 211 168 / 28%),
+      0 4px 18px rgb(0 0 0 / 42%);
   }
 }
 

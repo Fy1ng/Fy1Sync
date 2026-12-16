@@ -33,6 +33,7 @@ import { PipSettings } from './pip/PipSettings'
 import { remember, useRemembered } from '../app/remembered'
 import { MatchMethodSelect } from './sync'
 import { FrameHashSettings } from './FrameHashSettings'
+import { ToolUpdateProgressCollapse } from './ToolUpdateProgress'
 import { isReadOnlyDanmakuRoom } from '../../server/danmaku/types'
 import { PlatformAccount } from './login/PlatformAccount'
 import { refreshLoginStatus } from './login/status'
@@ -378,7 +379,7 @@ function YouTubeAccount(): React.ReactNode {
     pending.current = true
     setBusy(true)
     setError('')
-    setMessage(logout ? '' : '请在弹出的浏览器窗口中登录，完成后关闭该窗口')
+    setMessage(logout ? '' : '请在弹出的浏览器窗口中登录，登录完成后将自动关闭窗口（如未自动关闭请手动关闭）')
     try {
       const result = logout ? await apiClient.logout('youtube') : await apiClient.login('youtube')
       if (mounted.current) {
@@ -421,7 +422,7 @@ function YouTubeAccount(): React.ReactNode {
           当前手动导入的登录态已开启后台自动续期；请勿在原浏览器窗口中继续打开 YouTube，以免触发会话轮换失效。
         </p>
       )}
-      <p className="muted">观看会员直播或提示需要验证时，请点击「{youtube?.loggedIn ? '重新登录' : '登录'}」通过独立窗口登录 YouTube（优先使用系统默认浏览器，支持 Chrome、Edge 或 Firefox，比浏览器导入更稳定；独立窗口不加载浏览器代理插件，如页面无内容请先开启系统代理或在「通用 → 网络」配置 YouTube 专用代理；若 Google 提示通行密钥，点击页面「尝试其他方式」即可改用密码登录）</p>
+      <p className="muted">观看会员直播或触发验证时，通过独立窗口登录 YouTube（支持 Chrome、Edge、Firefox，比浏览器导入更稳定）；无内容请先确认代理已开启。</p>
       {message && <p className="muted" role="status">{message}</p>}
       {loadError && <ReadError error={loadError} detail={loadErrorDetail} onRetry={() => void refresh()} />}
       {error && <p className="form-error" role="alert"><ErrorText error={errorDetail ?? error} message={error} /></p>}
@@ -635,13 +636,13 @@ function QualityPrefs(): React.ReactNode {
     <Group title="画质">
       <Switch
         label="自动使用最高画质"
-        detail="载入各平台直播间时自动选择当前可用的最高清晰度（如 4K、2K 超高清、1440p 等）；关闭后优先使用 1080p 或常规原画以兼顾流畅与省流"
+        detail="关闭后优先 1080p 或常规原画，兼顾流畅与省流"
         checked={settings.autoHighestQuality}
         onChange={(autoHighestQuality) => session.updateSettings({ autoHighestQuality })}
       />
       <Switch
         label="极端流畅模式（低配 / 多路分屏）"
-        detail="新增多路分屏时优先选用轻量画质与常规切片缓冲（不影响主画面与手动选档），并简化弹幕阴影、限制极高密度同屏弹幕与关闭界面背景模糊"
+        detail="新增分屏优先轻量画质，并简化弹幕与模糊效果（不影响主画面）"
         checked={settings.performanceMode}
         onChange={(performanceMode) => session.updateSettings({ performanceMode })}
       />
@@ -797,11 +798,11 @@ function AlignPrefs(): React.ReactNode {
         )}
       </div>
       <Switch label="画面不一致时自动切解说"
-        detail={audioMode ? '音频匹配模式下已暂停，切回「画面指纹」自动恢复' : '对齐后若两路画面持续不一致，自动切换到解说画面'}
+        detail={audioMode ? '音频匹配模式下已暂停，切回「画面指纹」自动恢复' : undefined}
         disabled={audioMode}
         checked={autoSwitchActive}
         onChange={(checked) => session.setAutoSwitchCommentary(checked)} />
-      <Switch label="画面恢复后自动切回主画面" detail="两路重新回到同一比赛画面时，自动切回主画面"
+      <Switch label="画面恢复后自动切回主画面"
         disabled={!autoSwitchActive}
         checked={settings.autoSwitchBackToOfficial}
         onChange={(checked) => session.updateSettings({ autoSwitchBackToOfficial: checked })} />
@@ -1452,12 +1453,11 @@ function Network(): React.ReactNode {
           </div>
         </div>
       )}
-      <p className="muted">修改后自动保存，下次载入直播间或片源生效。选择「按平台连接」时，YouTube 和 Twitch 默认使用系统代理，也可分别指定专用代理；如关闭代理软件后仍提示无法连接代理，可点击「重新检测」确认系统未残留代理，或改选「全部直接连接」。</p>
+      <p className="muted">修改自动保存，下次载入生效；「按平台连接」默认仅海外平台走系统代理。</p>
       {saved && (
         <div className="field-stack">
           <Switch
             label="国内平台直接连接"
-            detail="国内平台的直播流、接口与弹幕不走系统代理"
             checked={effectiveDomesticRouting === 'direct'}
             onChange={on => enqueuePatch({ domesticRouting: on ? 'direct' : 'system' })}
           />
@@ -1496,7 +1496,7 @@ function Network(): React.ReactNode {
               value={proxyValue('youtubeProxyUrl')}
               savedValue={savedMedia.youtubeProxyUrl}
               placeholder="留空则跟随系统代理，如 http://127.0.0.1:7890"
-              hint="仅用于 YouTube 解析、拉流与取流工具更新；支持 HTTP、HTTPS 和 SOCKS5，按回车或移开焦点自动保存"
+              hint="用于 YouTube 与取流工具更新，支持 HTTP/HTTPS/SOCKS5"
               disabled={false}
               error={fieldErrors.youtubeProxyUrl}
               onChange={value => handleProxyChange('youtubeProxyUrl', value)}
@@ -1507,7 +1507,7 @@ function Network(): React.ReactNode {
               value={proxyValue('twitchProxyUrl')}
               savedValue={savedMedia.twitchProxyUrl}
               placeholder="留空则跟随系统代理，如 http://127.0.0.1:7890"
-              hint="仅用于 Twitch 解析与拉流；支持 HTTP、HTTPS 和 SOCKS5，按回车或移开焦点自动保存"
+              hint="用于 Twitch 解析与拉流，支持 HTTP/HTTPS/SOCKS5"
               disabled={false}
               error={fieldErrors.twitchProxyUrl}
               onChange={value => handleProxyChange('twitchProxyUrl', value)}
@@ -1516,13 +1516,13 @@ function Network(): React.ReactNode {
           </>}
           <Switch
             label="Twitch 视频分片尝试直连"
-            detail="控制面走代理，视频分片优先直连以节省代理流量；直连失败或超时自动回退代理"
+            detail="控制面走代理，视频分片优先直连以省流量，失败自动回退"
             checked={effectiveMedia.twitchDirectSegments}
             onChange={value => enqueuePatch({ media: { twitchDirectSegments: value } })}
           />
           <Switch
             label="YouTube 省流编码优先（AV1／VP9）"
-            detail="同画质优先选用低码率 AV1 或 VP9 编码（约省 25%–35% 流量），默认关闭以保持 1080p 快启；不可用或无法解码时自动回退兼容流"
+            detail="同画质优先低码率编码（约省 25%–35% 流量），不可用时自动回退"
             checked={effectiveMedia.youtubePreferLowBitrate}
             onChange={value => enqueuePatch({ media: { youtubePreferLowBitrate: value } })}
           />
@@ -1531,13 +1531,11 @@ function Network(): React.ReactNode {
             <div className="fh-details-body">
               <Switch
                 label="代理连接失败后允许直连"
-                detail="代理不可用时自动尝试直连取流"
                 checked={effectiveMedia.fallbackDirect}
                 onChange={value => enqueuePatch({ media: { fallbackDirect: value } })}
               />
               <Switch
                 label="允许媒体访问本机和局域网"
-                detail="关闭后将阻止加载指向本机或内网地址的自定义直播流"
                 checked={effectiveMedia.allowPrivate}
                 onChange={value => enqueuePatch({ media: { allowPrivate: value } })}
               />
@@ -1857,7 +1855,7 @@ function Decoding(): React.ReactNode {
         <>
           <Switch
             label="防全屏闪烁兼容模式"
-            detail="已默认关闭视频硬件覆盖层；若 Windows 全屏播放仍出现画面闪烁、闪白或刷新率异常（如开启 G-Sync、FreeSync 或 HDR），请启用此项关闭 DirectComposition 合成（仍保留硬件解码），重启应用后生效"
+            detail="全屏闪烁或刷新率异常时启用，关闭 DirectComposition 合成（重启生效）"
             checked={state?.directComposition === 'disabled'}
             disabled={pending || !state}
             onChange={(on) => void save({ directComposition: on ? 'disabled' : 'auto' })}
@@ -1982,17 +1980,6 @@ function isValidToolsStatus(value: unknown): value is ToolsStatus {
       || (egress.problem !== undefined && (typeof egress.problem !== 'string' || !VALID_EGRESS_PROBLEMS.has(egress.problem)))) return false
   }
   return true
-}
-
-function formatToolBytes(bytes: number): string {
-  if (bytes < 1_048_576) return `${Math.max(0, Math.round(bytes / 1024))} KB`
-  return `${(bytes / 1_048_576).toFixed(1)} MB`
-}
-
-function formatToolSpeed(bytesPerSecond: number): string {
-  if (bytesPerSecond < 1024) return `${Math.round(bytesPerSecond)} B/s`
-  if (bytesPerSecond < 1_048_576) return `${(bytesPerSecond / 1024).toFixed(1)} KB/s`
-  return `${(bytesPerSecond / 1_048_576).toFixed(2)} MB/s`
 }
 
 export function Tools({ onOpenNetwork }: { onOpenNetwork?: () => void } = {}): React.ReactNode {
@@ -2154,15 +2141,6 @@ export function Tools({ onOpenNetwork }: { onOpenNetwork?: () => void } = {}): R
   const retryRestoreTarget = lastFailedAction === 'previous' || lastFailedAction === 'bundled' ? lastFailedAction : undefined
   const retryLabel = retryRestoreTarget === 'previous' ? '重试恢复上一版本' : retryRestoreTarget === 'bundled' ? '重试恢复内置版本' : '重试更新'
   const showNetworkShortcut = Boolean(onOpenNetwork && !retryRestoreTarget && isNetworkRelatedUpdateError(update?.errorReason))
-  const determinate = update?.phase === 'verifying' || (update?.phase === 'downloading' && update.totalBytes > 0)
-  const percent = update?.phase === 'verifying'
-    ? 100
-    : update?.phase === 'downloading' && update.totalBytes > 0
-      ? Math.min(100, Math.max(0, Math.floor(update.downloadedBytes * 100 / update.totalBytes)))
-      : undefined
-  const progressTitle = update?.phase === 'downloading'
-    ? (update.downloadedVersion ? `正在下载 yt-dlp ${update.downloadedVersion}` : update.message || '正在下载…')
-    : update?.phase === 'verifying' ? '正在校验 yt-dlp…' : update?.message || '正在检查更新…'
   return (
     <Group title="取流工具">
       {!status && !loadError && <p className="muted" role="status">正在读取取流工具状态</p>}
@@ -2197,46 +2175,24 @@ export function Tools({ onOpenNetwork }: { onOpenNetwork?: () => void } = {}): R
         <p className={egress.problem ? 'note-warn' : 'muted'}>{egress.detail}</p>
       )}
       {rollbackSummary && <p className="muted">{rollbackSummary}</p>}
-      <div className="row-end">
-        <button type="button" className="btn-quiet small" disabled={running || !update?.previousVersion}
-          title={update?.previousVersion ? `恢复至上一版本 ${update.previousVersion}` : undefined}
-          onClick={() => void act('previous')}>恢复上一版本</button>
-        <button type="button" className="btn-quiet small" disabled={running || !update?.activeVersion || status?.canRestoreBundled === false}
-          title={status?.bundledYtdlpVersion ? `恢复至内置版本 ${status.bundledYtdlpVersion}` : undefined}
-          onClick={() => void act('bundled')}>恢复内置版本</button>
-        <button type="button" className="btn-solid small" disabled={running || !status} onClick={() => void act()}>更新 yt-dlp</button>
-      </div>
-      {updating ? (
-        <div className="tool-update-card">
-          <div className="tool-update-head">
-            <span className="tool-update-title" role="status">{progressTitle}</span>
-            {percent !== undefined && <span className="tool-update-pct num">{percent}%</span>}
-          </div>
-          <div
-            className={`tool-progress-track${determinate ? '' : ' is-indeterminate'}`}
-            role="progressbar"
-            aria-label="yt-dlp 更新进度"
-            aria-valuemin={0}
-            aria-valuemax={100}
-            aria-valuenow={percent}
-          >
-            <div className="tool-progress-fill" style={percent !== undefined ? { width: `${percent}%` } : undefined} />
-          </div>
-          <div className="tool-update-foot">
-            <span className="tool-update-stats num muted">
-              {update?.phase === 'downloading' ? (
-                <>
-                  <span>{formatToolBytes(update.downloadedBytes)}{update.totalBytes > 0 ? ` / ${formatToolBytes(update.totalBytes)}` : ''}</span>
-                  {update.bytesPerSecond && update.bytesPerSecond > 0 ? <span className="tool-update-speed">{formatToolSpeed(update.bytesPerSecond)}</span> : null}
-                </>
-              ) : update?.phase === 'verifying' ? '校验 SHA256 与可执行版本' : '正在连接 GitHub 官方发布源'}
-            </span>
-            <button type="button" className="btn-quiet small" disabled={cancelling} onClick={() => void cancel()}>
-              {cancelling ? '正在取消…' : '取消'}
-            </button>
-          </div>
+      <div className="tool-update-slot">
+        <div className="row-end">
+          <button type="button" className="btn-quiet small" disabled={running || !update?.previousVersion}
+            title={update?.previousVersion ? `恢复至上一版本 ${update.previousVersion}` : undefined}
+            onClick={() => void act('previous')}>恢复上一版本</button>
+          <button type="button" className="btn-quiet small" disabled={running || !update?.activeVersion || status?.canRestoreBundled === false}
+            title={status?.bundledYtdlpVersion ? `恢复至内置版本 ${status.bundledYtdlpVersion}` : undefined}
+            onClick={() => void act('bundled')}>恢复内置版本</button>
+          <button type="button" className="btn-solid small" disabled={running || !status} onClick={() => void act()}>更新 yt-dlp</button>
         </div>
-      ) : update && update.phase === 'error' ? (
+        <ToolUpdateProgressCollapse
+          open={updating}
+          update={update}
+          cancelling={cancelling}
+          onCancel={() => void cancel()}
+        />
+      </div>
+      {updating ? null : update && update.phase === 'error' ? (
         <div className="tool-update-card">
           <p className="form-error" role="status">
             <ErrorText error={update.errorDetail ?? { message: update.message }} message={update.message} />

@@ -14,6 +14,7 @@ import type { StreamSessionView, StreamSessionsSnapshot } from '../../../electro
 import { BrowserLoginImportProvider } from '../login/BrowserLoginImport'
 import { ExtraStreams, openInputFor, reconcileIncomingSnapshot } from './ExtraStreams'
 import * as loginStatusModule from '../login/status'
+import { notifyLoginStateChanged } from '../../core/loginEvents'
 import { MediaRegistry } from './mediaRegistry'
 import { FOCUS_AUTO_PAUSE_DELAY_MS, StreamWindow } from './StreamWindow'
 import { WORKSPACE_STORAGE_KEY } from './workspaceState'
@@ -2131,10 +2132,94 @@ describe('split layout', () => {
     fireEvent.click(loginBtn)
 
     const status = await screen.findByRole('status')
-    expect(status).toHaveTextContent('请在弹出的浏览器窗口中登录 YouTube，完成后关闭该窗口')
+    expect(status).toHaveTextContent('请在弹出的浏览器窗口中登录 YouTube，登录完成后将自动关闭窗口并继续载入')
     expect(status).toHaveTextContent('独立窗口不加载浏览器代理插件')
     await act(async () => { finishLogin() })
     await waitFor(() => expect(screen.queryByText(/独立窗口不加载浏览器代理插件/)).toBeNull())
+  })
+
+  it('auto-reloads extra-stream add form when YouTube login completes externally', async () => {
+    let ytLoggedIn = false
+    const openedView = view(ID, {
+      input: 'https://www.youtube.com/watch?v=abcdefghijk',
+      stream: {
+        platform: 'youtube',
+        url: 'https://cdn.example/yt.m3u8',
+        kind: 'hls',
+        label: 'YouTube 直播',
+        channel: 'abcdefghijk',
+        requiresProxy: false,
+      },
+    })
+    const prevImpl = invoke.getMockImplementation() as ((method: string, args: unknown) => Promise<unknown>) | undefined
+    invoke.mockImplementation(async (method: string, args: unknown) => {
+      if (method === 'loginStatus') {
+        return {
+          ok: true,
+          value: {
+            youtube: { loggedIn: ytLoggedIn, cookieCount: ytLoggedIn ? 4 : 0, authKeysPresent: ytLoggedIn ? ['LOGIN_INFO'] : [], expiresAt: null, hasSessionCookies: false },
+          },
+        }
+      }
+      if (method === 'openStreamSession') {
+        sessions = [openedView]
+        return { ok: true, value: openedView }
+      }
+      return prevImpl ? prevImpl(method, args) : { ok: false, code: 'unexpected', message: method }
+    })
+
+    renderStreams(true)
+    await flush()
+    const input = await screen.findByRole('textbox', { name: '直播间房间号或链接' })
+    fireEvent.change(input, { target: { value: 'https://www.youtube.com/watch?v=abcdefghijk' } })
+    fireEvent.submit(input.closest('form')!)
+
+    await screen.findByRole('button', { name: '登录 YouTube 并重试' })
+    ytLoggedIn = true
+    await act(async () => { notifyLoginStateChanged(['youtube'], 'login') })
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith('openStreamSession', expect.objectContaining({ input: 'https://www.youtube.com/watch?v=abcdefghijk' })))
+  })
+
+  it('invalidates stale in-flight YouTube loginStatus checks when logout fires before the check resolves', async () => {
+    let resolveStaleCheck!: (value: unknown) => void
+    let statusCalls = 0
+    const prevImpl = invoke.getMockImplementation() as ((method: string, args: unknown) => Promise<unknown>) | undefined
+    invoke.mockImplementation(async (method: string, args: unknown) => {
+      if (method === 'loginStatus') {
+        statusCalls++
+        if (statusCalls === 1) {
+          return {
+            ok: true,
+            value: {
+              youtube: { loggedIn: false, cookieCount: 0, authKeysPresent: [], expiresAt: null, hasSessionCookies: false },
+            },
+          }
+        }
+        return await new Promise(resolve => { resolveStaleCheck = resolve })
+      }
+      return prevImpl ? prevImpl(method, args) : { ok: false, code: 'unexpected', message: method }
+    })
+
+    renderStreams(true)
+    await flush()
+    const input = await screen.findByRole('textbox', { name: '直播间房间号或链接' })
+    fireEvent.change(input, { target: { value: 'https://www.youtube.com/watch?v=abcdefghijk' } })
+    fireEvent.submit(input.closest('form')!)
+
+    await screen.findByRole('button', { name: '登录 YouTube 并重试' })
+    await act(async () => { notifyLoginStateChanged(['youtube'], 'login') })
+    await waitFor(() => expect(statusCalls).toBe(2))
+    await act(async () => { notifyLoginStateChanged(['youtube'], 'logout') })
+    await act(async () => {
+      resolveStaleCheck({
+        ok: true,
+        value: {
+          youtube: { loggedIn: true, cookieCount: 4, authKeysPresent: ['LOGIN_INFO'], expiresAt: null, hasSessionCookies: false },
+        },
+      })
+    })
+    await flush()
+    expect(invoke).not.toHaveBeenCalledWith('openStreamSession', expect.anything())
   })
 
   it.each([600, 30])('sends explicit retainSeconds=180 on manual retry after a failed %d s extra stream when reset to default', async initialRetain => {

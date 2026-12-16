@@ -249,7 +249,9 @@ export function resolvedMatchStreams(
       }
     }
     if (chosenRoom === null) {
-      const baseStage = orderedStreams({ streams: baseStreams })
+      // Only live rows may infer stage from shared channels (Twitch, videoId === null); non-live rows only trust match-specific videos.
+      const stageSources = match.state === 'live' ? baseStreams : baseStreams.filter((stream) => stream.videoId !== null)
+      const baseStage = orderedStreams({ streams: stageSources })
         .map((stream) => stageIndex(streamTitle(titles, stream)?.stage))
         .find((index) => index !== null) ?? null
       if (baseStage !== null) {

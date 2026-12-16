@@ -56,10 +56,11 @@ function isWorkspaceSnapshot(raw: unknown): raw is WorkspaceSnapshot {
 interface LocalRoleOverride {
   busy: boolean
   loggingIn: boolean
+  updatingTool: boolean
   problem: RoleProblem | null
 }
 
-const EMPTY_LOCAL: LocalRoleOverride = { busy: false, loggingIn: false, problem: null }
+const EMPTY_LOCAL: LocalRoleOverride = { busy: false, loggingIn: false, updatingTool: false, problem: null }
 
 function RemoteSourceLoaderProvider({ workspace, onOpenSettings, children }: {
   workspace: WorkspaceSnapshot
@@ -100,6 +101,26 @@ function RemoteSourceLoaderProvider({ workspace, onOpenSettings, children }: {
   useEffect(() => {
     setPreviousSources(loadLastSources())
   }, [workspace.slots.official.status, workspace.slots.commentary.status, workspace.playerOpen])
+
+  // Hand off local `updatingTool` to the player snapshot as soon as the player takes over updating
+  // or starts reloading, so StartWindow never keeps a stale progress card or cancel button active.
+  useEffect(() => {
+    if (!workspace.playerOpen) return
+    for (const role of ['official', 'commentary'] as const) {
+      if (!localRef.current[role].updatingTool) continue
+      const remote = workspace.slots[role]
+      if (remote.updatingTool || remote.busy) {
+        patchLocal(role, { updatingTool: false })
+      }
+    }
+  }, [
+    workspace.playerOpen,
+    workspace.slots.official.updatingTool,
+    workspace.slots.official.busy,
+    workspace.slots.commentary.updatingTool,
+    workspace.slots.commentary.busy,
+    patchLocal,
+  ])
 
   const loadInput = useCallback(async (
     role: SourceRole,
@@ -184,7 +205,7 @@ function RemoteSourceLoaderProvider({ workspace, onOpenSettings, children }: {
   }, [patchLocal])
 
   const retry = useCallback(async (role: SourceRole): Promise<boolean> => {
-    if (localRef.current[role].loggingIn) return false
+    if (localRef.current[role].loggingIn || localRef.current[role].updatingTool || workspaceRef.current.slots[role].updatingTool) return false
     const buffer = session.snapshot.buffers[role]
     const canRetryWhileBusy = workspaceRef.current.playerOpen
       && (buffer?.state === 'reconnecting' || buffer?.state === 'failed')
@@ -216,7 +237,7 @@ function RemoteSourceLoaderProvider({ workspace, onOpenSettings, children }: {
   const login = useCallback(async (role: SourceRole): Promise<void> => {
     const slot = workspaceRef.current.slots[role]
     const platform = slot.login
-    if (!platform || localRef.current[role].loggingIn) return
+    if (!platform || localRef.current[role].loggingIn || localRef.current[role].updatingTool || workspaceRef.current.slots[role].updatingTool) return
     const generation = generations.current[role]
     const hadProblem = Boolean(slot.problem || localRef.current[role].problem)
     patchLocal(role, { loggingIn: true, problem: null })
@@ -243,18 +264,51 @@ function RemoteSourceLoaderProvider({ workspace, onOpenSettings, children }: {
   }, [patchLocal, retry])
 
   const updateToolAndRetry = useCallback(async (role: SourceRole): Promise<void> => {
-    if (localRef.current[role].busy || localRef.current[role].loggingIn) return
+    const remote = workspaceRef.current.slots[role]
+    if (localRef.current[role].busy || remote.busy || localRef.current[role].loggingIn || remote.loggingIn
+      || localRef.current[role].updatingTool || remote.updatingTool) return
+    const generation = ++generations.current[role]
     if (!workspaceRef.current.playerOpen) {
-      const result = await apiClient.updateYtdlp()
-      if (result.ok && result.value.update.phase !== 'error' && result.value.update.phase !== 'cancelled') await retry(role)
+      patchLocal(role, { updatingTool: true })
+      let succeeded = false
+      try {
+        const result = await apiClient.updateYtdlp()
+        if (generation !== generations.current[role]) return
+        if (!result.ok) {
+          patchLocal(role, { problem: { ...displayError(result, '更新 yt-dlp 失败，请检查代理后重试'), code: result.code, platform: 'youtube' } })
+          return
+        }
+        const update = result.value.update
+        if (update.phase === 'error') {
+          patchLocal(role, {
+            problem: {
+              message: update.message || '更新 yt-dlp 失败，请检查代理后重试',
+              ...(update.errorHint ? { hint: update.errorHint } : {}),
+              code: 'upstream-error',
+              platform: 'youtube',
+              detail: update.errorDetail,
+            },
+          })
+          return
+        }
+        if (update.phase === 'cancelled') return
+        succeeded = true
+      } catch (error) {
+        if (generation === generations.current[role]) {
+          patchLocal(role, { problem: { ...displayError(error, '更新 yt-dlp 失败，请重试'), code: 'upstream-error', platform: 'youtube' } })
+        }
+        return
+      } finally {
+        patchLocal(role, { updatingTool: false })
+      }
+      if (succeeded && generation === generations.current[role]) await retry(role)
       return
     }
-    const generation = ++generations.current[role]
-    patchLocal(role, { busy: true, problem: null })
+    patchLocal(role, { updatingTool: true })
     try {
       await apiClient.feature('dispatchPlayerAction', { kind: 'update-tool-and-retry', role })
     } finally {
-      if (generation === generations.current[role]) patchLocal(role, { busy: false })
+      patchLocal(role, { updatingTool: false })
     }
   }, [patchLocal, retry])
 
@@ -344,7 +398,7 @@ function RemoteSourceLoaderProvider({ workspace, onOpenSettings, children }: {
         login: own.problem ? null : remote.login,
         signedIn: remote.signedIn,
         loggingIn: own.loggingIn || remote.loggingIn,
-        updatingTool: remote.updatingTool,
+        updatingTool: own.updatingTool || remote.updatingTool,
       }
     }
     return { official: build('official'), commentary: build('commentary') }

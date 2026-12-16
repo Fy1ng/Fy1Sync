@@ -176,7 +176,7 @@ function SourcePanel({ role, onDone, previewToggle, popoutControl, splitControl,
     <div className="source-panel">
       <form className="link-row" onSubmit={(event) => {
         event.preventDefault()
-        if (load.busy) return
+        if (load.busy || load.loggingIn || load.updatingTool) return
         const parsedDirect = parseDirectDraft(directDraft, input)
         if (!parsedDirect.ok) {
           setDirectProblem(parsedDirect.message)
@@ -202,7 +202,7 @@ function SourcePanel({ role, onDone, previewToggle, popoutControl, splitControl,
           ? <button key="cancel" type="button" className="btn-quiet" onClick={() => loader.cancelLoad(role)}>
             {state.descriptor ? '停止此片源' : '取消载入'}
           </button>
-          : <button key="submit" type="submit" className="btn-solid" disabled={input.trim() === ''}>载入</button>}
+          : <button key="submit" type="submit" className="btn-solid" disabled={input.trim() === '' || load.loggingIn || load.updatingTool}>载入</button>}
       </form>
       {hasSubrow && (
         <div className="source-subrow" data-handoff={subrowExit.handoff || undefined}>
@@ -211,7 +211,7 @@ function SourcePanel({ role, onDone, previewToggle, popoutControl, splitControl,
               input={input}
               draft={directDraft}
               open={directOpen}
-              disabled={load.busy}
+              disabled={load.busy || load.loggingIn || load.updatingTool}
               compact
               onToggle={() => setDirectOpen(open => !open)}
               onChange={next => { setDirectDraft(next); setDirectProblem(null) }}

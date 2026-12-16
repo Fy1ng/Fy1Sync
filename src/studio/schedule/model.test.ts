@@ -225,6 +225,22 @@ describe('stages', () => {
       ['youtube', 'https://www.youtube.com/watch?v=sx5tneE-ILg'],
       ['huya', 'https://www.huya.com/825802'],
     ])
+    // Upcoming Twitch-only match must NOT inherit a shared Twitch channel's live/rerun stage into Huya room selection.
+    const upcomingTwitchOnly = match('up-tw', {
+      state: 'upcoming',
+      startsAt: at + 3_600_000,
+      huyaRooms: ['825801', '825802'],
+      streams: [tw],
+    })
+    const titlesWithTwitchStage = new Map<string, StreamTitle>([
+      ...titles,
+      [titleKey({ platform: 'twitch', channel: 'pgl_cs2', videoId: null }), {
+        platform: 'twitch', channel: 'pgl_cs2', videoId: null, title: 'RERUN [B] Other Match', stage: 'B', live: true,
+      }],
+    ])
+    expect(resolvedMatchStreams(upcomingTwitchOnly, group!, titlesWithTwitchStage).map((stream) => [stream.platform, stream.url])).toEqual([
+      ['twitch', 'https://www.twitch.tv/pgl_cs2'],
+    ])
     // Unregistered match stays empty.
     expect(resolvedMatchStreams(unregistered, group!, titles)).toEqual([])
   })

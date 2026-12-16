@@ -363,4 +363,80 @@ describe('decoupled Start Menu and Player windows', () => {
     expect(region).toContainElement(screen.getByRole('status', { name: '收藏主播（斗鱼）已开播' }))
     expect(region).toHaveTextContent('暂未对上，若两路差几十秒请多播一会儿再试')
   })
+
+  it('hands off local updatingTool state once the player finishes updating and begins reloading', async () => {
+    let finishDispatch!: () => void
+    const origFeature = apiClient.feature.bind(apiClient)
+    vi.spyOn(apiClient, 'feature').mockImplementation((method, args) => {
+      if (method === 'dispatchPlayerAction' && (args as { kind?: string })?.kind === 'update-tool-and-retry') {
+        return new Promise(resolve => {
+          finishDispatch = () => resolve({ ok: true, value: { ok: true } } as never)
+        })
+      }
+      return origFeature(method, args as never)
+    })
+    vi.spyOn(apiClient, 'getToolsStatus').mockResolvedValue({
+      ok: true,
+      value: {
+        tools: [],
+        provider: { available: false, source: 'none', version: '' },
+        externalYtdlp: false,
+        fixturesAvailable: false,
+        bundledAvailable: true,
+        update: {
+          phase: 'downloading',
+          downloadedBytes: 5_242_880,
+          totalBytes: 10_485_760,
+          bytesPerSecond: 1_048_576,
+          downloadedVersion: '2026.12.06',
+          message: '正在下载并校验…',
+        },
+      },
+    })
+
+    const session = makeSession()
+    render(<SessionProvider session={session}><StartWindow /></SessionProvider>)
+    const failedSlots = createEmptyWorkspaceSlots()
+    failedSlots.official = {
+      ...failedSlots.official,
+      problem: {
+        message: '暂时无法获取 YouTube 直播',
+        code: 'upstream-error',
+        platform: 'youtube',
+      },
+    }
+    act(() => {
+      for (const listener of featureListeners) {
+        listener({ topic: 'workspace', data: makeWorkspace({ playerOpen: true, playerPresented: true, slots: failedSlots }) })
+      }
+    })
+
+    const updateBtn = await screen.findByRole('button', { name: '更新 yt-dlp 并重试' })
+    fireEvent.click(updateBtn)
+    expect(await screen.findByRole('progressbar', { name: 'yt-dlp 更新进度' })).toBeInTheDocument()
+
+    // Player starts updating -> StartWindow hands off local updatingTool to remote updatingTool.
+    const updatingSlots = createEmptyWorkspaceSlots()
+    updatingSlots.official = { ...failedSlots.official, updatingTool: true }
+    act(() => {
+      for (const listener of featureListeners) {
+        listener({ topic: 'workspace', data: makeWorkspace({ playerOpen: true, playerPresented: true, slots: updatingSlots }) })
+      }
+    })
+    expect(screen.getByRole('progressbar', { name: 'yt-dlp 更新进度' })).toBeInTheDocument()
+
+    // Player finishes updating and enters reload (busy=true, updatingTool=false) while dispatchPlayerAction is still pending:
+    // progress bar and global cancel button must disappear immediately.
+    const reloadingSlots = createEmptyWorkspaceSlots()
+    reloadingSlots.official = { ...failedSlots.official, updatingTool: false, busy: true }
+    act(() => {
+      for (const listener of featureListeners) {
+        listener({ topic: 'workspace', data: makeWorkspace({ playerOpen: true, playerPresented: true, slots: reloadingSlots }) })
+      }
+    })
+    expect(screen.queryByRole('progressbar', { name: 'yt-dlp 更新进度' })).toBeNull()
+    expect(screen.queryByRole('button', { name: '取消' })).toBeNull()
+
+    await act(async () => { finishDispatch() })
+  })
 })

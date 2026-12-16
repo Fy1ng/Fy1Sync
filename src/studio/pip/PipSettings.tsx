@@ -53,7 +53,7 @@ export function PipSettings(): React.ReactNode {
       <Switch label="低功耗" detail="暂停主窗口识别、自动对齐和小窗弹幕"
         checked={options?.lowPower ?? false} disabled={unavailable}
         onChange={(lowPower) => setOption({ lowPower })} />
-      <Switch label="卡顿时自动恢复" detail="卡顿时尝试重新载入"
+      <Switch label="卡顿时自动恢复"
         checked={options?.recoverStalls ?? true} disabled={unavailable}
         onChange={(recoverStalls) => setOption({ recoverStalls })} />
       {phase === 'ready' && (
