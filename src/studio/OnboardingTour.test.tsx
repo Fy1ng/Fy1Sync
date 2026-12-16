@@ -556,13 +556,87 @@ describe('interactive onboarding tour (extended Variant B) & two-stream Intake f
       tab2AnimOffset = 0
       await waitFor(() => {
         const ring = dialog.querySelector('.onboarding-ring') as HTMLElement | null
-        expect(ring?.style.top).toBe('215px') // Math.round(220.4 - 5)
-        expect(ring?.style.left).toBe('595px') // Math.round(600.3 - 5)
+        expect(ring?.style.top).toBe('215px') // Math.round(220.4) - 5 at dpr=1
+        expect(ring?.style.left).toBe('595px') // Math.round(600.3) - 5 at dpr=1
         expect(ring?.style.width).toBe('130px')
         expect(ring?.style.height).toBe('38px')
       }, { timeout: 600 })
     } finally {
       featureSpy.mockRestore()
+    }
+  })
+
+  it('keeps top/bottom/left/right device-pixel padding identical at 150% DPI even on fractional target coordinates', async () => {
+    const prevDpr = Object.getOwnPropertyDescriptor(window, 'devicePixelRatio')
+    Object.defineProperty(window, 'devicePixelRatio', { configurable: true, value: 1.5 })
+    const now = Date.now()
+    const oneTabSchedule = {
+      fetchedAt: now,
+      source: 'liquipedia' as const,
+      attribution: '赛程数据来自 Liquipedia（CC-BY-SA 3.0）',
+      matches: [{
+        id: 'dpi-match',
+        startsAt: now + 3_600_000,
+        state: 'upcoming' as const,
+        teams: [{ name: 'Alliance', short: null, logo: null }, { name: 'Coinstep', short: null, logo: null }],
+        score: null,
+        bestOf: 3,
+        tournament: { name: 'Svenska Cupen 2026', stage: 'Group A', tier: 3 as const, url: 'https://liquipedia.net/counterstrike/Svenska_Cupen/2026', logo: null },
+        streams: [{ platform: 'twitch' as const, entry: 'Svenska', channel: 'svenska', url: 'https://www.twitch.tv/svenska', missing: null, videoId: null }],
+      }],
+    }
+    const rawRect = { top: 271.5833435058594, left: 642.4896240234375, width: 58.177085876464844, height: 28 }
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      if (this.hasAttribute('hidden') || this.classList.contains('is-tour-hidden') || this.closest('[hidden], .is-tour-hidden')) {
+        return { top: 0, left: 0, right: 0, bottom: 0, width: 0, height: 0, x: 0, y: 0, toJSON: () => ({}) } as DOMRect
+      }
+      if (this.getAttribute('data-tour') === 'schedule-watch') {
+        return {
+          ...rawRect,
+          right: rawRect.left + rawRect.width,
+          bottom: rawRect.top + rawRect.height,
+          x: rawRect.left,
+          y: rawRect.top,
+          toJSON: () => ({}),
+        } as DOMRect
+      }
+      return { top: 60, left: 60, right: 1000, bottom: 760, width: 940, height: 700, x: 60, y: 60, toJSON: () => ({}) } as DOMRect
+    })
+    const featureSpy = vi.spyOn(apiClient, 'feature').mockImplementation((async (method: string) => {
+      if (method === 'getOnboardingBootstrap') return { ok: true, value: mockBootstrap }
+      if (method === 'getCs2Schedule') return { ok: true, value: oneTabSchedule }
+      if (method === 'getStreamTitles') return { ok: true, value: [] }
+      if (method === 'getOnlineUpdateState') {
+        return { ok: true, value: { enabled: false, activePrompt: null, application: { kind: 'application', phase: 'idle', downloadedBytes: 0, totalBytes: 0 } } }
+      }
+      if (method === 'getDanmakuFeatures') return { ok: true, value: { affixes: { enabled: false, prefix: '', suffix: '' }, preferences: {} } }
+      return { ok: true, value: {} }
+    }) as typeof apiClient.feature)
+
+    try {
+      const session = makeSession()
+      render(<SessionProvider session={session}><Studio /></SessionProvider>)
+      fireEvent.click(await screen.findByRole('radio', { name: /画面/ }))
+      fireEvent.click(await screen.findByRole('textbox', { name: '直播间链接' }))
+      fireEvent.click(await screen.findByRole('button', { name: /^CS2 赛程/ }))
+      const dialog = await screen.findByRole('dialog', { name: '赛程' })
+      await within(dialog).findByText('挑选一路想看的比赛直播')
+
+      const ring = dialog.querySelector('.onboarding-ring') as HTMLElement
+      const rTop = Number.parseFloat(ring.style.top)
+      const rLeft = Number.parseFloat(ring.style.left)
+      const rWidth = Number.parseFloat(ring.style.width)
+      const rHeight = Number.parseFloat(ring.style.height)
+      const dpr = 1.5
+      // Verify exact integer device-pixel symmetry on all four sides (8 device px each).
+      expect(Math.round(rawRect.top * dpr) - Math.round(rTop * dpr)).toBe(8)
+      expect(Math.round((rTop + rHeight) * dpr) - Math.round((rawRect.top + rawRect.height) * dpr)).toBe(8)
+      expect(Math.round(rawRect.left * dpr) - Math.round(rLeft * dpr)).toBe(8)
+      expect(Math.round((rLeft + rWidth) * dpr) - Math.round((rawRect.left + rawRect.width) * dpr)).toBe(8)
+    } finally {
+      featureSpy.mockRestore()
+      if (prevDpr) Object.defineProperty(window, 'devicePixelRatio', prevDpr)
+      else Reflect.deleteProperty(window, 'devicePixelRatio')
     }
   })
 })

@@ -235,11 +235,15 @@ export function OnboardingTour({
       }
     }
     // Floating dialog guide rings use balanced breathing room (~3.5px inner air gap) so small buttons stay neat without feeling cramped or oversized.
+    // Expand by an integer device-pixel pad around device-pixel-snapped target edges so top/bottom/left/right gaps stay pixel-symmetrical at 125%/150%/200% DPI.
     const pad = step.floatingInDialog ? 5 : (raw.height <= 80 || raw.width <= 80 ? 4 : 6)
-    const left = clamp(Math.round(raw.left - pad), 4, vw - 4)
-    const top = clamp(Math.round(raw.top - pad), topBound + 2, vh - 4)
-    const right = clamp(Math.round(raw.right + pad), left + 12, vw - 4)
-    const bottom = clamp(Math.round(raw.bottom + pad), top + 12, vh - 4)
+    const dpr = Number.isFinite(window.devicePixelRatio) && window.devicePixelRatio > 0 ? window.devicePixelRatio : 1
+    const padPx = Math.round(pad * dpr)
+    const snapPx = (value: number): number => Math.round(value * dpr)
+    const left = clamp((snapPx(raw.left) - padPx) / dpr, 4, vw - 4)
+    const top = clamp((snapPx(raw.top) - padPx) / dpr, topBound + 2, vh - 4)
+    const right = clamp((snapPx(raw.right) + padPx) / dpr, left + 12, vw - 4)
+    const bottom = clamp((snapPx(raw.bottom) + padPx) / dpr, top + 12, vh - 4)
     const nextHole: SpotlightRect = {
       left,
       top,
