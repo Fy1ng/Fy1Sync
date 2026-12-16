@@ -234,8 +234,8 @@ export function OnboardingTour({
         return
       }
     }
-    // Floating dialog guide rings and compact controls use tighter breathing room so small buttons don't get boxed in oversized padding.
-    const pad = step.floatingInDialog ? 3 : (raw.height <= 80 || raw.width <= 80 ? 4 : 6)
+    // Floating dialog guide rings use balanced breathing room (~3.5px inner air gap) so small buttons stay neat without feeling cramped or oversized.
+    const pad = step.floatingInDialog ? 5 : (raw.height <= 80 || raw.width <= 80 ? 4 : 6)
     const left = clamp(Math.round(raw.left - pad), 4, vw - 4)
     const top = clamp(Math.round(raw.top - pad), topBound + 2, vh - 4)
     const right = clamp(Math.round(raw.right + pad), left + 12, vw - 4)

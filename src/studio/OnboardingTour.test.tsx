@@ -249,11 +249,11 @@ describe('interactive onboarding tour (extended Variant B) & two-stream Intake f
       const scheduleDialog = await screen.findByRole('dialog', { name: '赛程' })
       expect(within(scheduleDialog).getByText('[A] MOUZ vs Vitality PGL Major')).toBeInTheDocument()
       expect(await within(scheduleDialog).findByText('挑选一路想看的比赛直播')).toBeInTheDocument()
-      // Floating guide ring inside 赛程 tightly hugs the watch buttons (+3px pad, not oversized +8px).
+      // Floating guide ring inside 赛程 hugs the watch buttons with balanced breathing room (+5px pad, not oversized +8px).
       const floatingRing = scheduleDialog.querySelector('.onboarding-ring') as HTMLElement | null
       expect(floatingRing).not.toBeNull()
-      expect(floatingRing!.style.width).toBe('206px')
-      expect(floatingRing!.style.height).toBe('66px')
+      expect(floatingRing!.style.width).toBe('210px')
+      expect(floatingRing!.style.height).toBe('70px')
 
       // Fallback button ("没有想看的，手动填") closes 赛程 and unlocks the Intake input for manual entry.
       fireEvent.click(within(scheduleDialog).getByRole('button', { name: '没有想看的，手动填' }))
@@ -547,7 +547,7 @@ describe('interactive onboarding tour (extended Variant B) & two-stream Intake f
       fireEvent.click(within(dialog).getByRole('tab', { name: /Event Beta/ }))
       await waitFor(() => {
         const ring = dialog.querySelector('.onboarding-ring') as HTMLElement | null
-        expect(ring?.style.top).toBe('221px') // Math.round(220.4 + 4 - 3) while panel is at translateY(4px)
+        expect(ring?.style.top).toBe('219px') // Math.round(220.4 + 4 - 5) while panel is at translateY(4px)
       })
 
       // Step through mid-frame to final translateY(0) immediately on next animation frames without slow-CI sleep races.
@@ -556,10 +556,10 @@ describe('interactive onboarding tour (extended Variant B) & two-stream Intake f
       tab2AnimOffset = 0
       await waitFor(() => {
         const ring = dialog.querySelector('.onboarding-ring') as HTMLElement | null
-        expect(ring?.style.top).toBe('217px') // Math.round(220.4 - 3)
-        expect(ring?.style.left).toBe('597px') // Math.round(600.3 - 3)
-        expect(ring?.style.width).toBe('126px')
-        expect(ring?.style.height).toBe('34px')
+        expect(ring?.style.top).toBe('215px') // Math.round(220.4 - 5)
+        expect(ring?.style.left).toBe('595px') // Math.round(600.3 - 5)
+        expect(ring?.style.width).toBe('130px')
+        expect(ring?.style.height).toBe('38px')
       }, { timeout: 600 })
     } finally {
       featureSpy.mockRestore()
