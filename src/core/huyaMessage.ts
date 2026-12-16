@@ -60,6 +60,8 @@ export interface HuyaMessageOutcome {
   diagnostic?: {
     reason:
       | 'verify-cookie-failed'
+      | 'identity-anonymous'
+      | 'send-auth-rejected'
       | 'bind-phone-required'
       | 'rate-limited'
       | 'room-locked'

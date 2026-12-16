@@ -82,6 +82,7 @@ export function useHuyaComposerController({
   const mounted = useRef(false)
   const reading = useRef(0)
   const context = useRef(0)
+  const draftContext = useRef(0)
   const version = useRef(0)
   const selectedColorRef = useRef<number>(HUYA_DEFAULT_COLOR)
   const colorPaletteRef = useRef<DanmakuColorPalette | null>(null)
@@ -157,6 +158,7 @@ export function useHuyaComposerController({
       const switchedAccount = identity.current !== null && uid !== null && identity.current !== uid
       if (switchedAccount) {
         context.current++
+        draftContext.current++
         version.current++
         colorRequestSeq.current++
         colorRestoredKey.current = null
@@ -268,6 +270,7 @@ export function useHuyaComposerController({
       mounted.current = false
       reading.current++
       context.current++
+      draftContext.current++
       colorRequestSeq.current++
       releaseSessionPending?.()
     }
@@ -275,6 +278,7 @@ export function useHuyaComposerController({
 
   useEffect(() => {
     context.current++
+    draftContext.current++
     version.current++
     colorRequestSeq.current++
     colorRestoredKey.current = null
@@ -325,6 +329,7 @@ export function useHuyaComposerController({
     })
     const releaseLogin = subscribeLoginStateChanged(({ platforms, action }) => {
       if (!platforms || platforms.includes('huya')) {
+        draftContext.current++
         if (action === 'logout') {
           if (identity.current) clearRememberedDanmakuColorsForAccount('huya', identity.current)
           identity.current = null
@@ -404,7 +409,7 @@ export function useHuyaComposerController({
       || typeof expectedEpoch !== 'number' || !Number.isSafeInteger(expectedEpoch) || expectedEpoch < 1
       || !text || Date.now() < activeDeadline) return false
 
-    const operation = context.current
+    const draftOperation = draftContext.current
     const clearOnDispatch = Boolean(options?.clearOnDispatch)
     const capturedColor = isValidPlatformDanmakuColor('huya', selectedColorRef.current)
       ? selectedColorRef.current
@@ -415,7 +420,7 @@ export function useHuyaComposerController({
     latest.current.draft = ''
     setDraftState('')
     const restoreDraftIfUnchanged = () => {
-      if (!mounted.current || context.current !== operation) return
+      if (!mounted.current || draftContext.current !== draftOperation) return
       if (version.current === postClearVersion && latest.current.draft === '') {
         version.current++
         latest.current.draft = rawDraft
@@ -471,7 +476,7 @@ export function useHuyaComposerController({
               platform: 'huya',
               restoreText: rawDraft,
               reason: message || '发送失败',
-              fallbackRestore: () => mounted.current && context.current === operation && restoreDraftIfEmpty(rawDraft),
+              fallbackRestore: () => mounted.current && draftContext.current === draftOperation && restoreDraftIfEmpty(rawDraft),
             })
             return
           }
@@ -484,7 +489,7 @@ export function useHuyaComposerController({
           })
         },
         onRejected: () => {
-          if (!launchId) restoreDraftIfUnchanged()
+          if (!launchId || !launch) restoreDraftIfUnchanged()
         },
         onRefreshAccount: () => { if (mounted.current) void refresh(true) },
       })
@@ -513,7 +518,7 @@ export function useHuyaComposerController({
         throw new Error('Unknown send result', { cause: { code: 'invalid-send-result' } })
       }
       if (mounted.current) mergeCooldown(value.nextAllowedAt)
-      if (!mounted.current || context.current !== operation || latest.current.room !== current.room) return false
+      if (!mounted.current || draftContext.current !== draftOperation || latest.current.room !== current.room) return false
       if (value.status === 'accepted') {
         if (value.nickname) {
           setAccount(previous => previous && previous.uid === current.account?.uid && previous.accountEpoch === expectedEpoch

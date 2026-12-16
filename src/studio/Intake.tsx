@@ -454,8 +454,8 @@ function Slot({ role, selected, onPick, onPickMouseDown }: {
   const loader = useSourceLoader()
   const state = loader.slotMedia?.[role] ?? snapshot.media[role]
   const load = loader.state[role]
-  const status = load.busy ? 'loading' : state.status
   const descriptor = state.descriptor
+  const status = load.busy ? 'loading' : (!descriptor && load.problem) ? 'error' : state.status
   return (
     <div className="slot" data-role={role} data-status={status} data-selected={selected} data-slide-active={selected ? 'true' : undefined} data-tour={`intake-slot-${role}`}>
       <button type="button" className="slot-pick" role="radio" aria-checked={selected} onMouseDown={onPickMouseDown} onClick={onPick}>

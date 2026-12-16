@@ -15,6 +15,8 @@ test('播放器支持画面匹配可视化框选并恢复设置, 旧编辑器接
   const settings = page.getByRole('dialog', { name: '设置', exact: true })
   await expect(settings.getByRole('tabpanel', { name: '画面匹配', exact: true })).toBeVisible()
 
+  // Wait for the sheet's enter scale animation to settle before measuring drag coordinates.
+  await settings.evaluate(el => Promise.all(el.getAnimations().map(anim => anim.finished.catch(() => undefined))))
   // Visually drag a crop box on the official canvas.
   const officialStage = settings.getByLabel('画面裁剪画布')
   const bounds = await officialStage.boundingBox()

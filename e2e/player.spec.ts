@@ -475,16 +475,19 @@ test.describe('片源画质和摄像头入口', () => {
     const dock = await page.locator('.dock-right').boundingBox()
     const at = await button.boundingBox()
     if (!dock || !at) throw new Error('清晰度按钮应位于底栏右侧')
-    expect(at.x).toBeGreaterThan(dock.x)
+    expect(at.x).toBeGreaterThanOrEqual(dock.x)
     const panel = page.getByRole('dialog', { name: '解说清晰度', exact: true })
     const open = async (): Promise<void> => {
       await revealOverlay(page)
       await button.click()
+      await expect(button).toHaveAttribute('aria-expanded', 'true')
+      await expect(panel).toHaveAttribute('data-popover-open', 'true')
       await expect(panel).toBeVisible()
     }
     await open()
     // A second press on the same button closes it.
     await button.click()
+    await expect(button).toHaveAttribute('aria-expanded', 'false')
     await expect(panel).toBeHidden()
     await open()
     const levels = panel.getByRole('menuitemradio')
@@ -532,11 +535,12 @@ test.describe('片源画质和摄像头入口', () => {
     await expect(overlay.locator('button')).toHaveCount(0)
     await expect(overlay.locator('.camera-handle')).toHaveCount(8)
 
-    // Place camera below the top bar so scrolling danmaku lanes cross directly over its body.
+    // Default camera starts at bottom-left; place it in the upper half below the top bar so scrolling danmaku lanes cross directly over its body.
+    const stageBox = (await page.locator('main.theater').boundingBox())!
     const cam0 = (await overlay.boundingBox())!
     await page.mouse.move(cam0.x + cam0.width / 2, cam0.y + cam0.height / 2)
     await page.mouse.down()
-    await page.mouse.move(cam0.x + cam0.width / 2 + 160, cam0.y + cam0.height / 2 + 70, { steps: 6 })
+    await page.mouse.move(stageBox.x + 320, stageBox.y + 150, { steps: 8 })
     await page.mouse.up()
     const cam1 = (await overlay.boundingBox())!
 

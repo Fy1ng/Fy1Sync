@@ -45,9 +45,19 @@ test('失效抖音票据重新登录使用干净会话, 输入不被后台轮询
   await expect(account.getByRole('button',{name:'重新登录',exact:true})).toBeEnabled()
   await settings.getByRole('button',{name:'关闭',exact:true}).click()
   const stateAfterLogin=await invoke(page,'getDouyinSendState',undefined)
-  const savedHeader=await new CookieStore(directory).cookieHeader('douyin','https://live.douyin.com/webcast/user/me/')
-  await test.info().attach('reauth-state',{contentType:'application/json',body:JSON.stringify({state:stateAfterLogin,composer:await composer.innerText(),freshSessionSaved:savedHeader.includes('sessionid=synthetic-embedded-session')})})
-  expect(savedHeader).toContain('sessionid=synthetic-embedded-session')
+  const cookieFile=path.join(directory,'login-cookies','douyin.txt')
+  expect(existsSync(cookieFile)).toBe(true)
+  const rawCookieFile=readFileSync(cookieFile,'utf8')
+  const decryptedCookies=await electronApp.evaluate(({safeStorage},raw)=>{
+    const trimmed=raw.trim()
+    if(!trimmed.startsWith('{')) return {encrypted:false,text:raw}
+    const envelope=JSON.parse(trimmed) as {schemaVersion:number;ciphertext:string}
+    return {encrypted:true,text:safeStorage.decryptString(Buffer.from(envelope.ciphertext,'base64'))}
+  },rawCookieFile)
+  if(decryptedCookies.encrypted) expect(rawCookieFile).not.toContain('synthetic-embedded-session')
+  const freshSessionSaved=/\bsessionid\s+synthetic-embedded-session\b/.test(decryptedCookies.text)
+  await test.info().attach('reauth-state',{contentType:'application/json',body:JSON.stringify({state:stateAfterLogin,composer:await composer.innerText(),encryptedAtRest:decryptedCookies.encrypted,freshSessionSaved})})
+  expect(freshSessionSaved).toBe(true)
   expect(stateAfterLogin).toMatchObject({ok:true,value:{loginState:'authenticated',canSend:true}})
   // No manual refresh is used after the real login IPC has saved replacement cookies.
   await expect(input).toBeEnabled()
@@ -68,7 +78,10 @@ test('失效抖音票据重新登录使用干净会话, 输入不被后台轮询
   // The complete real main-process flow uses only the explicitly enabled offline transport.
   await input.fill('完整本地票据签名验证')
   await composer.getByRole('button',{name:'发送',exact:true}).click()
-  await expect(composer.getByRole('status')).toContainText('抖音已接收，等待直播间确认')
+  await expect(input).toHaveValue('')
+  await expect(composer.getByText(/[1-5]s/)).toBeVisible()
+  await expect(page.getByRole('log',{name:'弹幕列表'}).getByText('完整本地票据签名验证',{exact:true})).toHaveCount(1)
+  await expect(page.locator('.notice-center .toast.is-warn, .notice-center .toast.is-error')).toHaveCount(0)
   const sent=await electronApp.evaluate(()=>{
     const runtime=globalThis as typeof globalThis & {__streamSyncerTest:{getDouyinSendFixture():{sent:Array<{signed:boolean;ticketSigned:boolean;pageGuard:boolean}>}}}
     return runtime.__streamSyncerTest.getDouyinSendFixture().sent

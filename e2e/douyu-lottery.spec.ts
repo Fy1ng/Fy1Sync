@@ -59,6 +59,6 @@ test('主播抽奖通过正常弹幕入口展示, 同文可展开并保留消息
 
   await disconnectDanmaku(page)
   await expect(card).toHaveCount(0)
-  await expect(page.locator('.toasts')).not.toContainText('斗鱼主播抽奖 离线抽奖奖品')
+  await expect(page.locator('.toasts', { hasText: '斗鱼主播抽奖 离线抽奖奖品' })).toHaveCount(0)
   expect(await invoke(page, 'getDouyuLottery', { room: '6979222' })).toMatchObject({ ok: false, code: 'cancelled' })
 })

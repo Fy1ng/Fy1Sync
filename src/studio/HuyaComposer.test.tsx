@@ -6,6 +6,8 @@ import { SessionProvider } from '../app/SessionContext'
 import { notifyLoginStateChanged } from '../core/loginEvents'
 import type { HuyaMessageOutcome, HuyaSendState } from '../core/huyaMessage'
 import { HuyaComposer } from './HuyaComposer'
+import { DanmakuLaunchProvider, useDanmakuLaunch } from './danmakuLaunch'
+import { useHuyaComposerController } from './huyaComposerContext'
 
 const authenticated: HuyaSendState = {
   loggedIn: true,
@@ -599,5 +601,288 @@ describe('explicit Huya message composer', () => {
       text: '彩色虎牙',
       color: 0x66ff99,
     }))
+  })
+
+  it('surfaces warning toast and restores draft when verify-cookie-failed bumps accountEpoch before IPC resolves', async () => {
+    const session = new Session({
+      createSampler: () => null,
+      storage: { getItem: () => null, setItem() {} },
+    })
+    session.connectDanmaku('huya:660000')
+    let resolveVerifyFailed!: (value: ApiResult<HuyaMessageOutcome>) => void
+    vi.mocked(apiClient.sendHuyaMessage).mockImplementationOnce(() => new Promise(done => { resolveVerifyFailed = done }))
+    vi.mocked(apiClient.getHuyaSendState)
+      .mockResolvedValueOnce({ ok: true, value: authenticated })
+      .mockResolvedValue({ ok: true, value: { ...authenticated, accountEpoch: 2 } })
+    try {
+      render(
+        <SessionProvider session={session}>
+          <HuyaComposer room="huya:660000" connected onLogin={() => {}} />
+        </SessionProvider>,
+      )
+      const input = screen.getByRole('textbox', { name: '虎牙弹幕内容' })
+      await waitFor(() => expect(input).toBeEnabled())
+      fireEvent.change(input, { target: { value: '校验失败保留草稿' } })
+      fireEvent.click(screen.getByRole('button', { name: '发送' }))
+      expect(apiClient.sendHuyaMessage).toHaveBeenCalledTimes(1)
+
+      // Server revokeAuth({ bumpEpoch: true }) pushes huya-account epoch=2 BEFORE sendHuyaMessage resolves.
+      await act(async () => {
+        session.advanceHuyaAccountEpoch(2)
+        await Promise.resolve()
+      })
+      await act(async () => {
+        resolveVerifyFailed({
+          ok: true,
+          value: {
+            status: 'waiting-user',
+            message: '虎牙发送通道未确认登录，请刷新账号或重新登录。',
+            nextAllowedAt: null,
+            accountEpoch: 2,
+            diagnostic: { reason: 'verify-cookie-failed', validateCode: 1 },
+          },
+        })
+        await Promise.resolve()
+      })
+
+      expect(session.snapshot.notices.some(n => n.kind === 'warn' && n.text.includes('未确认登录'))).toBe(true)
+      expect(input).toHaveValue('校验失败保留草稿')
+    } finally {
+      session.dispose()
+    }
+  })
+
+  it('suppresses stale external re-login waiting-user outcomes in both ChatDrawer and QuickDanmakuBar', async () => {
+    // 1) ChatDrawer path: Start window begins re-login (epoch -> 2), Player's old-epoch send returns waiting-user without revocation diagnostic.
+    const drawerSession = new Session({
+      createSampler: () => null,
+      storage: { getItem: () => null, setItem() {} },
+    })
+    drawerSession.connectDanmaku('huya:660000')
+    let resolveDrawerSend!: (value: ApiResult<HuyaMessageOutcome>) => void
+    vi.mocked(apiClient.sendHuyaMessage).mockImplementationOnce(() => new Promise(done => { resolveDrawerSend = done }))
+    vi.mocked(apiClient.getHuyaSendState)
+      .mockResolvedValueOnce({ ok: true, value: authenticated })
+      .mockResolvedValue({ ok: true, value: { ...authenticated, canSend: false, loginState: 'authenticating', accountEpoch: 2 } })
+    try {
+      render(
+        <SessionProvider session={drawerSession}>
+          <HuyaComposer room="huya:660000" connected onLogin={() => {}} />
+        </SessionProvider>,
+      )
+      const input = screen.getByRole('textbox', { name: '虎牙弹幕内容' })
+      await waitFor(() => expect(input).toBeEnabled())
+      fireEvent.change(input, { target: { value: '外部重登不应恢复' } })
+      fireEvent.click(screen.getByRole('button', { name: '发送' }))
+
+      await act(async () => {
+        drawerSession.advanceHuyaAccountEpoch(2)
+        await Promise.resolve()
+      })
+      await act(async () => {
+        resolveDrawerSend({
+          ok: true,
+          value: {
+            status: 'waiting-user',
+            message: '虎牙正在重新登录，请等待登录完成。',
+            nextAllowedAt: null,
+            accountEpoch: 2,
+          },
+        })
+        await Promise.resolve()
+      })
+      expect(drawerSession.snapshot.notices.some(n => n.text.includes('正在重新登录'))).toBe(false)
+      expect(input).toHaveValue('')
+    } finally {
+      cleanup()
+      drawerSession.dispose()
+    }
+
+    // 2) QuickDanmakuBar path (clearOnDispatch: true): external re-login race must NOT recreate uncertain recovery prompt or toast.
+    const quickSession = new Session({
+      createSampler: () => null,
+      storage: { getItem: () => null, setItem() {} },
+    })
+    quickSession.connectDanmaku('huya:660000')
+    let resolveQuickSend!: (value: ApiResult<HuyaMessageOutcome>) => void
+    vi.mocked(apiClient.sendHuyaMessage).mockImplementationOnce(() => new Promise(done => { resolveQuickSend = done }))
+    vi.mocked(apiClient.getHuyaSendState)
+      .mockResolvedValueOnce({ ok: true, value: authenticated })
+      .mockResolvedValue({ ok: true, value: { ...authenticated, canSend: false, loginState: 'authenticating', accountEpoch: 2 } })
+    const uncertainCalls: unknown[] = []
+    const probe: {
+      composer: ReturnType<typeof useHuyaComposerController> | null
+      launch: ReturnType<typeof useDanmakuLaunch>
+    } = { composer: null, launch: null }
+    function QuickProbe() {
+      const composer = useHuyaComposerController({ room: 'huya:660000', connected: true })
+      const launch = useDanmakuLaunch()
+      probe.composer = composer
+      probe.launch = launch
+      if (launch) {
+        launch.registerQuickBar({
+          getTargetRect: () => null,
+          prepareForReturn: () => null,
+          onBoomerangLanded: () => {},
+          onUncertainOutcome: (notice) => { uncertainCalls.push(notice) },
+        })
+      }
+      return null
+    }
+    try {
+      render(
+        <SessionProvider session={quickSession}>
+          <DanmakuLaunchProvider>
+            <QuickProbe />
+          </DanmakuLaunchProvider>
+        </SessionProvider>,
+      )
+      await waitFor(() => expect(probe.composer?.editable).toBe(true))
+      act(() => { probe.composer!.setDraft('快捷栏重登竞态') })
+      let sendPromise!: Promise<boolean>
+      act(() => { sendPromise = probe.composer!.sendDraft({ clearOnDispatch: true }) })
+      expect(apiClient.sendHuyaMessage).toHaveBeenCalledTimes(2)
+
+      await act(async () => {
+        quickSession.advanceHuyaAccountEpoch(2)
+        await Promise.resolve()
+      })
+      await act(async () => {
+        resolveQuickSend({
+          ok: true,
+          value: {
+            status: 'waiting-user',
+            message: '虎牙正在重新登录，请等待登录完成。',
+            nextAllowedAt: null,
+            accountEpoch: 2,
+          },
+        })
+        await sendPromise
+      })
+      expect(quickSession.snapshot.notices.some(n => n.text.includes('正在重新登录'))).toBe(false)
+      expect(uncertainCalls).toHaveLength(0)
+      expect(probe.launch?.getRecovery()).toBeNull()
+      expect(probe.composer?.draft).toBe('')
+    } finally {
+      cleanup()
+      quickSession.dispose()
+    }
+  })
+
+  it('surfaces warning toast and preserves draft/recovery when send-auth-rejected bumps accountEpoch before IPC resolves', async () => {
+    // 1) ChatDrawer path
+    const drawerSession = new Session({
+      createSampler: () => null,
+      storage: { getItem: () => null, setItem() {} },
+    })
+    drawerSession.connectDanmaku('huya:660000')
+    let resolveDrawerSend!: (value: ApiResult<HuyaMessageOutcome>) => void
+    vi.mocked(apiClient.sendHuyaMessage).mockImplementationOnce(() => new Promise(done => { resolveDrawerSend = done }))
+    vi.mocked(apiClient.getHuyaSendState)
+      .mockResolvedValueOnce({ ok: true, value: authenticated })
+      .mockResolvedValue({ ok: true, value: { ...authenticated, canSend: false, loginState: 'expired', accountEpoch: 2 } })
+    try {
+      render(
+        <SessionProvider session={drawerSession}>
+          <HuyaComposer room="huya:660000" connected onLogin={() => {}} />
+        </SessionProvider>,
+      )
+      const input = screen.getByRole('textbox', { name: '虎牙弹幕内容' })
+      await waitFor(() => expect(input).toBeEnabled())
+      fireEvent.change(input, { target: { value: '回执撤销保留草稿' } })
+      fireEvent.click(screen.getByRole('button', { name: '发送' }))
+
+      await act(async () => {
+        drawerSession.advanceHuyaAccountEpoch(2)
+        await Promise.resolve()
+      })
+      await act(async () => {
+        resolveDrawerSend({
+          ok: true,
+          value: {
+            status: 'waiting-user',
+            message: '虎牙发送接口未确认登录，请刷新账号状态。',
+            nextAllowedAt: null,
+            accountEpoch: 2,
+            diagnostic: { reason: 'send-auth-rejected', platformCode: 1003 },
+          },
+        })
+        await Promise.resolve()
+      })
+      expect(drawerSession.snapshot.notices.some(n => n.kind === 'warn' && n.text.includes('发送接口未确认登录'))).toBe(true)
+      expect(input).toHaveValue('回执撤销保留草稿')
+    } finally {
+      cleanup()
+      drawerSession.dispose()
+    }
+
+    // 2) QuickDanmakuBar path (clearOnDispatch: true)
+    const quickSession = new Session({
+      createSampler: () => null,
+      storage: { getItem: () => null, setItem() {} },
+    })
+    quickSession.connectDanmaku('huya:660000')
+    let resolveQuickSend!: (value: ApiResult<HuyaMessageOutcome>) => void
+    vi.mocked(apiClient.sendHuyaMessage).mockImplementationOnce(() => new Promise(done => { resolveQuickSend = done }))
+    vi.mocked(apiClient.getHuyaSendState)
+      .mockResolvedValueOnce({ ok: true, value: authenticated })
+      .mockResolvedValue({ ok: true, value: { ...authenticated, canSend: false, loginState: 'expired', accountEpoch: 2 } })
+    const uncertainCalls: unknown[] = []
+    const probe: {
+      composer: ReturnType<typeof useHuyaComposerController> | null
+      launch: ReturnType<typeof useDanmakuLaunch>
+    } = { composer: null, launch: null }
+    function QuickProbe() {
+      const composer = useHuyaComposerController({ room: 'huya:660000', connected: true })
+      const launch = useDanmakuLaunch()
+      probe.composer = composer
+      probe.launch = launch
+      if (launch) {
+        launch.registerQuickBar({
+          getTargetRect: () => null,
+          prepareForReturn: () => null,
+          onBoomerangLanded: () => {},
+          onUncertainOutcome: (notice) => { uncertainCalls.push(notice) },
+        })
+      }
+      return null
+    }
+    try {
+      render(
+        <SessionProvider session={quickSession}>
+          <DanmakuLaunchProvider>
+            <QuickProbe />
+          </DanmakuLaunchProvider>
+        </SessionProvider>,
+      )
+      await waitFor(() => expect(probe.composer?.editable).toBe(true))
+      act(() => { probe.composer!.setDraft('快捷栏回执撤销') })
+      let sendPromise!: Promise<boolean>
+      act(() => { sendPromise = probe.composer!.sendDraft({ clearOnDispatch: true }) })
+
+      await act(async () => {
+        quickSession.advanceHuyaAccountEpoch(2)
+        await Promise.resolve()
+      })
+      await act(async () => {
+        resolveQuickSend({
+          ok: true,
+          value: {
+            status: 'waiting-user',
+            message: '虎牙发送接口未确认登录，请刷新账号状态。',
+            nextAllowedAt: null,
+            accountEpoch: 2,
+            diagnostic: { reason: 'send-auth-rejected', platformCode: 1003 },
+          },
+        })
+        await sendPromise
+      })
+      expect(quickSession.snapshot.notices.some(n => n.kind === 'warn' && n.text.includes('发送接口未确认登录'))).toBe(true)
+      expect(uncertainCalls.length).toBeGreaterThan(0)
+      expect(probe.launch?.getRecovery()?.text).toBe('快捷栏回执撤销')
+    } finally {
+      cleanup()
+      quickSession.dispose()
+    }
   })
 })

@@ -20,11 +20,11 @@ test('分别缓存摄像头裁剪和位置, 切换片源及重启后自动恢复
     await expect(overlay).toBeVisible()
     await overlay.focus()
     await running.page.keyboard.press('Shift+ArrowRight')
-    await running.page.keyboard.press('Shift+ArrowDown')
-    const resize = (await overlay.locator('.camera-resize').boundingBox())!
+    await running.page.keyboard.press('Shift+ArrowUp')
+    const resize = (await overlay.locator('.camera-handle-ne').boundingBox())!
     await running.page.mouse.move(resize.x + resize.width / 2, resize.y + resize.height / 2)
     await running.page.mouse.down()
-    await running.page.mouse.move(resize.x + 80, resize.y + 15, { steps: 5 })
+    await running.page.mouse.move(resize.x + 80, resize.y - 45, { steps: 5 })
     await running.page.mouse.up()
     const first = (await read(running.page))[firstKey]!
     const firstBox = (await overlay.boundingBox())!
@@ -41,8 +41,8 @@ test('分别缓存摄像头裁剪和位置, 切换片源及重启后自动恢复
     await frameB.getByRole('button', { name: '保存', exact: true }).click()
     await expect(overlay).toBeVisible()
     await overlay.focus()
-    await running.page.keyboard.press('Shift+ArrowDown')
-    await running.page.keyboard.press('Shift+ArrowDown')
+    await running.page.keyboard.press('Shift+ArrowUp')
+    await running.page.keyboard.press('Shift+ArrowUp')
     const second = (await read(running.page))[secondKey]!
     expect(second.crop).not.toEqual(first.crop)
     expect(second.window).not.toEqual(first.window)

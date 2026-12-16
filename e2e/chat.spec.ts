@@ -32,11 +32,24 @@ test('上滑阅读后每帧保留阅读位置, 新弹幕不会短暂闪到底部
   await page.evaluate(() => document.fonts.ready)
   await expect.poll(() => list.evaluate(node => node.scrollHeight - node.clientHeight - node.scrollTop)).toBeLessThanOrEqual(1)
   await list.evaluate(node => { node.scrollTop = node.scrollHeight / 2 })
-  await expect.poll(() => list.evaluate(node => node.scrollHeight - node.clientHeight - node.scrollTop)).toBeGreaterThan(1000)
+  await expect.poll(() => list.evaluate(node => {
+    const gap = node.scrollHeight - node.clientHeight - node.scrollTop
+    if (gap <= 1000) return false
+    const box = node.getBoundingClientRect()
+    return [...node.querySelectorAll<HTMLElement>('.msg')].some(row => {
+      const r = row.getBoundingClientRect()
+      return r.top >= box.top && r.top < box.bottom - 10
+    })
+  })).toBe(true)
+  await list.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))))
   // Sample every rendering frame and every scroll event, so a one-frame excursion cannot
   // hide behind a final-position assertion after the reading anchor has been restored.
   await list.evaluate(node => {
-    const first = [...node.querySelectorAll<HTMLElement>('.msg')].find(row => row.getBoundingClientRect().top >= node.getBoundingClientRect().top)
+    const box = node.getBoundingClientRect()
+    const first = [...node.querySelectorAll<HTMLElement>('.msg')].find(row => {
+      const r = row.getBoundingClientRect()
+      return r.top >= box.top && r.top < box.bottom - 10
+    })
     if (!first) throw new Error('Reading anchor is missing')
     const index = first.dataset.index!
     const text = first.querySelector('.msg-text')!.textContent
@@ -149,19 +162,20 @@ test('旧配置不恢复已移除的本地视觉, 普通弹幕设置和真实礼
   await openPlayer(page)
   await expect(page).toHaveURL(APP_ORIGIN + '/')
   await expect(page).toHaveTitle('Fy1Sync')
+  await expect(page.locator('.dock').getByRole('button', { name: '弹', exact: true })).toHaveAttribute('aria-pressed', 'true')
   await page.getByRole('button', { name: '弹幕设置', exact: true }).click()
   const panel = page.locator('.float-panel')
   await expect(panel.getByRole('heading', { name: '弹幕', exact: true })).toBeVisible()
   await expect(panel.getByRole('button', { name: /斗鱼本地视觉/ })).toHaveCount(0)
-  await expect(panel.getByRole('switch', { name: '显示弹幕', exact: true })).toBeChecked()
-  const gifts = panel.getByRole('switch', { name: /^弹幕列表显示礼物/ })
-  await expect(gifts).not.toBeChecked()
-  await setCheckedByLabel(gifts)
   const fontSize = panel.getByRole('slider', { name: '字号', exact: true })
   await expect(fontSize).toHaveValue('30')
   await fontSize.focus()
   await fontSize.press('ArrowRight')
   await expect(fontSize).toHaveValue('31')
+  await panel.getByRole('tab', { name: '更多', exact: true }).click()
+  const gifts = panel.getByRole('switch', { name: /^弹幕列表显示礼物/ })
+  await expect(gifts).not.toBeChecked()
+  await setCheckedByLabel(gifts)
   const persisted = await page.evaluate(key => JSON.parse(localStorage.getItem(key)!).danmaku, SETTINGS_KEY)
   expect(persisted).toMatchObject({ fontSize: 31, opacity: 0.5 })
   expect(persisted).not.toHaveProperty('localPhantomIdentity')

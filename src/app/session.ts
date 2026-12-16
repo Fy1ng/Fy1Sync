@@ -938,6 +938,7 @@ export class Session {
   private huyaAccountEpochValue: number | null = null
   private huyaNextAllowedAtValue: number | null = null
   private huyaAccountSessionId = 0
+  private huyaExplicitResetId = 0
   private huyaIdentityUid: string | null = null
   private huyaRoomNotice: { room: string; roomGeneration: number; accountSessionId: number; notice: HuyaMessageOutcome & { detail?: ErrorDetails } } | null = null
   private releaseLoginEvents: (() => void) | null = null
@@ -1347,6 +1348,7 @@ export class Session {
     this.releaseLoginEvents = subscribeLoginStateChanged(({ platforms, action }) => {
       if (this.disposed) return
       if (!platforms || platforms.includes('huya')) {
+        this.huyaExplicitResetId++
         if (action === 'logout') {
           this.huyaAccountSessionId++
           this.huyaIdentityUid = null
@@ -10251,11 +10253,15 @@ export class Session {
     if (state.loggedIn && typeof state.uid === 'string' && state.uid) {
       if (this.huyaIdentityUid !== null && this.huyaIdentityUid !== state.uid) {
         this.huyaAccountSessionId++
+        this.huyaExplicitResetId++
         this.clearHuyaRoomNotice()
       }
       this.huyaIdentityUid = state.uid
     } else if (state.loginState === 'signed-out') {
-      if (this.huyaIdentityUid !== null) this.huyaAccountSessionId++
+      if (this.huyaIdentityUid !== null) {
+        this.huyaAccountSessionId++
+        this.huyaExplicitResetId++
+      }
       this.huyaIdentityUid = null
       this.clearHuyaRoomNotice()
     }
@@ -10527,15 +10533,18 @@ export class Session {
     if (token === null) return false
     const roomGeneration = this.danmakuGeneration
     const accountSessionId = this.huyaAccountSessionId
+    const explicitResetId = this.huyaExplicitResetId
     const optimisticId = this.beginHuyaOptimisticSend(
       { room: input.room, text: input.text, user: input.nickname, accountEpoch: input.expectedEpoch, color: input.color },
       { disablePendingTtl: true },
     )
     if (optimisticId) input.onOptimisticCreated?.(optimisticId)
-    const stillSameContext = () =>
+    const sameRoom = () =>
       !this.disposed
       && this.danmakuState.room === input.room
       && this.danmakuGeneration === roomGeneration
+    const stillSameContext = () =>
+      sameRoom()
       && this.huyaAccountSessionId === accountSessionId
       && (this.huyaAccountEpochValue === null || this.huyaAccountEpochValue === input.expectedEpoch)
     try {
@@ -10559,7 +10568,20 @@ export class Session {
         throw new Error('Unknown send result', { cause: { code: 'invalid-send-result' } })
       }
       this.syncHuyaCooldown(value.nextAllowedAt)
-      if (!stillSameContext()) {
+      // Only allow this send's own server-certified auth revocation (verify-cookie-failed, anonymous
+      // checkLogin, or send receipt login rejection) to surface its warning and restore draft after
+      // main pushes huya-account (epoch + 1). External re-login/logout/invalidation races never carry these diagnostics.
+      const sendAuthRevocation = value.diagnostic?.reason === 'verify-cookie-failed'
+        || value.diagnostic?.reason === 'identity-anonymous'
+        || value.diagnostic?.reason === 'send-auth-rejected'
+      const revokedByThisSend = sendAuthRevocation
+        && value.status === 'waiting-user'
+        && sameRoom()
+        && this.huyaExplicitResetId === explicitResetId
+        && typeof value.accountEpoch === 'number'
+        && value.accountEpoch > input.expectedEpoch
+        && (this.huyaAccountEpochValue === null || this.huyaAccountEpochValue === value.accountEpoch)
+      if (!stillSameContext() && !revokedByThisSend) {
         input.onBeforeRetract?.({ status: 'cancelled', message: '' })
         if (optimisticId) this.retractHuyaOptimisticSend(optimisticId)
         return false

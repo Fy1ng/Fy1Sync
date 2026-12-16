@@ -137,16 +137,24 @@ test('收藏开播提醒只提示一次且重启后保留开关', async () => {
     const notice = running.page.locator('.live-notices').getByRole('status', { name: '测试主播（斗鱼）已开播', exact: true })
     await expect(notice).toBeVisible({ timeout: 75_000 })
     await expect(notice).toHaveCount(1)
-    // In the window's top right corner whatever is open, above the drawer and in the top layer.
+    // In the window's top right corner below the titlebar/topbar so it never blocks top-bar buttons, above the drawer and in the top layer.
     const placed = await notice.evaluate(card => {
       const box = card.getBoundingClientRect()
       const hit = document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2)
-      return { right: Math.round(innerWidth - box.right), top: Math.round(box.top), onTop: !!hit && card.contains(hit),
-        topLayer: card.parentElement!.matches(':popover-open') }
+      const settingsBtn = document.querySelector<HTMLElement>('.topbar-tools button[aria-label="设置"]')?.getBoundingClientRect()
+      const titlebarBottom = document.querySelector<HTMLElement>('.titlebar')?.getBoundingClientRect().bottom ?? 0
+      const minClearTop = Math.round(Math.max(titlebarBottom + 12, settingsBtn?.bottom ?? 0))
+      return {
+        right: Math.round(innerWidth - box.right),
+        top: Math.round(box.top),
+        minClearTop,
+        onTop: !!hit && card.contains(hit),
+        topLayer: card.parentElement!.matches(':popover-open'),
+      }
     })
     expect(placed.right).toBe(12)
-    expect(placed.top).toBeGreaterThanOrEqual(12)
-    expect(placed.top).toBeLessThanOrEqual(44)
+    expect(placed.top).toBeGreaterThanOrEqual(placed.minClearTop)
+    expect(placed.top).toBeLessThanOrEqual(placed.minClearTop + 32)
     expect(placed).toMatchObject({ onTop: true, topLayer: true })
     // The pointer on the card holds it past its eight seconds; taking it away lets it go.
     await notice.hover()

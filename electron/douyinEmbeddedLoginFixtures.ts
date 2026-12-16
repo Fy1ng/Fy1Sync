@@ -80,6 +80,7 @@ export class DouyinEmbeddedLoginFixtures {
     const context: FixtureContext = { session: target, authenticated: false, requests: 0, submitted: 0, smsSent: 0 }
     this.current = context
     const image = sampleImage()
+    try { target.protocol.unhandle('https') } catch { /* Ignore if not previously registered. */ }
     await target.protocol.handle('https', async incoming => {
       context.requests++
       if (!this.enabled || request.platform !== 'douyin') return new Response('Offline login fixture is disabled', { status: 503 })

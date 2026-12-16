@@ -1364,4 +1364,62 @@ describe('HuyaMessageSender explicit send, receipt precedence (M7) and risk-cont
       failSender.dispose()
     }
   })
+
+  it('rejects stale expectedEpoch before isLoginBusy and tags send-triggered anonymous revocation explicitly', async () => {
+    let busy = false
+    const { sender } = createSender({
+      isLoginBusy: () => busy,
+      fetchImpl: vi.fn<typeof fetch>(async (input) => {
+        if (String(input) === CHECK_LOGIN_URL) return Response.json({ isLogined: false, uid: 0 })
+        throw new Error(`Unexpected ${input}`)
+      }),
+    })
+    try {
+      // Simulate external re-login starting: invalidate() bumps epoch to 2 and sets isLoginBusy=true.
+      sender.invalidate()
+      busy = true
+      const stale = await sender.send({ room: 'huya:660000', expectedUid: '54321', expectedEpoch: 1, text: '旧epoch并发' })
+      expect(stale).toMatchObject({
+        status: 'failed',
+        accountEpoch: 2,
+        detail: { code: 'huya-account-changed' },
+      })
+      expect(stale.diagnostic).toBeUndefined()
+
+      // Contrast: a matching-epoch send whose own checkLogin returns anonymous revokes auth and tags identity-anonymous.
+      busy = false
+      const revoked = await sender.send({ room: 'huya:660000', expectedUid: '54321', expectedEpoch: 2, text: '本次匿名撤销' })
+      expect(revoked).toMatchObject({
+        status: 'waiting-user',
+        accountEpoch: 3,
+        diagnostic: { reason: 'identity-anonymous' },
+      })
+    } finally {
+      sender.dispose()
+    }
+  })
+
+  it('tags send-auth-rejected only when send receipt login rejection itself revokes auth', async () => {
+    const mockWs = createMockSocket(({ emit }) => (parsed) => {
+      if (parsed.cmd === HUYA_WS_CMD.VERIFY_COOKIE_REQ) {
+        queueMicrotask(() => emit('message', { data: verifyRspFrame(0) }))
+      } else if (parsed.cmd === HUYA_WS_CMD.WUP_REQ && parsed.requestId) {
+        queueMicrotask(() => emit('message', {
+          data: sendRspFrame({ requestId: parsed.requestId!, rpcCode: 0, status: 1003, toast: 'RAW_SECRET 请先登录后发言' }),
+        }))
+      }
+    })
+    const { sender } = createSender({ createSocket: mockWs.factory })
+    try {
+      const result = await sender.send({ room: 'huya:660000', expectedUid: '54321', expectedEpoch: 1, text: '回执要求登录' })
+      expect(result).toMatchObject({
+        status: 'waiting-user',
+        accountEpoch: 2,
+        diagnostic: { reason: 'send-auth-rejected', platformCode: 1003 },
+      })
+      expect(JSON.stringify(result)).not.toContain('RAW_SECRET')
+    } finally {
+      sender.dispose()
+    }
+  })
 })

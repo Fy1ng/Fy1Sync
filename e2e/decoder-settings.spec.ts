@@ -13,6 +13,19 @@ test('decoder preference survives restarts through UI and does not interrupt cur
     expect(evidence[0]).toMatchObject({ preferences: { ok: true, value: { mode: 'auto', effectiveMode: 'auto', restartRequired: false } }, switches: { videoDisabled: false, gpuDisabled: false, gpuCompositingDisabled: false } })
     await loadSource(running.page, 'official', '/test-sources/official.mp4')
     await closeSourceDialog(running.page)
+    // Verify top-right notifications stay visibly clear of the Settings sheet close button on taller 1280x960 viewports.
+    await running.page.setViewportSize({ width: 1280, height: 960 })
+    const settingsAt960 = await openSettings(running.page, '解码')
+    const loadToast = running.page.locator('.notice-center .toast').first()
+    await expect(loadToast).toBeVisible()
+    const closeAt960 = settingsAt960.getByRole('button', { name: '关闭', exact: true })
+    await expect.poll(async () => {
+      const toastBox = await loadToast.boundingBox()
+      const closeBox = await closeAt960.boundingBox()
+      return Boolean(toastBox && closeBox && toastBox.y >= closeBox.y + closeBox.height - 1)
+    }).toBe(true)
+    await closeAt960.click()
+    await expect(settingsAt960).toBeHidden()
     const video = running.page.locator('video[data-role="official"]')
     await expect.poll(() => video.evaluate((node: HTMLVideoElement) => node.readyState)).toBeGreaterThanOrEqual(2)
     await setPlaying(running.page, true)
@@ -22,7 +35,10 @@ test('decoder preference survives restarts through UI and does not interrupt cur
     await expect.poll(() => video.evaluate((node: HTMLVideoElement) => node.currentTime)).toBeGreaterThan(before.time)
     expect(await video.evaluate((node: HTMLVideoElement) => ({ paused: node.paused, src: node.currentSrc }))).toEqual({ paused: false, src: before.src })
     evidence.push(await decodingStartup(running))
-    await running.page.getByRole('dialog', { name: '设置', exact: true }).getByRole('button', { name: '关闭', exact: true }).click()
+    const closeBtn = running.page.getByRole('dialog', { name: '设置', exact: true }).getByRole('button', { name: '关闭', exact: true })
+    await closeBtn.click()
+    await expect(running.page.getByRole('dialog', { name: '设置', exact: true })).toBeHidden()
+    await running.page.setViewportSize({ width: 1280, height: 720 })
     await openSettings(running.page, '解码')
     await expect(running.page.getByRole('switch', { name: /^软件解码/ })).toBeChecked()
     await mkdir(testInfo.outputDir, { recursive: true })
@@ -52,6 +68,10 @@ test('decoder preference survives restarts through UI and does not interrupt cur
 
 test('Windows disables DirectComposition video overlays by default and persists fullscreen flicker compatibility mode across restarts', async () => {
   test.skip(process.platform !== 'win32', 'Windows DirectComposition presentation compatibility only applies on win32')
+  // Hosted CI Windows VMs use virtual display adapters without hardware GPU compositing/DirectComposition;
+  // always verify settings UI, restart persistence and Chromium CLI switches, and verify live GPU hardware
+  // capabilities when not running in software-video mode.
+  const expectHardwareGpu = process.env.STREAM_SYNC_E2E_SOFTWARE_VIDEO !== '1'
   const running = await launchApplication('windows-presentation-settings', { softwareVideo: false })
   try {
     await openPlayer(running.page)
@@ -74,10 +94,15 @@ test('Windows disables DirectComposition video overlays by default and persists 
         gpuCompositingDisabled: false,
         directCompositionDisabled: false,
         videoOverlaysWorkaround: '1',
-        overlayInfo: { directComposition: true, supportsOverlays: false },
-        features: { gpu_compositing: 'enabled', video_decode: 'enabled' },
+        ...(expectHardwareGpu ? {
+          overlayInfo: { directComposition: true, supportsOverlays: false },
+          features: { gpu_compositing: 'enabled', video_decode: 'enabled' },
+        } : {}),
       },
     })
+    if (initial.switches.overlayInfo) {
+      expect(initial.switches.overlayInfo).toMatchObject({ supportsOverlays: false })
+    }
 
     const dialog = await openSettings(running.page, '解码')
     const compat = dialog.getByRole('switch', { name: /^防全屏闪烁兼容模式/ })
@@ -105,10 +130,15 @@ test('Windows disables DirectComposition video overlays by default and persists 
         gpuDisabled: false,
         gpuCompositingDisabled: false,
         directCompositionDisabled: true,
-        overlayInfo: { directComposition: false, supportsOverlays: false },
-        features: { gpu_compositing: 'enabled', video_decode: 'enabled' },
+        ...(expectHardwareGpu ? {
+          overlayInfo: { directComposition: false, supportsOverlays: false },
+          features: { gpu_compositing: 'enabled', video_decode: 'enabled' },
+        } : {}),
       },
     })
+    if (compatBoot.switches.overlayInfo) {
+      expect(compatBoot.switches.overlayInfo).toMatchObject({ directComposition: false, supportsOverlays: false })
+    }
 
     const reopened = await openSettings(running.page, '解码')
     const compatAfter = reopened.getByRole('switch', { name: /^防全屏闪烁兼容模式/ })
@@ -132,10 +162,15 @@ test('Windows disables DirectComposition video overlays by default and persists 
       switches: {
         directCompositionDisabled: false,
         videoOverlaysWorkaround: '1',
-        overlayInfo: { directComposition: true, supportsOverlays: false },
-        features: { gpu_compositing: 'enabled', video_decode: 'enabled' },
+        ...(expectHardwareGpu ? {
+          overlayInfo: { directComposition: true, supportsOverlays: false },
+          features: { gpu_compositing: 'enabled', video_decode: 'enabled' },
+        } : {}),
       },
     })
+    if (restored.switches.overlayInfo) {
+      expect(restored.switches.overlayInfo).toMatchObject({ supportsOverlays: false })
+    }
   } finally {
     await running.close()
   }

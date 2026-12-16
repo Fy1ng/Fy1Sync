@@ -3,7 +3,7 @@ import type { Page } from '@playwright/test'
 import type { SourceRole } from '../src/core/types'
 import { loadSource } from './helpers'
 
-export async function loadRecordingSource(page: Page, role: SourceRole, file: string, name: string = role): Promise<void> {
+export async function registerRecordingSource(page: Page, file: string, name: string): Promise<string> {
   const input = `/test-sources/e2e-recordings/${name}.mp4`
   const url = `app://app${input}`
   await page.unroute(url)
@@ -26,5 +26,10 @@ export async function loadRecordingSource(page: Page, role: SourceRole, file: st
       body: body.subarray(start, end + 1),
     })
   })
+  return input
+}
+
+export async function loadRecordingSource(page: Page, role: SourceRole, file: string, name: string = role): Promise<void> {
+  const input = await registerRecordingSource(page, file, name)
   await loadSource(page, role, input)
 }

@@ -548,6 +548,15 @@ export function CameraOverlay({
     }
   }, [end])
 
+  // Element blur happens naturally when pressing a danmaku bullet floating over a focused camera
+  // before the handoff drag crosses the threshold; only cancel an already-active drag here, while
+  // window blur cancels both active drags and pending danmaku handoffs.
+  const cancelOverlayDragOnBlur = useCallback(() => {
+    if (drag.current) {
+      end(drag.current.pointerId, true)
+    }
+  }, [end])
+
   useEffect(() => {
     window.addEventListener('blur', cancelActiveDrag)
     return () => window.removeEventListener('blur', cancelActiveDrag)
@@ -872,7 +881,7 @@ export function CameraOverlay({
         height: `${heightPx}px`,
       }}
       onKeyDown={onKeyDown}
-      onBlur={cancelActiveDrag}
+      onBlur={cancelOverlayDragOnBlur}
     >
       <div
         ref={bodyRef}

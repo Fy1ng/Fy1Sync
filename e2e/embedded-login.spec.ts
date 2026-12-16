@@ -291,7 +291,7 @@ test('B站和虎牙内嵌登录支持取消, 持久登录和平台隔离', async
       native = await assertNativeCard(running.application, running.page, platform)
       await completeFixture(running.application, platform)
       await assertReleased(running.application, running.page, platform, native.views.map(view => view.id))
-      await expect(account.getByText('已登录', { exact: true })).toBeVisible()
+      await expect(account.locator('.account-identity')).toHaveText('已登录')
       expect((await loginStatus(running.page))[platform]).toBe(true)
     }
 
@@ -301,7 +301,7 @@ test('B站和虎牙内嵌登录支持取消, 持久登录和平台隔离', async
     const relogin = await assertNativeCard(running.application, running.page, 'bilibili')
     await overlay(running.page, 'bilibili').getByRole('button', { name: '关闭哔哩哔哩登录', exact: true }).click()
     await assertReleased(running.application, running.page, 'bilibili', relogin.views.map(view => view.id))
-    await expect(signedInAccount.getByText('已登录', { exact: true })).toBeVisible()
+    await expect(signedInAccount.locator('.account-identity')).toHaveText('已登录')
     expect(await loginStatus(running.page)).toEqual({ douyu: false, bilibili: true, huya: true })
 
     await running.restart()
@@ -310,11 +310,11 @@ test('B站和虎牙内嵌登录支持取消, 持久登录和平台隔离', async
     expect(await loginStatus(running.page)).toEqual({ douyu: false, bilibili: true, huya: true })
     expect((await nativeSnapshot(running.application)).views).toEqual([])
     const restored = await openSettings(running.page, '哔哩哔哩')
-    await expect(restored.getByRole('region', { name: '哔哩哔哩账号', exact: true }).getByText('已登录', { exact: true })).toBeVisible()
+    await expect(restored.getByRole('region', { name: '哔哩哔哩账号', exact: true }).locator('.account-identity')).toHaveText('已登录')
     await logoutWithConfirmation(running.page, restored, 'bilibili')
     await expect.poll(() => loginStatus(running.page)).toEqual({ douyu: false, bilibili: false, huya: true })
     await openSettings(running.page, '虎牙')
-    await expect(restored.getByRole('region', { name: '虎牙账号', exact: true }).getByText('已登录', { exact: true })).toBeVisible()
+    await expect(restored.getByRole('region', { name: '虎牙账号', exact: true }).locator('.account-identity')).toHaveText('已登录')
     await running.restart()
     await enableFixture(running.application)
     expect(await loginStatus(running.page)).toEqual({ douyu: false, bilibili: false, huya: true })

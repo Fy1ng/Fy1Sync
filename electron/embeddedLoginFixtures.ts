@@ -269,6 +269,7 @@ export class EmbeddedLoginFixtures {
     const context: FixtureContext = { platform: request.platform, session: target, authenticated: false, requests: 0,
       submitted: 0, smsSent: 0, verified: 0, qrPolls: 0, phase: 'form', pendingCaptcha: false, phoneChanges: 0, navigationCount: 0, mediaRequests: 0, cooldown: 0 }
     this.current = context
+    try { target.protocol.unhandle('https') } catch { /* Ignore if not previously registered. */ }
     await target.protocol.handle('https', async incoming => {
       context.requests++
       if (!this.enabled) return new Response('Offline login fixture is disabled', { status: 503 })

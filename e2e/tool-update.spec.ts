@@ -3,7 +3,7 @@ import { fileURLToPath } from 'node:url'
 import { expect, test } from './electron'
 import { fixturesReady, invoke, loadBothFixtures, mediaTimes, openSettings, setPlaying } from './helpers'
 import { toolFilename } from '../electron/toolPlatform'
-import toolsLock from '../packaging/tools-lock.json'
+import toolsLock from '../packaging/tools-lock.json' with { type: 'json' }
 const fixture = fileURLToPath(new URL(`../.packaging/tools/${toolFilename('yt-dlp')}`, import.meta.url))
 test('工具更新离线回归并保留播放', async ({ page, electronApp }) => {
   test.skip(!existsSync(fixture), 'Run npm run tools:prepare to create the pinned offline executable fixture')

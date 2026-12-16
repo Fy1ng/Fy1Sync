@@ -40,7 +40,17 @@ test.describe('摄像头超分', () => {
       const overlay = page.locator('.camera-overlay')
       if (unavailable === 'device-failed') {
         await expect(overlay).toHaveAttribute('data-upscale-reason', 'off')
-        await selectTier(page, '省电')
+        await revealOverlay(page)
+        const trigger = page.locator('.dock').getByRole('button', { name: '主播摄像头', exact: true })
+        await trigger.focus()
+        await trigger.press('Enter')
+        const perfRadio = page.getByRole('radiogroup', { name: '小窗画质增强' }).getByRole('radio', { name: '省电', exact: true })
+        await expect(perfRadio).toBeEnabled()
+        // Selecting 省电 triggers immediate device creation failure and replaces the radiogroup with the fallback + retry notice.
+        await perfRadio.locator('..').click()
+        await expect(page.getByRole('dialog', { name: '主播摄像头', exact: true })).toContainText('WebGPU 设备暂不可用')
+        await expect(page.getByRole('button', { name: '重试画质增强', exact: true })).toBeVisible()
+        await page.keyboard.press('Escape')
       }
       await expect(overlay).toHaveAttribute('data-upscale-reason', 'unsupported')
       await expect(overlay).toHaveAttribute('data-upscale-mode', '2d')
@@ -185,11 +195,12 @@ test.describe('摄像头超分', () => {
     await selectTier(page, '省电')
     await expect(overlay).toHaveAttribute('data-upscale-mode', 'webgpu')
     const beforeResize = await overlay.locator('.camera-canvas-gpu').evaluate((canvas: HTMLCanvasElement) => canvas.width)
-    const grip = await overlay.locator('.camera-resize').boundingBox()
+    // Default camera rests on the bottom-left safe edge; drag the top-right handle so aspect-locked growth is unconstrained.
+    const grip = await overlay.locator('.camera-handle-ne').boundingBox()
     if (!grip) throw new Error('摄像头缩放控件不可用')
     await page.mouse.move(grip.x + grip.width / 2, grip.y + grip.height / 2)
     await page.mouse.down()
-    await page.mouse.move(grip.x + 75, grip.y + 45, { steps: 6 })
+    await page.mouse.move(grip.x + 75, grip.y - 45, { steps: 6 })
     await page.mouse.up()
     await expect.poll(() => overlay.locator('.camera-canvas-gpu').evaluate((canvas: HTMLCanvasElement) => canvas.width)).toBeGreaterThan(beforeResize + 50)
     await testInfo.attach('GPU读回指标', { path: path.join(evidence, 'metrics.json'), contentType: 'application/json' })

@@ -1,4 +1,5 @@
 import { test, expect } from './electron'
+import { dismissOnboardingIfVisible } from './helpers'
 import type { ElectronApplication } from '@playwright/test'
 
 async function installOfflineScheduleFixture(electronApp: ElectronApplication) {
@@ -123,6 +124,7 @@ test('赛程页按赛事列出对阵, 点击直播流即关闭并在背后的画
   await expect(intake).toBeVisible()
   // The studio read the schedule at start-up, so the sheet's first frame already lists events.
   await page.waitForTimeout(500)
+  await dismissOnboardingIfVisible(page)
   const firstFrame = await page.evaluate(async () => {
     const open = [...document.querySelectorAll('button')].find((button) => button.textContent?.startsWith('CS2 赛程'))
     open!.click()
@@ -151,7 +153,8 @@ test('赛程页按赛事列出对阵, 点击直播流即关闭并在背后的画
   // The pick closes the sheet at once and the load, here failing, shows on the 画面 slot behind.
   await expect(sheet).toBeHidden()
   await expect(intake).toBeVisible()
-  await expect(intake.locator('.slot[data-role="official"] .slot-error')).toBeVisible()
+  await expect(intake.locator('.slot[data-role="official"]')).toHaveAttribute('data-status', 'error')
+  await expect(intake.locator('.source-issue.intake-error[role="alert"]')).toBeVisible()
   await expect(page.locator('.chip[data-role="official"]')).toHaveAttribute('data-status', 'empty')
 
   // Closing without a pick goes back to 添加直播间 as well.
