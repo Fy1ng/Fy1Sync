@@ -3745,11 +3745,23 @@ html[data-titlebar='custom']:not(:has(:fullscreen)) .notice-center {
   position: relative;
   display: grid;
   grid-template-columns: 1fr 1fr;
-  gap: 4px;
+  gap: 8px;
   padding: 4px;
   background: rgb(255 255 255 / 3%);
   border: 1px solid rgb(255 255 255 / 8%);
   border-radius: 10px;
+}
+
+.studio .intake-slots::before {
+  content: '';
+  position: absolute;
+  left: 50%;
+  top: 14px;
+  bottom: 14px;
+  width: 1px;
+  transform: translateX(-0.5px);
+  background: var(--line);
+  pointer-events: none;
 }
 
 /* Flat sliding bottom indicator pill aligned with the active slot's text edge. */
@@ -3758,7 +3770,7 @@ html[data-titlebar='custom']:not(:has(:fullscreen)) .notice-center {
   left: 4px;
   bottom: 8px;
   z-index: 2;
-  width: calc(50% - 6px);
+  width: calc(50% - 8px);
   height: 2.5px;
   pointer-events: none;
   opacity: 1;
@@ -3777,7 +3789,7 @@ html[data-titlebar='custom']:not(:has(:fullscreen)) .notice-center {
 }
 
 .studio .intake-slots[data-active='commentary'] .intake-slot-indicator {
-  transform: translateX(calc(100% + 4px));
+  transform: translateX(calc(100% + 8px));
 }
 
 @starting-style {
