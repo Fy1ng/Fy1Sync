@@ -227,7 +227,8 @@ export function OnboardingTour({
         return
       }
     }
-    const pad = 8
+    // Floating dialog guide rings and compact controls use tighter breathing room so small buttons don't get boxed in oversized padding.
+    const pad = step.floatingInDialog ? 3 : (raw.height <= 80 || raw.width <= 80 ? 4 : 6)
     const left = clamp(Math.floor(raw.left - pad), 4, vw - 4)
     const top = clamp(Math.floor(raw.top - pad), topBound + 2, vh - 4)
     const right = clamp(Math.ceil(raw.right + pad), left + 12, vw - 4)

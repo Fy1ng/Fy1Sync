@@ -249,6 +249,11 @@ describe('interactive onboarding tour (extended Variant B) & two-stream Intake f
       const scheduleDialog = await screen.findByRole('dialog', { name: '赛程' })
       expect(within(scheduleDialog).getByText('[A] MOUZ vs Vitality PGL Major')).toBeInTheDocument()
       expect(await within(scheduleDialog).findByText('挑选一路想看的比赛直播')).toBeInTheDocument()
+      // Floating guide ring inside 赛程 tightly hugs the watch buttons (+3px pad, not oversized +8px).
+      const floatingRing = scheduleDialog.querySelector('.onboarding-ring') as HTMLElement | null
+      expect(floatingRing).not.toBeNull()
+      expect(floatingRing!.style.width).toBe('206px')
+      expect(floatingRing!.style.height).toBe('66px')
 
       // Fallback button ("没有想看的，手动填") closes 赛程 and unlocks the Intake input for manual entry.
       fireEvent.click(within(scheduleDialog).getByRole('button', { name: '没有想看的，手动填' }))

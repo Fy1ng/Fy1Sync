@@ -91,4 +91,77 @@ describe('schedule store', () => {
     expect((await store.readSchedule()).ok).toBe(false)
     expect(store.lastSchedule()).toEqual(schedule)
   })
+
+  it('warms primary event titles first and prefetches secondary active tabs with per-stream deduplication', async () => {
+    vi.resetModules()
+    const now = Date.now()
+    const multiEventSchedule: Cs2Schedule = {
+      fetchedAt: now,
+      source: 'liquipedia',
+      attribution: '',
+      stale: false,
+      matches: [
+        {
+          id: 'm1',
+          startsAt: now - 300_000,
+          state: 'live',
+          teams: [{ name: 'A', short: null, logo: null }, { name: 'B', short: null, logo: null }],
+          score: [1, 0],
+          bestOf: 3,
+          tournament: { name: 'Event 1', stage: null, tier: 1, url: 'https://liquipedia.net/counterstrike/Event_1', logo: null },
+          streams: [
+            { platform: 'twitch', entry: 'ESL', channel: 'esl_csgo', url: 'https://www.twitch.tv/esl_csgo', missing: null, videoId: null },
+          ],
+        },
+        {
+          id: 'm2',
+          startsAt: now - 200_000,
+          state: 'live',
+          teams: [{ name: 'C', short: null, logo: null }, { name: 'D', short: null, logo: null }],
+          score: [0, 0],
+          bestOf: 3,
+          tournament: { name: 'Event 2', stage: null, tier: 2, url: 'https://liquipedia.net/counterstrike/Event_2', logo: null },
+          streams: [
+            { platform: 'twitch', entry: 'ESL', channel: 'esl_csgo', url: 'https://www.twitch.tv/esl_csgo', missing: null, videoId: null },
+            { platform: 'twitch', entry: 'PGL', channel: 'pgl', url: 'https://www.twitch.tv/pgl', missing: null, videoId: null },
+          ],
+        },
+      ],
+    }
+    const titleCalls: unknown[] = []
+    const invoke = vi.fn(async (method: string, args: unknown) => {
+      if (method === 'getCs2Schedule') return { ok: true, value: multiEventSchedule }
+      if (method === 'getStreamTitles') {
+        titleCalls.push(args)
+        const streams = (args as { streams: Array<{ platform: 'twitch' | 'youtube' | 'huya'; channel: string; videoId: string | null }> }).streams
+        return {
+          ok: true,
+          value: streams.map((stream) => ({ ...stream, title: `Live ${stream.channel}`, stage: null, live: true })),
+        }
+      }
+      return { ok: true, value: [] }
+    })
+    vi.stubGlobal('streamSyncer', {
+      invoke,
+      subscribeFeatures: () => () => {},
+    } as unknown as StreamSyncerBridge)
+
+    const store = await import('./store')
+    store.prefetchSchedule()
+    await vi.waitFor(() => expect(titleCalls).toHaveLength(2))
+    // Primary event warmed first; secondary tab warmed next without re-fetching shared esl_csgo.
+    expect(titleCalls[0]).toEqual({ streams: [{ platform: 'twitch', channel: 'esl_csgo', videoId: null }] })
+    expect(titleCalls[1]).toEqual({ streams: [{ platform: 'twitch', channel: 'pgl', videoId: null }] })
+
+    const secondaryStreams = [
+      { platform: 'twitch' as const, channel: 'esl_csgo', videoId: null },
+      { platform: 'twitch' as const, channel: 'pgl', videoId: null },
+    ]
+    expect(store.hasFreshPrefetchedTitles(secondaryStreams)).toBe(true)
+    expect(store.hasFreshPrefetchedTitles('[null]')).toBe(false)
+    expect(store.hasFreshPrefetchedTitles('[{}]')).toBe(false)
+    // Switching to Event 2 reuses fresh prefetched titles with zero extra IPC calls.
+    await store.loadStreamTitles(secondaryStreams)
+    expect(titleCalls).toHaveLength(2)
+  })
 })
