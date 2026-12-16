@@ -17,11 +17,13 @@
  */
 
 import { spawn } from 'node:child_process'
-import { mkdir, rm } from 'node:fs/promises'
+import { existsSync } from 'node:fs'
+import { cp, mkdir, rm } from 'node:fs/promises'
 import { fileURLToPath } from 'node:url'
 import { join } from 'node:path'
 
 const outDir = fileURLToPath(new URL('../public/test-sources/', import.meta.url))
+const builtClientDir = fileURLToPath(new URL('../dist/client/', import.meta.url))
 const ffmpeg = process.env.STREAM_SYNC_FIXTURE_FFMPEG?.trim() || process.env.STREAM_SYNC_FFMPEG?.trim() || 'ffmpeg'
 
 /** The synthetic countdown plate, expressed as fractions of the frame. */
@@ -238,6 +240,12 @@ async function main() {
   await renderStill('frame-0-20.png', 20)
   await renderStill('frame-0-05.png', 5)
   await renderHls('commentary-hls', 'commentary.mp4')
+
+  if (existsSync(builtClientDir)) {
+    const builtTarget = join(builtClientDir, 'test-sources')
+    await rm(builtTarget, { recursive: true, force: true })
+    await cp(outDir, builtTarget, { recursive: true })
+  }
 
   process.stdout.write(
     [

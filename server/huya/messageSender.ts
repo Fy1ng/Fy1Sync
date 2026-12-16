@@ -3357,14 +3357,14 @@ export class HuyaMessageSender {
       return outcome('failed', '弹幕内容、颜色或虎牙房间无效。普通文字最多 30 字，未发送弹幕。', sendEpoch, this.currentNextAllowedAt())
     }
     const fontColor = parsedColor ?? HUYA_DEFAULT_COLOR
-    if (this.deps.isLoginBusy?.()) {
-      return outcome('waiting-user', '虎牙正在重新登录，请等待登录完成。', sendEpoch, this.currentNextAllowedAt())
-    }
     if (this.lifetime.signal.aborted || parent?.aborted || !current()) {
       return outcome('failed', '发送已取消。', sendEpoch, this.currentNextAllowedAt())
     }
     if (input.expectedEpoch !== sendEpoch) {
       return outcome('failed', '虎牙登录状态已变化，请确认账号后重新发送。', sendEpoch, this.currentNextAllowedAt(), { code: 'huya-account-changed' })
+    }
+    if (this.deps.isLoginBusy?.()) {
+      return outcome('waiting-user', '虎牙正在重新登录，请等待登录完成。', sendEpoch, this.currentNextAllowedAt())
     }
     if (this.active) {
       return outcome('waiting-user', '上一条虎牙发送仍在等待结果', sendEpoch, this.currentNextAllowedAt())
@@ -3412,10 +3412,19 @@ export class HuyaMessageSender {
       const identity = await this.checkLoginIdentity(snapshot.checkLoginHeader, signal)
       check()
       if (identity.status === 'anonymous') {
+        let revokedBySend = false
         if (revision === this.revision && authGeneration === this.authGeneration && this.isCredentialRevisionCurrent(snapshot.credentialRevision)) {
           this.revokeAuth({ bumpEpoch: true })
+          revokedBySend = true
         }
-        return outcome('waiting-user', '虎牙登录状态已失效，请重新登录。', this.accountEpoch, this.currentNextAllowedAt(), identity.detail)
+        return outcome(
+          'waiting-user',
+          '虎牙登录状态已失效，请重新登录。',
+          this.accountEpoch,
+          this.currentNextAllowedAt(),
+          identity.detail,
+          revokedBySend ? { reason: 'identity-anonymous' } : undefined,
+        )
       }
       if (identity.status !== 'authenticated') {
         return outcome('waiting-user', '暂时无法核对虎牙发送账号，请检查网络并刷新后重试。', sendEpoch, this.currentNextAllowedAt(), identity.detail)
@@ -3534,8 +3543,10 @@ export class HuyaMessageSender {
 
       if (result.stage === 'verify-failed') {
         // Direct send-side revocation against this send's snapshot (independent of readingState).
+        let revokedBySend = false
         if (revision === this.revision && authGeneration === this.authGeneration && this.isCredentialRevisionCurrent(snapshot.credentialRevision)) {
           this.revokeAuth({ bumpEpoch: true })
+          revokedBySend = true
         }
         return outcome(
           'waiting-user',
@@ -3543,7 +3554,7 @@ export class HuyaMessageSender {
           this.accountEpoch,
           this.currentNextAllowedAt(),
           { reason: 'verify-cookie-failed', validateCode: result.validate },
-          { reason: 'verify-cookie-failed', validateCode: result.validate },
+          revokedBySend ? { reason: 'verify-cookie-failed', validateCode: result.validate } : undefined,
         )
       }
 
@@ -3614,16 +3625,19 @@ export class HuyaMessageSender {
           )
         }
         if (/登录/.test(toast)) {
+          let revokedBySend = false
           if (revision === this.revision && authGeneration === this.authGeneration && this.isCredentialRevisionCurrent(snapshot.credentialRevision)) {
             this.revokeAuth({ bumpEpoch: true })
+            revokedBySend = true
           }
+          const reason = revokedBySend ? 'send-auth-rejected' as const : 'platform-rejected' as const
           return outcome(
             'waiting-user',
             '虎牙发送接口未确认登录，请刷新账号状态。',
             this.accountEpoch,
             this.currentNextAllowedAt(),
-            { reason: 'platform-rejected', ...codes },
-            { reason: 'platform-rejected', ...codes },
+            { reason, ...codes },
+            { reason, ...codes },
           )
         }
         const message = /禁言|封禁|权限/.test(toast)

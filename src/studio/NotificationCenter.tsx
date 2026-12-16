@@ -31,6 +31,48 @@ import { PLATFORM_LABEL } from './sources'
 
 export const SESSION_NOTICE_LIFETIME_MS = { info: 3500, warn: 9000, error: 0 } as const
 const MAX_VISIBLE_SESSION_NOTICES = 3
+/** Clears .topbar / .drawer-head without jumping when topbar chrome auto-fades. */
+const DEFAULT_NOTICE_CLEARANCE_PX = 52
+/** Horizontal lane width reserved for 340px cards + 12px right padding + 12px safety gap. */
+const NOTICE_LANE_WIDTH_PX = 364
+const MIN_NOTICE_STACK_HEIGHT_PX = 200
+
+function computeNoticeClearance(container: HTMLElement, host: HTMLElement | null): number {
+  if (typeof window === 'undefined' || window.innerWidth <= 0 || window.innerHeight <= 0) {
+    return DEFAULT_NOTICE_CLEARANCE_PX
+  }
+  const noticeTop = Number.parseFloat(getComputedStyle(container).getPropertyValue('--notice-top')) || 0
+  const containerRect = container.getBoundingClientRect()
+  const laneWidth = Math.max(NOTICE_LANE_WIDTH_PX, Math.ceil(containerRect.width) + 12)
+  const laneLeft = window.innerWidth - laneWidth
+  const maxAllowedBottom = Math.max(noticeTop + DEFAULT_NOTICE_CLEARANCE_PX, window.innerHeight - MIN_NOTICE_STACK_HEIGHT_PX - 12)
+  let requiredBottom = noticeTop + DEFAULT_NOTICE_CLEARANCE_PX
+
+  if (host) {
+    const head = host.querySelector<HTMLElement>('.sheet-head')
+    const rect = head?.getBoundingClientRect()
+    if (rect && rect.width > 0 && rect.height > 0 && rect.right > laneLeft && Math.ceil(rect.bottom) + 4 <= maxAllowedBottom) {
+      requiredBottom = Math.max(requiredBottom, Math.ceil(rect.bottom) + 4)
+    }
+  } else {
+    const stackHeight = Math.max(container.scrollHeight || containerRect.height || 0, MIN_NOTICE_STACK_HEIGHT_PX)
+    const floatingHeads: DOMRect[] = []
+    for (const head of document.querySelectorAll<HTMLElement>('.xs-window:not(.is-wall-slot) > .xs-head')) {
+      const rect = head.getBoundingClientRect()
+      if (rect.width > 0 && rect.height > 0 && rect.right > laneLeft && Math.ceil(rect.bottom) + 4 <= maxAllowedBottom) {
+        floatingHeads.push(rect)
+      }
+    }
+    floatingHeads.sort((a, b) => a.top - b.top)
+    for (const rect of floatingHeads) {
+      if (rect.top < requiredBottom + stackHeight) {
+        requiredBottom = Math.max(requiredBottom, Math.ceil(rect.bottom) + 4)
+      }
+    }
+  }
+
+  return Math.max(DEFAULT_NOTICE_CLEARANCE_PX, Math.round(Math.min(maxAllowedBottom, requiredBottom) - noticeTop))
+}
 
 /** Chromium has native popovers; jsdom (the unit tests) does not, and gets a plain fixed box. */
 const NATIVE_POPOVER = typeof HTMLElement !== 'undefined' && 'showPopover' in HTMLElement.prototype
@@ -133,10 +175,29 @@ function reconcileSharedModalStack(records?: MutationRecord[]): HTMLElement | nu
   return stack.at(-1) ?? null
 }
 
+function hasRelevantModalMutation(records: readonly MutationRecord[]): boolean {
+  if (sharedModalStack.some(dialog => !isActiveModal(dialog))) return true
+  for (const record of records) {
+    if (record.type === 'attributes') {
+      if (record.target instanceof Element && record.target.tagName === 'DIALOG') return true
+    } else if (record.type === 'childList') {
+      for (const node of record.addedNodes) {
+        if (
+          node instanceof Element
+          && (node.tagName === 'DIALOG' || (node.childElementCount > 0 && node.getElementsByTagName('dialog').length > 0))
+        ) {
+          return true
+        }
+      }
+    }
+  }
+  return false
+}
+
 function isHostSyncedWithModals(host: HTMLElement | null): boolean {
   if (sharedModalObserver) {
     const pending = sharedModalObserver.takeRecords()
-    if (pending.length > 0) {
+    if (pending.length > 0 && hasRelevantModalMutation(pending)) {
       reconcileSharedModalStack(pending)
       for (const listener of sharedModalListeners) listener()
     }
@@ -172,6 +233,7 @@ function useModalHost(active: boolean): HTMLElement | null {
     sharedModalListeners.add(update)
     if (!sharedModalObserver) {
       sharedModalObserver = new MutationObserver(records => {
+        if (!hasRelevantModalMutation(records)) return
         reconcileSharedModalStack(records)
         for (const listener of sharedModalListeners) listener()
       })
@@ -783,6 +845,101 @@ export function NotificationRack({
     cancelFlipAnimations()
     clearNoticeGhosts()
   }, [cancelFlipAnimations, clearNoticeGhosts])
+
+  // Keep the notification stack clear of the active modal sheet header close button and top-right floating stream headers.
+  useLayoutEffect(() => {
+    const node = ref.current
+    if (!shown || !node) return
+    let disposed = false
+    let scheduled = false
+    let lastClearance = -1
+    const syncClearance = (): void => {
+      if (disposed || !node.isConnected) return
+      const next = computeNoticeClearance(node, host)
+      if (next === lastClearance) return
+      lastClearance = next
+      node.style.setProperty('--notice-clearance', `${next}px`)
+    }
+    const scheduleSync = (): void => {
+      if (disposed || scheduled) return
+      scheduled = true
+      queueMicrotask(() => {
+        scheduled = false
+        syncClearance()
+      })
+    }
+    syncClearance()
+    scheduleSync()
+    window.addEventListener('resize', scheduleSync)
+    document.addEventListener('fullscreenchange', scheduleSync)
+    node.addEventListener('toggle', scheduleSync, true)
+    let resizeObserver: ResizeObserver | null = null
+    let mutationObserver: MutationObserver | null = null
+    const onAnimationEnd = (): void => syncClearance()
+    if (typeof ResizeObserver !== 'undefined') {
+      resizeObserver = new ResizeObserver(scheduleSync)
+      for (const child of node.children) {
+        if (child instanceof HTMLElement && child.dataset.cardId) resizeObserver.observe(child)
+      }
+      if (host) {
+        resizeObserver.observe(host)
+        const head = host.querySelector('.sheet-head')
+        if (head) resizeObserver.observe(head)
+      }
+    }
+    if (host) {
+      host.addEventListener('animationend', onAnimationEnd)
+    } else if (typeof MutationObserver !== 'undefined') {
+      const stage = document.querySelector('.streams-stage')
+      if (stage) {
+        const windowObserver = new MutationObserver(scheduleSync)
+        const containerObserver = new MutationObserver(() => {
+          observeFloatingWindows()
+          scheduleSync()
+        })
+        const observeFloatingWindows = (): void => {
+          windowObserver.disconnect()
+          containerObserver.disconnect()
+          for (const child of stage.children) {
+            if (!(child instanceof HTMLElement)) continue
+            if (child.classList.contains('extra-streams') || child.classList.contains('xs-wall-windows')) {
+              containerObserver.observe(child, { childList: true, attributes: true, attributeFilter: ['class'] })
+              for (const win of child.children) {
+                if (win instanceof HTMLElement && win.classList.contains('xs-window')) {
+                  windowObserver.observe(win, { attributes: true, attributeFilter: ['class', 'style'] })
+                }
+              }
+            } else if (child.classList.contains('xs-window')) {
+              windowObserver.observe(child, { attributes: true, attributeFilter: ['class', 'style'] })
+            }
+          }
+        }
+        observeFloatingWindows()
+        const stageObserver = new MutationObserver(() => {
+          observeFloatingWindows()
+          scheduleSync()
+        })
+        stageObserver.observe(stage, { childList: true })
+        mutationObserver = {
+          disconnect: () => {
+            stageObserver.disconnect()
+            containerObserver.disconnect()
+            windowObserver.disconnect()
+          },
+        } as MutationObserver
+      }
+    }
+    return () => {
+      disposed = true
+      scheduled = false
+      window.removeEventListener('resize', scheduleSync)
+      document.removeEventListener('fullscreenchange', scheduleSync)
+      node.removeEventListener('toggle', scheduleSync, true)
+      host?.removeEventListener('animationend', onAnimationEnd)
+      resizeObserver?.disconnect()
+      mutationObserver?.disconnect()
+    }
+  }, [shown, host, cardOrderSignature, persistentExpanded])
 
   // Keep the notification bar at the top of the browser top layer above popovers, sheets, and fullscreen video.
   useLayoutEffect(() => {

@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import type { Notice } from '../app/session'
 import { NotificationRack, SESSION_NOTICE_LIFETIME_MS, type PersistentNotice } from './NotificationCenter'
 import { Toasts } from './Toasts'
@@ -431,6 +431,163 @@ describe('error notifications', () => {
       expect(expandedToastRules).toContain('max-width: 100%')
     } finally {
       style.remove()
+    }
+  })
+
+  it('raises --notice-clearance below modal sheet headers and dynamically tracks floating stream headers inside .extra-streams', async () => {
+    const prevWidth = window.innerWidth
+    const prevHeight = window.innerHeight
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 1280 })
+    Object.defineProperty(window, 'innerHeight', { configurable: true, value: 960 })
+    const sheet = document.createElement('dialog')
+    sheet.className = 'sheet is-wide'
+    sheet.setAttribute('open', '')
+    const sheetHead = document.createElement('header')
+    sheetHead.className = 'sheet-head'
+    sheetHead.getBoundingClientRect = () => ({ left: 150, top: 86, right: 1130, bottom: 138, width: 980, height: 52, x: 150, y: 86, toJSON() { return {} } })
+    sheet.appendChild(sheetHead)
+    document.body.appendChild(sheet)
+
+    // Mirror real ExtraStreams DOM: .streams-stage > .streams-primary + .extra-streams > .xs-window > .xs-head
+    const stage = document.createElement('div')
+    stage.className = 'streams-stage'
+    const primary = document.createElement('div')
+    primary.className = 'streams-primary'
+    const container = document.createElement('div')
+    container.className = 'extra-streams'
+    const floating = document.createElement('section')
+    floating.className = 'xs-window'
+    const xsHead = document.createElement('header')
+    xsHead.className = 'xs-head'
+    let headRect = { left: 40, top: 420, right: 424, bottom: 456, width: 384, height: 36, x: 40, y: 420, toJSON() { return {} } }
+    xsHead.getBoundingClientRect = () => headRect
+    floating.appendChild(xsHead)
+    container.appendChild(floating)
+    stage.appendChild(primary)
+    stage.appendChild(container)
+    document.body.appendChild(stage)
+
+    try {
+      // 1) With an open modal sheet at 1280x960, notifications clear .sheet-head (bottom 138 + 4 = 142px).
+      const view = render(
+        <NotificationRack
+          sessionNotices={[{ id: 1, kind: 'info', text: '画面已载入', at: 1 }]}
+          onDismissSessionNotice={vi.fn()}
+        />,
+      )
+      const inModal = sheet.querySelector<HTMLElement>('.notice-center')!
+      expect(inModal).not.toBeNull()
+      expect(Number.parseInt(inModal.style.getPropertyValue('--notice-clearance'), 10)).toBeGreaterThanOrEqual(142)
+
+      // 2) After closing the modal sheet, a floating window parked out of the lane leaves default 52px clearance.
+      sheet.remove()
+      view.rerender(
+        <NotificationRack
+          sessionNotices={[{ id: 2, kind: 'info', text: '解说已载入', at: 2 }]}
+          onDismissSessionNotice={vi.fn()}
+        />,
+      )
+      const onStage = view.container.querySelector<HTMLElement>('.notice-center')!
+      expect(Number.parseInt(onStage.style.getPropertyValue('--notice-clearance'), 10)).toBe(52)
+
+      // 3) Dragging the floating .xs-window inside .extra-streams into the top-right lane (even at top=200 where 3 toasts collide)
+      // dynamically updates --notice-clearance via MutationObserver without needing a React re-render.
+      headRect = { left: 880, top: 200, right: 1264, bottom: 236, width: 384, height: 36, x: 880, y: 200, toJSON() { return {} } }
+      floating.setAttribute('style', 'left: 880px; top: 200px;')
+      await waitFor(() => {
+        expect(Number.parseInt(onStage.style.getPropertyValue('--notice-clearance'), 10)).toBeGreaterThanOrEqual(240)
+      })
+
+      // 4) Non-dialog DOM churn inside .streams-primary (e.g. danmaku bullets) triggers neither dialog[open] rescans nor clearance recomputation.
+      const qsaSpy = vi.spyOn(document, 'querySelectorAll')
+      const bullet = document.createElement('div')
+      bullet.className = 'danmaku-item'
+      bullet.textContent = '弹幕测试'
+      primary.appendChild(bullet)
+      await Promise.resolve()
+      await Promise.resolve()
+      expect(qsaSpy.mock.calls.filter(([selector]) => selector === 'dialog[open]' || selector.includes('.xs-head'))).toHaveLength(0)
+      qsaSpy.mockRestore()
+    } finally {
+      sheet.remove()
+      stage.remove()
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: prevWidth })
+      Object.defineProperty(window, 'innerHeight', { configurable: true, value: prevHeight })
+    }
+  })
+
+  it('recalculates clearance when an expanded error card grows into a lower floating header or across stacked right-lane windows', async () => {
+    const prevWidth = window.innerWidth
+    const prevHeight = window.innerHeight
+    const prevResizeObserver = globalThis.ResizeObserver
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 1280 })
+    Object.defineProperty(window, 'innerHeight', { configurable: true, value: 720 })
+
+    const resizeCallbacks = new Set<ResizeObserverCallback>()
+    class MockResizeObserver {
+      private cb: ResizeObserverCallback
+      constructor(cb: ResizeObserverCallback) { this.cb = cb }
+      observe(): void { resizeCallbacks.add(this.cb) }
+      unobserve(): void {}
+      disconnect(): void { resizeCallbacks.delete(this.cb) }
+    }
+    globalThis.ResizeObserver = MockResizeObserver as unknown as typeof ResizeObserver
+
+    const stage = document.createElement('div')
+    stage.className = 'streams-stage'
+    const container = document.createElement('div')
+    container.className = 'extra-streams'
+
+    const win1 = document.createElement('section')
+    win1.className = 'xs-window'
+    const head1 = document.createElement('header')
+    head1.className = 'xs-head'
+    let rect1 = { left: 900, top: 300, right: 1252, bottom: 332, width: 352, height: 32, x: 900, y: 300, toJSON() { return {} } }
+    head1.getBoundingClientRect = () => rect1
+    win1.appendChild(head1)
+    container.appendChild(win1)
+    stage.appendChild(container)
+    document.body.appendChild(stage)
+
+    try {
+      const view = render(
+        <NotificationRack
+          sessionNotices={[{ id: 10, kind: 'warn', text: '网络异常', at: 10, detail: { code: 'E_NET', message: 'timeout' } }]}
+          onDismissSessionNotice={vi.fn()}
+        />,
+      )
+      const rack = view.container.querySelector<HTMLElement>('.notice-center')!
+      let rackScrollHeight = 64
+      Object.defineProperty(rack, 'scrollHeight', { configurable: true, get: () => rackScrollHeight })
+
+      // 1) Initial short toast at top=52 stays well above a floating header at y=300..332.
+      expect(Number.parseInt(rack.style.getPropertyValue('--notice-clearance'), 10)).toBe(52)
+
+      // 2) Expanding error details grows the card (ResizeObserver fires) so the rack clears y=300..332 -> >= 336px.
+      rackScrollHeight = 320
+      for (const cb of [...resizeCallbacks]) cb([], {} as ResizeObserver)
+      await waitFor(() => {
+        expect(Number.parseInt(rack.style.getPropertyValue('--notice-clearance'), 10)).toBeGreaterThanOrEqual(336)
+      })
+
+      // 3) Stacked right-lane floating windows (y=240..272 and y=344..376 on 1280x720) both clear even past 50% viewport height.
+      rackScrollHeight = 140
+      rect1 = { left: 900, top: 240, right: 1252, bottom: 272, width: 352, height: 32, x: 900, y: 240, toJSON() { return {} } }
+      const win2 = document.createElement('section')
+      win2.className = 'xs-window'
+      const head2 = document.createElement('header')
+      head2.className = 'xs-head'
+      head2.getBoundingClientRect = () => ({ left: 900, top: 344, right: 1252, bottom: 376, width: 352, height: 32, x: 900, y: 344, toJSON() { return {} } })
+      win2.appendChild(head2)
+      container.appendChild(win2)
+      await waitFor(() => {
+        expect(Number.parseInt(rack.style.getPropertyValue('--notice-clearance'), 10)).toBeGreaterThanOrEqual(380)
+      })
+    } finally {
+      stage.remove()
+      globalThis.ResizeObserver = prevResizeObserver
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: prevWidth })
+      Object.defineProperty(window, 'innerHeight', { configurable: true, value: prevHeight })
     }
   })
 })

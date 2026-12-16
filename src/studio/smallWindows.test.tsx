@@ -249,8 +249,11 @@ describe('camera overlay 8-way resize, menu controls, and danmaku coexistence', 
     expect(screen.getByRole('toolbar', { name: '弹幕操作：飘过小窗的弹幕' })).toBeInTheDocument()
     expect(item).toHaveClass('is-held')
 
-    // 2. Pressing and dragging right on that danmaku releases it, closes the menu, and moves the camera!
+    // 2. Pressing and dragging right on that danmaku releases it, closes the menu, and moves the camera,
+    // even when the camera overlay was previously focused and loses focus on pointerdown over the bullet.
+    overlay.focus()
     fireEvent.pointerDown(item, { button: 0, pointerId: 7, clientX: 160, clientY: 90 })
+    fireEvent.blur(overlay)
     fireEvent.pointerMove(window, { pointerId: 7, clientX: 280, clientY: 150, buttons: 1 })
     expect(screen.queryByRole('toolbar', { name: '弹幕操作：飘过小窗的弹幕' })).toBeNull()
     expect(item).not.toHaveClass('is-held')
