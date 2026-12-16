@@ -789,11 +789,6 @@ function PlaybackAndAlign({ compatFocusToken = 0 }: { compatFocusToken?: number 
 
 const modeName = (mode: DecoderPreferenceState['mode']): string => mode === 'software' ? '软件解码' : '硬件解码'
 
-/** What the system proxy is, in the words a proxy app uses. */
-const PROXY_NAME: Record<NetworkPreferenceState['systemProxy']['type'], string> = {
-  direct: '未设置，直接连接', HTTP: 'HTTP 代理', SOCKS: 'SOCKS 代理', PAC: '自动配置脚本（PAC）',
-}
-
 function withNetworkDefaults(media?: Partial<MediaNetworkOptions>): MediaNetworkOptions & {
   youtubeProxyUrl: string
   twitchProxyUrl: string
@@ -1032,7 +1027,6 @@ function Network(): React.ReactNode {
   const [proxyDrafts, setProxyDraftsState] = useState<Partial<Record<ProxyUrlKey, string>>>({})
   const [fieldErrors, setFieldErrorsState] = useState<Partial<Record<ProxyUrlKey, string>>>({})
   const [pendingCustomRouting, setPendingCustomRoutingState] = useState(false)
-  const [refreshingProxy, setRefreshingProxy] = useState(false)
   const [error, setError, errorDetail] = useErrorState()
   const [loadError, setLoadError, loadErrorDetail] = useErrorState()
 
@@ -1041,7 +1035,6 @@ function Network(): React.ReactNode {
   const fieldErrorsRef = useRef<Partial<Record<ProxyUrlKey, string>>>({})
   const pendingCustomRoutingRef = useRef(false)
   const readVersionRef = useRef(0)
-  const refreshRequestRef = useRef(0)
   const refreshAfterSaveRef = useRef(false)
 
   const setSaved = (next: NetworkPreferenceState): void => {
@@ -1074,10 +1067,8 @@ function Network(): React.ReactNode {
 
   const refresh = async (): Promise<void> => {
     const version = ++readVersionRef.current
-    const refreshId = ++refreshRequestRef.current
     const current = () => mounted.current && version === readVersionRef.current
     setLoadError('')
-    setRefreshingProxy(true)
     try {
       const result = await apiClient.getNetworkPreferences()
       if (!current()) return
@@ -1095,8 +1086,6 @@ function Network(): React.ReactNode {
       }
     } catch (caught) {
       if (current()) setLoadError(displayError(caught, '网络设置读取失败，请重试'))
-    } finally {
-      if (mounted.current && refreshId === refreshRequestRef.current) setRefreshingProxy(false)
     }
   }
 
@@ -1109,8 +1098,6 @@ function Network(): React.ReactNode {
       }
       if (event.kind === 'saved') {
         readVersionRef.current++
-        refreshRequestRef.current++
-        setRefreshingProxy(false)
         setSaved(event.value)
         if (event.patch.media?.routing === 'custom' && !networkSaveQueue.queued?.media?.routing) {
           setPendingCustomRouting(false)
@@ -1144,7 +1131,7 @@ function Network(): React.ReactNode {
       else void refresh()
     })
     void refresh()
-    return () => { readVersionRef.current++; refreshRequestRef.current++; releaseQueue(); unsubscribe() }
+    return () => { readVersionRef.current++; releaseQueue(); unsubscribe() }
   }, [])
 
   const enqueuePatch = (patch: NetworkPreferencePatch): void => {
@@ -1340,20 +1327,7 @@ function Network(): React.ReactNode {
   ]
   return (
     <Group title="网络">
-      <div className="row-split">
-        <span>系统代理</span>
-        <span className="row-end">
-          <span className="muted">{loadError ? '读取失败' : proxy ? PROXY_NAME[proxy.type] : '正在读取'}</span>
-          <button
-            className="btn-quiet small"
-            type="button"
-            disabled={refreshingProxy || networkSaveQueue.saving}
-            onClick={() => void refresh()}
-          >
-            {refreshingProxy ? '检测中…' : '重新检测'}
-          </button>
-        </span>
-      </div>
+      {!saved && !loadError && <p className="muted" role="status">正在读取</p>}
       {proxy?.fallbackReason === 'socks4-unsupported' && (
         <p className="note-warn">系统代理被识别为 SOCKS4（Windows 系统代理中的纯 SOCKS 配置通常会按 SOCKS4 返回），暂不支持；请在代理软件改用 HTTP／混合端口，或在下方将「取流连接方式」改为「自定义代理」（支持 socks5://）或「全部直接连接」。</p>
       )}

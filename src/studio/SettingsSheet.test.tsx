@@ -1738,61 +1738,19 @@ describe('decoding hardware acceleration safe-mode status and recovery', () => {
     expect(screen.getByText(/通过独立窗口登录 YouTube.*代理已开启/)).toBeInTheDocument()
   })
 
-  it('refreshes live OS system proxy state on 重新检测 and shows detailed SOCKS4 guidance', async () => {
-    const getPrefs = vi.spyOn(apiClient, 'getNetworkPreferences')
-      .mockResolvedValueOnce({
-        ok: true,
-        value: {
-          ...networkPreferences,
-          systemProxy: { type: 'SOCKS', fallbackReason: 'socks4-unsupported' },
-        },
-      })
-      .mockResolvedValueOnce({
-        ok: true,
-        value: {
-          ...networkPreferences,
-          systemProxy: { type: 'direct' },
-        },
-      })
+  it('omits the static 系统代理 status row and 重新检测 button while still showing SOCKS4 error guidance when abnormal', async () => {
+    vi.spyOn(apiClient, 'getNetworkPreferences').mockResolvedValueOnce({
+      ok: true,
+      value: {
+        ...networkPreferences,
+        systemProxy: { type: 'SOCKS', fallbackReason: 'socks4-unsupported' },
+      },
+    })
     mount()
     generalPage('网络')
     expect(await screen.findByText(/系统代理被识别为 SOCKS4.*HTTP／混合端口.*自定义代理/)).toBeInTheDocument()
-    const refreshBtn = screen.getByRole('button', { name: '重新检测' })
-    expect(refreshBtn).toBeEnabled()
-    fireEvent.click(refreshBtn)
-    await waitFor(() => expect(getPrefs).toHaveBeenCalledTimes(2))
-    expect(await screen.findByText('未设置，直接连接')).toBeInTheDocument()
-    expect(screen.queryByText(/系统代理被识别为 SOCKS4/)).toBeNull()
-  })
-
-  it('re-enables 重新检测 even when an auto-save completes while a manual refresh request is still in flight', async () => {
-    let finishSecondRead!: (result: { ok: true; value: NetworkPreferenceState }) => void
-    const getPrefs = vi.spyOn(apiClient, 'getNetworkPreferences')
-      .mockResolvedValueOnce({ ok: true, value: networkPreferences })
-      .mockImplementationOnce(() => new Promise(resolve => { finishSecondRead = resolve }))
-    const save = vi.spyOn(apiClient, 'setNetworkPreferences').mockResolvedValueOnce({
-      ok: true,
-      value: { ...networkPreferences, domesticRouting: 'system' },
-    })
-
-    mount()
-    generalPage('网络')
-    const refreshBtn = await screen.findByRole('button', { name: '重新检测' })
-    expect(refreshBtn).toBeEnabled()
-
-    // Start manual refresh (stays in flight).
-    fireEvent.click(refreshBtn)
-    await waitFor(() => expect(getPrefs).toHaveBeenCalledTimes(2))
-    expect(screen.getByRole('button', { name: '检测中…' })).toBeDisabled()
-
-    // Trigger an auto-save that resolves BEFORE the earlier refresh completes.
-    fireEvent.click(screen.getByRole('switch', { name: /^国内平台直接连接/ }))
-    await waitFor(() => expect(save).toHaveBeenCalledTimes(1))
-
-    // Refresh button must already be restored and stay enabled after the stale read finishes.
-    await waitFor(() => expect(screen.getByRole('button', { name: '重新检测' })).toBeEnabled())
-    await act(async () => { finishSecondRead({ ok: true, value: networkPreferences }) })
-    expect(screen.getByRole('button', { name: '重新检测' })).toBeEnabled()
+    expect(screen.queryByRole('button', { name: '重新检测' })).toBeNull()
+    expect(screen.queryByText('系统代理')).toBeNull()
   })
 
   it('configures 本地回看缓存 under 播放与对齐 settings with presets, custom validation, dynamic alignment hints, and pending-reload notice', async () => {

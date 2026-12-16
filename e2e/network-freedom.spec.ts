@@ -21,7 +21,9 @@ test('网络设置精简自动保存，并在重启后保留', async () => {
     await expect(settings.getByRole('switch', { name: '校验取流服务器证书' })).toHaveCount(0)
     await expect(settings.getByRole('spinbutton', { name: '请求超时秒数' })).toHaveCount(0)
 
-    // 已移除高级选项折叠区、多余的自动保存提示和独立平台专用代理开关；默认开启两项省流选项
+    // 已移除系统代理状态行、高级选项折叠区、多余的自动保存提示和独立平台专用代理开关；默认开启两项省流选项
+    await expect(settings.getByText('系统代理', { exact: true })).toHaveCount(0)
+    await expect(settings.getByRole('button', { name: '重新检测' })).toHaveCount(0)
     await expect(settings.getByText('高级选项', { exact: true })).toHaveCount(0)
     await expect(settings.getByText('已自动保存', { exact: true })).toHaveCount(0)
     await expect(settings.getByText(/修改自动保存/)).toHaveCount(0)
