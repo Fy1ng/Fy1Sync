@@ -56,18 +56,20 @@ test('同屏分屏独立播放, 切换悬浮窗后可拖动缩放且不改变双
   const trigger = page.getByRole('button', { name: '同屏观看其他直播间', exact: true })
   await trigger.click()
   const form = page.getByRole('dialog', { name: '同屏观看', exact: true })
-  await expect(form.getByRole('radio', { name: '左右分屏' })).toBeChecked()
+  await expect(form.getByRole('radio', { name: '平铺分屏', exact: true })).toBeChecked()
   await form.getByRole('textbox', { name: '直播间房间号或链接' }).fill(FIXTURES.commentary)
   await form.getByRole('button', { name: '打开', exact: true }).click()
   const stream = page.locator('.xs-window')
   await expect(stream).toHaveCount(1)
-  await expect(stage).toHaveAttribute('data-split', 'side-by-side')
+  await page.keyboard.press('Escape')
+  await expect(form).toBeHidden()
+  await expect(stage).toHaveAttribute('data-split', 'wall')
   await expect(stream.locator('.xs-resize')).toHaveCount(0)
   const splitMain = await primary.boundingBox()
   const splitExtra = await stream.boundingBox()
   if (!splitMain || !splitExtra) throw new Error('分屏位置不可用')
-  expect(splitMain.x + splitMain.width).toBeCloseTo(splitExtra.x, 0)
-  expect(splitMain.width).toBeCloseTo(splitExtra.width, 0)
+  expect(splitExtra.x).toBeGreaterThanOrEqual(splitMain.x + splitMain.width - 1)
+  expect(Math.abs(splitMain.width - splitExtra.width)).toBeLessThanOrEqual(8)
   const video = stream.locator('video')
   await expect.poll(() => video.evaluate((node: HTMLVideoElement) => node.readyState >= 2 && !node.paused)).toBe(true)
   const originalVideo = await video.elementHandle()
@@ -82,17 +84,18 @@ test('同屏分屏独立播放, 切换悬浮窗后可拖动缩放且不改变双
   await expect.poll(() => video.evaluate((node: HTMLVideoElement) => node.currentTime)).toBeCloseTo(7, 1)
   expect(await mediaTimes(page)).toEqual(before)
 
+  await revealOverlay(page)
   await trigger.click()
-  await form.getByText('上下分屏', { exact: true }).click()
-  await expect(stage).toHaveAttribute('data-split', 'stacked')
+  await expect(form).toHaveAttribute('data-popover-open', 'true')
+  await form.getByRole('button', { name: '上下两分', exact: true }).click()
+  await page.keyboard.press('Escape')
+  await expect(stage).toHaveAttribute('data-split', 'wall')
   const stackedMain = await primary.boundingBox()
   const stackedExtra = await stream.boundingBox()
   if (!stackedMain || !stackedExtra) throw new Error('上下分屏位置不可用')
-  expect(stackedMain.y + stackedMain.height).toBeCloseTo(stackedExtra.y, 0)
-  expect(stackedMain.height).toBeCloseTo(stackedExtra.height, 0)
+  expect(stackedExtra.y).toBeGreaterThanOrEqual(stackedMain.y + stackedMain.height - 1)
+  expect(Math.abs(stackedMain.height - stackedExtra.height)).toBeLessThanOrEqual(8)
 
-  await form.getByText('自定义', { exact: true }).click()
-  await page.keyboard.press('Escape')
   const divider = page.getByRole('separator', { name: '分屏分隔线' })
   await expect(divider).toHaveAttribute('aria-orientation', 'horizontal')
   const handle = await divider.boundingBox()
@@ -103,21 +106,39 @@ test('同屏分屏独立播放, 切换悬浮窗后可拖动缩放且不改变双
   await page.mouse.up()
   expect((await primary.boundingBox())!.height).toBeGreaterThan(stackedMain.height + 20)
 
+  await revealOverlay(page)
   await trigger.click()
   await form.getByText('悬浮窗', { exact: true }).click()
   await page.keyboard.press('Escape')
+  await expect(form).toBeHidden()
   await expect(stage).not.toHaveAttribute('data-split')
   expect(await originalVideo?.evaluate(node => node === document.querySelector('.xs-window video'))).toBe(true)
+  // Trigger a live notification while the floating window sits in the top-right corner, proving the
+  // notice rack stays visibly clear of .xs-head both initially and dynamically as the window is dragged.
+  await stream.focus()
+  await page.keyboard.press('t')
+  const liveToast = page.locator('.notice-center .toast').filter({ hasText: '连接弹幕房间后可发送弹幕' })
+  await expect(liveToast).toBeVisible()
   const initial = await stream.boundingBox()
   const head = await stream.locator('.xs-head').boundingBox()
   if (!initial || !head) throw new Error('小窗位置不可用')
+  await expect.poll(async () => {
+    const toastBox = await liveToast.boundingBox()
+    return toastBox ? Math.round(toastBox.y) : -1
+  }).toBeGreaterThanOrEqual(Math.floor(head.y + head.height - 1))
   await page.mouse.move(head.x + 80, head.y + 12)
   await page.mouse.down()
   await page.mouse.move(head.x + 10, head.y + 52, { steps: 8 })
   await page.mouse.up()
   const moved = await stream.boundingBox()
+  const movedHead = await stream.locator('.xs-head').boundingBox()
   expect(moved!.x).toBeLessThan(initial.x - 40)
   expect(moved!.y).toBeGreaterThan(initial.y + 20)
+  await expect(liveToast).toBeVisible()
+  await expect.poll(async () => {
+    const toastBox = await liveToast.boundingBox()
+    return toastBox ? Math.round(toastBox.y) : -1
+  }).toBeGreaterThanOrEqual(Math.floor(movedHead!.y + movedHead!.height - 1))
   const grip = await stream.locator('.xs-resize').boundingBox()
   if (!grip) throw new Error('小窗缩放控件不可用')
   await page.mouse.move(grip.x + grip.width / 2, grip.y + grip.height / 2)
@@ -174,7 +195,8 @@ test('增强画中画页面自行就绪, 切换音频归属并恢复视频', asy
   expect(ownership.find(win => win.path === '/')).toMatchObject({ muted: true, throttle: true })
   expect(ownership.find(win => win.path === '/pip')).toMatchObject({ visible: visibleE2eWindows, muted: false })
   expect(await invoke(pip, 'getDouyuTasks', undefined)).toMatchObject({ ok: false, code: 'forbidden' })
-  await expect(pip.getByRole('textbox', { name: '发送弹幕', exact: true })).toBeDisabled()
+  // Non-Douyu sources intentionally omit the Douyu send bar inside enhanced PiP.
+  await expect(pip.getByRole('textbox', { name: '发送弹幕', exact: true })).toHaveCount(0)
   const handle = await video.elementHandle()
   const previous = await invoke(page, 'getEnhancedPip', undefined)
   await pip.getByRole('button', { name: '恢复画面', exact: true }).click()
@@ -207,7 +229,7 @@ test('截图与 GIF 仅在启用后出现, 取消后清理录制且不保存', a
   await settings.getByRole('button', { name: '关闭', exact: true }).click()
   await revealOverlay(page)
   await page.getByRole('button', { name: '截图', exact: true }).click()
-  await expect(page.getByRole('status').filter({ hasText: '已取消保存' })).toBeVisible()
+  await expect(page.locator('.notice-center .toast').filter({ hasText: '已取消保存' })).toBeVisible()
   // Saving the screenshot can outlast the dock's idle timer.
   await revealOverlay(page)
   await page.getByRole('button', { name: 'GIF 录制', exact: true }).click()
@@ -242,7 +264,8 @@ test('截图与 GIF 仅在启用后出现, 取消后清理录制且不保存', a
 test('画面和列表弹幕菜单共用收藏, 回复仅填草稿', async ({ page, electronApp }, testInfo) => {
   await prepareChat(page, electronApp)
   const settings = await openDanmakuSettings(page)
-  await setCheckedByLabel(settings.getByRole('switch', { name: /^用户详情/ }))
+  await settings.getByRole('tab', { name: '更多', exact: true }).click()
+  await setCheckedByLabel(settings.getByRole('switch', { name: /^在弹幕菜单显示用户详情/ }))
   await settings.getByRole('button', { name: '关闭弹幕设置', exact: true }).click()
   await emitMessage(electronApp, '离线菜单验收')
   const row = page.getByRole('log', { name: '弹幕列表' }).locator('.msg').filter({ hasText: '离线菜单验收' })
@@ -264,15 +287,34 @@ test('画面和列表弹幕菜单共用收藏, 回复仅填草稿', async ({ pag
     return main.__streamSyncerTest.getDouyuSentFixture()
   })
   expect(sent).toEqual([])
+  // Collapse the paused-mode topbar first so lane-0 danmaku is unoccluded across the full stage width.
+  await page.getByRole('button', { name: '收起顶部工具栏', exact: true }).click()
   await emitMessage(electronApp, '离线画面悬停验收')
   const item = page.locator('.danmaku-item').filter({ hasText: '离线画面悬停验收' })
   await expect(item).toBeVisible()
   // Moving text never satisfies Playwright's stable-element hover precondition.
-  // Move the real pointer into its current visible bounds instead.
-  await expect.poll(async () => (await item.boundingBox())!.x).toBeLessThan(600)
-  const itemBox = await item.boundingBox()
-  if (!itemBox) throw new Error('画面弹幕位置不可用')
-  const pointer = { x: itemBox.x + itemBox.width * 0.75, y: itemBox.y + itemBox.height / 2 }
+  // Wait for an unoccluded point inside its current visible bounds and move the real pointer there.
+  let hovered: { itemBox: { x: number; y: number; width: number; height: number }; pointer: { x: number; y: number } } | null = null
+  await expect.poll(async () => {
+    hovered = await page.evaluate(() => {
+      for (const node of document.querySelectorAll<HTMLElement>('.danmaku-stage .danmaku-item')) {
+        if (!node.textContent?.includes('离线画面悬停验收')) continue
+        const r = node.getBoundingClientRect()
+        if (r.x >= 600 || r.width <= 0 || r.height <= 0) return null
+        const px = r.x + r.width * 0.75
+        const py = r.y + r.height / 2
+        if (document.elementFromPoint(px, py)?.closest('.danmaku-item') === node) {
+          return {
+            itemBox: { x: r.x, y: r.y, width: r.width, height: r.height },
+            pointer: { x: px, y: py },
+          }
+        }
+      }
+      return null
+    })
+    return hovered
+  }, { timeout: 15_000 }).not.toBeNull()
+  const { itemBox, pointer } = hovered!
   await page.mouse.move(pointer.x, pointer.y)
   const toolbar = page.getByRole('toolbar', { name: /^弹幕操作/ })
   await expect(toolbar.getByRole('button', { name: '收藏', exact: true })).toBeVisible()

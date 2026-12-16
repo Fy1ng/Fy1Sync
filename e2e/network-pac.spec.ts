@@ -5,6 +5,7 @@ import { connect, createServer, type Server, type Socket } from 'node:net'
 import { test, expect } from '@playwright/test'
 import { fetch as undiciFetch } from 'undici'
 import { mediaRequestPolicy, type ProxyConfig } from '../server/config'
+import { DEFAULT_MEDIA_NETWORK } from '../server/mediaNetworkOptions'
 import { NetworkPolicy } from '../server/networkPolicy'
 import { safeFetch } from '../server/safeFetch'
 import { launchApplication, type RunningApplication } from './electron'
@@ -86,12 +87,15 @@ test('隔离 Chromium session 读取真实 PAC, 按路径和 CDN 选择 HTTP/SOC
     }, { partition, pacUrl: `http://127.0.0.1:${pac.port}/routing.pac` })
     const decisions = new Map<string, string>()
     const queried: string[] = []
-    const network = new NetworkPolicy(async url => {
-      queried.push(url)
-      const result = await application.evaluate(async ({ session }, args) => session.fromPartition(args.partition).resolveProxy(args.url), { partition, url })
-      decisions.set(url, result)
-      return result
-    }, () => 'system').context('youtube')
+    const network = {
+      ...new NetworkPolicy(async url => {
+        queried.push(url)
+        const result = await application.evaluate(async ({ session }, args) => session.fromPartition(args.partition).resolveProxy(args.url), { partition, url })
+        decisions.set(url, result)
+        return result
+      }, () => 'system').context('youtube'),
+      media: { ...DEFAULT_MEDIA_NETWORK, allowPrivate: true },
+    }
     const dnsTargets: string[] = []
     const resolve = async (hostname: string) => { dnsTargets.push(hostname); return ['127.0.0.1'] }
     const config = mediaRequestPolicy({ enabled: true, hosts: [], allowNonStandardPorts: false, maxRedirects: 0, requestTimeoutMs: 5000 } satisfies ProxyConfig)

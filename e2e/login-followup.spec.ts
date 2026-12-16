@@ -224,13 +224,31 @@ test('二次验证成功但官网停留动画时仍自动完成并释放双视�
     expect(await loggedIn(running.page)).toBe(false)
     await local.locator('#second-send').click()
     await expect.poll(async () => (await fixture(running.application)).smsSent).toBe(1)
-    await running.application.evaluate(({ webContents }, id) => {
+    await running.application.evaluate(async ({ webContents }, id) => {
       const scope = globalThis as IdentityGlobal
       const samples: Array<{ url: string; completed: boolean }> = []
+      const remote = webContents.fromId(id)
+      const onConsole = (_event: Electron.Event, _level: number, message: string) => {
+        if (!message.startsWith('__FY1_FOLLOWUP__:')) return
+        try {
+          samples.push(JSON.parse(message.slice('__FY1_FOLLOWUP__:'.length)) as { url: string; completed: boolean })
+        } catch { /* ignore malformed diagnostic */ }
+      }
+      if (remote) {
+        remote.on('console-message', onConsole)
+        await remote.executeJavaScript(`(() => {
+          const emit = () => {
+            const completed = !!document.querySelector('.toast_wp .toast__img_loading') && /验证成功/.test(document.querySelector('.toast_wp .toast__content')?.textContent || '');
+            console.info('__FY1_FOLLOWUP__:' + JSON.stringify({ url: location.href, completed }));
+          };
+          emit();
+          new MutationObserver(emit).observe(document.documentElement, { childList: true, subtree: true, characterData: true });
+        })()`)
+      }
       const timer = setInterval(() => {
-        const remote = webContents.fromId(id)
-        if (!remote) { clearInterval(timer); return }
-        void remote.executeJavaScript(`({url:location.href,completed:!!document.querySelector('.toast_wp .toast__img_loading')&&/验证成功/.test(document.querySelector('.toast_wp .toast__content')?.textContent||'')})`).then(sample => samples.push(sample as { url: string; completed: boolean })).catch(() => {})
+        const current = webContents.fromId(id)
+        if (!current || current.isDestroyed()) { clearInterval(timer); return }
+        void current.executeJavaScript(`({url:location.href,completed:!!document.querySelector('.toast_wp .toast__img_loading')&&/验证成功/.test(document.querySelector('.toast_wp .toast__content')?.textContent||'')})`).then(sample => samples.push(sample as { url: string; completed: boolean })).catch(() => {})
       }, 20)
       scope.__loginFollowupCompletion = { timer, samples }
     }, original.remoteId)

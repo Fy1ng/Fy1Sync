@@ -69,16 +69,22 @@ for (const scenario of [
       csrf: 'synthetic-offline-csrf',
     }])
 
+    const notices = page.locator('.notice-center')
+    const log = page.getByRole('log', { name: '弹幕列表' })
     if (scenario === 'accepted' || scenario === 'accepted-no-mode-info' || scenario === 'limit-unavailable') {
-      await expect(composer.getByRole('status')).toContainText('哔哩哔哩已接收')
       await expect(input).toHaveValue('')
+      await expect(composer.getByText(/[1-5]s/)).toBeVisible()
+      await expect(log.getByText('本地B站测试 😀', { exact: true })).toHaveCount(1)
+      await expect(notices.locator('.toast.is-warn, .toast.is-error')).toHaveCount(0)
     } else {
-      const status = composer.getByRole('status')
-      if (scenario === 'silent-filtered') await expect(status).toContainText('已被平台过滤')
-      if (scenario === 'csrf-invalid') await expect(status).toContainText('CSRF')
-      if (scenario === 'rate-limited') await expect(status).toContainText('频率过快')
-      if (scenario === 'length-exceeded') await expect(status).toContainText('字数限制')
-      if (scenario === 'unknown') await expect(status).toContainText('未能确认发送结果')
+      const warn = notices.locator('.toast.is-warn')
+      await expect(warn).toBeVisible()
+      if (scenario === 'silent-filtered') await expect(warn).toContainText('已被平台过滤')
+      if (scenario === 'csrf-invalid') await expect(warn).toContainText('CSRF')
+      if (scenario === 'rate-limited') await expect(warn).toContainText('频率过快')
+      if (scenario === 'length-exceeded') await expect(warn).toContainText('字数限制')
+      if (scenario === 'unknown') await expect(warn).toContainText('未能确认发送结果')
+      await expect(log.getByText('本地B站测试 😀', { exact: true })).toHaveCount(0)
       await expect(input).toHaveValue('本地B站测试 😀')
     }
 

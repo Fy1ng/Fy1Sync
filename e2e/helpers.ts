@@ -1,6 +1,7 @@
 /** Shared fixture media helpers; playback and all app IPC remain real. */
 
 import { existsSync } from 'node:fs'
+import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { type ElectronApplication, type Locator, type Page } from '@playwright/test'
 import type { DesktopMethod, DesktopMethods } from '../electron/contracts'
@@ -34,17 +35,27 @@ export const FIXTURES = {
   commentaryHls: '/test-sources/commentary-hls/index.m3u8',
 } as const
 
-const fixtureDir = fileURLToPath(new URL('../public/test-sources/', import.meta.url))
+const projectRoot = fileURLToPath(new URL('..', import.meta.url))
+const fixtureDir = path.join(projectRoot, 'public', 'test-sources')
 
-/** True when `npm run fixtures` has been run on this machine. */
+function builtFixtureDir(): string | null {
+  if (process.env.STREAM_SYNC_E2E_EXECUTABLE) return null
+  const appDir = process.env.STREAM_SYNC_E2E_APP_DIR || path.join(projectRoot, 'dist')
+  return path.join(appDir, 'client', 'test-sources')
+}
+
+function hasFixtureFiles(names: readonly string[]): boolean {
+  const dirs = [fixtureDir, builtFixtureDir()].filter((dir): dir is string => Boolean(dir))
+  return dirs.every((dir) => names.every((name) => existsSync(path.join(dir, name))))
+}
+
+/** True when `npm run fixtures` has been generated and mirrored into the built client assets. */
 export function fixturesReady(): boolean {
-  return ['official.mp4', 'commentary.mp4'].every((name) =>
-    existsSync(`${fixtureDir}${name}`),
-  )
+  return hasFixtureFiles(['official.mp4', 'commentary.mp4'])
 }
 
 export function hlsFixtureReady(): boolean {
-  return existsSync(`${fixtureDir}commentary-hls/index.m3u8`)
+  return hasFixtureFiles(['commentary-hls/index.m3u8'])
 }
 
 /**
@@ -82,7 +93,7 @@ export async function openSourceDialog(page: Page): Promise<Locator> {
   return dialog
 }
 
-async function dismissOnboardingIfVisible(page: Page): Promise<void> {
+export async function dismissOnboardingIfVisible(page: Page): Promise<void> {
   const skip = page.getByRole('button', { name: '跳过引导', exact: true })
   if (await skip.isVisible().catch(() => false)) {
     await skip.click()
@@ -280,9 +291,17 @@ export async function connectDanmaku(page: Page, room = '288016'): Promise<void>
 export async function disconnectDanmaku(page: Page): Promise<void> {
   const panel = await openDanmakuRoomPanel(page)
   await panel.getByRole('button', { name: '断开', exact: true }).click()
-  await expect(panel).toContainText('未连接')
-  await page.keyboard.press('Escape')
-  await expect(panel).toBeHidden()
+  // When both media sources are empty, disconnecting closes the drawer and unmounts the popover;
+  // when a stream remains loaded, the drawer stays open in disconnected state with the popover showing 未连接.
+  await expect.poll(async () => {
+    if (!(await panel.isVisible().catch(() => false))) return 'closed'
+    const text = await panel.textContent().catch(() => '') ?? ''
+    return text.includes('未连接') ? 'disconnected' : 'pending'
+  }).not.toBe('pending')
+  if (await panel.isVisible().catch(() => false)) {
+    await page.keyboard.press('Escape')
+    await expect(panel).toBeHidden()
+  }
 }
 
 export async function openAlignOptions(page: Page): Promise<Locator> {

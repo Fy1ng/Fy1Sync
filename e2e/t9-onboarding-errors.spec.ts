@@ -1,11 +1,14 @@
 import { expect, test } from './electron'
+import { dismissOnboardingIfVisible } from './helpers'
 
 test('添加直播间显示一键选择赛程文案, 基础错误隐藏原始错误且疑难错误按钮保持单行横向排列', async ({ electronApp, page }) => {
   const intake = page.getByRole('dialog', { name: '添加直播间', exact: true })
   await expect(intake).toBeVisible()
+  await dismissOnboardingIfVisible(page)
   await expect(intake.getByRole('button', { name: /^CS2 赛程/ })).toContainText('支持一键选择直播间')
 
   await intake.getByRole('radio', { name: /画面/ }).click()
+  await dismissOnboardingIfVisible(page)
   const field = intake.getByRole('textbox', { name: '直播间链接' })
 
   // A8: self-explanatory input validation hides raw error button
@@ -87,7 +90,7 @@ test('添加直播间显示一键选择赛程文案, 基础错误隐藏原始错
   await expect(settings.getByRole('region', { name: '网络' })).toBeVisible()
   await settings.getByRole('button', { name: '关闭', exact: true }).click()
 
-  // B6: media codec unsupported shows 解码设置, 重试 and 查看原始错误 on one horizontal row and opens 解码 page
+  // B6: upstream 503 failure shows 重试 and 查看原始错误 on one horizontal row
   await electronApp.evaluate(() => {
     const state = globalThis as typeof globalThis & { __origFetch?: typeof fetch }
     globalThis.fetch = async (input, init) => {

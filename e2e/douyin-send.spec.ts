@@ -28,8 +28,11 @@ for (const scenario of ['accepted','challenge','unknown','logged-out','token-una
     expect((await read()).tokenRequests).toBe(0)
     await input.fill('本地发送验证 + & 😀')
     await input.press('Enter')
+    const notices = page.locator('.notice-center')
+    const log = page.getByRole('log', { name: '弹幕列表' })
     if (scenario === 'token-unavailable') {
-      await expect(composer.getByRole('status')).toContainText('发送准备失败')
+      await expect(notices.locator('.toast.is-warn')).toContainText('未发送弹幕，请检查网络后重试')
+      await expect(log.getByText('本地发送验证 + & 😀', { exact: true })).toHaveCount(0)
       await expect(input).toHaveValue('本地发送验证 + & 😀')
       await expect(composer.getByRole('button',{ name:'重新登录抖音' })).toHaveCount(0)
       expect((await read()).sent).toEqual([])
@@ -41,13 +44,15 @@ for (const scenario of ['accepted','challenge','unknown','logged-out','token-una
     expect(report.tokenRequests).toBe(1)
     expect(report.sent).toEqual([{ room:'9000000000000000001',text:'本地发送验证 + & 😀',signed:true,ticketSigned:false,pageGuard:false }])
     if (scenario === 'accepted') {
-      await expect(composer.getByRole('status')).toContainText('尚未确认房间内显示')
       await expect(input).toHaveValue('')
+      await expect(composer.getByText(/[1-5]s/)).toBeVisible()
+      await expect(log.getByText('本地发送验证 + & 😀', { exact: true })).toHaveCount(1)
+      await expect(notices.locator('.toast.is-warn, .toast.is-error')).toHaveCount(0)
     } else {
-      const status = composer.getByRole('status')
-      await expect(status).toContainText(scenario === 'challenge' ? '安全验证' : scenario === 'http-forbidden' ? 'HTTP 403' : scenario === 'rate-limited' ? 'HTTP 429' : '无法确认')
-      if (scenario === 'http-forbidden') await expect(status).toContainText('未返回明确的安全验证指令')
-      if (scenario === 'rate-limited') await expect(status).toContainText('请求频率')
+      const warn = notices.locator('.toast.is-warn')
+      await expect(warn).toBeVisible()
+      await expect(warn).toContainText(scenario === 'challenge' ? '官方直播间完成验证' : scenario === 'http-forbidden' ? '拒绝了此次发送' : scenario === 'rate-limited' ? '发送过于频繁' : '未能确认发送结果')
+      await expect(log.getByText('本地发送验证 + & 😀', { exact: true })).toHaveCount(0)
       await expect(input).toHaveValue('本地发送验证 + & 😀')
     }
     await input.press('Enter')

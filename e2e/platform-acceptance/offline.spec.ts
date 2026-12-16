@@ -131,6 +131,7 @@ test('活动来源未知的口令同文保留两条独立聊天记录', async ({
   await connectDanmaku(page, firstRoom)
   await setPlaying(page, false)
   const panel = await openDanmakuSettings(page)
+  await panel.getByRole('tab', { name: '屏蔽', exact: true }).click()
   await setCheckedByLabel(panel.getByRole('radio', { name: '全部显示', exact: true }))
   await panel.getByRole('button', { name: '关闭弹幕设置', exact: true }).click()
   const text = 'P07 合成活动同文'

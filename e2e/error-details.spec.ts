@@ -1,5 +1,5 @@
 import { expect, test } from './electron'
-import { openSettings, openSettingsSection } from './helpers'
+import { dismissOnboardingIfVisible, openSettings, openSettingsSection } from './helpers'
 
 test('本地输入校验只提示如何修正，不提供原始错误', async ({ page }) => {
   const settings = await openSettingsSection(page, '弹幕记录')
@@ -12,6 +12,7 @@ test('本地输入校验只提示如何修正，不提供原始错误', async ({
 })
 
 test('赛程 HTTP 错误通过真实 IPC 展开并复制原始字段', async ({ electronApp, page }, testInfo) => {
+  await dismissOnboardingIfVisible(page)
   await page.getByRole('button', { name: /^CS2 赛程/ }).click()
   const sheet = page.getByRole('dialog', { name: '赛程', exact: true })
   await expect(sheet.getByRole('button', { name: '查看原始错误' })).toBeVisible()

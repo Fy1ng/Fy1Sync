@@ -115,7 +115,7 @@ async function assertMainHasNoCredentials(page: Page): Promise<void> {
   expect(inspection.loginCardAbsent).toBe(true)
   expect(inspection.bridgeKeys.some(key => /credential|password|loginCard|secondSubmit/i.test(key))).toBe(false)
   expect(inspection.payloadContainsInput).toBe(false)
-  expect(inspection.keys.every(key => ['id', 'platform', 'purpose', 'phase', 'accountLabel', 'message', 'presentation'].includes(key))).toBe(true)
+  expect(inspection.keys.every(key => ['id', 'platform', 'purpose', 'phase', 'accountLabel', 'message', 'errorDetail', 'presentation'].includes(key))).toBe(true)
 }
 
 test('统一登录二次验证不误成功, 官方接续保留会话且返回不重复提交', async ({}, testInfo) => {

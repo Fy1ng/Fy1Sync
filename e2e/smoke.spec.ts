@@ -3,7 +3,8 @@
 import { mkdir, readFile, readdir, stat, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { APP_ORIGIN, expect, launchApplication, test, visibleE2eWindows } from './electron'
-import { closeSourceDialog, connectDanmaku, failOnPageError, invoke, loadBothFixtures, offsetReadout, openPlayer, openSourceDialog, revealOverlay, setManualAdjustControlsVisible, sourceDialog } from './helpers'
+import { closeSourceDialog, connectDanmaku, dismissOnboardingIfVisible, failOnPageError, invoke, loadBothFixtures, offsetReadout, openPlayer, openSourceDialog, revealOverlay, setManualAdjustControlsVisible, sourceDialog } from './helpers'
+import { SETTINGS_KEY } from '../src/app/settings'
 
 test.describe('应用外壳', () => {
   test('Fy1Sync 标题栏按平台显示窗口按钮, 全屏隐藏标题栏', async ({ page, electronApp }, testInfo) => {
@@ -122,20 +123,23 @@ test.describe('应用外壳', () => {
     await expect(page.locator('.drawer')).toBeHidden()
     await expect(page.locator('.studio')).toHaveAttribute('data-chat', 'closed')
 
-    // Settings are persisted, so a reload must not bring it back.
+    // Settings are persisted, so a reload must keep sidebarVisible collapsed until explicitly expanded.
     await page.reload()
     await expect(sourceDialog(page)).toBeVisible()
     await closeSourceDialog(page)
     await loadBothFixtures(page)
-    await connectDanmaku(page)
     await expect(page.locator('.drawer')).toBeHidden()
+    await expect(page.locator('.studio')).toHaveAttribute('data-chat', 'closed')
+    expect(await page.evaluate(key => JSON.parse(localStorage.getItem(key) ?? '{}').sidebarVisible, SETTINGS_KEY)).toBe(false)
     await revealOverlay(page)
     await page.getByRole('button', { name: '展开弹幕' }).click()
     await expect(page.locator('.drawer')).toBeVisible()
+    expect(await page.evaluate(key => JSON.parse(localStorage.getItem(key) ?? '{}').sidebarVisible, SETTINGS_KEY)).toBe(true)
     await page.reload()
     await expect(sourceDialog(page)).toBeVisible()
     await closeSourceDialog(page)
     await loadBothFixtures(page)
+    expect(await page.evaluate(key => JSON.parse(localStorage.getItem(key) ?? '{}').sidebarVisible, SETTINGS_KEY)).toBe(true)
     await connectDanmaku(page)
     await expect(page.locator('.drawer')).toBeVisible()
   })
@@ -143,8 +147,11 @@ test.describe('应用外壳', () => {
   test('纯房间号的平台选择包含虎牙和抖音', async ({ page }) => {
     await page.goto(APP_ORIGIN + '/')
     const dialog = sourceDialog(page)
+    await expect(dialog).toBeVisible()
+    await dismissOnboardingIfVisible(page)
     await expect(dialog.getByRole('textbox', { name: '直播间链接' })).toBeDisabled()
     await dialog.getByRole('radiogroup', { name: '添加到' }).getByRole('radio', { name: /^解说/ }).click()
+    await dismissOnboardingIfVisible(page)
     await dialog.getByRole('textbox', { name: '直播间链接' }).fill('660000')
     const platforms = dialog.getByRole('radiogroup', { name: '选择房间号所属平台' })
     await expect(platforms.getByRole('radio', { name: '虎牙', exact: true })).toBeVisible()

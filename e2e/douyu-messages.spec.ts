@@ -43,9 +43,9 @@ test('网站已登录但缺少发送凭据时, 发送框说明原因并引导重
     })).toBe(1)
     const input = running.page.getByLabel('弹幕内容', { exact: true })
     await expect(input).toBeDisabled()
-    await expect(input).toHaveAttribute('placeholder', '需要重新登录斗鱼')
+    await expect(input).toHaveAttribute('placeholder', '弹幕内容')
     const drawer = running.page.getByRole('complementary', { name: '弹幕' })
-    await expect(drawer.getByRole('status').filter({ hasText: '缺少发送弹幕所需的用户名' })).toBeVisible()
+    await expect(drawer.getByRole('status').filter({ hasText: '登录信息不完整：用户名' })).toBeVisible()
     // The field names stay inside main's diagnostic; the viewer reads what to do.
     await expect(drawer).not.toContainText('acf_username')
     await drawer.getByRole('button', { name: /^重新登录/ }).click()

@@ -54,8 +54,11 @@ test('只记住解说时也能一键恢复并进入播放器', async () => {
     await running.restart()
     const intake = running.page.getByRole('dialog', { name: '添加直播间', exact: true })
     await intake.getByRole('button', { name: '恢复上次', exact: true }).click()
-    await expect(intake).toBeHidden()
     await expect(running.page.locator('.chip[data-role="commentary"]')).toHaveAttribute('data-status', 'ready')
     await expect(running.page.locator('.chip[data-role="official"]')).toHaveAttribute('data-status', 'empty')
+    // Single-side restore keeps intake open so the viewer can add the other side or click 开始观看.
+    await expect(intake).toBeVisible()
+    await intake.getByRole('button', { name: '开始观看', exact: true }).click()
+    await expect(intake).toBeHidden()
   } finally { await running.close() }
 })
