@@ -29,10 +29,10 @@ test('Linux runtime requires origin-relative loading and rejects undeclared or a
   }
 })
 
-test('Linux uses the locked media settings, LGPL TLS backend and separately verified CPU assets', async () => {
+test('Linux uses the locked media settings, GPL codecs, TLS backend and separately verified CPU assets', async () => {
   for (const arch of ['x64', 'arm64']) {
     const configure = linuxConfigure(lock, arch)
-    for (const option of ['--disable-gpl', '--disable-version3', '--disable-nonfree', '--enable-shared', '--disable-static', '--enable-gnutls', '--enable-pthreads']) assert.ok(configure.includes(option))
+    for (const option of ['--enable-gpl', '--enable-libx264', '--enable-libdav1d', '--enable-swresample', '--disable-version3', '--disable-nonfree', '--enable-shared', '--disable-static', '--enable-gnutls', '--enable-pthreads']) assert.ok(configure.includes(option))
     assert.ok(!configure.includes('--enable-schannel'))
     assert.ok(linuxBuildPaths('/repo', lock.buildId, arch).output.endsWith('linux-' + arch))
   }

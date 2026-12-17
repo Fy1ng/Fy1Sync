@@ -1,27 +1,27 @@
 {
   "schema": 1,
   "target": "win32-x64",
-  "ffmpegVersion": "n9.1-fy1sync.1",
+  "ffmpegVersion": "n9.1-fy1sync.2",
   "ytdlpVersion": "2026.12.06",
   "providerVersion": "2.0.2",
   "assets": [
     {
-      "name": "fy1sync-ffmpeg-9.1-74e4393595-fy1sync.1-win-x64.zip",
-      "url": "https://github.com/Fy1ng/Fy1Sync/releases/download/ffmpeg-9.1-fy1sync.1/fy1sync-ffmpeg-9.1-74e4393595-fy1sync.1-win-x64.zip",
-      "sha256": "ddf8d14a417f062c7a6351defa52978824f27a58189542947dd9ced8bd6c2a34",
-      "size": 4543127
+      "name": "fy1sync-ffmpeg-9.1-74e4393595-fy1sync.2-win-x64.zip",
+      "url": "https://github.com/Fy1ng/Fy1Sync/releases/download/ffmpeg-9.1-fy1sync.2/fy1sync-ffmpeg-9.1-74e4393595-fy1sync.2-win-x64.zip",
+      "sha256": "33ce8c146d56c16b04450e92b00f375de3c69cadc7980cd05a2a7fca78189a3c",
+      "size": 6353638
     },
     {
-      "name": "fy1sync-ffmpeg-9.1-74e4393595-fy1sync.1-source.zip",
-      "url": "https://github.com/Fy1ng/Fy1Sync/releases/download/ffmpeg-9.1-fy1sync.1/fy1sync-ffmpeg-9.1-74e4393595-fy1sync.1-source.zip",
-      "sha256": "0668647b3777e4a993255982f7a2948d84d385397a4bbde88a783917e66a6336",
-      "size": 33924474
+      "name": "fy1sync-ffmpeg-9.1-74e4393595-fy1sync.2-source.zip",
+      "url": "https://github.com/Fy1ng/Fy1Sync/releases/download/ffmpeg-9.1-fy1sync.2/fy1sync-ffmpeg-9.1-74e4393595-fy1sync.2-source.zip",
+      "sha256": "aba917c64ee3c128d0ca9d1fa432f3dc499c8c2cca9c86e849414fee517e8811",
+      "size": 36740778
     },
     {
       "name": "build-manifest.json",
-      "url": "https://github.com/Fy1ng/Fy1Sync/releases/download/ffmpeg-9.1-fy1sync.1/build-manifest.json",
-      "sha256": "5f3fc0b84dab1b1a0b22d2b27142e7bc4812ecea6b54078aa285d4ab7ef391ff",
-      "size": 26116
+      "url": "https://github.com/Fy1ng/Fy1Sync/releases/download/ffmpeg-9.1-fy1sync.2/build-manifest.json",
+      "sha256": "28044fc7c5f511cb2759aa56ba3eca878743c5f07ec1dbcce8a3d9f5b9c76409",
+      "size": 28954
     },
     {
       "name": "yt-dlp.exe",
@@ -48,5 +48,5 @@
       "size": 8106
     }
   ],
-  "ffmpegBuildId": "9.1-74e4393595-fy1sync.1"
+  "ffmpegBuildId": "9.1-74e4393595-fy1sync.2"
 }

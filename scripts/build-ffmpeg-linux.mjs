@@ -4,6 +4,15 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import { linuxConfigure, linuxRuntimeFiles, packagingTarget } from './packaging-platform.mjs'
 import { applyNativePatches, ensureInput, extract, fileIdentity, macRun as nativeRun, shellWords, sourceFiles, verifyIdentity } from './build-ffmpeg-mac.mjs'
 import { writeFfmpegFixtures } from './ffmpeg-fixtures.mjs'
+import {
+  DAV1D_VERSION,
+  X264_COMMIT,
+  renderDav1dConfigH,
+  renderDav1dMakefile,
+  renderDav1dPc,
+  renderDav1dVcsVersionH,
+  renderPkgConfigShim,
+} from './ffmpeg-deps-build.mjs'
 
 const root = fileURLToPath(new URL('../', import.meta.url))
 const json = value => JSON.stringify(value, null, 2) + '\n'
@@ -61,7 +70,7 @@ export async function verifyLinuxRuntime(directory, lock, arch, task) {
           assert(match && match.slice(1, 4).join('.') === abi && match.slice(4, 7).join('.') === abi, 'Linux FFmpeg ABI differs')
         }
       }
-      if (label === 'license') assert(/GNU Lesser General Public/.test(text) && /version 2\.1.*or/i.test(text), 'Linux FFmpeg must be LGPL 2.1+')
+      if (label === 'license') assert(/GNU General Public License/.test(text) && /version 2.*or/i.test(text), 'Linux FFmpeg must be GPL 2.0+')
       if (label === 'buildconf') assert(json(shellWords(text.split('\n').filter(line => /^\s+--/.test(line)).join('\n'))) === json(linuxConfigure(lock, arch)), 'Linux FFmpeg configure differs')
     }
   }
@@ -88,7 +97,11 @@ export async function verifyLinuxRuntime(directory, lock, arch, task) {
   await nativeRun(executable, ['-y', '-hide_banner', '-loglevel', 'error', '-nostdin', '-i', fixture.mp4, '-c', 'copy', copied], { cwd: task, env })
   const probe = JSON.parse(await nativeRun(path.join(directory, 'ffprobe'), ['-v', 'error', '-show_entries', 'stream=codec_name,width,height:format=duration', '-of', 'json', copied], { cwd: task, env }))
   assert(probe.streams?.length === 1 && probe.streams[0].codec_name === 'h264' && probe.streams[0].width === 160 && probe.streams[0].height === 90 && Number(probe.format?.duration) === 2, 'Linux MP4 copy/ffprobe smoke failed')
-  return { files, capabilities, evidence, tlsDefaultVerify: true, license: 'LGPL-2.1-or-later' }
+  const overlayed = path.join(task, 'overlay.mp4')
+  await nativeRun(executable, ['-y', '-hide_banner', '-loglevel', 'error', '-nostdin', '-i', fixture.mp4, '-i', fixture.png, '-filter_complex', '[1:v]scale=32:32[cam];[0:v][cam]overlay=8:8:eof_action=pass:repeatlast=0:shortest=0,format=yuv420p[v]', '-map', '[v]', '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '28', '-movflags', '+faststart', overlayed], { cwd: task, env })
+  const overlayProbe = JSON.parse(await nativeRun(path.join(directory, 'ffprobe'), ['-v', 'error', '-show_entries', 'stream=codec_name,width,height', '-of', 'json', overlayed], { cwd: task, env }))
+  assert(overlayProbe.streams?.length === 1 && overlayProbe.streams[0].codec_name === 'h264' && overlayProbe.streams[0].width === 160 && overlayProbe.streams[0].height === 90, 'Linux overlay+libx264 smoke failed')
+  return { files, capabilities, evidence, tlsDefaultVerify: true, license: 'GPL-2.0-or-later' }
 }
 
 export async function loadLinuxBuild(lock, arch) {
@@ -116,7 +129,7 @@ export async function buildLinuxFfmpeg(args = process.argv.slice(2)) {
     ...Object.fromEntries(['HTTPS_PROXY', 'HTTP_PROXY', 'ALL_PROXY', 'NO_PROXY', 'https_proxy', 'http_proxy', 'all_proxy', 'no_proxy'].filter(key => process.env[key]).map(key => [key, process.env[key]])) }
   await mkdir(paths.cache, { recursive: true })
   const inputs = {}
-  for (const id of ['ffmpeg', 'zlib']) inputs[id] = await ensureInput(lock.assets.find(asset => asset.id === id), paths.cache, work, env)
+  for (const id of ['ffmpeg', 'zlib', 'x264', 'dav1d']) inputs[id] = await ensureInput(lock.assets.find(asset => asset.id === id), paths.cache, work, env)
   const series = (await readFile(path.join(root, 'packaging', 'ffmpeg', 'patches', 'series'), 'utf8')).split(/\r?\n/).map(s => s.trim()).filter(s => s && !s.startsWith('#'))
   assert(json(series) === json(lock.patches.map(patch => path.basename(patch.file))), 'Linux patch series differs')
   for (const patch of lock.patches) await verifyIdentity(path.join(root, 'packaging', 'ffmpeg', patch.file), patch)
@@ -130,14 +143,43 @@ export async function buildLinuxFfmpeg(args = process.argv.slice(2)) {
   await rename(path.join(work, 'ffmpeg-unpack', 'FFmpeg-' + lock.commit), path.join(work, 'ffmpeg-source'))
   await extract(inputs.zlib, path.join(work, 'zlib-unpack'), env)
   await rename(path.join(work, 'zlib-unpack', 'zlib-1.3.2'), path.join(work, 'zlib-source'))
+  await extract(inputs.x264, path.join(work, 'x264-unpack'), env)
+  await rename(path.join(work, 'x264-unpack', 'x264-' + X264_COMMIT), path.join(work, 'x264-source'))
+  await extract(inputs.dav1d, path.join(work, 'dav1d-unpack'), env)
+  await rename(path.join(work, 'dav1d-unpack', 'dav1d-' + DAV1D_VERSION), path.join(work, 'dav1d-source'))
   await applyNativePatches(lock, work, env)
   await mkdir(path.join(work, 'logs'))
+  await mkdir(path.join(work, 'shim-bin'))
+  await mkdir(path.join(work, 'x264-build'))
+  await mkdir(path.join(work, 'dav1d-build', 'include'), { recursive: true })
+  await mkdir(path.join(work, 'deps-prefix'))
+  await writeFile(path.join(work, 'shim-bin', 'pkg-config'), renderPkgConfigShim({ fallbackBin: '/usr/bin/pkg-config' }), { mode: 0o755 })
+  const buildEnv = {
+    ...env,
+    PATH: `${path.join(work, 'shim-bin')}:${env.PATH}`,
+    PKG_CONFIG_PATH: path.join(work, 'deps-prefix', 'lib', 'pkgconfig'),
+  }
   const execute = async (name, executable, argv, cwd) => {
     console.log('执行 Linux 原生构建: ' + name)
-    await writeFile(path.join(work, 'logs', name + '.txt'), await nativeRun(executable, argv, { cwd, env }))
+    await writeFile(path.join(work, 'logs', name + '.txt'), await nativeRun(executable, argv, { cwd, env: buildEnv }))
   }
   await execute('zlib-configure', '/bin/sh', ['./configure', '--static', '--prefix=../zlib-prefix'], path.join(work, 'zlib-source'))
   for (const [name, argv] of [['make', ['-j' + lock.jobs]], ['test', ['test']], ['install', ['install']]]) await execute('zlib-' + name, '/usr/bin/make', argv, path.join(work, 'zlib-source'))
+  await execute('x264-configure', '/bin/sh', [
+    '../x264-source/configure', '--prefix=../deps-prefix', '--enable-static', '--disable-cli',
+    '--disable-opencl', '--disable-avs', '--disable-swscale', '--disable-lavf', '--disable-ffms',
+    '--disable-gpac', '--disable-lsmash', '--bit-depth=8', '--enable-pic', '--disable-asm',
+    `--extra-cflags=${env.CFLAGS}`,
+  ], path.join(work, 'x264-build'))
+  await execute('x264-install', '/usr/bin/make', ['-j' + lock.jobs, 'install-lib-static'], path.join(work, 'x264-build'))
+  await writeFile(path.join(work, 'dav1d-build', 'config.h'), renderDav1dConfigH({ platform: 'linux', arch: target.arch, enableAsm: false }))
+  await writeFile(path.join(work, 'dav1d-build', 'include', 'vcs_version.h'), renderDav1dVcsVersionH())
+  await writeFile(path.join(work, 'dav1d-build', 'dav1d.pc'), renderDav1dPc({ prefix: '../deps-prefix', libsPrivate: '-lpthread -ldl' }))
+  await writeFile(path.join(work, 'dav1d-build', 'Makefile'), renderDav1dMakefile({
+    platform: 'linux', enableAsm: false, cc: '/usr/bin/gcc', ar: '/usr/bin/ar', ranlib: '/usr/bin/ranlib',
+    extraCflags: env.CFLAGS,
+  }))
+  await execute('dav1d-install', '/usr/bin/make', ['-j' + lock.jobs, 'install'], path.join(work, 'dav1d-build'))
   await mkdir(path.join(work, 'build'))
   const configure = linuxConfigure(lock, target.arch)
   await execute('configure', '/bin/sh', ['../ffmpeg-source/configure', ...configure], path.join(work, 'build'))
@@ -158,7 +200,7 @@ export async function buildLinuxFfmpeg(args = process.argv.slice(2)) {
     return value.trim().split(/\s+/).flatMap(item => item.startsWith('$') ? libraryList(item.slice(1)) : [item])
   }
   const externalLibraries = [...new Set(['EXTERNAL_LIBRARY_LIST', 'EXTERNAL_AUTODETECT_LIBRARY_LIST', 'HWACCEL_LIBRARY_LIST', 'HWACCEL_AUTODETECT_LIBRARY_LIST'].flatMap(libraryList))].filter(name => config[name.toUpperCase()] === 1).sort()
-  assert(json(externalLibraries) === json(['gnutls', 'zlib']), 'Unexpected Linux external library')
+  assert(json(externalLibraries) === json(['gnutls', 'libdav1d', 'libx264', 'zlib']), 'Unexpected Linux external library')
   const runtime = path.join(work, 'runtime')
   await mkdir(runtime)
   for (const name of linuxRuntimeFiles(lock)) {
@@ -175,7 +217,7 @@ export async function buildLinuxFfmpeg(args = process.argv.slice(2)) {
   await cp(path.join(root, 'packaging', 'ffmpeg'), path.join(materials, 'packaging', 'ffmpeg'), { recursive: true })
   for (const platform of ['mac', 'linux']) await cp(path.join(root, 'packaging', `tools-${platform}-lock.json`), path.join(materials, 'packaging', `tools-${platform}-lock.json`))
   await mkdir(path.join(materials, 'scripts'))
-  for (const name of ['build-ffmpeg-linux.mjs', 'build-ffmpeg-mac.mjs', 'packaging-platform.mjs', 'ffmpeg-fixtures.mjs']) await cp(path.join(root, 'scripts', name), path.join(materials, 'scripts', name))
+  for (const name of ['build-ffmpeg-linux.mjs', 'build-ffmpeg-mac.mjs', 'ffmpeg-deps-build.mjs', 'packaging-platform.mjs', 'ffmpeg-fixtures.mjs']) await cp(path.join(root, 'scripts', name), path.join(materials, 'scripts', name))
   await mkdir(path.join(materials, 'build'))
   for (const name of ['config.h', 'config_components.h', 'libavutil/ffversion.h']) await cp(path.join(work, 'build', name), path.join(materials, 'build', path.basename(name)))
   await writeFile(path.join(materials, 'build', 'configure.json'), json(configure))
@@ -186,6 +228,10 @@ export async function buildLinuxFfmpeg(args = process.argv.slice(2)) {
   for (const name of (await readdir(path.join(work, 'ffmpeg-source'))).filter(name => /^(COPYING|LICENSE)/.test(name))) await cp(path.join(work, 'ffmpeg-source', name), path.join(materials, 'licenses', 'ffmpeg', name))
   await mkdir(path.join(materials, 'licenses', 'zlib'))
   await cp(path.join(work, 'zlib-source', 'LICENSE'), path.join(materials, 'licenses', 'zlib', 'LICENSE'))
+  await mkdir(path.join(materials, 'licenses', 'x264'))
+  await cp(path.join(work, 'x264-source', 'COPYING'), path.join(materials, 'licenses', 'x264', 'COPYING'))
+  await mkdir(path.join(materials, 'licenses', 'dav1d'))
+  await cp(path.join(work, 'dav1d-source', 'COPYING'), path.join(materials, 'licenses', 'dav1d', 'COPYING'))
   const next = path.join(work, 'out'), archives = []
   await mkdir(next)
   for (const [directory, name] of [[runtime, paths.runtimeName], [materials, paths.sourceName]]) {

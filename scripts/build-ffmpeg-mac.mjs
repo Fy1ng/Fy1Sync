@@ -5,6 +5,15 @@ import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { macCapabilities, macConfigure, macMinimumSystemVersion, macNativeBuildEnvironment, macRuntimeFiles, packagingTarget } from './packaging-platform.mjs'
 import { writeFfmpegFixtures } from './ffmpeg-fixtures.mjs'
+import {
+  DAV1D_VERSION,
+  X264_COMMIT,
+  renderDav1dConfigH,
+  renderDav1dMakefile,
+  renderDav1dPc,
+  renderDav1dVcsVersionH,
+  renderPkgConfigShim,
+} from './ffmpeg-deps-build.mjs'
 
 const repo = fileURLToPath(new URL('../', import.meta.url))
 const json = value => JSON.stringify(value, null, 2) + '\n'
@@ -181,7 +190,7 @@ export async function verifyMacRuntime(directory, lock, arch, task) {
           assert(match && match.slice(1, 4).join('.') === abi && match.slice(4, 7).join('.') === abi, 'Native FFmpeg ABI differs: ' + library)
         }
       }
-      if (label === 'license') assert(/GNU Lesser General Public/.test(text) && /version 2\.1.*or/i.test(text), 'Native FFmpeg must be LGPL 2.1+')
+      if (label === 'license') assert(/GNU General Public License/.test(text) && /version 2.*or/i.test(text), 'Native FFmpeg must be GPL 2.0+')
       if (label === 'buildconf') assert(json(shellWords(text.split('\n').filter(line => /^\s+--/.test(line)).join('\n'))) === json(macConfigure(lock, arch)), 'Native FFmpeg configure differs')
     }
   }
@@ -212,7 +221,11 @@ export async function verifyMacRuntime(directory, lock, arch, task) {
   await macRun(executable, ['-hide_banner', '-loglevel', 'error', '-nostdin', '-i', fixture.mp4, '-c', 'copy', copied], { cwd: task, env: environment })
   const probe = JSON.parse(await macRun(path.join(directory, 'ffprobe'), ['-v', 'error', '-show_entries', 'stream=codec_name,width,height:format=duration', '-of', 'json', copied], { cwd: task, env: environment }))
   assert(probe.streams?.length === 1 && probe.streams[0].codec_name === 'h264' && probe.streams[0].width === 160 && probe.streams[0].height === 90 && Number(probe.format?.duration) === 2, 'Native MP4 copy/ffprobe smoke failed')
-  return { files, capabilities, runtimeCapabilities, evidence, minimumSystemVersion: macMinimumSystemVersion, tlsDefaultVerify: true, license: 'LGPL-2.1-or-later' }
+  const overlayed = path.join(task, 'overlay.mp4')
+  await macRun(executable, ['-hide_banner', '-loglevel', 'error', '-nostdin', '-y', '-i', fixture.mp4, '-i', fixture.png, '-filter_complex', '[1:v]scale=32:32[cam];[0:v][cam]overlay=8:8:eof_action=pass:repeatlast=0:shortest=0,format=yuv420p[v]', '-map', '[v]', '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '28', '-movflags', '+faststart', overlayed], { cwd: task, env: environment })
+  const overlayProbe = JSON.parse(await macRun(path.join(directory, 'ffprobe'), ['-v', 'error', '-show_entries', 'stream=codec_name,width,height', '-of', 'json', overlayed], { cwd: task, env: environment }))
+  assert(overlayProbe.streams?.length === 1 && overlayProbe.streams[0].codec_name === 'h264' && overlayProbe.streams[0].width === 160 && overlayProbe.streams[0].height === 90, 'Native overlay+libx264 smoke failed')
+  return { files, capabilities, runtimeCapabilities, evidence, minimumSystemVersion: macMinimumSystemVersion, tlsDefaultVerify: true, license: 'GPL-2.0-or-later' }
 }
 
 export async function loadMacBuild(lock, arch) {
@@ -322,7 +335,7 @@ export async function buildMacFfmpeg(args = process.argv.slice(2)) {
   }
   await mkdir(paths.cache, { recursive: true })
   const inputs = {}
-  for (const id of ['ffmpeg', 'zlib']) {
+  for (const id of ['ffmpeg', 'zlib', 'x264', 'dav1d']) {
     const entry = lock.assets.find(asset => asset.id === id)
     assert(entry && /^[a-f0-9]{64}$/.test(entry.sha256), 'Missing fixed source input: ' + id)
     inputs[id] = await ensureInput(entry, paths.cache, work, environment)
@@ -347,17 +360,47 @@ export async function buildMacFfmpeg(args = process.argv.slice(2)) {
   await rename(path.join(work, 'ffmpeg-unpack', 'FFmpeg-' + lock.commit), path.join(work, 'ffmpeg-source'))
   await extract(inputs.zlib, path.join(work, 'zlib-unpack'), environment)
   await rename(path.join(work, 'zlib-unpack', 'zlib-1.3.2'), path.join(work, 'zlib-source'))
+  await extract(inputs.x264, path.join(work, 'x264-unpack'), environment)
+  await rename(path.join(work, 'x264-unpack', 'x264-' + X264_COMMIT), path.join(work, 'x264-source'))
+  await extract(inputs.dav1d, path.join(work, 'dav1d-unpack'), environment)
+  await rename(path.join(work, 'dav1d-unpack', 'dav1d-' + DAV1D_VERSION), path.join(work, 'dav1d-source'))
   await applyNativePatches(lock, work, environment)
   await mkdir(path.join(work, 'logs'))
+  await mkdir(path.join(work, 'shim-bin'))
+  await mkdir(path.join(work, 'x264-build'))
+  await mkdir(path.join(work, 'dav1d-build', 'include'), { recursive: true })
+  await mkdir(path.join(work, 'deps-prefix'))
+  const shimPkgConfig = path.join(work, 'shim-bin', 'pkg-config')
+  await writeFile(shimPkgConfig, renderPkgConfigShim(), { mode: 0o755 })
+  const buildEnvironment = {
+    ...environment,
+    PATH: `${path.join(work, 'shim-bin')}:${environment.PATH}`,
+    PKG_CONFIG_PATH: path.join(work, 'deps-prefix', 'lib', 'pkgconfig'),
+  }
   const execute = async (name, executable, argv, cwd) => {
     console.log('执行 macOS 原生构建: ' + name)
-    const text = await macRun(executable, argv, { cwd, env: environment })
+    const text = await macRun(executable, argv, { cwd, env: buildEnvironment })
     await writeFile(path.join(work, 'logs', name + '.txt'), text)
   }
   await execute('zlib-configure', '/bin/sh', ['./configure', '--static', '--prefix=../zlib-prefix'], path.join(work, 'zlib-source'))
   await execute('zlib-make', '/usr/bin/make', ['-j' + lock.jobs], path.join(work, 'zlib-source'))
   await execute('zlib-test', '/usr/bin/make', ['test'], path.join(work, 'zlib-source'))
   await execute('zlib-install', '/usr/bin/make', ['install'], path.join(work, 'zlib-source'))
+  await execute('x264-configure', '/bin/sh', [
+    '../x264-source/configure', '--prefix=../deps-prefix', '--enable-static', '--disable-cli',
+    '--disable-opencl', '--disable-avs', '--disable-swscale', '--disable-lavf', '--disable-ffms',
+    '--disable-gpac', '--disable-lsmash', '--bit-depth=8', '--enable-pic', '--disable-asm',
+    `--extra-cflags=${environment.CFLAGS}`, `--extra-ldflags=${environment.LDFLAGS}`,
+  ], path.join(work, 'x264-build'))
+  await execute('x264-install', '/usr/bin/make', ['-j' + lock.jobs, 'install-lib-static'], path.join(work, 'x264-build'))
+  await writeFile(path.join(work, 'dav1d-build', 'config.h'), renderDav1dConfigH({ platform: 'darwin', arch: target.arch, enableAsm: false }))
+  await writeFile(path.join(work, 'dav1d-build', 'include', 'vcs_version.h'), renderDav1dVcsVersionH())
+  await writeFile(path.join(work, 'dav1d-build', 'dav1d.pc'), renderDav1dPc({ prefix: '../deps-prefix', libsPrivate: '-lpthread' }))
+  await writeFile(path.join(work, 'dav1d-build', 'Makefile'), renderDav1dMakefile({
+    platform: 'darwin', enableAsm: false, cc: '/usr/bin/clang', ar: '/usr/bin/ar', ranlib: '/usr/bin/ranlib',
+    extraCflags: environment.CFLAGS,
+  }))
+  await execute('dav1d-install', '/usr/bin/make', ['-j' + lock.jobs, 'install'], path.join(work, 'dav1d-build'))
   await mkdir(path.join(work, 'build'))
   const configure = macConfigure(lock, target.arch)
   await execute('configure', '/bin/sh', ['../ffmpeg-source/configure', ...configure], path.join(work, 'build'))
@@ -378,7 +421,7 @@ export async function buildMacFfmpeg(args = process.argv.slice(2)) {
     return value.trim().split(/\s+/).flatMap(item => item.startsWith('$') ? libraryList(item.slice(1)) : [item])
   }
   const externalLibraries = [...new Set(['EXTERNAL_LIBRARY_LIST', 'EXTERNAL_AUTODETECT_LIBRARY_LIST', 'HWACCEL_LIBRARY_LIST', 'HWACCEL_AUTODETECT_LIBRARY_LIST'].flatMap(libraryList))].filter(name => config[name.toUpperCase()] === 1).sort()
-  assert(json(externalLibraries) === json(['securetransport', 'zlib']), 'Unexpected native external library')
+  assert(json(externalLibraries) === json(['libdav1d', 'libx264', 'securetransport', 'zlib']), 'Unexpected native external library')
   const runtime = path.join(work, 'runtime')
   await mkdir(runtime)
   for (const name of macRuntimeFiles(lock)) {
@@ -395,14 +438,15 @@ export async function buildMacFfmpeg(args = process.argv.slice(2)) {
   await writeFile(parser, '#include <stdio.h>\n#include <libavcodec/avcodec.h>\nint main(void) { void *opaque = NULL; const AVCodecParser *p; while ((p = av_parser_iterate(&opaque))) puts(avcodec_get_name(p->codec_ids[0])); return 0; }\n')
   await macRun('/usr/bin/clang', ['parser-probe.c', '-mmacosx-version-min=' + macMinimumSystemVersion, '-Iinstall/include', '-Linstall/lib', '-lavcodec', '-lavutil', '-Wl,-rpath,' + runtime, '-o', 'parser-probe'], { cwd: work, env: environment })
   const parsers = await macRun(path.join(work, 'parser-probe'), [], { cwd: work, env: environment })
-  assert(json(parsers.trim().split('\n').sort()) === json(lock.capabilities.parser), 'Native parser iterator differs')
+  const expectedRuntimeParsers = lock.capabilities.parser.map(name => name === 'mpegaudio' ? 'mp1' : name).sort()
+  assert(json(parsers.trim().split('\n').sort()) === json(expectedRuntimeParsers), 'Native parser iterator differs')
   const materials = path.join(work, 'materials')
   await mkdir(path.join(materials, 'upstream'), { recursive: true })
   for (const file of Object.values(inputs)) await cp(file, path.join(materials, 'upstream', path.basename(file)))
   await cp(path.join(repo, 'packaging', 'ffmpeg'), path.join(materials, 'packaging', 'ffmpeg'), { recursive: true })
   await cp(macLockPath, path.join(materials, 'packaging', 'tools-mac-lock.json'))
   await mkdir(path.join(materials, 'scripts'))
-  for (const name of ['build-ffmpeg-mac.mjs', 'packaging-platform.mjs', 'ffmpeg-fixtures.mjs']) await cp(path.join(repo, 'scripts', name), path.join(materials, 'scripts', name))
+  for (const name of ['build-ffmpeg-mac.mjs', 'ffmpeg-deps-build.mjs', 'packaging-platform.mjs', 'ffmpeg-fixtures.mjs']) await cp(path.join(repo, 'scripts', name), path.join(materials, 'scripts', name))
   await mkdir(path.join(materials, 'build'))
   for (const name of ['config.h', 'config_components.h', 'libavutil/ffversion.h']) await cp(path.join(work, 'build', name), path.join(materials, 'build', path.basename(name)))
   await writeFile(path.join(materials, 'build', 'configure.json'), json(configure))
@@ -414,6 +458,10 @@ export async function buildMacFfmpeg(args = process.argv.slice(2)) {
   for (const name of (await readdir(path.join(work, 'ffmpeg-source'))).filter(name => /^(COPYING|LICENSE)/.test(name))) await cp(path.join(work, 'ffmpeg-source', name), path.join(materials, 'licenses', 'ffmpeg', name))
   await mkdir(path.join(materials, 'licenses', 'zlib'))
   await cp(path.join(work, 'zlib-source', 'LICENSE'), path.join(materials, 'licenses', 'zlib', 'LICENSE'))
+  await mkdir(path.join(materials, 'licenses', 'x264'))
+  await cp(path.join(work, 'x264-source', 'COPYING'), path.join(materials, 'licenses', 'x264', 'COPYING'))
+  await mkdir(path.join(materials, 'licenses', 'dav1d'))
+  await cp(path.join(work, 'dav1d-source', 'COPYING'), path.join(materials, 'licenses', 'dav1d', 'COPYING'))
   const next = path.join(work, 'out')
   await mkdir(next)
   const archives = []

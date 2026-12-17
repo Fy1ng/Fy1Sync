@@ -138,8 +138,8 @@ async function verifyFfmpeg(directory, manifest) {
     const license = await run(exe, ['-hide_banner', '-L'], task, env)
     const buildconf = await run(exe, ['-hide_banner', '-buildconf'], task, env)
     if (new RegExp(`^${name} version (\\S+)`).exec(version)?.[1] !== lock.ffmpegVersion
-      || !/GNU Lesser General Public License.*either version 2\.1 of the License, or \(at your option\) any later version\./.test(license.replace(/\s+/g, ' '))
-      || /--enable-(gpl|nonfree|version3)(?:\s|$)/.test(buildconf) || !/--enable-shared(?:\s|$)/.test(buildconf)) throw new Error(name + ' is not the locked LGPL 2.1+ shared build')
+      || !/GNU General Public License.*either version 2 of the License, or \(at your option\) any later version\./.test(license.replace(/\s+/g, ' '))
+      || !/--enable-gpl(?:\s|$)/.test(buildconf) || /--enable-(nonfree|version3)(?:\s|$)/.test(buildconf) || !/--enable-shared(?:\s|$)/.test(buildconf)) throw new Error(name + ' is not the locked GPL 2.0+ shared build')
     evidence.push(version, license, buildconf)
   }
   const exe = path.join(directory, 'ffmpeg.exe')
@@ -163,7 +163,11 @@ async function verifyFfmpeg(directory, manifest) {
   await run(exe, ['-hide_banner', '-loglevel', 'error', '-nostdin', '-i', fixture.mp4, '-c', 'copy', copied], task, env)
   const probe = JSON.parse(await run(path.join(directory, 'ffprobe.exe'), ['-v', 'error', '-show_entries', 'stream=codec_name,width,height:format=duration', '-of', 'json', copied], task, env))
   if (probe.streams?.length !== 1 || probe.streams[0].codec_name !== 'h264' || probe.streams[0].width !== 160 || probe.streams[0].height !== 90 || Number(probe.format?.duration) !== 2) throw new Error('FFmpeg MP4 copy/ffprobe smoke failed')
-  console.log('FFmpeg exact version, LGPL 2.1+, TLS defaults, 7 capability sets, PNG/GIF and MP4 copy/ffprobe verified offline')
+  const overlayed = path.join(fixtureDir, 'overlay.mp4')
+  await run(exe, ['-hide_banner', '-loglevel', 'error', '-nostdin', '-y', '-i', fixture.mp4, '-i', fixture.png, '-filter_complex', '[1:v]scale=32:32[cam];[0:v][cam]overlay=8:8:eof_action=pass:repeatlast=0:shortest=0,format=yuv420p[v]', '-map', '[v]', '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '28', '-movflags', '+faststart', overlayed], task, env)
+  const overlayProbe = JSON.parse(await run(path.join(directory, 'ffprobe.exe'), ['-v', 'error', '-show_entries', 'stream=codec_name,width,height', '-of', 'json', overlayed], task, env))
+  if (overlayProbe.streams?.length !== 1 || overlayProbe.streams[0].codec_name !== 'h264' || overlayProbe.streams[0].width !== 160 || overlayProbe.streams[0].height !== 90) throw new Error('FFmpeg overlay+libx264 smoke failed')
+  console.log('FFmpeg exact version, GPL 2.0+, TLS defaults, 7 capability sets, PNG/GIF, MP4 copy and overlay+libx264 verified offline')
   return evidence.join('\n\n') + '\n'
 }
 async function files(directory, prefix = '') {
@@ -266,7 +270,7 @@ const manifest = JSON.parse(await readFile(path.join(downloads, manifestName), '
 if (manifest.schemaVersion !== 1 || manifest.buildId !== lock.ffmpegBuildId || manifest.revision + '-' + manifest.extraVersion !== lock.ffmpegVersion) throw new Error('FFmpeg manifest build identity mismatch')
 const runtimeName = nativeBuild?.runtimeName ?? 'fy1sync-ffmpeg-' + lock.ffmpegBuildId + '-win-x64.zip'
 const sourceName = nativeBuild?.sourceName ?? 'fy1sync-ffmpeg-' + lock.ffmpegBuildId + '-source.zip'
-const runtimeFiles = nativeBuild ? manifest.assertions.files.map(entry => entry.name).sort() : ['avcodec-63.dll', 'avfilter-12.dll', 'avformat-63.dll', 'avutil-61.dll', 'ffmpeg.exe', 'ffprobe.exe', 'swscale-10.dll']
+const runtimeFiles = manifest.assertions.files.map(entry => entry.name).sort()
 await extractManifestArchive(runtimeName, path.join(output, 'ffmpeg'), manifest, runtimeFiles)
 const ffmpegSource = await extractManifestArchive(sourceName, path.join(work, 'ffmpeg-source'), manifest)
 const provider = await extract('provider-source.tar.gz', path.join(work, 'provider'), 'bgutil-ytdlp-pot-provider-2.0.2')

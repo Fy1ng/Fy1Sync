@@ -115,7 +115,7 @@ export function linuxConfigure(lock, arch) {
   return [...lock.configure.filter(value => !omit.some(prefix => value.startsWith(prefix))),
     '--target-os=linux', `--arch=${arch === 'arm64' ? 'aarch64' : 'x86_64'}`, '--cc=/usr/bin/gcc',
     '--enable-gnutls', '--enable-protocol=dtls,udp', '--enable-pthreads', '--disable-w32threads', '--disable-asm', '--enable-pic',
-    '--extra-cflags=-fPIC -I../zlib-prefix/include', '--extra-ldflags=-L../zlib-prefix/lib']
+    '--extra-cflags=-fPIC -I../zlib-prefix/include -I../deps-prefix/include', '--extra-ldflags=-L../zlib-prefix/lib -L../deps-prefix/lib']
 }
 
 export function linuxRuntimeFiles(lock) {
@@ -138,8 +138,8 @@ export function macConfigure(lock, arch) {
     ...lock.configure.filter(value => !omit.some(prefix => value.startsWith(prefix))),
     '--target-os=darwin', `--arch=${arch === 'arm64' ? 'aarch64' : 'x86_64'}`, '--cc=/usr/bin/clang',
     '--enable-securetransport', '--enable-pthreads', '--disable-w32threads', '--disable-asm',
-    `--extra-cflags=-mmacosx-version-min=${macMinimumSystemVersion} -I../zlib-prefix/include`,
-    `--extra-ldflags=-mmacosx-version-min=${macMinimumSystemVersion} -L../zlib-prefix/lib -Wl,-rpath,@executable_path`,
+    `--extra-cflags=-mmacosx-version-min=${macMinimumSystemVersion} -I../zlib-prefix/include -I../deps-prefix/include`,
+    `--extra-ldflags=-mmacosx-version-min=${macMinimumSystemVersion} -L../zlib-prefix/lib -L../deps-prefix/lib -Wl,-rpath,@executable_path`,
     '--install-name-dir=@rpath',
   ]
 }

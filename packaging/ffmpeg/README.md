@@ -1,6 +1,6 @@
 # FFmpeg 独立构建
 
-本目录锁定精简 LGPL 共享库构建. Windows 保留独立构建入口, macOS 的 `tools:prepare` 在缺少当前架构的本地 FFmpeg 输出时调用原生构建. 构建入口不上传, 不更新已验证的 Windows 消费侧工具锁, 不改产品代码.
+本目录锁定精简 GPL-2.0+ 共享库构建 (静态链接 zlib, x264 与 dav1d, 不含 version3 或 nonfree 组件). Windows 保留独立构建入口, macOS/Linux 的 `tools:prepare` 在缺少当前架构的本地 FFmpeg 输出时调用原生构建. 构建入口不上传, 不更新已验证的 Windows 消费侧工具锁, 不改产品代码.
 
 在 Windows x64 和 Node.js 24.15.0 下运行:
 
@@ -24,7 +24,7 @@ node scripts/build-ffmpeg.mjs --build-root C:/fy1-ffmpeg-rebuild/<buildId> --out
 
 入口断言配置宏, 全部外部库, 完整能力集合, 精确版本/ABI/configure, LGPL 2.1+, TLS 默认校验, PE 普通及延迟导入, 固定 PE 时间戳和私人路径缺失. 此工具链 strip 后的 PE 时间戳为 SOURCE_DATE_EPOCH, 入口精确核对该值. 固定版本不支持 `-parsers`, 因此编译小型公共 API 探针调用 `av_parser_iterate`; 探针不进入运行归档.
 
-运行归档只含 7 个运行文件. 源码材料归档含三个原始源码包, 补丁, 锁, 构建和冒烟脚本, 配置附件, 版本/许可/能力输出及许可原文. `build-manifest.json` 记录逐文件和归档的 size/SHA256 及工具链身份. ZIP 按文件名排序, 时间戳固定为 SOURCE_DATE_EPOCH, 不保留宿主文件时间.
+运行归档只含 8 个运行文件 (含 `swresample-7.dll`). 源码材料归档含五个原始源码包 (FFmpeg, zlib, x264, dav1d, mingw-w64), 补丁, 锁, 构建和冒烟脚本, 配置附件, 版本/许可/能力输出及许可原文. `build-manifest.json` 记录逐文件和归档的 size/SHA256 及工具链身份. ZIP 按文件名排序, 时间戳固定为 SOURCE_DATE_EPOCH, 不保留宿主文件时间.
 
 本地冒烟见 `scripts/ffmpeg-smoke/README.md`. 构建日志位于中性构建目录的 `logs/`. 失败目录和下载临时文件保留供诊断; 本入口不做清理.
 
