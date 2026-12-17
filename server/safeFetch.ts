@@ -32,7 +32,7 @@ export type UrlRejection =
 
 export type UrlCheck =
   | { ok: true; url: URL; addresses: string[] }
-  | { ok: false; reason: UrlRejection; detail: string }
+  | { ok: false; reason: UrlRejection; detail: string; transient?: boolean }
 
 const ALLOWED_PROTOCOLS = new Set(['http:', 'https:'])
 const STANDARD_PORTS = new Set(['', '80', '443'])
@@ -123,11 +123,21 @@ export function checkUrlSyntax(raw: string, config: RequestPolicy): UrlCheck {
   return { ok: true, url, addresses: [] }
 }
 
-async function resolveTarget(url: URL, resolve: Resolver, proxied: boolean): Promise<UrlCheck> {
+async function resolveTarget(
+  url: URL,
+  resolve: Resolver,
+  proxied: boolean,
+  ipFamily?: 4,
+  ipFamilyStrict?: boolean,
+): Promise<UrlCheck> {
   // Resolve once and retain valid addresses for the direct connection.
   // Literal IP addresses are retained even on proxied routes so private/loopback boundaries still apply.
   const bare = url.hostname.replace(/^\[|\]$/g, '')
-  if (isIP(bare)) {
+  const literalFamily = isIP(bare)
+  if (literalFamily) {
+    if (!proxied && ipFamily === 4 && literalFamily === 6 && ipFamilyStrict) {
+      return { ok: false, reason: 'dns-failed', detail: '已启用强制 IPv4，无法直连 IPv6 地址', transient: true }
+    }
     return { ok: true, url, addresses: [bare] }
   }
   if (proxied) return { ok: true, url, addresses: [] }
@@ -140,6 +150,7 @@ async function resolveTarget(url: URL, resolve: Resolver, proxied: boolean): Pro
       ok: false,
       reason: 'dns-failed',
       detail: `域名解析失败：${error instanceof Error ? error.message : String(error)}`,
+      transient: true,
     }
   }
   if (!validAddresses(addresses)) {
@@ -147,6 +158,14 @@ async function resolveTarget(url: URL, resolve: Resolver, proxied: boolean): Pro
   }
   // Retain an immutable snapshot of this lookup, not a resolver-owned array.
   addresses = [...new Set(addresses)]
+  if (ipFamily === 4) {
+    const ipv4 = addresses.filter(address => isIP(address) === 4)
+    if (ipv4.length > 0) {
+      addresses = ipv4
+    } else if (ipFamilyStrict) {
+      return { ok: false, reason: 'dns-failed', detail: '该域名没有可用的 IPv4 地址', transient: true }
+    }
+  }
 
   return { ok: true, url, addresses }
 }
@@ -156,6 +175,7 @@ export class ProxyError extends Error {
     readonly reason: UrlRejection | 'upstream-failed',
     message: string,
     readonly status = 400,
+    readonly transient = false,
   ) {
     super(message)
     this.name = 'ProxyError'
@@ -605,9 +625,18 @@ export async function safeFetch(
         }
         check = { ok: true, url: syntax.url, addresses }
       } else {
-        check = await withSignal(() => resolveTarget(syntax.url, resolve, routeUsesRemoteDns(route)), signal)
+        check = await withSignal(
+          () => resolveTarget(
+            syntax.url,
+            resolve,
+            routeUsesRemoteDns(route),
+            route.kind === 'direct' ? route.ipFamily : undefined,
+            route.kind === 'direct' ? route.ipFamilyStrict : undefined,
+          ),
+          signal,
+        )
       }
-      if (!check.ok) throw new ProxyError(check.reason, check.detail, 403)
+      if (!check.ok) throw new ProxyError(check.reason, check.detail, 403, check.transient === true)
       // Enforce media access / private-network scope pre-check on EVERY route, including DoH directFallback.
       if (access && !media?.allowPrivate && !access.scope.permits(check.url, check.addresses, access.entry && hop === 0, false)) {
         throw new ProxyError('media-network-boundary', '自动发现的媒体资源跨到了未授权的本机或局域网来源，请手动添加该来源', 403)

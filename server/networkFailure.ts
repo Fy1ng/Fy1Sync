@@ -33,7 +33,7 @@ const FIXED_FAILURES: Record<string, { stage: StreamFailureStage; message: strin
   'connection-timeout': { stage: 'connect', message: '网络连接超时' },
   'connection-failed': { stage: 'connect', message: '网络连接失败' },
   'tls-certificate': { stage: 'connect', message: '服务器证书校验失败' },
-  'tls-failed': { stage: 'connect', message: 'TLS 连接失败' },
+  'tls-failed': { stage: 'connect', message: 'TLS 握手失败或连接被中断' },
   'proxy-resolution-failed': { stage: 'proxy', message: '无法读取系统代理设置' },
   'proxy-unreachable': { stage: 'proxy', message: '无法连接取流代理' },
   'proxy-rejected': { stage: 'proxy', message: '代理拒绝连接或认证失败' },
@@ -279,7 +279,13 @@ export function streamFailureHint(code: unknown): string | undefined {
   if (failure.code === 'proxy-unreachable') return '请在「设置 > 通用 > 网络」检查代理设置；如已关闭代理软件，请确认系统代理未残留失效地址或改用直连'
   if (failure.stage === 'proxy') return '请在「设置 > 通用 > 网络」检查代理设置'
   if (failure.code === 'dns-failed') return '请检查网络与 DNS 设置后重新载入'
-  if (failure.code === 'tls-certificate' || failure.code === 'tls-failed') return '请检查系统时间和网络证书设置后重试'
+  if (failure.code === 'tls-certificate') return '请检查系统时间和网络证书设置；如使用安全软件或代理的 HTTPS 解密，请确认根证书已受信任后重试'
+  if (failure.code === 'tls-failed') return 'TLS 握手未完成，常见于网络链路干扰或路由器透明代理未接管 IPv6；可在「设置 > 通用 > 网络 > 高级选项」开启「YouTube 直连强制使用 IPv4」，或切换代理节点后重试'
+  if (failure.code === 'connection-timeout') return '连接目标服务器超时，常见于代理异常或路由器透明代理未接管 IPv6；可在「设置 > 通用 > 网络」检查代理设置，或在「高级选项」开启「YouTube 直连强制使用 IPv4」后重试'
+  if (failure.code === 'connection-refused') return '目标服务器或本地端口拒绝了连接，请在「设置 > 通用 > 网络」检查代理与网络设置后重试'
+  if (failure.code === 'connection-failed') return '网络连接中断或目标不可达；如使用路由器透明代理，可在「设置 > 通用 > 网络 > 高级选项」开启「YouTube 直连强制使用 IPv4」，或切换代理节点后重试'
+  if (failure.code === 'http-429') return '当前网络或代理节点请求过于频繁已被限流，请切换代理节点或稍后重试'
+  if (failure.code === 'http-403') return '服务器拒绝访问（HTTP 403），可能是代理节点受限、直连 IPv4/IPv6 出口不一致或直播鉴权已失效；请尝试切换节点、在网络设置开启「YouTube 直连强制使用 IPv4」或重新载入'
   if (failure.stage === 'http') return '请确认直播仍在进行，稍后重新载入或切换片源'
   if (failure.code === 'media-format-invalid' || failure.code === 'media-codec-unsupported') return '请切换画质或使用其他可播放片源'
   if (failure.stage === 'connect') return '请检查网络设置后重新载入'
@@ -305,22 +311,28 @@ export function classifyFfmpegStderr(text: string): StreamFailure | undefined {
   return failure ? { ...failure, detail: diagnosticDetails({ stderr: text }) } : undefined
 }
 function classifyFfmpegText(text: string): StreamFailure | undefined {
-  if (/proxy.*(?:refus|reject|fail|407)|(?:refus|reject|fail).*proxy|HTTP (?:error )?407|CONNECT tunnel failed|Proxy response \([45]\d{2}\).*HTTP Tunneling/i.test(text)) {
+  if (/proxy.*(?:refus|reject|fail|407)|(?:refus|reject|fail).*proxy|HTTP (?:error )?407|CONNECT tunnel failed|Proxy response \([45]\d{2}\).*HTTP Tunneling|ProxyConnectionError|Cannot connect to proxy/i.test(text)) {
     return { stage: 'proxy', code: 'proxy-rejected', message: '代理拒绝连接或认证失败' }
   }
   const status = /(?:Server returned|HTTP error|HTTP\/\d(?:\.\d)?)[ :]+([45]\d{2})\b/i.exec(text)
   if (status) return Number(status[1]) === 407
     ? { stage: 'proxy', code: 'proxy-rejected', message: '代理拒绝连接或认证失败' } : httpFailure(Number(status[1]), undefined, 'media')
-  if (/certificate|cert verify|unable to verify|self[- ]signed/i.test(text)) {
+  if (/certificate|cert verify|unable to verify|self[- ]signed|SSLCertVerificationError|CERTIFICATE_VERIFY_FAILED|unable to get local issuer certificate|hostname mismatch|CERT_HAS_EXPIRED|DEPTH_ZERO_SELF_SIGNED_CERT|ERR_TLS_CERT_ALTNAME_INVALID/i.test(text)) {
     return { stage: 'connect', code: 'tls-certificate', message: '服务器证书校验失败' }
   }
-  if (/TLS|SSL|handshake/i.test(text)) return { stage: 'connect', code: 'tls-failed', message: 'TLS 连接失败' }
-  if (/resolve (?:host|hostname)|name or service not known|nodename nor servname|host not found|name resolution/i.test(text)) {
+  if (/SSLEOFError|UNEXPECTED_EOF_WHILE_READING|SSLZeroReturnError|SSLSyscallError|SSL_ERROR_|TLS|SSL|handshake/i.test(text)) {
+    return { stage: 'connect', code: 'tls-failed', message: 'TLS 握手失败或连接被中断' }
+  }
+  if (/resolve (?:host|hostname)|Failed to resolve|getaddrinfo failed|NameResolutionError|gaierror|Errno 1100[124]|name or service not known|nodename nor servname|host not found|name resolution/i.test(text)) {
     return { stage: 'connect', code: 'dns-failed', message: '域名解析失败' }
   }
-  if (/connection refused/i.test(text)) return { stage: 'connect', code: 'connection-refused', message: '网络连接被拒绝' }
-  if (/timed? out|timeout/i.test(text)) return { stage: 'connect', code: 'connection-timeout', message: '网络连接超时' }
-  if (/network is unreachable|no route to host|connection reset|connection aborted|broken pipe/i.test(text)) {
+  if (/connection refused|ECONNREFUSED|WinError 10061/i.test(text)) {
+    return { stage: 'connect', code: 'connection-refused', message: '网络连接被拒绝' }
+  }
+  if (/ConnectTimeoutError|ReadTimeoutError|WinError 10060|Read timed out|timed? out|timeout/i.test(text)) {
+    return { stage: 'connect', code: 'connection-timeout', message: '网络连接超时' }
+  }
+  if (/network is unreachable|no route to host|connection reset|connection aborted|broken pipe|RemoteDisconnected|ConnectionResetError|ConnectionAbortedError|NewConnectionError|Failed to establish a new connection|Max retries exceeded|ECONNRESET|ECONNABORTED|ENETUNREACH|EHOSTUNREACH|WinError 1005[14]|WinError 10065/i.test(text)) {
     return { stage: 'connect', code: 'connection-failed', message: '网络连接中断' }
   }
   if (/invalid data found when processing input|invalid (?:media|container|playlist)|error parsing (?:the )?header|moov atom not found|could not detect (?:the )?format/i.test(text)) {
@@ -399,10 +411,18 @@ function classifyNetworkDetails(error: unknown, fallbackStage: StreamFailureStag
       : { stage: 'connect', code: 'dns-failed', message: '域名解析失败' }
     if (/ECONNREFUSED/i.test(code)) return fallbackStage === 'proxy' ? unreachable()
       : { stage: 'connect', code: 'connection-refused', message: '网络连接被拒绝' }
+    if (/ERR_TLS|ERR_SSL|TLS_FAILED/i.test(code)) return streamFailureForCode('tls-failed')!
     if (/TIMEOUT|ETIMEDOUT|TimeoutError/i.test(code) || item.name === 'TimeoutError') {
       return fallbackStage === 'proxy' ? unreachable() : { stage: 'connect', code: 'connection-timeout', message: '网络连接超时' }
     }
-    if (/ERR_TLS|ERR_SSL|TLS_FAILED/i.test(code)) return streamFailureForCode('tls-failed')!
+    if (/ENETUNREACH|EHOSTUNREACH/i.test(code)) {
+      return fallbackStage === 'proxy' ? unreachable() : { stage: 'connect', code: 'connection-failed', message: '网络连接中断' }
+    }
+    if (/ECONNRESET|ECONNABORTED|UND_ERR_SOCKET/i.test(code)) {
+      return fallbackStage === 'proxy'
+        ? { stage: 'proxy', code: 'proxy-failed', message: '代理不可达或拒绝连接' }
+        : { stage: 'connect', code: 'connection-failed', message: '网络连接中断' }
+    }
     const known = streamFailureForCode(code)
     if (known) return isNonRetryableStreamFailure(known) ? { ...known, nonRetryable: true } : known
     const classified = typeof item.message === 'string' ? classifyFfmpegStderr(item.message) : undefined

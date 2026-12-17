@@ -677,6 +677,34 @@ describe('adaptive sq acquisition', () => {
     expect(error).toMatchObject({ failure: { stage: 'proxy', code: 'proxy-unreachable' } })
   })
 
+  it('classifies direct-route DNS lookup and TLS/timeout transport failures as StreamFailureError instead of unsafe-url or generic failure', async () => {
+    vi.useFakeTimers()
+    // 1. OS DNS failure must surface as connect/dns-failed, NOT adaptive-unsafe-url.
+    const dnsHarness = harness(vi.fn() as typeof fetch, {
+      resolve: async () => { throw Object.assign(new Error('getaddrinfo ENOTFOUND'), { code: 'ENOTFOUND' }) },
+    })
+    await vi.advanceTimersByTimeAsync(2_000)
+    const dnsError = await dnsHarness.pending
+    expect(dnsError).toBeInstanceOf(StreamFailureError)
+    expect(dnsError).toMatchObject({ failure: { stage: 'connect', code: 'dns-failed' } })
+
+    // 2. Direct TLS cert, TLS handshake reset, and timeout preserve their exact StreamFailureError codes.
+    for (const [causeCode, expectedCode] of [
+      ['CERT_HAS_EXPIRED', 'tls-certificate'],
+      ['ERR_TLS_HANDSHAKE_TIMEOUT', 'tls-failed'],
+      ['ETIMEDOUT', 'connection-timeout'],
+      ['ECONNRESET', 'connection-failed'],
+    ] as const) {
+      const transportHarness = harness(vi.fn(async () => {
+        throw new TypeError('fetch failed', { cause: { code: causeCode } })
+      }) as typeof fetch)
+      await vi.advanceTimersByTimeAsync(2_000)
+      const transportError = await transportHarness.pending
+      expect(transportError).toBeInstanceOf(StreamFailureError)
+      expect(transportError).toMatchObject({ failure: { stage: 'connect', code: expectedCode } })
+    }
+  })
+
   it('never lets a pending 404 hedge backup abort an in-flight primary download that succeeds', async () => {
     vi.useFakeTimers()
     let primaryAborted = false

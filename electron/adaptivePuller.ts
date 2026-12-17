@@ -1,7 +1,7 @@
 import type { NetworkContext } from '../server/networkPolicy'
-import { StreamFailureError } from '../server/networkFailure'
+import { StreamFailureError, classifyNetworkFailure } from '../server/networkFailure'
 import type { Writable } from 'node:stream'
-import { PinnedDispatcherPool, safeFetch, type Resolver } from '../server/safeFetch'
+import { PinnedDispatcherPool, ProxyError, safeFetch, type Resolver } from '../server/safeFetch'
 import type { ProxyConfig } from '../server/config'
 
 /** Signed source URLs stay in main-process memory and must never enter state or IPC. */
@@ -824,6 +824,7 @@ export async function pullAdaptive(source: AdaptiveSource, options: AdaptivePull
         if (error instanceof AdaptivePullError) {
           return error.code !== 'adaptive-request-failed' && error.code !== 'adaptive-aborted'
         }
+        if (error instanceof ProxyError && error.reason === 'dns-failed' && error.transient) return false
         return Boolean(error && typeof error === 'object' && 'reason' in error)
       }
       const runWithOptionalHedge = (): Promise<AttemptOutcome> => {
@@ -962,12 +963,25 @@ export async function pullAdaptive(source: AdaptiveSource, options: AdaptivePull
         if (priority.current === 'speculative' && cfg.extraSignal?.aborted && !signal.aborted) throw new BudgetDeferError()
         if (error instanceof StreamFailureError && attempt === maxAttempts - 1) throw error
         if (signal.aborted) throw abortError()
-        const safe = error instanceof AdaptivePullError ? error : new AdaptivePullError(
-          error && typeof error === 'object' && 'reason' in error ? 'adaptive-unsafe-url' : 'adaptive-request-failed',
-        )
-        if (pendingExhausted || (safe.code !== 'adaptive-request-failed' && safe.code !== 'adaptive-aborted')) throw safe
-        if (attempt === maxAttempts - 1) throw new AdaptivePullError('adaptive-request-failed', safe.status)
-        attempt++
+        if (error instanceof ProxyError && error.reason === 'dns-failed' && error.transient) {
+          if (attempt === maxAttempts - 1) throw new StreamFailureError(classifyNetworkFailure(error, 'connect'))
+          attempt++
+        } else {
+          const safe = error instanceof AdaptivePullError ? error : new AdaptivePullError(
+            error && typeof error === 'object' && 'reason' in error ? 'adaptive-unsafe-url' : 'adaptive-request-failed',
+          )
+          if (pendingExhausted || (safe.code !== 'adaptive-request-failed' && safe.code !== 'adaptive-aborted')) throw safe
+          if (attempt === maxAttempts - 1) {
+            if (!(error instanceof AdaptivePullError) && !(error instanceof StreamFailureError) && !request.signal.aborted) {
+              const classified = classifyNetworkFailure(error, 'resolve')
+              if (classified.stage !== 'resolve' || classified.code !== 'source-resolve-failed') {
+                throw new StreamFailureError(classified)
+              }
+            }
+            throw new AdaptivePullError('adaptive-request-failed', safe.status)
+          }
+          attempt++
+        }
       } finally { clearTimeout(timer) }
       const retryDelayMs = attempt === 1 ? FIRST_RETRY_BACKOFF_MS : Math.min(attempt, 6) * 350
       try {

@@ -334,4 +334,48 @@ describe('sanitized stream failures', () => {
     expect(tls.code).toBe('tls-certificate')
     expect(isNonRetryableStreamFailure(tls)).toBe(false)
   })
+
+  it.each([
+    ["ERROR: Unable to download webpage: <urlopen error [SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed>", 'connect', 'tls-certificate'],
+    ["ERROR: Unable to download webpage: HTTPSConnectionPool(host='www.youtube.com', port=443): Max retries exceeded (Caused by SSLError(SSLCertVerificationError(1, 'unable to get local issuer certificate')))", 'connect', 'tls-certificate'],
+    ["ERROR: Unable to download webpage: HTTPSConnectionPool(host='www.youtube.com', port=443): Max retries exceeded (Caused by SSLError(SSLEOFError(8, 'EOF occurred in violation of protocol')))", 'connect', 'tls-failed'],
+    ["ERROR: Unable to download webpage: UNEXPECTED_EOF_WHILE_READING", 'connect', 'tls-failed'],
+    ["ERROR: Unable to download webpage: Failed to resolve 'www.youtube.com' ([Errno 11001] getaddrinfo failed)", 'connect', 'dns-failed'],
+    ["ERROR: Unable to download webpage: NameResolutionError: getaddrinfo failed", 'connect', 'dns-failed'],
+    ["ERROR: Unable to download webpage: HTTPSConnectionPool(host='www.youtube.com', port=443): Max retries exceeded (Caused by ConnectTimeoutError)", 'connect', 'connection-timeout'],
+    ["ERROR: Unable to download webpage: [WinError 10060] 连接尝试失败", 'connect', 'connection-timeout'],
+    ["ERROR: Unable to download webpage: [WinError 10061] 由于目标计算机积极拒绝", 'connect', 'connection-refused'],
+    ["ERROR: Unable to download webpage: [WinError 10054] 远程主机强迫关闭了一个现有的连接", 'connect', 'connection-failed'],
+    ["ERROR: Unable to download webpage: [WinError 10051] 向一个无法连接的网络尝试了一个套接字操作", 'connect', 'connection-failed'],
+    ["ERROR: Unable to download webpage: RemoteDisconnected('Remote end closed connection without response')", 'connect', 'connection-failed'],
+    ["ERROR: Unable to download webpage: Failed to establish a new connection: [WinError 10065]", 'connect', 'connection-failed'],
+  ])('classifies Python/urllib3/Windows Winsock stderr accurately: %s', (stderr, stage, code) => {
+    const classified = classifyFfmpegStderr(stderr)
+    expect(classified).toMatchObject({ stage, code })
+    expect(classified?.message).not.toMatch(/youtube\.com|WinError|urllib3/)
+  })
+
+  it('distinguishes hints for TLS certificate, TLS handshake reset, timeout, connection reset, HTTP 403 and HTTP 429', () => {
+    const certHint = streamFailureHint('tls-certificate')
+    const tlsHint = streamFailureHint('tls-failed')
+    const timeoutHint = streamFailureHint('connection-timeout')
+    const resetHint = streamFailureHint('connection-failed')
+    const h429Hint = streamFailureHint('http-429')
+    const h403Hint = streamFailureHint('http-403')
+
+    expect(certHint).toContain('证书')
+    expect(certHint).not.toContain('IPv4')
+    expect(tlsHint).toContain('IPv6')
+    expect(tlsHint).toContain('IPv4')
+    expect(tlsHint).not.toBe(certHint)
+    expect(timeoutHint).toContain('IPv4')
+    expect(resetHint).toContain('IPv4')
+    expect(h429Hint).toContain('限流')
+    expect(h403Hint).toContain('403')
+    expect(h403Hint).toContain('IPv4')
+
+    expect(classifyNetworkFailure({ cause: { code: 'ECONNRESET' } }, 'resolve')).toMatchObject({ stage: 'connect', code: 'connection-failed' })
+    expect(classifyNetworkFailure({ cause: { code: 'EHOSTUNREACH' } }, 'resolve')).toMatchObject({ stage: 'connect', code: 'connection-failed' })
+    expect(classifyNetworkFailure({ cause: { code: 'UND_ERR_SOCKET' } }, 'resolve')).toMatchObject({ stage: 'connect', code: 'connection-failed' })
+  })
 })

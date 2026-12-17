@@ -14,7 +14,7 @@ import { hasExplicitDirectHeaders, type DirectStreamOptions } from '../src/core/
 import { isRtmpScheme, parseRtmpUrl } from '../src/core/rtmpUrl'
 import { isValidBufferRetentionSeconds } from '../src/core/types'
 import { checkUrlSyntax, ProxyError, type Resolver } from '../server/safeFetch'
-import { directNetwork, networkContext, parseCustomProxyRoute, type NetworkContext } from '../server/networkPolicy'
+import { directNetwork, networkContext, parseCustomProxyRoute, withDirectRouteIpv4, withNetworkDirectIpv4, withoutDirectRouteIpv4, withoutNetworkDirectIpv4, type NetworkContext } from '../server/networkPolicy'
 import { StreamFailureError, classifyNetworkFailure, sanitizeRefusalDetail, streamFailureForCode, type StreamFailure } from '../server/networkFailure'
 import { isExtraStreamId, isStreamId, type StreamId } from './streamIdentity'
 import { isPostPublishQualityFallbackFailure, type BufferInput, type BufferManager, type BufferResolveOptions, type BufferStartOptions, type BufferState, type BufferStreamMetadata, type StagedBuffer } from './bufferManager'
@@ -112,6 +112,8 @@ type CachedYouTubeMetadata = {
   authKey: string
   authSignal?: AbortSignal
   adaptiveExtracted: boolean
+  ipv4Preferred?: boolean
+  ipv4Strict?: boolean
 }
 const YOUTUBE_SWITCH_CACHE_TTL_MS = 10 * 60_000
 const YOUTUBE_URL_EXPIRE_MARGIN_MS = 10 * 60_000
@@ -354,6 +356,7 @@ export class Acquisition implements AcquisitionService {
     let activeCachedEntry: CachedYouTubeMetadata | undefined
     let first: ResolveResult | undefined
     let candidateAuthProof: YouTubeAuthProof | undefined
+    let candidateIpv4: { preferred: boolean; strict: boolean } | undefined
     if (cachedEntry) {
       const preCheckOk = this.isYouTubeCacheEntryLive(role, cachedEntry)
         && sameSource?.channel === cachedEntry.channel
@@ -428,6 +431,9 @@ export class Acquisition implements AcquisitionService {
                   authKey: cachedEntry.authKey,
                   authSignal: cachedEntry.authSignal,
                 }
+                candidateIpv4 = cachedEntry.ipv4Preferred
+                  ? { preferred: true, strict: Boolean(cachedEntry.ipv4Strict) }
+                  : undefined
               } else {
                 this.youtubeCache.delete(role)
               }
@@ -456,6 +462,7 @@ export class Acquisition implements AcquisitionService {
       for (let authExtractAttempt = 0; authExtractAttempt < maxAuthExtractAttempts; authExtractAttempt++) {
         capturedInfo = undefined
         candidateAuthProof = undefined
+        candidateIpv4 = undefined
         usedAdaptiveExtraction = needsAdaptiveExtraction
         const authGenBefore = this.youtubeAuthGeneration
         let youtubeAuthBefore: string | null = null
@@ -579,6 +586,9 @@ export class Acquisition implements AcquisitionService {
           }
         }
         candidateAuthProof = proof
+        candidateIpv4 = binding?.ipv4Preferred
+          ? { preferred: true, strict: binding.ipv4Strict }
+          : undefined
         break
       }
       if (!first) {
@@ -620,6 +630,9 @@ export class Acquisition implements AcquisitionService {
           authKey: fallbackAuthKey,
           authSignal: fbBinding?.authSignal,
         }
+        candidateIpv4 = fbBinding?.ipv4Preferred
+          ? { preferred: true, strict: fbBinding.ipv4Strict }
+          : undefined
         if (fbBinding?.cookiesInvalidated || !(await this.verifyYouTubeAuthProof(candidateAuthProof, network.signal, AUTH_VERIFY_TIMEOUT_MS))) {
           await abortAndReleasePending()
           return cancelled()
@@ -1195,8 +1208,12 @@ export class Acquisition implements AcquisitionService {
         }
         const runResolvedStream = resolved.stream
         let runAuthProof: YouTubeAuthProof | undefined = reuse ? candidateAuthProof : undefined
+        let runIpv4: { preferred: boolean; strict: boolean } | undefined = reuse ? candidateIpv4 : undefined
         if (!reuse && runResolvedStream.platform === 'youtube') {
           const binding = getYouTubeExtractionBinding(capturedInfo)
+          runIpv4 = binding?.ipv4Preferred
+            ? { preferred: true, strict: binding.ipv4Strict }
+            : undefined
           runAuthProof = {
             authGeneration: reconnectAuthGenBefore,
             authKey: reconnectAuthBefore,
@@ -1265,10 +1282,34 @@ export class Acquisition implements AcquisitionService {
           selection.stream = retainAdaptiveQualities(selection.stream, runResolvedStream)
         }
 
-        const cacheBoundRoute = reuse && usedYoutubeCache && activeCachedEntry
-          ? createCacheBoundNetwork(network, activeCachedEntry)
+        let activeRunIpv4Mode: 'ipv4-strict' | 'ipv4-auto' | 'default' | undefined = runIpv4?.preferred
+          ? (runIpv4.strict ? 'ipv4-strict' : 'ipv4-auto')
           : undefined
-        const baseRunNetwork = cacheBoundRoute ? cacheBoundRoute.network : network
+        const applyRunIpv4Mode = (
+          resolvedRoute: Awaited<ReturnType<NetworkContext['route']>>,
+          mode: typeof activeRunIpv4Mode,
+        ) => {
+          if (mode === 'ipv4-strict') return withDirectRouteIpv4(resolvedRoute, true)
+          if (mode === 'ipv4-auto') return withDirectRouteIpv4(resolvedRoute, false)
+          if (mode === 'default') return withoutDirectRouteIpv4(resolvedRoute)
+          return resolvedRoute
+        }
+        const needsDynamicRunIpv4 = runResolvedStream.platform === 'youtube' && (activeRunIpv4Mode !== undefined || Boolean(runResolvedStream.adaptive))
+        const routeNetworkForRun: NetworkContext = needsDynamicRunIpv4
+          ? {
+              ...network,
+              route: (targetUrl, routeOptions) => {
+                // Snapshot activeRunIpv4Mode before awaiting network.route() so an in-flight pre-refresh
+                // CDN lookup stays consistent with its verified route matcher snapshot.
+                const ipv4Snapshot = activeRunIpv4Mode
+                return network.route(targetUrl, routeOptions).then(resolvedRoute => applyRunIpv4Mode(resolvedRoute, ipv4Snapshot))
+              },
+            }
+          : network
+        const cacheBoundRoute = reuse && usedYoutubeCache && activeCachedEntry
+          ? createCacheBoundNetwork(routeNetworkForRun, activeCachedEntry)
+          : undefined
+        const baseRunNetwork = cacheBoundRoute ? cacheBoundRoute.network : routeNetworkForRun
         const runAuthAbort = runResolvedStream.platform === 'youtube' ? new AbortController() : undefined
         const runNetwork: NetworkContext = runAuthAbort && (Boolean(baseRunNetwork.media) || Boolean(runResolvedStream.adaptive) || baseRunNetwork !== network)
           ? {
@@ -1514,13 +1555,23 @@ export class Acquisition implements AcquisitionService {
             if (refreshBinding?.cookiesInvalidated || !(await this.verifyYouTubeAuthProof(refreshProof, refreshNetwork.signal, AUTH_VERIFY_TIMEOUT_MS))) {
               return undefined
             }
+            const nextRunIpv4Mode: typeof activeRunIpv4Mode = refreshBinding
+              ? (refreshBinding.ipv4Preferred ? (refreshBinding.ipv4Strict ? 'ipv4-strict' : 'ipv4-auto') : 'default')
+              : activeRunIpv4Mode
             if (cacheBoundRoute) {
               const refreshedUrls = youtubeStreamMediaUrls(refreshed.stream)
               const fixedDigest = fixedPolicyRouteDigest(network)
               const nextExtractionRouteKey = refreshBinding ? refreshBinding.extractionRouteKey : fixedDigest
               if (nextExtractionRouteKey === null) return undefined
+              const refreshRouteNetwork = nextRunIpv4Mode === 'ipv4-strict'
+                ? withNetworkDirectIpv4(network, true)
+                : nextRunIpv4Mode === 'ipv4-auto'
+                  ? withNetworkDirectIpv4(network, false)
+                  : nextRunIpv4Mode === 'default'
+                    ? withoutNetworkDirectIpv4(network)
+                    : network
               const nextRouteMap = await this.awaitWithDeadline(
-                resolveCandidateRouteMap(network, refreshedUrls),
+                resolveCandidateRouteMap(refreshRouteNetwork, refreshedUrls),
                 AUTH_VERIFY_TIMEOUT_MS,
                 refreshNetwork.signal,
               ).catch(() => null)
@@ -1532,11 +1583,14 @@ export class Acquisition implements AcquisitionService {
                 return undefined
               }
               if (!stillOwned() || refreshNetwork.signal?.aborted) return undefined
+              activeRunIpv4Mode = nextRunIpv4Mode
               cacheBoundRoute.updateBinding({
                 fixedRoute: fixedDigest !== null && !refreshBinding,
                 extractionRouteKey: nextExtractionRouteKey,
                 candidateRouteKeys: nextRouteMap,
               })
+            } else {
+              activeRunIpv4Mode = nextRunIpv4Mode
             }
             if (!stillOwned() || refreshNetwork.signal?.aborted) return undefined
             return refreshed.stream.adaptive
@@ -2792,9 +2846,10 @@ export class Acquisition implements AcquisitionService {
     const streamUrls = youtubeStreamMediaUrls(stream)
     const allUrls = youtubeInfoMediaUrls(stream, info)
     if (!streamUrls.length || !allUrls.length) return
+    const routeNetwork = binding?.ipv4Preferred ? withNetworkDirectIpv4(network, binding.ipv4Strict) : network
     const [authSnapshot, candidateRouteKeys] = await Promise.all([
       this.youtubeAuthSnapshot(),
-      resolveCandidateRouteMap(network, allUrls),
+      resolveCandidateRouteMap(routeNetwork, allUrls),
     ])
     const extractionUrl = binding?.extractionUrl
     const extractionRouteKey = binding ? binding.extractionRouteKey : fixedRouteDigest
@@ -2827,6 +2882,7 @@ export class Acquisition implements AcquisitionService {
       authGeneration: expectedAuthGeneration,
       authKey: authSnapshot.key,
       adaptiveExtracted,
+      ...(binding?.ipv4Preferred ? { ipv4Preferred: true, ipv4Strict: binding.ipv4Strict } : {}),
     })
   }
 
@@ -3537,6 +3593,7 @@ function mediaNetworkConfigKey(network: NetworkContext, extra?: MediaConfigKeyEx
       network.media?.youtubeProxyUrl ?? '',
       Boolean(network.media?.fallbackDirect),
       Boolean(network.media?.youtubePreferLowBitrate),
+      Boolean(network.media?.youtubeForceIpv4),
       extra?.preferHardwareCodecs ?? true,
       excluded,
     ]))
@@ -3559,11 +3616,14 @@ async function resolveCandidateRouteMap(network: NetworkContext, urls: readonly 
 }
 
 const DIRECT_ROUTE_DIGEST = youtubeSingleRouteDigest({ kind: 'direct' })!
+const DIRECT_IPV4_STRICT_ROUTE_DIGEST = youtubeSingleRouteDigest({ kind: 'direct', ipFamily: 4, ipFamilyStrict: true })!
 
 function fixedPolicyRouteDigest(network: NetworkContext): string | null {
   if (network === directNetwork) return DIRECT_ROUTE_DIGEST
   if (network.media?.fallbackDirect) return null
-  if (network.media?.routing === 'direct') return DIRECT_ROUTE_DIGEST
+  if (network.media?.routing === 'direct') {
+    return network.media.youtubeForceIpv4 ? DIRECT_IPV4_STRICT_ROUTE_DIGEST : DIRECT_ROUTE_DIGEST
+  }
   const fixedProxy = network.media?.routing === 'custom'
     ? network.media.proxyUrl
     : network.media?.routing === 'platform'

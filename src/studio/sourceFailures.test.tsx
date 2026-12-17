@@ -422,4 +422,31 @@ describe('source failure explanations', () => {
       }
     }
   })
+
+  it('offers network settings and plain retry (never yt-dlp update) for YouTube network, TLS, and HTTP 403/429 failures', () => {
+    const idleLoad = { busy: false, staleBuffer: null, problem: null, notes: [], login: null, signedIn: false, loggingIn: false, updatingTool: false }
+    for (const [stage, reason] of [
+      ['connect', 'connection-timeout'],
+      ['connect', 'connection-failed'],
+      ['connect', 'tls-failed'],
+      ['connect', 'tls-certificate'],
+      ['connect', 'dns-failed'],
+      ['http', 'http-403'],
+      ['http', 'http-429'],
+      ['resolve', 'connection-timeout'],
+    ] as const) {
+      const actions = deriveProblemActions({
+        code: 'upstream-error',
+        stage,
+        reason,
+        platform: 'youtube',
+        message: '连接失败',
+      }, null, idleLoad)
+      expect(actions).toMatchObject({
+        canOpenNetwork: true,
+        canUpdateYtDlp: false,
+        canRetryPlain: true,
+      })
+    }
+  })
 })

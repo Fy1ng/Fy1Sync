@@ -4,7 +4,8 @@ import path from 'node:path'
 import { EventEmitter } from 'node:events'
 import type { ChildProcess, spawn } from 'node:child_process'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { YOUTUBE_METADATA_TEMPLATE, YtDlpRunner, type YtDlpDiagnostic } from './ytdlp'
+import { getYouTubeExtractionBinding, YOUTUBE_METADATA_TEMPLATE, youtubeSingleRouteDigest, YtDlpRunner, type YtDlpDiagnostic } from './ytdlp'
+import { createDirectIpv4Controller } from '../server/directIpv4Probe'
 import { CookieStore } from './cookies'
 import { locateYouTubePotProvider } from './toolLocator'
 import adaptiveFixture from '../server/platforms/fixtures/youtube-adaptive-live.json'
@@ -1390,5 +1391,295 @@ describe('optional yt-dlp PO token script integration', () => {
     } finally {
       fs.rmSync(dir, { recursive: true, force: true })
     }
+  })
+
+  it('passes --force-ipv4 on direct YouTube runs when manually enabled, never on proxy routes or Huya', async () => {
+    const calls: Array<{ args: string[] }> = []
+    const cookies = { withTemporaryCookies: vi.fn(async (_p, cb) => cb(undefined)) }
+    const runner = new YtDlpRunner({
+      electronPath: '/electron.exe',
+      networkRuntimePath: '/application/runtime/network-runtime.cjs',
+      cookies,
+      spawn: vi.fn((_exec, args) => {
+        calls.push({ args: [...args] })
+        const child = Object.assign(new EventEmitter(), { stdout: new EventEmitter(), stderr: new EventEmitter(), kill: vi.fn() }) as unknown as ChildProcess
+        queueMicrotask(() => {
+          child.stdout!.emit('data', metadataOutput(adaptiveFixture))
+          child.emit('close', 0)
+        })
+        return child
+      }) as unknown as typeof spawn,
+    })
+
+    const forceMedia = { ...DEFAULT_MEDIA_NETWORK, youtubeForceIpv4: true }
+    // 1. Direct YouTube route receives --force-ipv4 and records strict IPv4 extraction binding.
+    const directInfo = await runner.resolve('https://www.youtube.com/watch?v=abcdefghijk', false, {
+      route: async () => ({ kind: 'direct' }),
+      media: forceMedia,
+    })
+    expect(calls[0]!.args).toContain('--force-ipv4')
+    expect(getYouTubeExtractionBinding(directInfo)).toMatchObject({
+      ipv4Preferred: true,
+      ipv4Strict: true,
+      extractionRouteKey: youtubeSingleRouteDigest({ kind: 'direct', ipFamily: 4, ipFamilyStrict: true }),
+    })
+
+    // 2. Proxied YouTube route NEVER receives --force-ipv4 even if youtubeForceIpv4 is enabled.
+    const proxyInfo = await runner.resolve('https://www.youtube.com/watch?v=abcdefghijk', false, {
+      route: async () => ({ kind: 'http', proxyUrl: 'http://127.0.0.1:7890/' }),
+      media: forceMedia,
+    })
+    expect(calls[1]!.args).not.toContain('--force-ipv4')
+    expect(getYouTubeExtractionBinding(proxyInfo)).toMatchObject({ ipv4Preferred: false, ipv4Strict: false })
+
+    // 3. Huya direct route NEVER receives --force-ipv4.
+    await runner.resolve('https://www.huya.com/123456', false, {
+      route: async () => ({ kind: 'direct' }),
+      media: forceMedia,
+    })
+    expect(calls[2]!.args).not.toContain('--force-ipv4')
+  })
+
+  it('auto-detects broken IPv6 via fast probe and post-failure fallback, while never retrying tls-certificate or bot-check', async () => {
+    const url = 'https://www.youtube.com/watch?v=abcdefghijk'
+    const cookies = { withTemporaryCookies: vi.fn(async (_p, cb) => cb(undefined)) }
+
+    // Case 1: Fast probe detects IPv6-first dual-stack where IPv6 fails and IPv4 succeeds -> first attempt uses --force-ipv4.
+    const probeController = createDirectIpv4Controller({
+      resolve: async () => ['2607:f8b0::200e', '142.250.72.142'],
+      probeTls: async address => address === '142.250.72.142',
+    })
+    const probeArgs: string[][] = []
+    const probeRunner = new YtDlpRunner({
+      electronPath: '/electron.exe',
+      networkRuntimePath: '/application/runtime/network-runtime.cjs',
+      cookies,
+      directIpv4: probeController,
+      spawn: vi.fn((_exec, args) => {
+        probeArgs.push([...args])
+        const child = Object.assign(new EventEmitter(), { stdout: new EventEmitter(), stderr: new EventEmitter(), kill: vi.fn() }) as unknown as ChildProcess
+        queueMicrotask(() => {
+          child.stdout!.emit('data', metadataOutput(adaptiveFixture))
+          child.emit('close', 0)
+        })
+        return child
+      }) as unknown as typeof spawn,
+    })
+    const probedInfo = await probeRunner.resolve(url, false, { route: async () => ({ kind: 'direct' }) })
+    expect(probeArgs).toHaveLength(1)
+    expect(probeArgs[0]).toContain('--force-ipv4')
+    expect(probeController.isPreferred()).toBe(true)
+    expect(getYouTubeExtractionBinding(probedInfo)).toMatchObject({
+      ipv4Preferred: true,
+      ipv4Strict: false,
+      extractionRouteKey: youtubeSingleRouteDigest({ kind: 'direct', ipFamily: 4 }),
+    })
+
+    // Case 2: Probe skipped (IPv4-first), then yt-dlp fails with Winsock 10054 reset -> retries once with --force-ipv4 and caches preference.
+    const fallbackController = createDirectIpv4Controller({
+      resolve: async () => ['142.250.72.142', '2607:f8b0::200e'],
+      probeTls: async () => false,
+    })
+    const fallbackArgs: string[][] = []
+    const fallbackRunner = new YtDlpRunner({
+      electronPath: '/electron.exe',
+      networkRuntimePath: '/application/runtime/network-runtime.cjs',
+      cookies,
+      directIpv4: fallbackController,
+      spawn: vi.fn((_exec, args) => {
+        fallbackArgs.push([...args])
+        const attempt = fallbackArgs.length
+        const child = Object.assign(new EventEmitter(), { stdout: new EventEmitter(), stderr: new EventEmitter(), kill: vi.fn() }) as unknown as ChildProcess
+        queueMicrotask(() => {
+          if (attempt === 1) {
+            child.stderr!.emit('data', Buffer.from('ERROR: Unable to download webpage: [WinError 10054] 远程主机强迫关闭了一个现有的连接\n'))
+            child.emit('close', 1)
+          } else {
+            child.stdout!.emit('data', metadataOutput(adaptiveFixture))
+            child.emit('close', 0)
+          }
+        })
+        return child
+      }) as unknown as typeof spawn,
+    })
+    const recoveredInfo = await fallbackRunner.resolve(url, false, { route: async () => ({ kind: 'direct' }) })
+    expect(fallbackArgs).toHaveLength(2)
+    expect(fallbackArgs[0]).not.toContain('--force-ipv4')
+    expect(fallbackArgs[1]).toContain('--force-ipv4')
+    expect(fallbackController.isPreferred()).toBe(true)
+    expect(getYouTubeExtractionBinding(recoveredInfo)).toMatchObject({
+      ipv4Preferred: true,
+      ipv4Strict: false,
+      extractionRouteKey: youtubeSingleRouteDigest({ kind: 'direct', ipFamily: 4 }),
+    })
+
+    // Case 3: tls-certificate and bot-check MUST NOT trigger IPv4 retry.
+    for (const [stderr, expected] of [
+      ['ERROR: Unable to download webpage: [SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed\n', { failure: { stage: 'connect', code: 'tls-certificate' } }],
+      ['ERROR: [youtube] abcdefghijk: Sign in to confirm you are not a bot\n', { code: 'bot-check' }],
+    ] as const) {
+      const noRetryController = createDirectIpv4Controller({
+        resolve: async () => ['142.250.72.142', '2607:f8b0::200e'],
+        probeTls: async () => false,
+      })
+      const noRetryCalls: string[][] = []
+      const noRetryRunner = new YtDlpRunner({
+        electronPath: '/electron.exe',
+        networkRuntimePath: '/application/runtime/network-runtime.cjs',
+        cookies,
+        directIpv4: noRetryController,
+        spawn: vi.fn((_exec, args) => {
+          noRetryCalls.push([...args])
+          const child = Object.assign(new EventEmitter(), { stdout: new EventEmitter(), stderr: new EventEmitter(), kill: vi.fn() }) as unknown as ChildProcess
+          queueMicrotask(() => {
+            child.stderr!.emit('data', Buffer.from(stderr))
+            child.emit('close', 1)
+          })
+          return child
+        }) as unknown as typeof spawn,
+      })
+      await expect(noRetryRunner.resolve(url, false, { route: async () => ({ kind: 'direct' }) })).rejects.toMatchObject(expected)
+      expect(noRetryCalls).toHaveLength(1)
+      expect(noRetryController.isPreferred()).toBe(false)
+    }
+  })
+
+  it.each([
+    ["ERROR: Unable to download webpage: Failed to resolve 'www.youtube.com' ([Errno 11001] getaddrinfo failed)", 'connect', 'dns-failed'],
+    ["ERROR: Unable to download webpage: HTTPSConnectionPool(host='www.youtube.com', port=443): Max retries exceeded (Caused by SSLError(SSLEOFError(8, 'UNEXPECTED_EOF_WHILE_READING')))", 'connect', 'tls-failed'],
+    ["ERROR: Unable to download webpage: [WinError 10054] 远程主机强迫关闭了一个现有的连接", 'connect', 'connection-failed'],
+    ["ERROR: Unable to download webpage: [WinError 10060] 连接尝试失败", 'connect', 'connection-timeout'],
+  ])('classifies Windows/Python yt-dlp transport stderr as StreamFailureError without plain fallback: %s', async (stderr, stage, code) => {
+    vi.mocked(locateYouTubePotProvider).mockResolvedValue({ pluginDir: '/private/provider/plugin', serverHome: '/private/provider/server' })
+    const calls: string[][] = []
+    const cookies = { withTemporaryCookies: vi.fn(async (_p, cb) => cb(undefined)) }
+    const runner = new YtDlpRunner({
+      electronPath: '/electron.exe',
+      networkRuntimePath: '/application/runtime/network-runtime.cjs',
+      cookies,
+      spawn: vi.fn((_exec, args) => {
+        calls.push([...args])
+        const child = Object.assign(new EventEmitter(), { stdout: new EventEmitter(), stderr: new EventEmitter(), kill: vi.fn() }) as unknown as ChildProcess
+        queueMicrotask(() => {
+          child.stderr!.emit('data', Buffer.from(`${stderr}\n`))
+          child.emit('close', 1)
+        })
+        return child
+      }) as unknown as typeof spawn,
+    })
+    await expect(runner.resolve('https://www.youtube.com/watch?v=abcdefghijk', true, { route: async () => ({ kind: 'direct' }) }))
+      .rejects.toMatchObject({ name: 'StreamFailureError', failure: { stage, code } })
+    expect(calls).toHaveLength(1)
+  })
+
+  it('drops stale auto IPv4 preference on IPv6-only networks or failed IPv4 retries, and blocks stale generation writes', async () => {
+    const url = 'https://www.youtube.com/watch?v=abcdefghijk'
+    const cookies = { withTemporaryCookies: vi.fn(async (_p, cb) => cb(undefined)) }
+
+    // 1. Auto preference was cached while dual-stack, then network changes to IPv6-only:
+    //    yt-dlp clears stale preference and runs directly without --force-ipv4.
+    let dnsRecords = ['2607:f8b0::200e']
+    const ipv6OnlyController = createDirectIpv4Controller({
+      resolve: async () => dnsRecords,
+      probeTls: async () => false,
+    })
+    ipv6OnlyController.markPreferred()
+    expect(ipv6OnlyController.isPreferred()).toBe(true)
+    const ipv6OnlyArgs: string[][] = []
+    const ipv6OnlyRunner = new YtDlpRunner({
+      electronPath: '/electron.exe',
+      networkRuntimePath: '/application/runtime/network-runtime.cjs',
+      cookies,
+      directIpv4: ipv6OnlyController,
+      spawn: vi.fn((_exec, args) => {
+        ipv6OnlyArgs.push([...args])
+        const child = Object.assign(new EventEmitter(), { stdout: new EventEmitter(), stderr: new EventEmitter(), kill: vi.fn() }) as unknown as ChildProcess
+        queueMicrotask(() => {
+          child.stdout!.emit('data', metadataOutput(adaptiveFixture))
+          child.emit('close', 0)
+        })
+        return child
+      }) as unknown as typeof spawn,
+    })
+    const ipv6Info = await ipv6OnlyRunner.resolve(url, false, { route: async () => ({ kind: 'direct', ipFamily: 4 }) })
+    expect(ipv6OnlyArgs).toHaveLength(1)
+    expect(ipv6OnlyArgs[0]).not.toContain('--force-ipv4')
+    expect(ipv6OnlyController.isPreferred()).toBe(false)
+    expect(getYouTubeExtractionBinding(ipv6Info)).toMatchObject({
+      ipv4Preferred: false,
+      ipv4Strict: false,
+      extractionRouteKey: youtubeSingleRouteDigest({ kind: 'direct' }),
+    })
+
+    // 2. Cached auto IPv4 fails on direct transport reset -> clears stale preference and retries once without --force-ipv4.
+    dnsRecords = ['142.250.72.142', '2607:f8b0::200e']
+    const staleAutoController = createDirectIpv4Controller({
+      resolve: async () => dnsRecords,
+      probeTls: async () => false,
+    })
+    staleAutoController.markPreferred()
+    const staleAutoArgs: string[][] = []
+    const staleAutoRunner = new YtDlpRunner({
+      electronPath: '/electron.exe',
+      networkRuntimePath: '/application/runtime/network-runtime.cjs',
+      cookies,
+      directIpv4: staleAutoController,
+      spawn: vi.fn((_exec, args) => {
+        staleAutoArgs.push([...args])
+        const attempt = staleAutoArgs.length
+        const child = Object.assign(new EventEmitter(), { stdout: new EventEmitter(), stderr: new EventEmitter(), kill: vi.fn() }) as unknown as ChildProcess
+        queueMicrotask(() => {
+          if (attempt === 1) {
+            child.stderr!.emit('data', Buffer.from('ERROR: Unable to download webpage: [WinError 10051] 向一个无法连接的网络尝试了一个套接字操作\n'))
+            child.emit('close', 1)
+          } else {
+            child.stdout!.emit('data', metadataOutput(adaptiveFixture))
+            child.emit('close', 0)
+          }
+        })
+        return child
+      }) as unknown as typeof spawn,
+    })
+    const staleRecovered = await staleAutoRunner.resolve(url, false, { route: async () => ({ kind: 'direct', ipFamily: 4 }) })
+    expect(staleAutoArgs).toHaveLength(2)
+    expect(staleAutoArgs[0]).toContain('--force-ipv4')
+    expect(staleAutoArgs[1]).not.toContain('--force-ipv4')
+    expect(staleAutoController.isPreferred()).toBe(false)
+    expect(getYouTubeExtractionBinding(staleRecovered)).toMatchObject({
+      ipv4Preferred: false,
+      ipv4Strict: false,
+      extractionRouteKey: youtubeSingleRouteDigest({ kind: 'direct' }),
+    })
+
+    // 3. Concurrent invalidate() while a post-failure IPv4 retry is in flight must not let the stale retry re-populate preference.
+    const raceController = createDirectIpv4Controller({
+      resolve: async () => ['142.250.72.142', '2607:f8b0::200e'],
+      probeTls: async () => false,
+    })
+    let raceAttempt = 0
+    const raceRunner = new YtDlpRunner({
+      electronPath: '/electron.exe',
+      networkRuntimePath: '/application/runtime/network-runtime.cjs',
+      cookies,
+      directIpv4: raceController,
+      spawn: vi.fn(() => {
+        raceAttempt++
+        const child = Object.assign(new EventEmitter(), { stdout: new EventEmitter(), stderr: new EventEmitter(), kill: vi.fn() }) as unknown as ChildProcess
+        queueMicrotask(() => {
+          if (raceAttempt === 1) {
+            child.stderr!.emit('data', Buffer.from('ERROR: Unable to download webpage: [WinError 10054] 远程主机强迫关闭了一个现有的连接\n'))
+            child.emit('close', 1)
+          } else {
+            raceController.invalidate()
+            child.stdout!.emit('data', metadataOutput(adaptiveFixture))
+            child.emit('close', 0)
+          }
+        })
+        return child
+      }) as unknown as typeof spawn,
+    })
+    await raceRunner.resolve(url, false, { route: async () => ({ kind: 'direct' }) })
+    expect(raceAttempt).toBe(2)
+    expect(raceController.isPreferred()).toBe(false)
   })
 })

@@ -1,6 +1,7 @@
 import { systemProxyMode } from './systemProxy'
 import { DEBUG_BUILD } from '../src/core/buildMode'
 import { NetworkPolicy, installNetworkPolicy } from '../server/networkPolicy'
+import { createDirectIpv4Controller, runWithDirectIpv4Fallback } from '../server/directIpv4Probe'
 import { NetworkPreferences } from './networkPreferences'
 import { installExternalNavigation } from './externalNavigation'
 import { createPopoutBoundsStore, createSecondaryPopoutController, parsePopoutWindowControlAction, SECONDARY_POPOUT_PATH, type SecondaryPopoutController } from './secondaryPopout'
@@ -419,6 +420,7 @@ async function start(): Promise<void> {
       })
     },
   })
+  const youtubeDirectIpv4 = createDirectIpv4Controller()
   const network = new NetworkPolicy(
     url => session.defaultSession.resolveProxy(url),
     preferences.domesticRouting,
@@ -427,6 +429,7 @@ async function start(): Promise<void> {
     systemProxyMode,
     preferences.mediaOptions,
     preferences.unavailableCredentials,
+    youtubeDirectIpv4,
   )
   preferences.attach(network)
   installNetworkPolicy(network)
@@ -615,11 +618,24 @@ async function start(): Promise<void> {
       delete headers.cookie
       delete headers.authorization
     }
-    const result = await safeFetch(url, { ...proxy, hosts: [target.hostname], maxRedirects: 0 }, {
-      method: init.method, headers, ...(typeof init.body === 'string' ? { body: init.body } : {}),
-      signal: init.signal ?? undefined, manualRedirect: true, network: network.context(platform),
+    const requestPolicy = { ...proxy, hosts: [target.hostname], maxRedirects: 0 }
+    const requestOptions = {
+      method: init.method,
+      headers,
+      ...(typeof init.body === 'string' ? { body: init.body } : {}),
+      signal: init.signal ?? undefined,
+      manualRedirect: true,
       ...(platform === 'youtube' ? { maxHeaderSize: 256 * 1024 } : {}),
-    })
+    }
+    const result = platform === 'youtube'
+      ? await runWithDirectIpv4Fallback({
+          url,
+          network: network.youtubeAuthContext(),
+          directIpv4: youtubeDirectIpv4,
+          signal: init.signal ?? undefined,
+          run: authNetwork => safeFetch(url, requestPolicy, { ...requestOptions, network: authNetwork }),
+        })
+      : await safeFetch(url, requestPolicy, { ...requestOptions, network: network.context(platform) })
     return result.response
   }, bytes => {
     const image = nativeImage.createFromBuffer(Buffer.from(bytes))
@@ -921,6 +937,7 @@ async function start(): Promise<void> {
   })
   const youtubeDiagnostics: YtDlpDiagnostic[] = []
   const ytdlp = new YtDlpRunner({ electronPath: process.execPath, networkRuntimePath, cookies: logins, settings: toolSettings, toolContext,
+    directIpv4: youtubeDirectIpv4,
     diagnostic: e2e ? event => { youtubeDiagnostics.push(event); if (youtubeDiagnostics.length > 100) youtubeDiagnostics.shift() } : undefined,
   })
   const bufferDiagnostics: unknown[] = []

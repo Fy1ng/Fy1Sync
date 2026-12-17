@@ -903,25 +903,26 @@ describe('persistent domestic network preferences', () => {
     expect(reconstructed).toBe('2026-12-12T10:00:00.000Z [WARN] network-preferences-storage {"stage":"parse","reason":"invalid-json"}')
   })
 
-  it('persists twitchDirectSegments and youtubePreferLowBitrate in the single atomic file and omits false defaults', async () => {
+  it('persists twitchDirectSegments, youtubePreferLowBitrate and youtubeForceIpv4 in the single atomic file and omits false defaults', async () => {
     const location = await directory()
     const preferences = await NetworkPreferences.open(location)
     const saved = await preferences.patch({
-      media: { twitchDirectSegments: true, youtubePreferLowBitrate: true },
+      media: { twitchDirectSegments: true, youtubePreferLowBitrate: true, youtubeForceIpv4: true },
     })
-    expect(saved.media).toMatchObject({ twitchDirectSegments: true, youtubePreferLowBitrate: true })
+    expect(saved.media).toMatchObject({ twitchDirectSegments: true, youtubePreferLowBitrate: true, youtubeForceIpv4: true })
     expect(await readdir(location)).toEqual(['network-preferences.json'])
     const onDisk = JSON.parse(await readFile(path.join(location, 'network-preferences.json'), 'utf8'))
-    expect(onDisk.media).toMatchObject({ twitchDirectSegments: true, youtubePreferLowBitrate: true })
+    expect(onDisk.media).toMatchObject({ twitchDirectSegments: true, youtubePreferLowBitrate: true, youtubeForceIpv4: true })
 
     const reloaded = await NetworkPreferences.open(location)
-    expect(reloaded.mediaOptions()).toMatchObject({ twitchDirectSegments: true, youtubePreferLowBitrate: true })
+    expect(reloaded.mediaOptions()).toMatchObject({ twitchDirectSegments: true, youtubePreferLowBitrate: true, youtubeForceIpv4: true })
 
-    await reloaded.patch({ media: { twitchDirectSegments: false, youtubePreferLowBitrate: false } })
+    await reloaded.patch({ media: { twitchDirectSegments: false, youtubePreferLowBitrate: false, youtubeForceIpv4: false } })
     expect(reloaded.mediaOptions()).toEqual(DEFAULT_MEDIA_NETWORK)
     const cleared = JSON.parse(await readFile(path.join(location, 'network-preferences.json'), 'utf8'))
     expect('twitchDirectSegments' in cleared.media).toBe(false)
     expect('youtubePreferLowBitrate' in cleared.media).toBe(false)
+    expect('youtubeForceIpv4' in cleared.media).toBe(false)
     expect(await readdir(location)).toEqual(['network-preferences.json'])
   })
 
@@ -934,6 +935,9 @@ describe('persistent domestic network preferences', () => {
     { youtubePreferLowBitrate: 'false' },
     { youtubePreferLowBitrate: 0 },
     { youtubePreferLowBitrate: null },
+    { youtubeForceIpv4: 'true' },
+    { youtubeForceIpv4: 1 },
+    { youtubeForceIpv4: null },
   ])('rejects invalid non-boolean optional flags %j without silently stripping them', async invalid => {
     const location = await directory()
     const preferences = await NetworkPreferences.open(location)
