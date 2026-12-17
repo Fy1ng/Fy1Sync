@@ -1803,6 +1803,16 @@ function StudioView({ settingsAt, setSettingsAt, giftOpen, setGiftOpen, giftBusy
                 <CaptureControls
                   source={() => session.engine.element(session.snapshot.mainRole)}
                   cameraOverlayActive={showCameraOverlay && Boolean(camera.config?.enabled)}
+                  cameraConfig={camera.config}
+                  sampleAnchors={() => {
+                    const pair = session.engine.castAnchorPair(undefined, { allowMicroRateNudge: true })
+                    if (pair) return { official: pair.official, commentary: pair.commentary }
+                    const official = session.engine.castAnchor('official', { allowMicroRateNudge: true })
+                    const commentary = session.engine.castAnchor('commentary', { allowMicroRateNudge: true })
+                    if (!official && !commentary) return undefined
+                    return { ...(official ? { official } : {}), ...(commentary ? { commentary } : {}) }
+                  }}
+                  onOpenCaptureSettings={() => setSettingsAt({ section: 'general', general: 'playback' })}
                   getFrameState={() => {
                     const current = session.snapshot
                     const cam = recordingCameraRef.current

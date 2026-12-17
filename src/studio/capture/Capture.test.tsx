@@ -9,6 +9,8 @@ import type { StreamSyncerBridge } from '../../../electron/contracts'
 import type { FeatureEvent } from '../../../electron/featureContracts'
 import { Session } from '../../app/session'
 import { SessionProvider } from '../../app/SessionContext'
+import { DEFAULT_RECORDING_PREFERENCES, type RecordingPreferences } from '../../core/recordingLayout'
+import type { CacheRecordingJobView } from '../../../electron/recordingManager'
 import { CaptureControls, CaptureSettings } from './Capture'
 
 vi.mock('../../media/frameCapture', () => ({
@@ -19,17 +21,23 @@ type Call = { method: string; args: unknown }
 let calls: Call[] = []
 let listeners: Array<(event: FeatureEvent) => void> = []
 let enabled = true
+let preferences: RecordingPreferences = { ...DEFAULT_RECORDING_PREFERENCES }
+let cacheRecording: CacheRecordingJobView | null = null
+let cacheAvailable = false
 let appendDelay = 0
 let hangAppend = false
 let inFlight = 0
 let maxInFlight = 0
 
-const state = () => ({ settings: { version: 1, enabled }, recordings: [], videoRecordings: [] })
+const state = () => ({ settings: { version: 2 as const, enabled, preferences: { ...preferences } }, recordings: [], videoRecordings: [], cacheRecording })
 
 beforeEach(() => {
   calls = []
   listeners = []
   enabled = true
+  preferences = { ...DEFAULT_RECORDING_PREFERENCES }
+  cacheRecording = null
+  cacheAvailable = false
   appendDelay = 0
   hangAppend = false
   inFlight = 0
@@ -40,6 +48,70 @@ beforeEach(() => {
       switch (method) {
         case 'getCaptureState': return { ok: true, value: state() }
         case 'setCaptureEnabled': enabled = (args as { enabled: boolean }).enabled; return { ok: true, value: state() }
+        case 'setCapturePreferences': preferences = { ...preferences, ...(args as Partial<RecordingPreferences>) }; return { ok: true, value: state() }
+        case 'chooseCaptureSaveDirectory': return { ok: true, value: { status: 'selected', path: 'C:/Recordings' } }
+        case 'startCacheRecording': {
+          if (!cacheAvailable) return { ok: false, code: 'buffer-unavailable', message: '当前播放源未启用本地回看缓存' }
+          cacheRecording = {
+            id: 'c1',
+            mode: 'live',
+            phase: 'recording',
+            videoRole: 'official',
+            audioRole: 'commentary',
+            cameraAvailable: true,
+            cameraCrop: { x: 0.7, y: 0.7, w: 0.25, h: 0.25 },
+            defaultCameraLayout: { enabled: true, x: 0.02, y: 0.7, width: 0.22, radius: 10, border: 2 },
+            durationSeconds: 4.5,
+            bytes: 2 * 1024 * 1024,
+            notice: null,
+            exportProgress: null,
+            videoProbe: { width: 1920, height: 1080, fps: 60, codec: 'h264' },
+            audioProbe: { codec: 'aac' },
+            commentaryProbe: { width: 1920, height: 1080, sar: 1, codec: 'h264' },
+            createdAt: Date.now() - 4000,
+          }
+          return { ok: true, value: cacheRecording }
+        }
+        case 'stopCacheRecording': {
+          cacheRecording = cacheRecording ? { ...cacheRecording, phase: 'ready', durationSeconds: 12 } : null
+          return { ok: true, value: cacheRecording }
+        }
+        case 'createReplayClip': {
+          const secs = (args as { seconds: number }).seconds
+          cacheRecording = {
+            id: 'clip-1',
+            mode: 'replay-clip',
+            phase: 'ready',
+            videoRole: 'official',
+            audioRole: 'commentary',
+            cameraAvailable: true,
+            cameraCrop: { x: 0.7, y: 0.7, w: 0.25, h: 0.25 },
+            defaultCameraLayout: { enabled: true, x: 0.02, y: 0.7, width: 0.22, radius: 10, border: 2 },
+            durationSeconds: secs,
+            bytes: 4 * 1024 * 1024,
+            notice: null,
+            exportProgress: null,
+            videoProbe: { width: 1920, height: 1080, fps: 60, codec: 'h264' },
+            audioProbe: { codec: 'aac' },
+            commentaryProbe: { width: 1920, height: 1080, sar: 1, codec: 'h264' },
+            createdAt: Date.now(),
+          }
+          return { ok: true, value: cacheRecording }
+        }
+        case 'getRecordingPreviewFrames': return {
+          ok: true,
+          value: {
+            timeSeconds: (args as { timeSeconds: number }).timeSeconds,
+            main: { width: 4, height: 4, rgba: new Uint8Array(64) },
+            camera: { width: 2, height: 2, rgba: new Uint8Array(16) },
+          },
+        }
+        case 'exportCacheRecording': {
+          cacheRecording = null
+          const overrides = (args as { overrides?: { camera?: { enabled?: boolean } } }).overrides
+          return { ok: true, value: { status: 'saved', path: 'C:/out.mp4', lossless: overrides?.camera?.enabled === false } }
+        }
+        case 'discardCacheRecording': cacheRecording = null; return { ok: true, value: { discarded: true } }
         case 'savePlaybackScreenshot': return { ok: true, value: { status: 'cancelled', path: null } }
         case 'beginGifRecording': return { ok: true, value: { id: 'g1', frames: 0, maxFrames: 3, options: args, phase: 'recording' } }
         case 'appendGifFrame': {
@@ -228,15 +300,74 @@ describe('CaptureControls', () => {
 
     render(<CaptureControls source={() => video} cameraOverlayActive />)
     await openCaptureMenu()
-    const cameraToggle = screen.getByRole('switch', { name: '包含主播摄像头小窗' })
+    const cameraToggle = screen.getByRole('switch', { name: '默认包含框选后的摄像头' })
     expect(cameraToggle).toBeChecked()
     fireEvent.click(screen.getByRole('button', { name: '开始录屏' }))
-    await screen.findByText('录屏中')
+    await screen.findByText('实时录屏中')
     fireEvent.click(screen.getByRole('button', { name: '停止并保存' }))
     await waitFor(() => expect(methods()).toContain('finishVideoRecording'))
     expect(calls.find(c => c.method === 'beginVideoRecording')?.args).toEqual({ format: 'mp4' })
     expect(calls.filter(c => c.method === 'appendVideoChunk')).toHaveLength(1)
     expect(await screen.findByText('录屏已保存')).toBeInTheDocument()
+  })
+
+  it('starts cache-backed recording, opens export preview modal, customizes camera corner, and exports MP4', async () => {
+    cacheAvailable = true
+    const createElement = document.createElement.bind(document)
+    vi.spyOn(document, 'createElement').mockImplementation(((tag: string, options?: ElementCreationOptions) => {
+      const el = createElement(tag, options)
+      if (tag === 'canvas') {
+        Object.assign(el, { getContext: () => ({ putImageData: vi.fn() }) })
+      }
+      return el
+    }) as typeof document.createElement)
+    vi.stubGlobal('ImageData', class FakeImageData { constructor(public data: Uint8ClampedArray, public width: number, public height: number) {} })
+
+    render(
+      <CaptureControls
+        source={() => video}
+        cameraOverlayActive
+        cameraConfig={{ crop: { x: 0.7, y: 0.7, w: 0.25, h: 0.25 }, window: { x: 0.02, y: 0.7, width: 0.22, radius: 10, border: 2 }, enabled: true, updatedAt: 1 }}
+      />,
+    )
+    await openCaptureMenu()
+    fireEvent.click(screen.getByRole('button', { name: '开始录屏' }))
+    await screen.findByText('缓存无损录屏中')
+    fireEvent.click(screen.getByRole('button', { name: '停止并预览导出' }))
+    const dialog = await screen.findByRole('dialog', { name: '导出录屏' })
+    expect(within(dialog).getByText(/FFmpeg 合成导出/)).toBeInTheDocument()
+    // Snap camera to top-right corner and export
+    fireEvent.click(within(dialog).getByRole('button', { name: '右上' }))
+    fireEvent.click(within(dialog).getByRole('button', { name: '合成导出 MP4' }))
+    await waitFor(() => expect(methods()).toContain('exportCacheRecording'))
+    const exportCall = calls.find(c => c.method === 'exportCacheRecording')?.args as { id: string; overrides: { camera: { x: number; y: number; enabled: boolean } } }
+    expect(exportCall.id).toBe('c1')
+    expect(exportCall.overrides.camera.enabled).toBe(true)
+    expect(exportCall.overrides.camera.x).toBeGreaterThan(0.7)
+    expect(exportCall.overrides.camera.y).toBeLessThan(0.1)
+    expect(await screen.findByText('录屏已合成并保存为 MP4')).toBeInTheDocument()
+  })
+
+  it('switches to lossless export banner when camera is turned off inside replay clip modal', async () => {
+    const createElement = document.createElement.bind(document)
+    vi.spyOn(document, 'createElement').mockImplementation(((tag: string, options?: ElementCreationOptions) => {
+      const el = createElement(tag, options)
+      if (tag === 'canvas') {
+        Object.assign(el, { getContext: () => ({ putImageData: vi.fn() }) })
+      }
+      return el
+    }) as typeof document.createElement)
+    vi.stubGlobal('ImageData', class FakeImageData { constructor(public data: Uint8ClampedArray, public width: number, public height: number) {} })
+
+    render(<CaptureControls source={() => video} cameraOverlayActive />)
+    await openCaptureMenu()
+    fireEvent.click(screen.getByRole('button', { name: '1 分钟' }))
+    const dialog = await screen.findByRole('dialog', { name: '导出录屏' })
+    fireEvent.click(within(dialog).getByRole('switch', { name: /包含框选后的摄像头/ }))
+    expect(within(dialog).getByText(/无损直出 MP4/)).toBeInTheDocument()
+    fireEvent.click(within(dialog).getByRole('button', { name: '无损导出 MP4' }))
+    await waitFor(() => expect(methods()).toContain('exportCacheRecording'))
+    expect(await screen.findByText('录屏已无损保存为 MP4')).toBeInTheDocument()
   })
 
   it('routes screenshot and closed-popover GIF completions once to Session notices without rendering dock .capture-note', async () => {
@@ -299,19 +430,25 @@ describe('CaptureSettings', () => {
     invoke.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }) as never)
     fireEvent.click(screen.getByRole('button', { name: '重试' }))
     act(() => { for (const listener of listeners) listener({ topic: 'capture', data: state() }) })
-    await act(async () => finish({ ok: true, value: { settings: { version: 1, enabled: false }, recordings: [], videoRecordings: [] } }))
+    await act(async () => finish({ ok: true, value: { settings: { version: 2, enabled: false, preferences: { ...DEFAULT_RECORDING_PREFERENCES } }, recordings: [], videoRecordings: [], cacheRecording: null } }))
     expect(screen.getByRole('switch', { name: /启用录制与截图/ })).toBeChecked()
     expect(screen.queryByRole('alert')).toBeNull()
   })
 
-  it('switches capture on through setCaptureEnabled', async () => {
+  it('switches capture on through setCaptureEnabled and expands recording preferences panel', async () => {
     enabled = false
     render(<CaptureSettings />)
     const toggle = await screen.findByRole('switch', { name: /启用录制与截图/ })
     await waitFor(() => expect(toggle).not.toBeDisabled())
+    expect(screen.queryByLabelText('录屏参数设置')).toBeNull()
     fireEvent.click(toggle)
     await waitFor(() => expect(calls).toContainEqual({ method: 'setCaptureEnabled', args: { enabled: true } }))
     await waitFor(() => expect(toggle).toBeChecked())
-    expect(screen.getByText(/只录制播放画面与声音，不录制桌面/)).toBeInTheDocument()
+    expect(screen.getByLabelText('录屏参数设置')).toBeInTheDocument()
+    expect(screen.getByRole('radio', { name: '源画面' })).toBeChecked()
+    expect(screen.getByRole('radio', { name: '解说声音' })).toBeChecked()
+    expect(screen.getByRole('switch', { name: /默认包含框选后的摄像头/ })).toBeChecked()
+    fireEvent.click(screen.getByRole('radio', { name: '1080p' }))
+    await waitFor(() => expect(calls).toContainEqual({ method: 'setCapturePreferences', args: { resolution: '1080p' } }))
   })
 })

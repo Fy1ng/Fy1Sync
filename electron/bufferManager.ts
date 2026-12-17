@@ -203,6 +203,11 @@ export interface BufferRoleSnapshot {
   nextSequence: number
   removedDiscontinuities: number
 }
+export interface BufferFileLease {
+  readonly directory: string
+  readonly uris: readonly string[]
+  release(): void
+}
 export interface ManifestBlock {
   firstSequence: number
   count: number
@@ -315,6 +320,7 @@ export class BufferManager {
   private readonly stagedSessions = new Set<RoleSession>()
   private readonly pendingRetirements = new Set<Promise<void>>()
   private readonly pendingCleanupDirs = new Set<string>()
+  private readonly activeFileLeases = new Map<string, Map<string, number>>()
   private cleanupRetryTimer?: unknown
   private readonly listeners = new Set<(state: BufferState) => void>()
   private readonly snapshotListeners = new Set<(role: Role, snapshot: BufferRoleSnapshot | null) => void>()
@@ -582,6 +588,52 @@ export class BufferManager {
       try { listener(role, this.snapshot(role)) } catch { /* Isolate snapshot observers. */ }
     }
     return () => { this.snapshotListeners.delete(listener) }
+  }
+  /**
+   * Synchronously pin a set of buffer segment/init filenames inside `directory` so sliding-window
+   * eviction and background directory retirement defer deletion until the caller finishes its
+   * short-lived copy and calls `release()`. Never holds OS file handles inside the live buffer.
+   */
+  acquireFileLease(directory: string, uris: readonly string[]): BufferFileLease {
+    const dirKey = path.resolve(directory)
+    const unique = [...new Set(uris.filter(uri => typeof uri === 'string' && uri.length > 0 && !uri.includes('/') && !uri.includes('\\') && uri !== '.' && uri !== '..'))]
+    let counts = this.activeFileLeases.get(dirKey)
+    if (!counts && unique.length > 0) {
+      counts = new Map()
+      this.activeFileLeases.set(dirKey, counts)
+    }
+    if (counts) {
+      for (const uri of unique) counts.set(uri, (counts.get(uri) ?? 0) + 1)
+    }
+    let released = false
+    return {
+      directory: dirKey,
+      uris: unique,
+      release: () => {
+        if (released) return
+        released = true
+        const current = this.activeFileLeases.get(dirKey)
+        if (current) {
+          for (const uri of unique) {
+            const next = (current.get(uri) ?? 0) - 1
+            if (next <= 0) current.delete(uri)
+            else current.set(uri, next)
+          }
+          if (current.size === 0) this.activeFileLeases.delete(dirKey)
+        }
+        if (!this.disposed && !this.isDirectoryLeased(dirKey) && this.pendingCleanupDirs.has(dirKey)) {
+          this.triggerPendingCleanupSweep()
+        }
+      },
+    }
+  }
+  private isFileLeased(directory: string, uri: string): boolean {
+    const counts = this.activeFileLeases.get(path.resolve(directory))
+    return counts ? (counts.get(uri) ?? 0) > 0 : false
+  }
+  private isDirectoryLeased(directory: string): boolean {
+    const counts = this.activeFileLeases.get(path.resolve(directory))
+    return Boolean(counts && counts.size > 0)
   }
   handle(request: Request): Promise<Response> { return this.route.handle(request) }
   activeWaiterCount(role?: Role): number { return this.route.activeWaiterCount(role) }
@@ -1917,7 +1969,7 @@ export class BufferManager {
     const due: RoleSession['discarded'] = []
     const retained: RoleSession['discarded'] = []
     for (const item of session.discarded) {
-      if (item.deleteAfter <= evictNow) due.push(item)
+      if (item.deleteAfter <= evictNow && !this.isFileLeased(session.directory, item.uri)) due.push(item)
       else retained.push(item)
     }
     session.discarded = retained
@@ -2381,7 +2433,11 @@ export class BufferManager {
   }
   private triggerPendingCleanupSweep(): void {
     if (this.disposed || this.pendingCleanupDirs.size === 0) return
-    const dirs = [...this.pendingCleanupDirs]
+    const dirs = [...this.pendingCleanupDirs].filter(dir => !this.isDirectoryLeased(dir))
+    if (dirs.length === 0) {
+      if (this.pendingCleanupDirs.size > 0 && !this.disposed) this.schedulePendingCleanupSweep()
+      return
+    }
     const remover = this.options.removeDir ?? ((target: string) => rm(target, { recursive: true, force: true }))
     const task = Promise.all(dirs.map(async dir => {
       try {
@@ -2397,16 +2453,22 @@ export class BufferManager {
     this.trackBackgroundOp(task)
   }
   private async removeDirectorySafe(directory: string, bestEffort: boolean, deferOnBusy = true): Promise<void> {
+    const dirKey = path.resolve(directory)
+    if (!this.disposed && deferOnBusy && this.isDirectoryLeased(dirKey)) {
+      this.pendingCleanupDirs.add(dirKey)
+      this.schedulePendingCleanupSweep()
+      return
+    }
     const remover = this.options.removeDir ?? ((target: string) => rm(target, { recursive: true, force: true }))
     for (let attempt = 0; ; attempt++) {
       try {
-        await remover(directory)
-        this.pendingCleanupDirs.delete(directory)
+        await remover(dirKey)
+        this.pendingCleanupDirs.delete(dirKey)
         return
       } catch (error) {
         const code = (error as NodeJS.ErrnoException).code ?? ''
         if (code === 'ENOENT') {
-          this.pendingCleanupDirs.delete(directory)
+          this.pendingCleanupDirs.delete(dirKey)
           return
         }
         const delay = PUBLISH_RETRY_MS[attempt]
@@ -2416,7 +2478,7 @@ export class BufferManager {
         }
         if (bestEffort) {
           if (deferOnBusy && !this.disposed && ['EBUSY', 'EPERM', 'EACCES', 'ENOTEMPTY'].includes(code)) {
-            this.pendingCleanupDirs.add(directory)
+            this.pendingCleanupDirs.add(dirKey)
             this.schedulePendingCleanupSweep()
           }
           return

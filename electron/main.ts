@@ -1117,16 +1117,30 @@ async function start(): Promise<void> {
     ffprobePath: () => locateTool('ffprobe', toolSettings, process.env, toolContext),
     buffer,
     validatePng: bytes => { const value = nativeImage.createFromBuffer(bytes); return !value.isEmpty() },
-    chooseCaptureDestination: async kind => {
+    chooseCaptureDestination: async (kind, defaultFileName) => {
       const scope = senderContext.getStore()
       const owner = resolveOwnerWindow(scope)
       if (scope !== undefined && !owner) return null
       const title = kind === 'png' ? '保存播放截图' : kind === 'gif' ? '保存 GIF' : '保存录屏'
       const filterName = kind === 'mp4' ? 'MP4 视频' : kind === 'webm' ? 'WebM 视频' : kind.toUpperCase()
       const dialogOptions = { title,
-        defaultPath: `Fy1Sync-${Date.now()}.${kind}`, filters: [{ name: filterName, extensions: [kind] }] }
+        defaultPath: defaultFileName && !defaultFileName.includes('/') && !defaultFileName.includes('\\')
+          ? defaultFileName
+          : `Fy1Sync-${Date.now()}.${kind}`,
+        filters: [{ name: filterName, extensions: [kind] }] }
       const result = owner ? await dialog.showSaveDialog(owner, dialogOptions) : await dialog.showSaveDialog(dialogOptions)
       return result.canceled || !result.filePath ? null : result.filePath
+    },
+    chooseCaptureDirectory: async () => {
+      const scope = senderContext.getStore()
+      const owner = resolveOwnerWindow(scope)
+      if (scope !== undefined && !owner) return null
+      const dialogOptions = {
+        title: '选择录屏默认保存文件夹',
+        properties: ['openDirectory', 'createDirectory'] as Array<'openDirectory' | 'createDirectory'>,
+      }
+      const result = owner ? await dialog.showOpenDialog(owner, dialogOptions) : await dialog.showOpenDialog(dialogOptions)
+      return result.canceled || !result.filePaths?.[0] ? null : result.filePaths[0]
     },
     openExternal: url => shell.openExternal(url),
     notifyLive: event => {
@@ -2138,10 +2152,19 @@ async function start(): Promise<void> {
     bufferDiagnostics: () => bufferDiagnostics,
     adaptiveStats: () => adaptiveStats,
     // A fixed fixture capability exists only in the main-process E2E harness.
-    bufferFixture: (options?: { lowLatency?: boolean; useUserDataFlv?: boolean }) => buffer.start('official', async () => ({
+    bufferFixture: (options?: {
+      role?: 'official' | 'commentary'
+      source?: 'official' | 'commentary' | 'commentary-hls'
+      lowLatency?: boolean
+      useUserDataFlv?: boolean
+    }) => buffer.start(options?.role ?? 'official', async () => ({
       url: pathToFileURL(options?.useUserDataFlv
         ? join(app.getPath('userData'), 'llhls-e2e-fixture.flv')
-        : join(clientDir, 'test-sources/commentary-hls/index.m3u8')).href,
+        : options?.source === 'official'
+          ? join(clientDir, 'test-sources/official.mp4')
+          : options?.source === 'commentary'
+            ? join(clientDir, 'test-sources/commentary.mp4')
+            : join(clientDir, 'test-sources/commentary-hls/index.m3u8')).href,
       realtime: true,
       ...(options?.useUserDataFlv ? { inputContainer: 'flv' as const } : {}),
       ...(options?.lowLatency !== undefined ? { lowLatency: options.lowLatency } : {}),

@@ -3,8 +3,18 @@ import { spawn } from 'node:child_process'
 import fs from 'node:fs/promises'
 import path from 'node:path'
 import { containedPath, privateDirectory } from './privateStorage'
+import {
+  DEFAULT_RECORDING_PREFERENCES,
+  normalizeRecordingPreferences,
+  type RecordingPreferences,
+} from '../src/core/recordingLayout'
+import type { CacheRecordingJobView, RecordingManager } from './recordingManager'
 
-export interface CaptureSettings { version: 1; enabled: boolean }
+export interface CaptureSettings {
+  version: 2
+  enabled: boolean
+  preferences: RecordingPreferences
+}
 export type VideoRecordingFormat = 'mp4' | 'webm'
 export type CaptureDestinationKind = 'png' | 'gif' | VideoRecordingFormat
 export interface GifOptions { fps: number; seconds: number; width: number }
@@ -57,7 +67,8 @@ export interface MediaCaptureOptions {
   root: string
   load: () => unknown
   save: (settings: CaptureSettings) => void
-  chooseDestination: (kind: CaptureDestinationKind) => Promise<string | null>
+  chooseDestination: (kind: CaptureDestinationKind, defaultFileName?: string) => Promise<string | null>
+  chooseDirectory?: () => Promise<string | null>
   encode: (input: GifEncoderInput, signal: AbortSignal) => Promise<void>
   validatePng?: (bytes: Buffer) => boolean
 }
@@ -92,7 +103,7 @@ async function assertRegularSaveTarget(destination: string): Promise<void> {
   }
 }
 
-async function saveFileAtomically(
+export async function saveFileAtomically(
   source: string,
   destination: string,
   expectedBytes: number,
@@ -155,10 +166,15 @@ async function saveFileAtomically(
 
 /** Frames and recordings originate from the actual playhead. No screen, arbitrary URL or path can be read. */
 export class MediaCapture {
-  private settings: CaptureSettings = { version: 1, enabled: false }
+  private settings: CaptureSettings = {
+    version: 2,
+    enabled: false,
+    preferences: { ...DEFAULT_RECORDING_PREFERENCES },
+  }
   private readonly jobs = new Map<string, Job>()
   private readonly videoJobs = new Map<string, VideoJob>()
   private readonly settling = new Set<Promise<void>>()
+  private recordingManager: RecordingManager | null = null
   private disposed = false
   private shuttingDown = false
   private screenshotBusy = false
@@ -166,32 +182,127 @@ export class MediaCapture {
   constructor(private readonly options: MediaCaptureOptions) {
     const raw = options.load()
     if (raw !== undefined) {
-      if (!raw || typeof raw !== 'object' || Object.keys(raw).sort().join(',') !== 'enabled,version'
-        || (raw as CaptureSettings).version !== 1 || typeof (raw as CaptureSettings).enabled !== 'boolean') throw new CaptureError('capture-failed')
-      this.settings = { ...(raw as CaptureSettings) }
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new CaptureError('capture-failed')
+      const keys = Object.keys(raw).sort().join(',')
+      const candidate = raw as { version?: unknown; enabled?: unknown; preferences?: unknown }
+      if (keys === 'enabled,version' && candidate.version === 1 && typeof candidate.enabled === 'boolean') {
+        // Seamlessly migrate v1 `{ version: 1, enabled }` settings to v2 with default recording preferences.
+        this.settings = {
+          version: 2,
+          enabled: candidate.enabled,
+          preferences: { ...DEFAULT_RECORDING_PREFERENCES },
+        }
+      } else if (
+        keys === 'enabled,preferences,version'
+        && candidate.version === 2
+        && typeof candidate.enabled === 'boolean'
+        && candidate.preferences !== null
+        && typeof candidate.preferences === 'object'
+        && !Array.isArray(candidate.preferences)
+      ) {
+        this.settings = {
+          version: 2,
+          enabled: candidate.enabled,
+          preferences: normalizeRecordingPreferences(candidate.preferences),
+        }
+      } else {
+        throw new CaptureError('capture-failed')
+      }
     }
   }
 
-  state(): { settings: CaptureSettings; recordings: GifRecording[]; videoRecordings: VideoRecording[] } {
+  attachRecordingManager(manager: RecordingManager): void {
+    this.recordingManager = manager
+  }
+
+  isEnabled(): boolean {
+    return !this.disposed && this.settings.enabled
+  }
+
+  isShuttingDown(): boolean {
+    return this.shuttingDown || this.disposed
+  }
+
+  preferences(): RecordingPreferences {
+    return { ...this.settings.preferences }
+  }
+
+  state(): {
+    settings: CaptureSettings
+    recordings: GifRecording[]
+    videoRecordings: VideoRecording[]
+    cacheRecording: CacheRecordingJobView | null
+  } {
     return {
-      settings: { ...this.settings },
+      settings: {
+        version: 2,
+        enabled: this.settings.enabled,
+        preferences: { ...this.settings.preferences },
+      },
       recordings: [...this.jobs.values()].map(job => structuredClone(job.view)),
       videoRecordings: [...this.videoJobs.values()].map(job => structuredClone(job.view)),
+      cacheRecording: this.recordingManager ? this.recordingManager.view() : null,
     }
   }
 
   async configure(enabled: boolean): Promise<ReturnType<MediaCapture['state']>> {
     if (typeof enabled !== 'boolean' || this.disposed) throw new CaptureError('invalid-arguments')
-    const next: CaptureSettings = { version: 1, enabled }
+    const next: CaptureSettings = {
+      version: 2,
+      enabled,
+      preferences: { ...this.settings.preferences },
+    }
     this.options.save(next)
     this.settings = next
     if (!enabled) {
       await Promise.all([
         ...[...this.jobs.keys()].map(id => this.cancel(id)),
         ...[...this.videoJobs.keys()].map(id => this.cancelVideo(id)),
+        ...(this.recordingManager ? [this.recordingManager.cancelAll()] : []),
       ])
     }
     return this.state()
+  }
+
+  async configurePreferences(patch: Partial<RecordingPreferences>): Promise<ReturnType<MediaCapture['state']>> {
+    if (!patch || typeof patch !== 'object' || Array.isArray(patch) || this.disposed) {
+      throw new CaptureError('invalid-arguments')
+    }
+    const allowedKeys = new Set([
+      'videoSource', 'audioSource', 'includeCamera', 'quality', 'resolution',
+      'fps', 'saveMode', 'saveDirectory', 'replaySeconds',
+    ])
+    for (const key of Object.keys(patch)) {
+      if (!allowedKeys.has(key)) throw new CaptureError('invalid-arguments')
+    }
+    if (patch.saveDirectory !== undefined && patch.saveDirectory !== null) {
+      if (typeof patch.saveDirectory !== 'string' || !path.isAbsolute(patch.saveDirectory.trim())) {
+        throw new CaptureError('invalid-arguments')
+      }
+      const stat = await fs.lstat(patch.saveDirectory.trim()).catch(() => null)
+      if (!stat || stat.isSymbolicLink() || !stat.isDirectory()) {
+        throw new CaptureError('invalid-arguments')
+      }
+    }
+    const merged = normalizeRecordingPreferences({ ...this.settings.preferences, ...patch })
+    const next: CaptureSettings = {
+      version: 2,
+      enabled: this.settings.enabled,
+      preferences: merged,
+    }
+    this.options.save(next)
+    this.settings = next
+    return this.state()
+  }
+
+  async chooseSaveDirectory(): Promise<{ status: 'selected' | 'cancelled'; path: string | null }> {
+    if (this.disposed || !this.options.chooseDirectory) throw new CaptureError('capture-failed')
+    const selected = await this.options.chooseDirectory()
+    if (!selected) return { status: 'cancelled', path: null }
+    if (!path.isAbsolute(selected)) throw new CaptureError('invalid-arguments')
+    const stat = await fs.lstat(selected).catch(() => null)
+    if (!stat || stat.isSymbolicLink() || !stat.isDirectory()) throw new CaptureError('invalid-arguments')
+    return { status: 'selected', path: selected }
   }
 
   async screenshot(png: string): Promise<CaptureExport> {
@@ -466,7 +577,8 @@ export class MediaCapture {
   async releaseSender(senderId: number): Promise<boolean> {
     const gifIds = [...this.jobs.values()].filter(job => job.ownerSenderId === senderId).map(job => job.view.id)
     const videoIds = [...this.videoJobs.values()].filter(job => job.ownerSenderId === senderId).map(job => job.view.id)
-    if (gifIds.length === 0 && videoIds.length === 0) return false
+    const releasedCache = this.recordingManager ? await this.recordingManager.releaseSender(senderId) : false
+    if (gifIds.length === 0 && videoIds.length === 0) return releasedCache
     await Promise.all([
       ...gifIds.map(id => this.cancel(id)),
       ...videoIds.map(id => this.cancelVideo(id)),
@@ -478,7 +590,8 @@ export class MediaCapture {
   async cancelAll(): Promise<boolean> {
     const gifIds = [...this.jobs.keys()]
     const videoIds = [...this.videoJobs.keys()]
-    const hadWork = gifIds.length > 0 || videoIds.length > 0 || this.settling.size > 0
+    const cacheHad = this.recordingManager ? await this.recordingManager.cancelAll() : false
+    const hadWork = gifIds.length > 0 || videoIds.length > 0 || this.settling.size > 0 || cacheHad
     await Promise.all([
       ...gifIds.map(id => this.cancel(id)),
       ...videoIds.map(id => this.cancelVideo(id)),
@@ -489,12 +602,17 @@ export class MediaCapture {
 
   async dispose(): Promise<void> {
     this.disposed = true
+    await this.recordingManager?.dispose()
     await this.cancelAll()
   }
 
-  /** True while any screenshot, GIF/video recording, encoding, or final save/cleanup settlement is active. */
+  /** True while any screenshot, GIF/video/cache recording, encoding, preview draft, or save settlement is active. */
   hasActiveWork(): boolean {
-    return this.screenshotBusy || this.jobs.size > 0 || this.videoJobs.size > 0 || this.settling.size > 0
+    return this.screenshotBusy
+      || this.jobs.size > 0
+      || this.videoJobs.size > 0
+      || this.settling.size > 0
+      || Boolean(this.recordingManager?.hasActiveWork())
   }
 
   /** Reject any new screenshot or recording once process restart/shutdown has been committed. */
@@ -502,8 +620,12 @@ export class MediaCapture {
     this.shuttingDown = true
   }
 
-  private hasActiveRecording(): boolean {
+  hasActiveDirectCapture(): boolean {
     return this.jobs.size > 0 || this.videoJobs.size > 0
+  }
+
+  private hasActiveRecording(): boolean {
+    return this.jobs.size > 0 || this.videoJobs.size > 0 || Boolean(this.recordingManager?.hasActiveWork())
   }
 
   private trackSettlement(work: Promise<void>): Promise<void> {
