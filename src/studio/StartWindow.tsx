@@ -413,6 +413,9 @@ function RemoteSourceLoaderProvider({ workspace, onOpenSettings, children }: {
     const expectedSourceRevision = slot.sourceRevision
     const expectedUrl = slot.descriptor?.url ?? null
     const expectedQuality = slot.descriptor?.sourceQuality ?? null
+    const capturedGeneration = generations.current[role]
+    const capturedAsked = asked.current[role]
+    const capturedStatus = slot.status
     const hadLocalLoginProblem = isLoginRetryableProblem(localRef.current[role].problem)
     return () => {
       if (typeof expectedSourceRevision === 'number') {
@@ -423,9 +426,15 @@ function RemoteSourceLoaderProvider({ workspace, onOpenSettings, children }: {
         })
       }
       const latest = workspaceRef.current.slots[role]
-      if (hadLocalLoginProblem && !latest.problem && !latest.mediaError) {
+      const stillMatchesInitial = capturedGeneration === generations.current[role]
+        && asked.current[role] === capturedAsked
+        && (latest.sourceRevision === undefined || latest.sourceRevision === 0)
+        && (latest.descriptor?.url ?? null) === expectedUrl
+        && (latest.descriptor?.sourceQuality ?? null) === expectedQuality
+        && latest.status === capturedStatus
+      if (hadLocalLoginProblem && stillMatchesInitial && !latest.problem && !latest.mediaError) {
         patchLocal(role, { problem: null })
-        if (asked.current[role]) return retry(role)
+        if (capturedAsked) return retry(role)
       }
       return Promise.resolve(false)
     }

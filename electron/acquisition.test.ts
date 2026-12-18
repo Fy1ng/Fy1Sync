@@ -6168,6 +6168,19 @@ describe('audit regressions: signal isolation, release hygiene, YouTube fallback
       expect(switched.url).toBe('https://d1--cn-gotcha104.bilivideo.com/400-ts-hevc.m3u8')
       expect(switched.inputContainer).toBe('ts')
       expect(switched.videoCodec).toBe('hevc')
+
+      // Once the stepped-down 400 HEVC TS actually publishes, the ceiling clamps monotonically to 400:
+      // even if TS subsequently fails twice and resets format exclusions, it must NOT climb back to 10000 fMP4.
+      switched.onRunPublished?.({ url: 'app://app/buffer/commentary/index.m3u8', generation: 'g2', containerRotated: false, lowLatency: false })
+      await hMixedTs.reconnect(false, {
+        lastRun: { published: true, stable: false, publishedDurationMs: 4_000, observedMedia: true, reason: 'upstream-stalled' },
+      })
+      const afterExhaust = await hMixedTs.reconnect(false, {
+        lastRun: { published: true, stable: false, publishedDurationMs: 4_000, observedMedia: true, reason: 'upstream-ended' },
+      })
+      expect(afterExhaust.url).toBe('https://d1--cn-gotcha104.bilivideo.com/400-ts-hevc.m3u8')
+      expect(afterExhaust.inputContainer).toBe('ts')
+      expect(afterExhaust.videoCodec).toBe('hevc')
     } finally {
       hMixedTs.acquisition.dispose()
     }

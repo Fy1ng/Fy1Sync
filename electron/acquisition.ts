@@ -1583,14 +1583,25 @@ export class Acquisition implements AcquisitionService {
           hasPublishedSegment = true
           const nextLowLatency = lowLatency !== undefined ? lowLatency : Boolean(this.deps.buffer.stateOf?.(role)?.lowLatency)
           publishedLowLatency = nextLowLatency
-          if (runResolvedStream.platform === 'bilibili' && biliPostPublishExcludedFormats.size === 0) {
+          if (runResolvedStream.platform === 'bilibili') {
             const pubQn = Number(runResolvedStream.quality)
-            if (Number.isFinite(pubQn) && pubQn > 0) {
+            if (biliPostPublishExcludedFormats.size === 0) {
+              if (Number.isFinite(pubQn) && pubQn > 0) {
+                publishedBiliQualityNumeric = pubQn
+                publishedBiliQualityId = runResolvedStream.quality
+              }
+              publishedBiliVideoCodec = runResolvedStream.videoCodec ?? 'avc'
+              publishedBiliAudioCodec = runResolvedStream.audioCodec
+            } else if (
+              Number.isFinite(pubQn)
+              && pubQn > 0
+              && (publishedBiliQualityNumeric === undefined || pubQn < publishedBiliQualityNumeric)
+            ) {
+              // Once a lower fallback tier actually publishes, clamp the ceiling down monotonically
+              // so a subsequent exhaustion reset never climbs back above the published stream.
               publishedBiliQualityNumeric = pubQn
               publishedBiliQualityId = runResolvedStream.quality
             }
-            publishedBiliVideoCodec = runResolvedStream.videoCodec ?? 'avc'
-            publishedBiliAudioCodec = runResolvedStream.audioCodec
           }
           triedHuyaEndpoints.clear()
           selection.stream = retainAdaptiveQualities(selection.stream, runResolvedStream)

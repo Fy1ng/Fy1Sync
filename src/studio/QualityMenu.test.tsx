@@ -1571,6 +1571,18 @@ describe('QualityMenu and dock quality feedback', () => {
       expect(loaderRef.current!.state.commentary.login).toBeNull()
       expect(loaderRef.current!.state.commentary.qualityDowngrade).toBeNull()
 
+      // Simulate a previously failed load of room B (999) that the user dismissed while keeping room A (6) playing:
+      // asked.current now points to 999, but browser-import recovery on A must still reload room A (6), never B (999).
+      resolveSpy.mockResolvedValueOnce({
+        ok: true,
+        value: { ok: false, failure: { code: 'not-live', message: '房间 B 未开播' } },
+      })
+      await act(async () => {
+        await loaderRef.current!.loadInput('commentary', 'https://live.bilibili.com/999')
+        loaderRef.current!.clearProblem('commentary')
+        session.flush()
+      })
+
       // Manual switch to 4K does not change actual quality (10000) -> menu derives local downgrade notice.
       fireEvent.click(screen.getByRole('button', { name: '解说清晰度' }))
       await act(async () => {
@@ -1583,12 +1595,13 @@ describe('QualityMenu and dock quality feedback', () => {
       fireEvent.click(within(screen.getByRole('dialog', { name: '解说清晰度' })).getByRole('button', { name: '重新登录哔哩哔哩' }))
       await waitFor(() => expect(loaderRef.current!.state.commentary.problem?.code).toBe('login-incomplete'))
 
-      // Browser-import reload must recover and clear the stale login problem even with login=null and qualityDowngrade=null.
+      // Browser-import reload must recover room A (6) instead of stale asked room B (999), and clear the stale login problem.
       let reloadPromise: Promise<boolean>
       await act(async () => {
         reloadPromise = loaderRef.current!.reloadAfterImport!('commentary', 'bilibili')
       })
-      await waitFor(() => expect(resolveSpy).toHaveBeenCalledTimes(2))
+      await waitFor(() => expect(resolveSpy).toHaveBeenCalledTimes(3))
+      expect(resolveSpy.mock.calls.at(-1)?.slice(0, 3)).toEqual(['https://live.bilibili.com/6', 'bilibili', 'commentary'])
       let reloaded = false
       await act(async () => {
         primeMediaElement(session.engine.element('commentary'))

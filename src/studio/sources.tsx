@@ -851,7 +851,26 @@ export function SourceLoaderProvider({ children, onOpenSettings, onSourceAttachi
       }
       return false
     }
-    const retryTarget = resolveRetryInput(role, asked.current[role])
+    // Prefer the active playing descriptor over asked.current so a previously dismissed failed
+    // load of a different room cannot hijack browser-import recovery on the currently playing room.
+    const activeTarget = currentDescriptor?.input
+      ? {
+          input: currentDescriptor.input,
+          platform: currentDescriptor.platform === 'douyu' || currentDescriptor.platform === 'bilibili'
+            || currentDescriptor.platform === 'huya' || currentDescriptor.platform === 'douyin'
+            ? currentDescriptor.platform as RoomPlatform
+            : undefined,
+          ...(currentDescriptor.platform === 'direct'
+            ? {
+                direct: {
+                  ...(currentDescriptor.customLabel && currentDescriptor.label ? { label: currentDescriptor.label } : {}),
+                  ...(currentDescriptor.directHeaders ? { headers: currentDescriptor.directHeaders } : {}),
+                },
+              }
+            : {}),
+        }
+      : undefined
+    const retryTarget = activeTarget ?? resolveRetryInput(role, asked.current[role])
     if (!retryTarget) return false
     delete pendingImportReloads.current[role]
     return await loadInput(role, retryTarget.input, retryTarget.platform, ...(retryTarget.direct ? [retryTarget.direct] : []))
