@@ -593,5 +593,53 @@ describe('Douyu multi-CDN rotation and cookie downgrade transparency', () => {
     }))
     expect(scdnOnly).toMatchObject({ ok: true, stream: { cdnLineCount: 2, douyuWatchCdn: 'scdncmccnemg' } })
     expect(playBodies).toEqual([''])
+
+    // Recoverable HTTP 503 on extra CDN probe tries the next regular CDN (or falls back to the
+    // already-confirmed scdn play URL when all regular CDNs 503) instead of discarding playable URL.
+    const http503 = new StreamFailureError({ stage: 'http', code: 'http-503', message: 'HTTP 503', status: 503, source: 'page' })
+    playBodies.length = 0
+    const nextRegularWins = await resolveDouyu('9999', deps({
+      lineAttempt: 0,
+      fetchJson: vi.fn(async (url: string, init?: RequestInit) => {
+        if (url.includes('getEncryption')) return { error: 0, data: encryption }
+        const requestedCdn = new URLSearchParams(String(init?.body)).get('cdn') ?? ''
+        playBodies.push(requestedCdn)
+        if (requestedCdn === 'tct-h5') throw http503
+        const actualCdn = requestedCdn || 'scdncmccnemg'
+        return {
+          error: 0,
+          data: {
+            ...play.data,
+            rtmp_cdn: actualCdn,
+            rtmp_url: `http://${actualCdn}.douyucdn.invalid/live`,
+            cdnsWithName,
+          },
+        }
+      }),
+    }))
+    expect(nextRegularWins).toMatchObject({ ok: true, stream: { douyuWatchCdn: 'hw-h5', url: 'http://hw-h5.douyucdn.invalid/live/9999.flv?signature=fixture' } })
+    expect(playBodies).toEqual(['', 'tct-h5', 'hw-h5'])
+
+    playBodies.length = 0
+    const allRegular503KeepActive = await resolveDouyu('9999', deps({
+      lineAttempt: 0,
+      fetchJson: vi.fn(async (url: string, init?: RequestInit) => {
+        if (url.includes('getEncryption')) return { error: 0, data: encryption }
+        const requestedCdn = new URLSearchParams(String(init?.body)).get('cdn') ?? ''
+        playBodies.push(requestedCdn)
+        if (requestedCdn === 'tct-h5' || requestedCdn === 'hw-h5') throw http503
+        return {
+          error: 0,
+          data: {
+            ...play.data,
+            rtmp_cdn: 'scdncmccnemg',
+            rtmp_url: 'http://scdncmccnemg.douyucdn.invalid/live',
+            cdnsWithName,
+          },
+        }
+      }),
+    }))
+    expect(allRegular503KeepActive).toMatchObject({ ok: true, stream: { douyuWatchCdn: 'scdncmccnemg', url: 'http://scdncmccnemg.douyucdn.invalid/live/9999.flv?signature=fixture' } })
+    expect(playBodies).toEqual(['', 'tct-h5', 'hw-h5'])
   })
 })

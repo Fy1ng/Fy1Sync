@@ -830,15 +830,17 @@ export function SourceLoaderProvider({ children, onOpenSettings, onSourceAttachi
       || currentLoad.qualityDowngrade?.platform === platform
     if (!matchesPlatform) return false
     // Error branches (resolver problem or media decode error) are handled by subscribeLoginStateChanged,
-    // except when a downgrade-only stream (where `login` is null) has a stale failed-login problem.
-    const recoverableDowngradeLoginProblem = Boolean(
+    // except when an active stream without `load.login` (e.g. downgrade or manual quality mismatch) has
+    // a stale login-retryable problem for the same platform.
+    const recoverableActiveStreamLoginProblem = Boolean(
       currentLoad.problem
       && isLoginRetryableProblem(currentLoad.problem)
+      && currentLoad.problem.platform === platform
       && currentLoad.login !== platform
-      && currentLoad.qualityDowngrade?.platform === platform
-      && currentSnapshot.media[role].status !== 'error',
+      && currentSnapshot.media[role].status !== 'error'
+      && (currentLoad.qualityDowngrade?.platform === platform || currentDescriptor?.platform === platform),
     )
-    if ((currentLoad.problem && !recoverableDowngradeLoginProblem) || currentSnapshot.media[role].status === 'error') return false
+    if ((currentLoad.problem && !recoverableActiveStreamLoginProblem) || currentSnapshot.media[role].status === 'error') return false
     if (currentLoad.busy || currentLoad.loggingIn || currentLoad.updatingTool || currentSnapshot.qualityBusy[role]) {
       pendingImportReloads.current[role] = {
         platform,
@@ -1522,14 +1524,25 @@ export function SourceIssue({ role, className }: { role: SourceRole; className?:
       <p className="source-issue-text">{text}</p>
       <div className="tool-update-slot">
         <ErrorActionRow error={rawError} summary={text}>
-          {actions.canLoginRetry && load.login && (
-            <>
-              <button type="button" className="btn-solid small" disabled={busy} onClick={() => void loader.login(role)}>
-                {load.signedIn ? `重新登录${loginName}并重试` : `登录${loginName}并重试`}
-              </button>
-              <BrowserImportButton platform={load.login} disabled={busy} hideWhenUnavailable />
-            </>
-          )}
+          {actions.canLoginRetry && load.login && (() => {
+            const loginPlatform = load.login
+            const importReload = !mediaError && isLoginRetryableProblem(problem) && loader.captureImportReload
+              ? loader.captureImportReload
+              : null
+            return (
+              <>
+                <button type="button" className="btn-solid small" disabled={busy} onClick={() => void loader.login(role)}>
+                  {load.signedIn ? `重新登录${loginName}并重试` : `登录${loginName}并重试`}
+                </button>
+                <BrowserImportButton
+                  platform={loginPlatform}
+                  disabled={busy}
+                  prepareImport={importReload ? () => ({ onImported: importReload(role, loginPlatform) }) : undefined}
+                  hideWhenUnavailable
+                />
+              </>
+            )
+          })()}
           {actions.canUpdateYtDlp && (
             <button
               type="button"

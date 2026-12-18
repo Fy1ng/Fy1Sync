@@ -269,10 +269,30 @@ export async function resolveDouyu(input: string, deps: ResolverDeps): Promise<R
     ? deps.lineAttempt : 0
   const shouldAvoidSharedDefault = targetAttempt === 0 && Boolean(active.cdn && isDouyuSharedCdn(active.cdn))
   if ((targetAttempt > 0 || shouldAvoidSharedDefault) && cdns.length > 1) {
-    const targetCdn = cdns[targetAttempt % cdns.length]!
-    if (targetCdn !== active.cdn) {
-      // Transport/abort/policy errors propagate; API rejections or silent quality downgrades keep the confirmed tier.
-      const rotated = await requestPlay(targetCdn, effectiveRequestedRate)
+    const isRecoverableHttpError = (error: unknown): boolean =>
+      error instanceof StreamFailureError && error.failure.stage === 'http'
+    const candidateCdns: string[] = shouldAvoidSharedDefault
+      ? cdns.filter(candidate => candidate !== active.cdn && !isDouyuSharedCdn(candidate)).slice(0, 2)
+      : (() => {
+          const primary = cdns[targetAttempt % cdns.length]!
+          if (primary === active.cdn) return []
+          const list: string[] = [primary]
+          if (cdns.length > 2) {
+            const fallback = cdns[(targetAttempt + 1) % cdns.length]!
+            if (fallback !== active.cdn && fallback !== primary) list.push(fallback)
+          }
+          return list
+        })()
+    for (const targetCdn of candidateCdns) {
+      // Cancellation and connect/proxy/policy errors propagate; recoverable HTTP errors or API/tier rejections
+      // keep the already-confirmed playable URL or try the next bounded candidate.
+      let rotated: PlayAttempt | undefined
+      try {
+        rotated = await requestPlay(targetCdn, effectiveRequestedRate)
+      } catch (error) {
+        if (!isRecoverableHttpError(error)) throw error
+        continue
+      }
       if (rotated.ok) {
         const rotatedRate = readReturnedRate(rotated.data, effectiveRequestedRate)
         const activeQualities = parseDouyuQualities(active.data.multirates)
@@ -289,8 +309,12 @@ export async function resolveDouyu(input: string, deps: ResolverDeps): Promise<R
           active = rotated
           activeReturnedRate = rotatedRate
           lineCount = Math.max(lineCount, parseDouyuCdns(rotated.data.cdnsWithName, rotated.cdn).length)
+          break
         }
       }
+      // Only continue to the next bounded CDN candidate when an HTTP probe error occurred;
+      // API rejections or tier downgrades stop immediately and preserve the confirmed stream.
+      break
     }
   }
 

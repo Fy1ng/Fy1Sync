@@ -169,6 +169,14 @@ export type ResolverDeps = {
   disableDolby?: boolean
   /** Internal retry constraint to skip container formats that failed remuxing on this tier. */
   excludeFormats?: ReadonlySet<'fmp4' | 'ts' | 'flv'>
+  /** Internal post-publish Bilibili reconnect constraint to preserve the established video codec. */
+  requiredVideoCodec?: 'avc' | 'hevc'
+  /** Internal post-publish Bilibili reconnect tie-breaker to prefer the established video codec when available. */
+  preferredVideoCodec?: 'avc' | 'hevc'
+  /** Internal post-publish Bilibili reconnect constraint to preserve the established audio codec. */
+  requiredAudioCodec?: 'aac' | 'eac3'
+  /** Internal post-publish Bilibili reconnect ceiling to prevent upward quality jumps. */
+  maxQuality?: number
   /** Internal CDN rotation index on reconnect, never accepted from IPC. */
   lineAttempt?: number
   /** Internal pre-segment tried media endpoints to avoid retrying the same failing endpoint. */

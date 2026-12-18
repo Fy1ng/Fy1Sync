@@ -30,7 +30,7 @@ import type { LoginPlatform } from '../../electron/login'
 import { ScheduleSheet } from './schedule/ScheduleSheet'
 import { prefetchSchedule } from './schedule/store'
 import { SettingsSheet, type SettingsSection, type SettingsTarget } from './SettingsSheet'
-import { LoaderContext, useSourceLoader, type ImportReloadTarget, type Loader, type RoleLoad, type RoleProblem, type SlotMediaView } from './sources'
+import { isLoginRetryableProblem, LoaderContext, useSourceLoader, type ImportReloadTarget, type Loader, type RoleLoad, type RoleProblem, type SlotMediaView } from './sources'
 import { NotificationCenter } from './NotificationCenter'
 import { StartupUpdatePrompt } from './about/AppUpdate'
 import { OnboardingTour } from './OnboardingTour'
@@ -413,15 +413,23 @@ function RemoteSourceLoaderProvider({ workspace, onOpenSettings, children }: {
     const expectedSourceRevision = slot.sourceRevision
     const expectedUrl = slot.descriptor?.url ?? null
     const expectedQuality = slot.descriptor?.sourceQuality ?? null
+    const hadLocalLoginProblem = isLoginRetryableProblem(localRef.current[role].problem)
     return () => {
-      if (typeof expectedSourceRevision !== 'number') return Promise.resolve(false)
-      return reloadAfterImport(role, platform, {
-        expectedSourceRevision,
-        expectedUrl,
-        expectedQuality,
-      })
+      if (typeof expectedSourceRevision === 'number') {
+        return reloadAfterImport(role, platform, {
+          expectedSourceRevision,
+          expectedUrl,
+          expectedQuality,
+        })
+      }
+      const latest = workspaceRef.current.slots[role]
+      if (hadLocalLoginProblem && !latest.problem && !latest.mediaError) {
+        patchLocal(role, { problem: null })
+        if (asked.current[role]) return retry(role)
+      }
+      return Promise.resolve(false)
     }
-  }, [reloadAfterImport])
+  }, [patchLocal, reloadAfterImport, retry])
 
   const restorePrevious = useCallback(async (): Promise<boolean> => {
     if (localRestoring || workspaceRef.current.restoring) return false

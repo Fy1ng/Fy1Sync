@@ -1501,4 +1501,106 @@ describe('QualityMenu and dock quality feedback', () => {
       loginSpy.mockRestore()
     }
   })
+
+  it('recovers via reloadAfterImport after a manual quality-switch mismatch and failed re-login when both load.login and qualityDowngrade are null', async () => {
+    const session = makeSession()
+    bilibiliLoggedIn = true
+    let resolveCount = 0
+    const resolveSpy = vi.spyOn(apiClient, 'resolve').mockImplementation(async () => {
+      resolveCount += 1
+      return {
+        ok: true,
+        value: {
+          ok: true,
+          stream: {
+            kind: 'progressive',
+            url: `app://app/media/bilibili-manual-g${resolveCount}`,
+            channel: '6',
+            label: '哔哩哔哩直播 · 6',
+            platform: 'bilibili',
+            quality: resolveCount === 1 ? '10000' : '20000',
+            qualities: [
+              { id: '20000', label: '4K', requiresLogin: true },
+              { id: '10000', label: '原画', requiresLogin: true },
+            ],
+            requiresProxy: false,
+            notes: [],
+            bufferGeneration: resolveCount,
+          },
+        },
+      }
+    })
+    // Manual switch to 4K returns same 10000 stream (creating a menu-local switchMismatch while load.qualityDowngrade stays null).
+    const switchSpy = vi.spyOn(session, 'changeSourceQuality').mockResolvedValue(undefined)
+    const loginSpy = vi.spyOn(apiClient, 'login').mockResolvedValueOnce({
+      ok: false,
+      code: 'login-incomplete',
+      message: '登录未完成',
+    })
+    const loaderRef: { current: ReturnType<typeof useSourceLoader> | null } = { current: null }
+    function Harness() {
+      const loader = useSourceLoader()
+      loaderRef.current = loader
+      return (
+        <div className="studio">
+          <QualityMenu />
+        </div>
+      )
+    }
+
+    try {
+      render(
+        <SessionProvider session={session}>
+          <SourceLoaderProvider>
+            <Harness />
+          </SourceLoaderProvider>
+        </SessionProvider>,
+      )
+
+      let loadPromise: Promise<boolean>
+      await act(async () => {
+        loadPromise = loaderRef.current!.loadInput('commentary', 'https://live.bilibili.com/6')
+      })
+      await waitFor(() => expect(resolveSpy).toHaveBeenCalledTimes(1))
+      await act(async () => {
+        primeMediaElement(session.engine.element('commentary'))
+        session.flush()
+        await loadPromise!
+      })
+
+      expect(loaderRef.current!.state.commentary.login).toBeNull()
+      expect(loaderRef.current!.state.commentary.qualityDowngrade).toBeNull()
+
+      // Manual switch to 4K does not change actual quality (10000) -> menu derives local downgrade notice.
+      fireEvent.click(screen.getByRole('button', { name: '解说清晰度' }))
+      await act(async () => {
+        fireEvent.click(within(screen.getByRole('dialog', { name: '解说清晰度' })).getByRole('menuitemradio', { name: '4K' }))
+      })
+      expect(switchSpy).toHaveBeenCalledWith('commentary', '20000')
+
+      // Trigger re-login from the manual-mismatch downgrade notice -> fails with login-incomplete.
+      fireEvent.click(screen.getByRole('button', { name: '解说清晰度' }))
+      fireEvent.click(within(screen.getByRole('dialog', { name: '解说清晰度' })).getByRole('button', { name: '重新登录哔哩哔哩' }))
+      await waitFor(() => expect(loaderRef.current!.state.commentary.problem?.code).toBe('login-incomplete'))
+
+      // Browser-import reload must recover and clear the stale login problem even with login=null and qualityDowngrade=null.
+      let reloadPromise: Promise<boolean>
+      await act(async () => {
+        reloadPromise = loaderRef.current!.reloadAfterImport!('commentary', 'bilibili')
+      })
+      await waitFor(() => expect(resolveSpy).toHaveBeenCalledTimes(2))
+      let reloaded = false
+      await act(async () => {
+        primeMediaElement(session.engine.element('commentary'))
+        session.flush()
+        reloaded = await reloadPromise!
+      })
+      expect(reloaded).toBe(true)
+      expect(loaderRef.current!.state.commentary.problem).toBeNull()
+    } finally {
+      resolveSpy.mockRestore()
+      switchSpy.mockRestore()
+      loginSpy.mockRestore()
+    }
+  })
 })

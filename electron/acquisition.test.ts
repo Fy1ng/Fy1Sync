@@ -6000,9 +6000,10 @@ describe('audit regressions: signal isolation, release hygiene, YouTube fallback
       hUpward.acquisition.dispose()
     }
 
-    // When original 250 fMP4 disappears completely and API returns ONLY upward HEVC 400, even after
-    // exhaustion reset (and on the next retry), upward escalation 250 -> 400 must still be rejected!
-    let drop250 = false
+    // When original 250 fMP4 disappears completely and API returns ONLY upward HEVC 400, the hard
+    // quality ceiling must stay latched across BOTH exhaustion reset AND subsequent source-resolve-failed
+    // retries; once compatible 250 returns (even alongside 250 HEVC), the established 250 AVC wins.
+    let dropMode: 'normal' | 'upward-hevc-400' | 'mixed-250' = 'normal'
     const onlyUpwardHevc400 = {
       code: 0,
       data: {
@@ -6027,8 +6028,59 @@ describe('audit regressions: signal isolation, release hygiene, YouTube fallback
         },
       },
     }
+    const mixed250Payload = {
+      code: 0,
+      data: {
+        live_status: 1,
+        playurl_info: {
+          playurl: {
+            g_qn_desc: gQnDesc,
+            stream: [{
+              protocol_name: 'http_hls',
+              format: [
+                {
+                  format_name: 'fmp4',
+                  codec: [
+                    {
+                      codec_name: 'hevc',
+                      current_qn: 250,
+                      accept_qn: [250, 400],
+                      base_url: '/250-fmp4-hevc.m3u8',
+                      url_info: [{ host: 'https://d1--cn-gotcha208.bilivideo.com' }],
+                    },
+                    {
+                      codec_name: 'avc',
+                      current_qn: 250,
+                      accept_qn: [250, 400],
+                      base_url: '/250-fmp4.m3u8',
+                      url_info: [{ host: 'https://d1--cn-gotcha208.bilivideo.com' }],
+                    },
+                  ],
+                },
+                {
+                  format_name: 'ts',
+                  codec: [{
+                    codec_name: 'avc',
+                    current_qn: 400,
+                    accept_qn: [250, 400],
+                    base_url: '/400-ts-upward.m3u8',
+                    url_info: [{ host: 'https://d1--cn-gotcha104.bilivideo.com' }],
+                  }],
+                },
+              ],
+            }],
+          },
+        },
+      },
+    }
     const hDrop250 = harness({
-      fetchImpl: async () => Response.json(drop250 ? onlyUpwardHevc400 : upwardOnlyPayload),
+      fetchImpl: async () => Response.json(
+        dropMode === 'upward-hevc-400'
+          ? onlyUpwardHevc400
+          : dropMode === 'mixed-250'
+            ? mixed250Payload
+            : upwardOnlyPayload,
+      ),
     })
     try {
       const init250 = await hDrop250.acquisition.resolve('123456', 'bilibili', 'commentary', '250')
@@ -6036,19 +6088,88 @@ describe('audit regressions: signal isolation, release hygiene, YouTube fallback
       await hDrop250.reconnect(false, {
         lastRun: { published: true, stable: false, publishedDurationMs: 4_000, observedMedia: true, reason: 'upstream-stalled' },
       })
-      drop250 = true
+      dropMode = 'upward-hevc-400'
       await expect(hDrop250.reconnect(false, {
         lastRun: { published: true, stable: false, publishedDurationMs: 4_000, observedMedia: true, reason: 'upstream-ended' },
       })).rejects.toMatchObject({ failure: { code: 'upstream-error' } })
-      // Once compatible 250 returns on the next retry, reconnect recovers cleanly without self-locking.
-      drop250 = false
+      // Subsequent retries after exhaustion reset MUST still reject persistent upward 400 HEVC!
+      await expect(hDrop250.reconnect(false, {
+        lastRun: { published: false, stable: false, publishedDurationMs: 0, observedMedia: false, reason: 'source-resolve-failed' },
+      })).rejects.toMatchObject({ failure: { code: 'upstream-error' } })
+      // Once compatible 250 returns (even alongside 250 HEVC and upward 400 AVC), established 250 AVC wins.
+      dropMode = 'mixed-250'
       const recovered = await hDrop250.reconnect(false, {
         lastRun: { published: false, stable: false, publishedDurationMs: 0, observedMedia: false, reason: 'source-resolve-failed' },
       })
       expect(recovered.url).toBe('https://d1--cn-gotcha208.bilivideo.com/250-fmp4.m3u8')
       expect(recovered.inputContainer).toBe('fmp4')
+      expect(recovered.videoCodec ?? 'avc').toBe('avc')
     } finally {
       hDrop250.acquisition.dispose()
+    }
+
+    // Same-container mixed-codec fallback: published HEVC 10000 fMP4 fails twice, while TS advertises
+    // BOTH 400 AVC and 400 HEVC (and no FLV). Resolver must pick 400 HEVC TS instead of discarding TS.
+    const mixedCodecTsPayload = {
+      code: 0,
+      data: {
+        live_status: 1,
+        playurl_info: {
+          playurl: {
+            g_qn_desc: gQnDesc,
+            stream: [{
+              protocol_name: 'http_hls',
+              format: [
+                {
+                  format_name: 'fmp4',
+                  codec: [{
+                    codec_name: 'hevc',
+                    current_qn: 10000,
+                    accept_qn: [10000, 400],
+                    base_url: '/10000-fmp4-hevc.m3u8',
+                    url_info: [{ host: 'https://d1--cn-gotcha208.bilivideo.com' }],
+                  }],
+                },
+                {
+                  format_name: 'ts',
+                  codec: [
+                    {
+                      codec_name: 'avc',
+                      current_qn: 400,
+                      accept_qn: [10000, 400],
+                      base_url: '/400-ts-avc.m3u8',
+                      url_info: [{ host: 'https://d1--cn-gotcha104.bilivideo.com' }],
+                    },
+                    {
+                      codec_name: 'hevc',
+                      current_qn: 400,
+                      accept_qn: [10000, 400],
+                      base_url: '/400-ts-hevc.m3u8',
+                      url_info: [{ host: 'https://d1--cn-gotcha104.bilivideo.com' }],
+                    },
+                  ],
+                },
+              ],
+            }],
+          },
+        },
+      },
+    }
+    const hMixedTs = harness({ fetchImpl: async () => Response.json(mixedCodecTsPayload) })
+    try {
+      const initHevc = await hMixedTs.acquisition.resolve('123456', 'bilibili', 'commentary', '10000')
+      expect(initHevc).toMatchObject({ ok: true, stream: { quality: '10000', videoCodec: 'hevc' } })
+      await hMixedTs.reconnect(false, {
+        lastRun: { published: true, stable: false, publishedDurationMs: 4_000, observedMedia: true, reason: 'upstream-stalled' },
+      })
+      const switched = await hMixedTs.reconnect(false, {
+        lastRun: { published: true, stable: false, publishedDurationMs: 4_000, observedMedia: true, reason: 'upstream-ended' },
+      })
+      expect(switched.url).toBe('https://d1--cn-gotcha104.bilivideo.com/400-ts-hevc.m3u8')
+      expect(switched.inputContainer).toBe('ts')
+      expect(switched.videoCodec).toBe('hevc')
+    } finally {
+      hMixedTs.acquisition.dispose()
     }
   })
 })

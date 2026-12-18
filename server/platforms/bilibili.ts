@@ -173,10 +173,27 @@ export async function resolveBilibili(
   let requested = Number(initialQn)
   const lineAttempt = typeof deps.lineAttempt === 'number' && Number.isSafeInteger(deps.lineAttempt) && deps.lineAttempt > 0
     ? deps.lineAttempt : 0
-  const filterExcluded = (list: RenditionCandidate[]) => deps.excludeFormats?.size
-    ? list.filter(candidate => !deps.excludeFormats!.has(candidate.format))
-    : list
-  let allRenditions = selectRenditions(payload, requested, lineAttempt, deps.disableDolby)
+  const filterExcluded = (list: RenditionCandidate[]) => {
+    const hasFilter = Boolean(
+      deps.excludeFormats?.size
+      || deps.requiredVideoCodec
+      || deps.requiredAudioCodec
+      || deps.maxQuality !== undefined,
+    )
+    if (!hasFilter) return list
+    return list.filter(candidate => {
+      if (deps.excludeFormats?.has(candidate.format)) return false
+      if (deps.requiredVideoCodec && candidate.codec.codec_name !== deps.requiredVideoCodec) return false
+      if (deps.requiredAudioCodec === 'eac3' && candidate.audioCodec !== 'eac3') return false
+      if (deps.requiredAudioCodec === 'aac' && candidate.audioCodec === 'eac3') return false
+      if (deps.maxQuality !== undefined) {
+        const qn = validQn(candidate.codec.current_qn) ? candidate.codec.current_qn : undefined
+        if (qn !== undefined && qn > deps.maxQuality) return false
+      }
+      return true
+    })
+  }
+  let allRenditions = selectRenditions(payload, requested, lineAttempt, deps.disableDolby, deps.preferredVideoCodec)
   let renditions = filterExcluded(allRenditions)
   let selected = renditions[0]
   // Bounded fallback when a live room does not serve compact qn=150: retry default qn=10000
@@ -187,7 +204,7 @@ export async function resolveBilibili(
       payload = fallbackFetch.payload
       cookie = fallbackFetch.cookie
       requested = 10000
-      allRenditions = selectRenditions(payload, requested, lineAttempt, deps.disableDolby)
+      allRenditions = selectRenditions(payload, requested, lineAttempt, deps.disableDolby, deps.preferredVideoCodec)
       renditions = filterExcluded(allRenditions)
       selected = renditions[0]
     }
@@ -404,7 +421,13 @@ export async function resolveBilibili(
  * highest actual qn; if all exceed `requested`, preferring closest qn above then compatible AAC),
  * then AVC over HEVC on equal qn, then official CDNs over PCDN-only pools, and finally fMP4 > TS > FLV.
  */
-function selectRenditions(payload: PlayInfoResponse, requested: number, lineAttempt = 0, disableDolby = false): RenditionCandidate[] {
+function selectRenditions(
+  payload: PlayInfoResponse,
+  requested: number,
+  lineAttempt = 0,
+  disableDolby = false,
+  preferredVideoCodec: 'avc' | 'hevc' = 'avc',
+): RenditionCandidate[] {
   const streams = payload.data?.playurl_info?.playurl?.stream ?? []
   type CandidateBucket = {
     rawUrls: string[]
@@ -493,7 +516,7 @@ function selectRenditions(payload: PlayInfoResponse, requested: number, lineAtte
       || Number(qnB === requested) - Number(qnA === requested)
       || Number(withinB) - Number(withinA)
       || (withinA ? (audioDiff || distDiff) : (distDiff || audioDiff))
-      || Number(b.codec.codec_name === 'avc') - Number(a.codec.codec_name === 'avc')
+      || Number(b.codec.codec_name === preferredVideoCodec) - Number(a.codec.codec_name === preferredVideoCodec)
       || Number(b.hasOfficialUrl) - Number(a.hasOfficialUrl)
       || (FORMAT_RANK[b.format] ?? 0) - (FORMAT_RANK[a.format] ?? 0)
   })

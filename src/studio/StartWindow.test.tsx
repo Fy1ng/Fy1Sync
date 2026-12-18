@@ -589,4 +589,81 @@ describe('decoupled Start Menu and Player windows', () => {
     expect(screen.queryByText(/旧登录失败不应覆盖新流/)).toBeNull()
     expect(featureSpy.mock.calls.slice(callsBeforeSecond).filter(([m]) => m === 'dispatchPlayerAction')).toHaveLength(0)
   })
+
+  it('clears a local StartWindow login failure and dispatches guarded reload-after-import after browser import on the error card', async () => {
+    const profile = { id: 'e'.repeat(32), browser: 'edge' as const, browserName: 'Microsoft Edge', name: '个人', isDefault: true }
+    vi.spyOn(apiClient, 'listBrowserImportProfiles').mockResolvedValue({ ok: true, value: { supported: true, profiles: [profile] } })
+    vi.spyOn(apiClient, 'listDouyuAccounts').mockResolvedValue({ ok: true, value: { accounts: [], activeAccountId: null, revision: 0 } })
+    vi.spyOn(apiClient, 'previewBrowserLogins').mockImplementation(async args => ({
+      ok: true,
+      value: {
+        id: args.requestId,
+        profile,
+        expiresAt: Date.now() + 300000,
+        accounts: [{ id: 't'.repeat(32), platform: 'twitch', state: 'ready', username: 'test-twitch', cookieCount: 2 }],
+      },
+    }))
+    vi.spyOn(apiClient, 'importBrowserLogins').mockResolvedValue({
+      ok: true,
+      value: { outcomes: [{ platform: 'twitch', imported: true, message: '已导入账号' }] },
+    })
+    vi.spyOn(apiClient, 'login').mockResolvedValueOnce({
+      ok: false,
+      code: 'login-incomplete',
+      message: 'Twitch 登录未完成，原账号已保留',
+    })
+    const featureSpy = vi.spyOn(apiClient, 'feature').mockImplementation(async (method) => {
+      if (method === 'getWorkspaceState') return { ok: true, value: makeWorkspace() } as never
+      return { ok: true, value: { ok: true } } as never
+    })
+
+    render(<SessionProvider session={makeSession()}><StartWindow /></SessionProvider>)
+    fireEvent.click(screen.getByRole('radio', { name: /^画面/ }))
+
+    const playingSlots = createEmptyWorkspaceSlots()
+    playingSlots.official = {
+      ...playingSlots.official,
+      status: 'ready',
+      sourceRevision: 7,
+      login: 'twitch',
+      descriptor: {
+        kind: 'hls',
+        url: 'app://app/buffer/official/g7/index.m3u8',
+        input: 'https://www.twitch.tv/eslcs',
+        label: 'Twitch eslcs',
+        loop: false,
+        viaProxy: true,
+        platform: 'twitch',
+        sourceQuality: '720p60',
+      },
+    }
+    act(() => {
+      for (const listener of featureListeners) {
+        listener({ topic: 'workspace', data: makeWorkspace({ playerOpen: true, playerPresented: true, slots: playingSlots }) })
+      }
+    })
+
+    // 1. Trigger local login failure in StartWindow on a playing anonymous Twitch stream.
+    fireEvent.click(await screen.findByRole('button', { name: '登录 Twitch' }))
+    expect(await screen.findByText(/Twitch 登录未完成/)).toBeInTheDocument()
+
+    // 2. Click 从浏览器导入 directly on the error card and finish import -> must clear error AND reload Player stream.
+    fireEvent.click(await screen.findByRole('button', { name: '从浏览器导入' }))
+    await screen.findByRole('dialog', { name: '从浏览器导入 Twitch 账号' })
+    await waitFor(() => expect(screen.getByRole('button', { name: '识别账号' })).toBeEnabled())
+    fireEvent.click(screen.getByRole('button', { name: '识别账号' }))
+    fireEvent.click(await screen.findByRole('button', { name: '导入账号' }))
+
+    await waitFor(() => {
+      expect(featureSpy).toHaveBeenCalledWith('dispatchPlayerAction', {
+        kind: 'reload-after-import',
+        role: 'official',
+        platform: 'twitch',
+        expectedSourceRevision: 7,
+        expectedUrl: 'app://app/buffer/official/g7/index.m3u8',
+        expectedQuality: '720p60',
+      })
+    })
+    await waitFor(() => expect(screen.queryByText(/Twitch 登录未完成/)).toBeNull())
+  })
 })

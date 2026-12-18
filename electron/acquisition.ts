@@ -744,6 +744,7 @@ export class Acquisition implements AcquisitionService {
       let hasPublishedSegment = false
       let publishedLowLatency: boolean | undefined
       const biliPostPublishExcludedFormats = new Set<'fmp4' | 'ts' | 'flv'>()
+      let biliPostPublishGuardLatched = false
       let biliUnstableFormat: 'fmp4' | 'ts' | 'flv' | undefined
       let biliUnstableFormatFailures = 0
       let biliFormatCycleOffset = 0
@@ -876,6 +877,7 @@ export class Acquisition implements AcquisitionService {
             let biliSwitchedFormat = false
             if (biliInlineFormatFallbackAllowed && lastRun) {
               if (lastRun.stable) {
+                biliPostPublishGuardLatched = false
                 biliUnstableFormat = undefined
                 biliUnstableFormatFailures = 0
                 biliFormatCycleOffset = 0
@@ -889,6 +891,7 @@ export class Acquisition implements AcquisitionService {
                 }
                 if (biliUnstableFormatFailures >= BILIBILI_POST_PUBLISH_FORMAT_FALLBACK_FAILURES) {
                   biliPostPublishExcludedFormats.add(biliCurrentRunFormat)
+                  biliPostPublishGuardLatched = true
                   biliUnstableFormat = undefined
                   biliUnstableFormatFailures = 0
                   biliSwitchedFormat = true
@@ -968,13 +971,36 @@ export class Acquisition implements AcquisitionService {
                     ? huyaUnstableEndpoints
                     : undefined)
             const biliFormatFallbackActive = biliInlineFormatFallbackAllowed && biliPostPublishExcludedFormats.size > 0
+            const biliPostPublishCompatibilityGuard = biliInlineFormatFallbackAllowed
+              && (biliPostPublishExcludedFormats.size > 0 || biliPostPublishGuardLatched)
+              && (publishedBiliQualityNumeric !== undefined || publishedBiliVideoCodec !== undefined)
             const buildBiliExcludeFormats = (): ReadonlySet<'fmp4' | 'ts' | 'flv'> => (
               biliPostPublishExcludedFormats.size > 0
                 ? new Set([...biliExcludeFormats, ...biliPostPublishExcludedFormats])
                 : biliExcludeFormats
             )
+            const biliStrictCompatConstraints = biliFormatFallbackActive
+              ? {
+                  ...(publishedBiliVideoCodec === 'avc' || publishedBiliVideoCodec === 'hevc'
+                    ? { requiredVideoCodec: publishedBiliVideoCodec, preferredVideoCodec: publishedBiliVideoCodec }
+                    : {}),
+                  requiredAudioCodec: (publishedBiliAudioCodec === 'eac3' ? 'eac3' : 'aac') as 'aac' | 'eac3',
+                  ...(publishedBiliQualityNumeric !== undefined ? { maxQuality: publishedBiliQualityNumeric } : {}),
+                }
+              : {}
+            const biliHardCeilingConstraints = biliPostPublishCompatibilityGuard
+              ? {
+                  ...(publishedBiliVideoCodec === 'avc' || publishedBiliVideoCodec === 'hevc'
+                    ? { preferredVideoCodec: publishedBiliVideoCodec }
+                    : {}),
+                  ...(publishedBiliQualityNumeric !== undefined ? { maxQuality: publishedBiliQualityNumeric } : {}),
+                }
+              : {}
+            const biliActiveConstraints = biliFormatFallbackActive
+              ? biliStrictCompatConstraints
+              : biliHardCeilingConstraints
             const effectiveBiliTargetQuality = (() => {
-              if (!biliFormatFallbackActive || !publishedBiliQualityId) return effectiveTargetQuality
+              if (!biliPostPublishCompatibilityGuard || !publishedBiliQualityId) return effectiveTargetQuality
               const targetNum = Number(effectiveTargetQuality)
               if (
                 !effectiveTargetQuality
@@ -985,7 +1011,7 @@ export class Acquisition implements AcquisitionService {
               }
               return effectiveTargetQuality
             })()
-            const effectivePreferHighestQuality = biliFormatFallbackActive ? false : options.preferHighestQuality
+            const effectivePreferHighestQuality = biliPostPublishCompatibilityGuard ? false : options.preferHighestQuality
             const canFallbackDouyuAuto = detected === 'douyu' && pinnedDouyuAuto
               && Boolean(targetQuality) && targetQuality !== 'auto' && targetQuality !== '0'
             let douyuPinnedError: unknown
@@ -1004,6 +1030,7 @@ export class Acquisition implements AcquisitionService {
                   this.resolveInput(reconnectInput, platform, effectiveBiliTargetQuality, forcedHlsOnly ? false : preferAdaptive, forcedHlsOnly, selection.stream.sourceRoom, guardedNetwork, reconnect ?? diagnostic, selection.direct, attemptIndex, {
                     disableDolby: biliDisableDolby,
                     excludeFormats: biliFormatFallbackActive ? buildBiliExcludeFormats() : biliExcludeFormats,
+                    ...biliActiveConstraints,
                     preferHardwareCodecs,
                     preferHighestQuality: effectivePreferHighestQuality,
                     compactStream: options.compactStream,
@@ -1028,11 +1055,11 @@ export class Acquisition implements AcquisitionService {
                 resolved = { ok: false, failure: { code: 'upstream-error', message: '原画质暂不可用' } }
               }
             }
-            // Post-publish Bilibili container fallback guard & self-lock reset:
-            // reject upward quality jumps, unmuxable FLV+E-AC-3, or codec flips that would break the
-            // established rewind buffer boundary; probe remaining formats within a strict bound, and
-            // clear post-publish exclusions once exhausted while advancing `biliFormatCycleOffset`
-            // so multi-CDN formats never stall before reaching later CDN slots (e.g. index 2+).
+            // Post-publish Bilibili compatibility guard & format-fallback self-lock reset:
+            // keep established quality ceiling and video/audio codecs across ALL post-publish
+            // non-low-latency reconnects (including exhaustion re-queries and later retries),
+            // while probing remaining containers within a strict bound and advancing
+            // `biliFormatCycleOffset` when exhausted so multi-CDN formats reach later CDN slots.
             const isHardRejectedBiliPostPublishStream = (stream: ResolvedStream): boolean => {
               if (publishedBiliQualityNumeric !== undefined) {
                 const actualNum = Number(stream.quality)
@@ -1041,15 +1068,15 @@ export class Acquisition implements AcquisitionService {
               if (stream.inputContainer === 'flv' && stream.audioCodec === 'eac3') return true
               return false
             }
+            const isIncompatibleBiliPostPublishStream = (stream: ResolvedStream): boolean =>
+              isHardRejectedBiliPostPublishStream(stream)
+              || (publishedBiliVideoCodec !== undefined && (stream.videoCodec ?? 'avc') !== publishedBiliVideoCodec)
+              || publishedBiliAudioCodec !== stream.audioCodec
+            const isFormatExhaustedResult = (res: ResolveResult): boolean =>
+              !res.ok && (res.failure.code === 'needs-manual-url' || res.failure.code === 'unsupported-url')
             if (biliFormatFallbackActive && stillOwned()) {
-              const isFormatExhaustedResult = (res: ResolveResult): boolean =>
-                !res.ok && (res.failure.code === 'needs-manual-url' || res.failure.code === 'unsupported-url')
-              const isRejectedFallbackStream = (stream: ResolvedStream): boolean =>
-                isHardRejectedBiliPostPublishStream(stream)
-                || (publishedBiliVideoCodec !== undefined && (stream.videoCodec ?? 'avc') !== publishedBiliVideoCodec)
-                || publishedBiliAudioCodec !== stream.audioCodec
               let probes = 0
-              while (resolved.ok && isRejectedFallbackStream(resolved.stream) && probes < MAX_BILIBILI_POST_PUBLISH_FORMAT_PROBES && stillOwned()) {
+              while (resolved.ok && isIncompatibleBiliPostPublishStream(resolved.stream) && probes < MAX_BILIBILI_POST_PUBLISH_FORMAT_PROBES && stillOwned()) {
                 probes += 1
                 if (resolved.stream.inputContainer) {
                   biliPostPublishExcludedFormats.add(resolved.stream.inputContainer)
@@ -1060,6 +1087,7 @@ export class Acquisition implements AcquisitionService {
                   this.resolveInput(reconnectInput, platform, effectiveBiliTargetQuality, preferAdaptive, false, selection.stream.sourceRoom, guardedNetwork, reconnect ?? diagnostic, selection.direct, biliFormatCycleOffset, {
                     disableDolby: biliDisableDolby,
                     excludeFormats: buildBiliExcludeFormats(),
+                    ...biliStrictCompatConstraints,
                     preferHardwareCodecs,
                     preferHighestQuality: false,
                     compactStream: options.compactStream,
@@ -1068,7 +1096,7 @@ export class Acquisition implements AcquisitionService {
                 )
               }
               const exhausted = isFormatExhaustedResult(resolved)
-                || (resolved.ok && isRejectedFallbackStream(resolved.stream))
+                || (resolved.ok && isIncompatibleBiliPostPublishStream(resolved.stream))
               if (exhausted && stillOwned()) {
                 biliPostPublishExcludedFormats.clear()
                 biliUnstableFormat = undefined
@@ -1079,20 +1107,23 @@ export class Acquisition implements AcquisitionService {
                   this.resolveInput(reconnectInput, platform, effectiveBiliTargetQuality, preferAdaptive, false, selection.stream.sourceRoom, guardedNetwork, reconnect ?? diagnostic, selection.direct, biliFormatCycleOffset, {
                     disableDolby: biliDisableDolby,
                     excludeFormats: biliExcludeFormats,
+                    ...biliHardCeilingConstraints,
                     preferHardwareCodecs,
                     preferHighestQuality: false,
                     compactStream: options.compactStream,
                     excludeVideoCodecs: options.excludeVideoCodecs,
                   }),
                 )
-                if (resolved.ok && isHardRejectedBiliPostPublishStream(resolved.stream)) {
-                  resolved = {
-                    ok: false,
-                    failure: {
-                      code: 'upstream-error',
-                      message: '哔哩哔哩暂未返回兼容画质的直播流',
-                    },
-                  }
+              }
+            }
+            if (biliPostPublishCompatibilityGuard && stillOwned()) {
+              if (isFormatExhaustedResult(resolved) || (resolved.ok && isHardRejectedBiliPostPublishStream(resolved.stream))) {
+                resolved = {
+                  ok: false,
+                  failure: {
+                    code: 'upstream-error',
+                    message: '哔哩哔哩暂未返回兼容画质的直播流',
+                  },
                 }
               }
             }
@@ -3122,6 +3153,10 @@ export class Acquisition implements AcquisitionService {
     extra: {
       disableDolby?: boolean
       excludeFormats?: ReadonlySet<'fmp4' | 'ts' | 'flv'>
+      requiredVideoCodec?: 'avc' | 'hevc'
+      preferredVideoCodec?: 'avc' | 'hevc'
+      requiredAudioCodec?: 'aac' | 'eac3'
+      maxQuality?: number
       excludeEndpoints?: ReadonlySet<string>
       preferHardwareCodecs?: boolean
       preferHighestQuality?: boolean
@@ -3150,6 +3185,10 @@ export class Acquisition implements AcquisitionService {
       ...(lineAttempt > 0 ? { lineAttempt } : {}),
       ...(extra.disableDolby ? { disableDolby: true } : {}),
       ...(extra.excludeFormats?.size ? { excludeFormats: extra.excludeFormats } : {}),
+      ...(extra.requiredVideoCodec ? { requiredVideoCodec: extra.requiredVideoCodec } : {}),
+      ...(extra.preferredVideoCodec ? { preferredVideoCodec: extra.preferredVideoCodec } : {}),
+      ...(extra.requiredAudioCodec ? { requiredAudioCodec: extra.requiredAudioCodec } : {}),
+      ...(extra.maxQuality !== undefined ? { maxQuality: extra.maxQuality } : {}),
       ...(extra.excludeEndpoints?.size ? { excludeEndpoints: extra.excludeEndpoints } : {}),
       ...(direct?.headers ? { directHeaders: direct.headers } : {}),
       ...(direct?.label ? { directLabel: direct.label } : {}),
