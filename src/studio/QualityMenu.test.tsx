@@ -1317,4 +1317,188 @@ describe('QualityMenu and dock quality feedback', () => {
       subSpy.mockRestore()
     }
   })
+
+  it('keeps QualityMenu login and browser-import actions usable after login-retryable failures and reloads downgraded streams on import', async () => {
+    const session = makeSession()
+    let resolveCount = 0
+    const resolveSpy = vi.spyOn(apiClient, 'resolve').mockImplementation(async () => {
+      resolveCount += 1
+      return {
+        ok: true,
+        value: {
+          ok: true,
+          stream: {
+            kind: 'progressive',
+            url: `app://app/media/twitch-g${resolveCount}`,
+            channel: 'eslcs',
+            label: 'Twitch eslcs',
+            platform: 'twitch',
+            quality: resolveCount === 1 ? '720p60' : '1080p60',
+            qualities: [
+              { id: '1080p60', label: '1080p60', requiresLogin: true },
+              { id: '720p60', label: '720p60' },
+            ],
+            requiresProxy: true,
+            notes: [],
+            bufferGeneration: resolveCount,
+          },
+        },
+      }
+    })
+    const loginSpy = vi.spyOn(apiClient, 'login')
+      .mockResolvedValueOnce({ ok: false, code: 'proxy-unsupported', message: '当前 Twitch 自定义代理不受支持' })
+      .mockResolvedValueOnce({ ok: false, code: 'login-incomplete', message: 'Twitch 登录未完成' })
+      .mockResolvedValueOnce({ ok: true, value: { cookieCount: 1, authKeysPresent: ['auth-token'] } })
+    const loaderRef: { current: ReturnType<typeof useSourceLoader> | null } = { current: null }
+    function Harness() {
+      const loader = useSourceLoader()
+      loaderRef.current = loader
+      return (
+        <div className="studio">
+          <QualityMenu />
+        </div>
+      )
+    }
+
+    try {
+      render(
+        <SessionProvider session={session}>
+          <SourceLoaderProvider>
+            <Harness />
+          </SourceLoaderProvider>
+        </SessionProvider>,
+      )
+
+      let loadPromise: Promise<boolean>
+      await act(async () => {
+        loadPromise = loaderRef.current!.loadInput('official', 'https://www.twitch.tv/eslcs')
+      })
+      await waitFor(() => expect(resolveSpy).toHaveBeenCalledTimes(1))
+      await act(async () => {
+        primeMediaElement(session.engine.element('official'))
+        session.flush()
+        await loadPromise!
+      })
+
+      // 1. Trigger login from QualityMenu -> fails with proxy-unsupported; menu must keep 登录 Twitch retryable.
+      fireEvent.click(screen.getByRole('button', { name: '画面清晰度' }))
+      fireEvent.click(within(screen.getByRole('dialog', { name: '画面清晰度' })).getByRole('button', { name: '登录 Twitch' }))
+      await waitFor(() => expect(loaderRef.current!.state.official.problem?.code).toBe('proxy-unsupported'))
+
+      fireEvent.click(screen.getByRole('button', { name: '画面清晰度' }))
+      const retryBtnAfterProxy = within(screen.getByRole('dialog', { name: '画面清晰度' })).getByRole('button', { name: '登录 Twitch' })
+      expect(retryBtnAfterProxy).toBeEnabled()
+
+      // 2. Retry fails with login-incomplete -> still retryable; third attempt succeeds and reloads the stream.
+      fireEvent.click(retryBtnAfterProxy)
+      await waitFor(() => expect(loaderRef.current!.state.official.problem?.code).toBe('login-incomplete'))
+
+      fireEvent.click(screen.getByRole('button', { name: '画面清晰度' }))
+      fireEvent.click(within(screen.getByRole('dialog', { name: '画面清晰度' })).getByRole('button', { name: '登录 Twitch' }))
+      await waitFor(() => expect(resolveSpy).toHaveBeenCalledTimes(2))
+      await act(async () => {
+        primeMediaElement(session.engine.element('official'))
+        session.flush()
+      })
+      await waitFor(() => expect(loaderRef.current!.state.official.busy).toBe(false))
+      expect(loginSpy).toHaveBeenCalledTimes(3)
+      expect(loaderRef.current!.state.official.problem).toBeNull()
+    } finally {
+      resolveSpy.mockRestore()
+      loginSpy.mockRestore()
+    }
+  })
+
+  it('allows reloadAfterImport to recover a downgraded stream after a prior failed login attempt when load.login is null', async () => {
+    const session = makeSession()
+    bilibiliLoggedIn = true
+    let resolveCount = 0
+    const resolveSpy = vi.spyOn(apiClient, 'resolve').mockImplementation(async () => {
+      resolveCount += 1
+      return {
+        ok: true,
+        value: {
+          ok: true,
+          stream: {
+            kind: 'progressive',
+            url: `app://app/media/bilibili-g${resolveCount}`,
+            channel: '6',
+            label: '哔哩哔哩直播 · 6',
+            platform: 'bilibili',
+            quality: resolveCount === 1 ? '250' : '10000',
+            qualities: [
+              { id: '10000', label: '原画', requiresLogin: true },
+              { id: '250', label: '超清' },
+            ],
+            requiresProxy: false,
+            notes: resolveCount === 1 ? ['当前账号暂未获取到哔哩哔哩原画，已自动切换为超清'] : [],
+            bufferGeneration: resolveCount,
+          },
+        },
+      }
+    })
+    const loginSpy = vi.spyOn(apiClient, 'login').mockResolvedValueOnce({
+      ok: false,
+      code: 'login-incomplete',
+      message: '登录未完成',
+    })
+    const loaderRef: { current: ReturnType<typeof useSourceLoader> | null } = { current: null }
+    function Harness() {
+      const loader = useSourceLoader()
+      loaderRef.current = loader
+      return (
+        <div className="studio">
+          <QualityMenu />
+        </div>
+      )
+    }
+
+    try {
+      render(
+        <SessionProvider session={session}>
+          <SourceLoaderProvider>
+            <Harness />
+          </SourceLoaderProvider>
+        </SessionProvider>,
+      )
+
+      let loadPromise: Promise<boolean>
+      await act(async () => {
+        loadPromise = loaderRef.current!.loadInput('commentary', 'https://live.bilibili.com/6')
+      })
+      await waitFor(() => expect(resolveSpy).toHaveBeenCalledTimes(1))
+      await act(async () => {
+        primeMediaElement(session.engine.element('commentary'))
+        session.flush()
+        await loadPromise!
+      })
+
+      // Signed-in downgraded stream has login=null and qualityDowngrade={ platform: 'bilibili' }.
+      expect(loaderRef.current!.state.commentary.login).toBeNull()
+      fireEvent.click(screen.getByRole('button', { name: '解说清晰度' }))
+      fireEvent.click(within(screen.getByRole('dialog', { name: '解说清晰度' })).getByRole('button', { name: '重新登录哔哩哔哩' }))
+      await waitFor(() => expect(loaderRef.current!.state.commentary.problem?.code).toBe('login-incomplete'))
+
+      // QualityMenu still offers 重新登录哔哩哔哩, and browser-import reload recovers cleanly instead of returning false.
+      fireEvent.click(screen.getByRole('button', { name: '解说清晰度' }))
+      expect(within(screen.getByRole('dialog', { name: '解说清晰度' })).getByRole('button', { name: '重新登录哔哩哔哩' })).toBeEnabled()
+
+      let reloadPromise: Promise<boolean>
+      await act(async () => {
+        reloadPromise = loaderRef.current!.reloadAfterImport!('commentary', 'bilibili')
+      })
+      await waitFor(() => expect(resolveSpy).toHaveBeenCalledTimes(2))
+      let reloaded = false
+      await act(async () => {
+        primeMediaElement(session.engine.element('commentary'))
+        session.flush()
+        reloaded = await reloadPromise!
+      })
+      expect(reloaded).toBe(true)
+      expect(loaderRef.current!.state.commentary.problem).toBeNull()
+    } finally {
+      resolveSpy.mockRestore()
+      loginSpy.mockRestore()
+    }
+  })
 })

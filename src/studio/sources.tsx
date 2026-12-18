@@ -829,8 +829,16 @@ export function SourceLoaderProvider({ children, onOpenSettings, onSourceAttachi
       || currentLoad.login === platform
       || currentLoad.qualityDowngrade?.platform === platform
     if (!matchesPlatform) return false
-    // Error branches (resolver problem or media decode error) are handled by subscribeLoginStateChanged.
-    if (currentLoad.problem || currentSnapshot.media[role].status === 'error') return false
+    // Error branches (resolver problem or media decode error) are handled by subscribeLoginStateChanged,
+    // except when a downgrade-only stream (where `login` is null) has a stale failed-login problem.
+    const recoverableDowngradeLoginProblem = Boolean(
+      currentLoad.problem
+      && isLoginRetryableProblem(currentLoad.problem)
+      && currentLoad.login !== platform
+      && currentLoad.qualityDowngrade?.platform === platform
+      && currentSnapshot.media[role].status !== 'error',
+    )
+    if ((currentLoad.problem && !recoverableDowngradeLoginProblem) || currentSnapshot.media[role].status === 'error') return false
     if (currentLoad.busy || currentLoad.loggingIn || currentLoad.updatingTool || currentSnapshot.qualityBusy[role]) {
       pendingImportReloads.current[role] = {
         platform,
@@ -1280,6 +1288,16 @@ function isDecodingMediaError(mediaError: Pick<MediaError, 'detail'> | boolean |
   if (type === 'mediaError') return !isHlsNonDecodeMediaError(details)
   if (type && type !== 'mediaError') return false
   return Boolean(mediaError.detail)
+}
+
+/** Login failures that should leave account retry/import actions available on an active stream. */
+export function isLoginRetryableProblem(problem: Pick<RoleProblem, 'code'> | null | undefined): boolean {
+  const code = problem?.code
+  return typeof code === 'string' && (
+    code.startsWith('login-')
+    || code === 'proxy-unsupported'
+    || code === 'chrome-not-found'
+  )
 }
 
 export function deriveProblemActions(problem: RoleProblem | null, mediaError: Pick<MediaError, 'detail'> | boolean | null, load: RoleLoad) {

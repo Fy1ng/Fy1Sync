@@ -25,7 +25,7 @@ import { Intake } from './Intake'
 import { Icon } from './kit'
 import { EmbeddedLoginOverlay, useEmbeddedLoginState } from './login/EmbeddedLogin'
 import { BrowserLoginImportProvider } from './login/BrowserLoginImport'
-import { refreshLoginStatus } from './login/status'
+import { isLoginPlatformKey, refreshLoginStatus } from './login/status'
 import type { LoginPlatform } from '../../electron/login'
 import { ScheduleSheet } from './schedule/ScheduleSheet'
 import { prefetchSchedule } from './schedule/store'
@@ -81,6 +81,7 @@ function RemoteSourceLoaderProvider({ workspace, onOpenSettings, children }: {
   workspaceRef.current = workspace
   const asked = useRef<Partial<Record<SourceRole, { input: string; platform?: RoomPlatform; direct?: DirectStreamOptions }>>>({})
   const generations = useRef<Record<SourceRole, number>>({ official: 0, commentary: 0 })
+  const loginGuards = useRef<Record<SourceRole, boolean>>({ official: false, commentary: false })
 
   const patchLocal = useCallback((role: SourceRole, patch: Partial<LocalRoleOverride>) => {
     const next = { ...localRef.current, [role]: { ...localRef.current[role], ...patch } }
@@ -101,6 +102,30 @@ function RemoteSourceLoaderProvider({ workspace, onOpenSettings, children }: {
   useEffect(() => {
     setPreviousSources(loadLastSources())
   }, [workspace.slots.official.status, workspace.slots.commentary.status, workspace.playerOpen])
+
+  // Clear stale Start Menu local errors if Player independently switches streams or revisions.
+  const prevRemoteSourceRef = useRef<Record<SourceRole, { rev: number | undefined; url: string | null }>>({
+    official: { rev: workspace.slots.official.sourceRevision, url: workspace.slots.official.descriptor?.url ?? null },
+    commentary: { rev: workspace.slots.commentary.sourceRevision, url: workspace.slots.commentary.descriptor?.url ?? null },
+  })
+  useEffect(() => {
+    for (const role of ['official', 'commentary'] as const) {
+      const slot = workspace.slots[role]
+      const prev = prevRemoteSourceRef.current[role]
+      const nextUrl = slot.descriptor?.url ?? null
+      const changed = prev.rev !== slot.sourceRevision || prev.url !== nextUrl
+      prevRemoteSourceRef.current[role] = { rev: slot.sourceRevision, url: nextUrl }
+      if (changed && localRef.current[role].problem) {
+        patchLocal(role, { problem: null })
+      }
+    }
+  }, [
+    patchLocal,
+    workspace.slots.official.sourceRevision,
+    workspace.slots.official.descriptor?.url,
+    workspace.slots.commentary.sourceRevision,
+    workspace.slots.commentary.descriptor?.url,
+  ])
 
   // Hand off local `updatingTool` to the player snapshot as soon as the player takes over updating
   // or starts reloading, so StartWindow never keeps a stale progress card or cancel button active.
@@ -234,34 +259,105 @@ function RemoteSourceLoaderProvider({ workspace, onOpenSettings, children }: {
     return false
   }, [loadInput, patchLocal, session])
 
-  const login = useCallback(async (role: SourceRole): Promise<void> => {
+  const reloadAfterImport = useCallback(async (
+    role: SourceRole,
+    platform: LoginPlatform,
+    target?: ImportReloadTarget,
+  ): Promise<boolean> => {
+    if (localRef.current[role].busy || localRef.current[role].loggingIn) return false
     const slot = workspaceRef.current.slots[role]
-    const platform = slot.login
-    if (!platform || localRef.current[role].loggingIn || localRef.current[role].updatingTool || workspaceRef.current.slots[role].updatingTool) return
-    const generation = generations.current[role]
-    const hadProblem = Boolean(slot.problem || localRef.current[role].problem)
-    patchLocal(role, { loggingIn: true, problem: null })
+    if (slot.problem || slot.mediaError) return false
+    const expectedSourceRevision = target?.expectedSourceRevision ?? slot.sourceRevision
+    if (typeof expectedSourceRevision !== 'number') return false
+    if (slot.sourceRevision !== undefined && slot.sourceRevision !== expectedSourceRevision) return false
+    if (target?.expectedUrl !== undefined && (slot.descriptor?.url ?? null) !== target.expectedUrl) return false
+    if (target?.expectedQuality !== undefined && (slot.descriptor?.sourceQuality ?? null) !== target.expectedQuality) return false
+    if (!workspaceRef.current.playerOpen) return false
+    const generation = ++generations.current[role]
+    patchLocal(role, { busy: true, problem: null })
     try {
-      const result = await apiClient.login(platform)
-      if (!result.ok) {
-        if (generation === generations.current[role]) {
-          patchLocal(role, { problem: result.code === 'login-cancelled' ? null : { ...displayError(result), code: result.code, platform } })
+      const result = await apiClient.feature('dispatchPlayerAction', {
+        kind: 'reload-after-import',
+        role,
+        platform,
+        expectedSourceRevision,
+        ...(target?.expectedUrl !== undefined ? { expectedUrl: target.expectedUrl } : {}),
+        ...(target?.expectedQuality !== undefined ? { expectedQuality: target.expectedQuality } : {}),
+      })
+      if (generation !== generations.current[role]) return false
+      return result.ok && result.value.ok
+    } finally {
+      if (generation === generations.current[role]) patchLocal(role, { busy: false })
+    }
+  }, [patchLocal])
+
+  const login = useCallback(async (role: SourceRole, overridePlatform?: LoginPlatform): Promise<void> => {
+    const slot = workspaceRef.current.slots[role]
+    const localProblem = localRef.current[role].problem
+    const localPlatform = isLoginPlatformKey(localProblem?.platform) ? localProblem.platform : null
+    const platform = overridePlatform ?? (localProblem ? localPlatform : slot.login)
+    if (
+      !platform
+      || loginGuards.current[role]
+      || localRef.current[role].loggingIn
+      || slot.loggingIn
+      || localRef.current[role].updatingTool
+      || slot.updatingTool
+    ) return
+    loginGuards.current[role] = true
+    const generation = generations.current[role]
+    const hadRemoteProblem = Boolean(slot.problem || slot.mediaError)
+    const hadLocalProblem = Boolean(localProblem)
+    const initialSourceRevision = slot.sourceRevision
+    const initialUrl = slot.descriptor?.url ?? null
+    const initialQuality = slot.descriptor?.sourceQuality ?? null
+    const hasTarget = Boolean(hadRemoteProblem || hadLocalProblem || asked.current[role] || slot.descriptor)
+    const stillCurrent = (): boolean => {
+      const latest = workspaceRef.current.slots[role]
+      const revisionUnchanged = initialSourceRevision === undefined
+        ? (latest.sourceRevision === undefined || latest.sourceRevision === 0)
+        : (latest.sourceRevision === undefined || latest.sourceRevision === initialSourceRevision)
+      return generation === generations.current[role]
+        && revisionUnchanged
+        && (latest.descriptor?.url ?? null) === initialUrl
+        && (latest.descriptor?.sourceQuality ?? null) === initialQuality
+    }
+    try {
+      patchLocal(role, { loggingIn: true, problem: null })
+      try {
+        const result = await apiClient.login(platform)
+        if (!result.ok) {
+          if (stillCurrent()) {
+            patchLocal(role, { problem: result.code === 'login-cancelled' ? null : { ...displayError(result), code: result.code, platform } })
+          }
+          return
+        }
+        void refreshLoginStatus()
+      } catch (error) {
+        if (stillCurrent()) {
+          patchLocal(role, { problem: { ...displayError(error, '登录暂时失败，请重试'), code: 'login-failed', platform } })
         }
         return
+      } finally {
+        patchLocal(role, { loggingIn: false })
       }
-      void refreshLoginStatus()
-    } catch (error) {
-      if (generation === generations.current[role]) {
-        patchLocal(role, { problem: { ...displayError(error, '登录暂时失败，请重试'), code: 'login-failed', platform } })
+      if (hasTarget && stillCurrent()) {
+        // When upgrading an already-playing stream without a remote error, use Player's guarded
+        // reload-after-import path so concurrent quality changes or source swaps are never clobbered.
+        if (!hadRemoteProblem && typeof initialSourceRevision === 'number' && workspaceRef.current.playerOpen) {
+          await reloadAfterImport(role, platform, {
+            expectedSourceRevision: initialSourceRevision,
+            expectedUrl: initialUrl,
+            expectedQuality: initialQuality,
+          })
+        } else {
+          await retry(role)
+        }
       }
-      return
     } finally {
-      patchLocal(role, { loggingIn: false })
+      loginGuards.current[role] = false
     }
-    if (hadProblem && generation === generations.current[role]) {
-      await retry(role)
-    }
-  }, [patchLocal, retry])
+  }, [patchLocal, reloadAfterImport, retry])
 
   const updateToolAndRetry = useCallback(async (role: SourceRole): Promise<void> => {
     const remote = workspaceRef.current.slots[role]
@@ -312,38 +408,6 @@ function RemoteSourceLoaderProvider({ workspace, onOpenSettings, children }: {
     }
   }, [patchLocal, retry])
 
-  const reloadAfterImport = useCallback(async (
-    role: SourceRole,
-    platform: LoginPlatform,
-    target?: ImportReloadTarget,
-  ): Promise<boolean> => {
-    if (localRef.current[role].busy || localRef.current[role].loggingIn) return false
-    const slot = workspaceRef.current.slots[role]
-    if (slot.problem || slot.mediaError) return false
-    const expectedSourceRevision = target?.expectedSourceRevision ?? slot.sourceRevision
-    if (typeof expectedSourceRevision !== 'number') return false
-    if (slot.sourceRevision !== undefined && slot.sourceRevision !== expectedSourceRevision) return false
-    if (target?.expectedUrl !== undefined && (slot.descriptor?.url ?? null) !== target.expectedUrl) return false
-    if (target?.expectedQuality !== undefined && (slot.descriptor?.sourceQuality ?? null) !== target.expectedQuality) return false
-    if (!workspaceRef.current.playerOpen) return false
-    const generation = ++generations.current[role]
-    patchLocal(role, { busy: true, problem: null })
-    try {
-      const result = await apiClient.feature('dispatchPlayerAction', {
-        kind: 'reload-after-import',
-        role,
-        platform,
-        expectedSourceRevision,
-        ...(target?.expectedUrl !== undefined ? { expectedUrl: target.expectedUrl } : {}),
-        ...(target?.expectedQuality !== undefined ? { expectedQuality: target.expectedQuality } : {}),
-      })
-      if (generation !== generations.current[role]) return false
-      return result.ok && result.value.ok
-    } finally {
-      if (generation === generations.current[role]) patchLocal(role, { busy: false })
-    }
-  }, [patchLocal])
-
   const captureImportReload = useCallback((role: SourceRole, platform: LoginPlatform): (() => Promise<boolean>) => {
     const slot = workspaceRef.current.slots[role]
     const expectedSourceRevision = slot.sourceRevision
@@ -390,12 +454,13 @@ function RemoteSourceLoaderProvider({ workspace, onOpenSettings, children }: {
           ...(detail !== undefined ? { detail: detail as RoleProblem['detail'] } : {}),
         }
       }
+      const ownProblemPlatform = isLoginPlatformKey(own.problem?.platform) ? own.problem.platform : null
       return {
         busy: own.busy || remote.busy,
         staleBuffer: null,
         problem: own.problem ?? remoteProblem,
         notes: remote.notes,
-        login: own.problem ? null : remote.login,
+        login: own.problem ? ownProblemPlatform : remote.login,
         signedIn: remote.signedIn,
         loggingIn: own.loggingIn || remote.loggingIn,
         updatingTool: own.updatingTool || remote.updatingTool,
