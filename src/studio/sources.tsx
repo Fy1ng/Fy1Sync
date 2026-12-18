@@ -851,25 +851,19 @@ export function SourceLoaderProvider({ children, onOpenSettings, onSourceAttachi
       }
       return false
     }
-    // Prefer the active playing descriptor over asked.current so a previously dismissed failed
-    // load of a different room cannot hijack browser-import recovery on the currently playing room.
-    const activeTarget = currentDescriptor?.input
-      ? {
-          input: currentDescriptor.input,
-          platform: currentDescriptor.platform === 'douyu' || currentDescriptor.platform === 'bilibili'
-            || currentDescriptor.platform === 'huya' || currentDescriptor.platform === 'douyin'
-            ? currentDescriptor.platform as RoomPlatform
-            : undefined,
-          ...(currentDescriptor.platform === 'direct'
-            ? {
-                direct: {
-                  ...(currentDescriptor.customLabel && currentDescriptor.label ? { label: currentDescriptor.label } : {}),
-                  ...(currentDescriptor.directHeaders ? { headers: currentDescriptor.directHeaders } : {}),
-                },
-              }
-            : {}),
-        }
-      : undefined
+    // Prefer the active playing descriptor when it matches the imported platform so a previously
+    // dismissed failed load of another room on the same platform cannot hijack recovery, while
+    // cross-platform imports (e.g. YouTube retry while watching Bilibili) still use asked.current.
+    const activeTarget: { input: string; platform?: RoomPlatform; direct?: DirectStreamOptions } | undefined =
+      currentDescriptor?.input && currentDescriptor.platform === platform
+        ? {
+            input: currentDescriptor.input,
+            platform: currentDescriptor.platform === 'douyu' || currentDescriptor.platform === 'bilibili'
+              || currentDescriptor.platform === 'huya' || currentDescriptor.platform === 'douyin'
+              ? currentDescriptor.platform as RoomPlatform
+              : undefined,
+          }
+        : undefined
     const retryTarget = activeTarget ?? resolveRetryInput(role, asked.current[role])
     if (!retryTarget) return false
     delete pendingImportReloads.current[role]

@@ -18,6 +18,7 @@ import { Studio } from './Studio'
 const sessions: Session[] = []
 let douyuLoggedIn = false
 let bilibiliLoggedIn = false
+let youtubeLoggedIn = false
 
 function makeSession(): Session {
   const session = new Session({ createSampler: () => null })
@@ -28,6 +29,7 @@ function makeSession(): Session {
 beforeEach(() => {
   douyuLoggedIn = false
   bilibiliLoggedIn = false
+  youtubeLoggedIn = false
   vi.stubGlobal('streamSyncer', {
     invoke: vi.fn(async (method: string) => {
       if (method === 'loginStatus') {
@@ -35,7 +37,7 @@ beforeEach(() => {
           ok: true,
           value: {
             douyu: { loggedIn: douyuLoggedIn },
-            youtube: { loggedIn: false },
+            youtube: { loggedIn: youtubeLoggedIn },
             twitch: { loggedIn: false },
             bilibili: { loggedIn: bilibiliLoggedIn },
             huya: { loggedIn: false },
@@ -1610,6 +1612,47 @@ describe('QualityMenu and dock quality feedback', () => {
       })
       expect(reloaded).toBe(true)
       expect(loaderRef.current!.state.commentary.problem).toBeNull()
+
+      // Cross-platform import guard: while watching Bilibili, a dismissed failed YouTube load preserves
+      // login='youtube' and asked.current; importing YouTube must reload YouTube, NOT Bilibili.
+      await act(async () => {
+        await loaderRef.current!.loadInput('commentary', 'https://www.youtube.com/watch?v=abcdefghijk')
+        loaderRef.current!.clearProblem('commentary')
+        session.flush()
+      })
+      await waitFor(() => expect(loaderRef.current!.state.commentary.login).toBe('youtube'))
+      youtubeLoggedIn = true
+      resolveSpy.mockResolvedValueOnce({
+        ok: true,
+        value: {
+          ok: true,
+          stream: {
+            kind: 'progressive',
+            url: 'app://app/media/youtube-g1',
+            channel: 'abcdefghijk',
+            label: 'YouTube abcdefghijk',
+            platform: 'youtube',
+            quality: '1080p60',
+            qualities: [{ id: '1080p60', label: '1080p60' }],
+            requiresProxy: true,
+            notes: [],
+            bufferGeneration: 4,
+          },
+        },
+      })
+      let ytReloadPromise: Promise<boolean>
+      await act(async () => {
+        ytReloadPromise = loaderRef.current!.reloadAfterImport!('commentary', 'youtube')
+      })
+      await waitFor(() => expect(resolveSpy).toHaveBeenCalledTimes(4))
+      expect(resolveSpy.mock.calls.at(-1)?.slice(0, 3)).toEqual(['https://www.youtube.com/watch?v=abcdefghijk', 'youtube', 'commentary'])
+      let ytReloaded = false
+      await act(async () => {
+        primeMediaElement(session.engine.element('commentary'))
+        session.flush()
+        ytReloaded = await ytReloadPromise!
+      })
+      expect(ytReloaded).toBe(true)
     } finally {
       resolveSpy.mockRestore()
       switchSpy.mockRestore()
