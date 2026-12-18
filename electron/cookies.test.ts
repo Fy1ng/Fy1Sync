@@ -874,16 +874,19 @@ describe('private cookie storage', () => {
     }
   })
 
-  it('keeps non-YouTube logout fail-closed when a reusable browser profile remains locked', async () => {
+  it('keeps non-disposable logout fail-closed when a reusable browser profile remains locked', async () => {
     const manager = store()
-    manager.write('twitch', [cookie({ domain: '.twitch.tv', name: 'auth-token', value: '0123456789abcdefghijklmnopqrst' })])
-    const twitchProfile = manager.prepareProfile('twitch', 'firefox')
-    const lockedDb = path.join(twitchProfile, 'cookies.sqlite')
+    manager.write('douyu', [
+      cookie({ domain: '.douyu.com', name: 'acf_auth', value: 'synthetic-auth' }),
+      cookie({ domain: '.douyu.com', name: 'acf_uid', value: '42' }),
+    ])
+    const douyuProfile = manager.prepareProfile('douyu', 'firefox')
+    const lockedDb = path.join(douyuProfile, 'cookies.sqlite')
     fs.writeFileSync(lockedDb, 'locked-session-db')
     const originalRm = fs.rmSync
     const originalUnlink = fs.unlinkSync
     vi.spyOn(fs, 'rmSync').mockImplementation((target, options) => {
-      if (path.resolve(String(target)) === path.resolve(twitchProfile)) {
+      if (path.resolve(String(target)) === path.resolve(douyuProfile)) {
         throw Object.assign(new Error('busy'), { code: 'EBUSY' })
       }
       return originalRm(target, options)
@@ -894,10 +897,60 @@ describe('private cookie storage', () => {
       }
       return originalUnlink(target)
     })
-    expect(() => manager.logout('twitch')).toThrow('账号数据读写失败，未返回任何 cookie 数据')
+    expect(() => manager.logout('douyu')).toThrow('账号数据读写失败，未返回任何 cookie 数据')
     // Credential file was still removed before reporting the locked profile failure.
-    expect(fs.existsSync(path.join(root, LOGIN_COOKIES_DIR, 'twitch.txt'))).toBe(false)
+    expect(fs.existsSync(path.join(root, LOGIN_COOKIES_DIR, 'douyu.txt'))).toBe(false)
+    expect((await manager.status()).douyu.loggedIn).toBe(false)
+  })
+
+  it('isolates, cleans up, and defers locked Twitch disposable profiles without affecting other platforms', async () => {
+    const manager = store()
+    manager.write('twitch', [cookie({ domain: '.twitch.tv', name: 'auth-token', value: '0123456789abcdefghijklmnopqrst' })])
+    const ytProfile = manager.prepareProfile('youtube', 'chrome')
+    fs.writeFileSync(path.join(ytProfile, 'KeepYoutube'), 'keep')
+    const chromeProfile = manager.prepareProfile('twitch', 'chrome')
+    fs.writeFileSync(path.join(chromeProfile, 'StaleTwitch'), 'stale')
+
+    expect(manager.resetProfile('twitch', 'chrome')).toBe(chromeProfile)
+    expect(fs.existsSync(path.join(chromeProfile, 'StaleTwitch'))).toBe(false)
+    expect(fs.existsSync(path.join(ytProfile, 'KeepYoutube'))).toBe(true)
+
+    // Cross-platform cleanup path must be ignored.
+    manager.cleanupDisposableProfile('twitch', ytProfile)
+    expect(fs.existsSync(path.join(ytProfile, 'KeepYoutube'))).toBe(true)
+
+    // Locked canonical profile tolerates logout and allocates a clean twitch-<uuid> fallback on next resetProfile.
+    const lockedFile = path.join(chromeProfile, 'lockfile')
+    fs.writeFileSync(lockedFile, 'held')
+    const originalRm = fs.rmSync
+    const originalUnlink = fs.unlinkSync
+    let locked = true
+    vi.spyOn(fs, 'rmSync').mockImplementation((target, options) => {
+      if (locked && path.resolve(String(target)) === path.resolve(chromeProfile)) {
+        throw Object.assign(new Error('busy'), { code: 'EBUSY' })
+      }
+      return originalRm(target, options)
+    })
+    vi.spyOn(fs, 'unlinkSync').mockImplementation(target => {
+      if (locked && path.resolve(String(target)) === path.resolve(lockedFile)) {
+        throw Object.assign(new Error('busy'), { code: 'EBUSY' })
+      }
+      return originalUnlink(target)
+    })
+
+    manager.logout('twitch')
     expect((await manager.status()).twitch.loggedIn).toBe(false)
+    const fallback = manager.resetProfile('twitch', 'chrome')
+    expect(path.basename(fallback)).toMatch(/^twitch-[0-9a-f-]{36}$/)
+    expect(fs.existsSync(fallback)).toBe(true)
+
+    manager.cleanupDisposableProfile('twitch', fallback)
+    expect(fs.existsSync(fallback)).toBe(false)
+
+    locked = false
+    manager.logout('twitch')
+    expect(fs.existsSync(chromeProfile)).toBe(false)
+    expect(fs.existsSync(path.join(ytProfile, 'KeepYoutube'))).toBe(true)
   })
 })
 

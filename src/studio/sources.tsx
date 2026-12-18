@@ -1445,7 +1445,7 @@ export function SourceIssue({ role, className }: { role: SourceRole; className?:
   const browserLoginHint = load.loggingIn && (activeLoginPlatform === 'youtube' || activeLoginPlatform === 'twitch')
     ? activeLoginPlatform === 'youtube'
       ? '请在弹出的浏览器窗口中登录 YouTube，登录完成后将自动关闭窗口并继续载入（如未自动关闭请手动关闭；独立窗口不加载浏览器代理插件，如页面无内容请确认系统代理或 YouTube 专用代理已开启）'
-      : '请在弹出的浏览器窗口中登录 Twitch，完成后关闭该窗口'
+      : '请在弹出的浏览器窗口中登录 Twitch，完成后关闭该窗口（独立窗口不加载浏览器代理插件，如页面无内容请确认系统代理或 Twitch 专用代理已开启）'
     : null
   if (!problem && !mediaError && showToolProgress) {
     return (

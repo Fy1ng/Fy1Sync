@@ -567,11 +567,12 @@ async function start(): Promise<void> {
   const renewalDonationsFixture: Array<Omit<DouyuBackpackDonation, 'expectedUid'>> = []
   const browserLogin = new ChromeLoginDriver({
     resolveProxy: platform => {
-      if (platform !== 'youtube') return undefined
+      if (platform !== 'youtube' && platform !== 'twitch') return undefined
       const media = preferences.mediaOptions()
       const unavailable = preferences.unavailableCredentials()
+      const platformProxyKey = platform === 'youtube' ? 'youtubeProxyUrl' : 'twitchProxyUrl'
       if ((media.routing === 'custom' && (unavailable.all || unavailable.proxyKeys.includes('proxyUrl')))
-        || (media.routing === 'platform' && (unavailable.all || unavailable.proxyKeys.includes('youtubeProxyUrl')))) {
+        || (media.routing === 'platform' && (unavailable.all || unavailable.proxyKeys.includes(platformProxyKey)))) {
         return { kind: 'unsupported' }
       }
       return resolveLoginBrowserProxy(media, platform)
