@@ -187,7 +187,7 @@ describe('Douyin explicit HTTP sending with synthetic credentials only', () => {
       status_code: 429, status_msg: 'Rate limit exceeded token=RESPONSE_SECRET', authentication: 'AUTH_SECRET',
     } })
     const result = await f.sender.send(INPUT)
-    expect(result).toMatchObject({ status: 'waiting-user', detail: { status: 429, retryAfter: '60',
+    expect(result).toMatchObject({ status: 'waiting-user', detail: { reason: 'rate-limited', status: 429, retryAfter: '60',
       upstream: { status_code: 429 } } })
     expect(JSON.stringify(result)).not.toMatch(/RESPONSE_SECRET|AUTH_SECRET|synthetic-session|synthetic-token/)
     expect(f.sent).toHaveLength(1)
@@ -348,6 +348,17 @@ describe('Douyin explicit HTTP sending with synthetic credentials only', () => {
     expect(result.message).not.toContain('验证指令')
     expect((await f.sender.send(INPUT)).status).toBe('waiting-user')
     expect(f.sent).toHaveLength(1)
+  })
+  it('attaches structured diagnostics when room page parsing fails on HTTP 200', async () => {
+    const f = setup({ page: '<html><body>unrecognized room layout</body></html>' })
+    const result = await f.sender.send(INPUT)
+    expect(result).toMatchObject({
+      status: 'failed',
+      message: '无法确认抖音房间身份，未发送弹幕',
+      nextAllowedAt: null,
+      detail: { code: 'douyin-room-invalid', status: 200 },
+    })
+    expect(f.sent).toHaveLength(0)
   })
   it('preserves an explicit platform refusal even if it arrives with HTTP 403', async () => {
     const f = setup({ status:403,result:{ status_code:50001,data:{ prompts:'sensitive-upstream-value' } } })

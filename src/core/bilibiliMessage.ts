@@ -59,6 +59,14 @@ export interface BilibiliSetColorOutcome {
   detail?: import('./errorDetails').ErrorDetails
 }
 
+export type BilibiliSilentFilterType =
+  | 'global-keyword'
+  | 'room-keyword'
+  | 'prohibited-word'
+  | 'repeat'
+  | 'limit-exceeded'
+  | 'unknown'
+
 export interface PlatformMessageOutcome {
   status: 'accepted' | 'waiting-user' | 'failed'
   message: string
@@ -80,6 +88,7 @@ export interface PlatformMessageOutcome {
       | 'invalid-receipt'
     httpStatus: number
     platformCode?: number
+    filterType?: BilibiliSilentFilterType
   }
 }
 

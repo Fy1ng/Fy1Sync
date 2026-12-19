@@ -47,7 +47,12 @@ export function buildDouyuAuth(room: string, timestamp: number, encryption: Douy
 
 const CDN_ID = /^[A-Za-z0-9_-]{1,64}$/
 
-/** Bounded CDN identifier list from Douyu's `cdnsWithName`, placing the active default CDN first. */
+/** True when a Douyu CDN identifier denotes a shared/PCDN node (`scdn*`). */
+export function isDouyuSharedCdn(cdn: string): boolean {
+  return /^scdn/i.test(cdn.trim())
+}
+
+/** Bounded CDN identifier list from Douyu's `cdnsWithName`, placing the active regular CDN first and `scdn*` shared/PCDN lines last. */
 export function parseDouyuCdns(value: unknown, currentCdn?: string): string[] {
   const seen = new Set<string>()
   const primary: string[] = []
@@ -60,13 +65,13 @@ export function parseDouyuCdns(value: unknown, currentCdn?: string): string[] {
     seen.add(trimmed)
     bucket.push(trimmed)
   }
-  if (currentCdn) addCdn(currentCdn, primary)
+  if (currentCdn) addCdn(currentCdn, isDouyuSharedCdn(currentCdn) ? shared : primary)
   if (Array.isArray(value)) {
     for (const raw of value.slice(0, 100)) {
       const item = record(raw)
       const candidate = typeof item.cdn === 'string' ? item.cdn.trim() : ''
       if (!candidate) continue
-      addCdn(candidate, /^scdn/i.test(candidate) ? shared : regular)
+      addCdn(candidate, isDouyuSharedCdn(candidate) ? shared : regular)
     }
   }
   return [...primary, ...regular, ...shared]
@@ -262,25 +267,54 @@ export async function resolveDouyu(input: string, deps: ResolverDeps): Promise<R
   let lineCount = Math.max(1, cdns.length)
   const targetAttempt = typeof deps.lineAttempt === 'number' && Number.isSafeInteger(deps.lineAttempt) && deps.lineAttempt > 0
     ? deps.lineAttempt : 0
-  if (targetAttempt > 0 && cdns.length > 1) {
-    const targetCdn = cdns[targetAttempt % cdns.length]!
-    if (targetCdn !== active.cdn) {
-      // Transport/abort/policy errors propagate; API rejections or silent quality downgrades keep the confirmed tier.
-      const rotated = await requestPlay(targetCdn, effectiveRequestedRate)
+  const shouldAvoidSharedDefault = targetAttempt === 0 && Boolean(active.cdn && isDouyuSharedCdn(active.cdn))
+  if ((targetAttempt > 0 || shouldAvoidSharedDefault) && cdns.length > 1) {
+    const isRecoverableHttpError = (error: unknown): boolean =>
+      error instanceof StreamFailureError && error.failure.stage === 'http'
+    const candidateCdns: string[] = shouldAvoidSharedDefault
+      ? cdns.filter(candidate => candidate !== active.cdn && !isDouyuSharedCdn(candidate)).slice(0, 2)
+      : (() => {
+          const primary = cdns[targetAttempt % cdns.length]!
+          if (primary === active.cdn) return []
+          const list: string[] = [primary]
+          if (cdns.length > 2) {
+            const fallback = cdns[(targetAttempt + 1) % cdns.length]!
+            if (fallback !== active.cdn && fallback !== primary) list.push(fallback)
+          }
+          return list
+        })()
+    for (const targetCdn of candidateCdns) {
+      // Cancellation and connect/proxy/policy errors propagate; recoverable HTTP errors or API/tier rejections
+      // keep the already-confirmed playable URL or try the next bounded candidate.
+      let rotated: PlayAttempt | undefined
+      try {
+        rotated = await requestPlay(targetCdn, effectiveRequestedRate)
+      } catch (error) {
+        if (!isRecoverableHttpError(error)) throw error
+        continue
+      }
       if (rotated.ok) {
         const rotatedRate = readReturnedRate(rotated.data, effectiveRequestedRate)
+        const activeQualities = parseDouyuQualities(active.data.multirates)
         const rotatedQualities = parseDouyuQualities(rotated.data.multirates)
-        const rankList = rotatedQualities.length ? rotatedQualities : parseDouyuQualities(active.data.multirates)
-        const rotatedIdx = rankList.findIndex(option => option.id === rotatedRate)
-        const currentIdx = rankList.findIndex(option => option.id === activeReturnedRate)
+        const compareIn = (list: readonly QualityOption[]): boolean => {
+          const rotatedIdx = list.findIndex(option => option.id === rotatedRate)
+          const currentIdx = list.findIndex(option => option.id === activeReturnedRate)
+          return rotatedIdx >= 0 && currentIdx >= 0 && rotatedIdx <= currentIdx
+        }
         const preservesTier = rotatedRate === activeReturnedRate
-          || (rotatedIdx >= 0 && (currentIdx < 0 || rotatedIdx <= currentIdx))
+          || compareIn(rotatedQualities)
+          || compareIn(activeQualities)
         if (preservesTier) {
           active = rotated
           activeReturnedRate = rotatedRate
           lineCount = Math.max(lineCount, parseDouyuCdns(rotated.data.cdnsWithName, rotated.cdn).length)
+          break
         }
       }
+      // Only continue to the next bounded CDN candidate when an HTTP probe error occurred;
+      // API rejections or tier downgrades stop immediately and preserve the confirmed stream.
+      break
     }
   }
 

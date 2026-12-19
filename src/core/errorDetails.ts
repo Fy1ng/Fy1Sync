@@ -129,7 +129,13 @@ const BASIC_ERROR_CODES = new Set([
   'manual-cookie-too-large', 'manual-cookie-invalid-format', 'manual-cookie-missing-auth', 'manual-cookie-expired',
   // Permission gate (A15)
   'forbidden',
+  // Danmaku platform business rules & user input limits (A16)
+  'silent-filtered', 'length-exceeded', 'color-not-unlocked',
+  'cooldown-active', 'invalid-input', 'aborted-before-dispatch', 'account-not-eligible',
+  'bind-phone-required', 'room-locked', 'huya-room-locked', 'huya-account-changed',
 ])
+
+const BASIC_DOUYU_CHATRES_CODES = new Set([2, 5, 6, 289, 290])
 
 const BASIC_RESTRICTED_REASONS = new Set([
   'cookies-invalidated', 'bot-check', 'sign-in', 'members-only',
@@ -150,6 +156,23 @@ function readPlainField(target: unknown, key: string): unknown {
   return descriptor && 'value' in descriptor ? descriptor.value : undefined
 }
 
+function isBasicDouyuChatresRejection(target: unknown): boolean {
+  const code = readPlainField(target, 'code')
+  const reason = readPlainField(target, 'reason')
+  if (code !== 'douyu-chatres-rejected' && reason !== 'chatres-rejected') return false
+  if (readPlainField(target, 'match') !== 'match') return false
+  const res = readPlainField(target, 'res')
+  return typeof res === 'number' && BASIC_DOUYU_CHATRES_CODES.has(res)
+}
+
+/** Suppress danmaku cooldown/rate-limit notices without hiding typed technical errors (e.g. updater `code: 'network'`). */
+function isBasicRateLimited(target: unknown): boolean {
+  const code = readPlainField(target, 'code')
+  const reason = readPlainField(target, 'reason')
+  if (code === 'rate-limited') return true
+  return reason === 'rate-limited' && (code === undefined || code === null || code === '')
+}
+
 export function isBasicSelfExplanatoryError(raw: unknown): boolean {
   if (raw === null || raw === undefined || typeof raw === 'string') return true
   if (typeof raw !== 'object' || Array.isArray(raw)) return false
@@ -160,6 +183,8 @@ export function isBasicSelfExplanatoryError(raw: unknown): boolean {
   const nestedDetail = readPlainField(raw, 'detail')
   const nestedCode = readPlainField(nestedDetail, 'code')
   const nestedReason = readPlainField(nestedDetail, 'reason')
+  const nestedDiagnostic = readPlainField(raw, 'diagnostic')
+  const diagnosticReason = readPlainField(nestedDiagnostic, 'reason')
 
   if (typeof kind === 'string' && BASIC_AUTOSYNC_KINDS.has(kind)) return true
   if (typeof reason === 'string' && BASIC_SOURCE_REJECTION_REASONS.has(reason) && readPlainField(raw, 'ok') === false) return true
@@ -167,6 +192,16 @@ export function isBasicSelfExplanatoryError(raw: unknown): boolean {
   if (typeof reason === 'string' && BASIC_ERROR_CODES.has(reason)) return true
   if (typeof nestedCode === 'string' && BASIC_ERROR_CODES.has(nestedCode)) return true
   if (typeof nestedReason === 'string' && BASIC_ERROR_CODES.has(nestedReason)) return true
+  if (typeof diagnosticReason === 'string' && BASIC_ERROR_CODES.has(diagnosticReason)) return true
+  if (isBasicDouyuChatresRejection(raw) || isBasicDouyuChatresRejection(nestedDetail)) return true
+
+  const hasNonRateLimitCode = typeof code === 'string' && code !== '' && code !== 'rate-limited'
+  if (
+    !hasNonRateLimitCode
+    && (isBasicRateLimited(raw) || isBasicRateLimited(nestedDetail) || diagnosticReason === 'rate-limited')
+  ) {
+    return true
+  }
 
   if (code === 'restricted' || nestedCode === 'restricted') {
     const effectiveReason = typeof reason === 'string' ? reason : typeof nestedReason === 'string' ? nestedReason : ''

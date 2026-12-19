@@ -155,11 +155,15 @@ describe('LoginManager', () => {
     expect(driver.login).not.toHaveBeenCalled()
   })
 
-  it('isolates Edge and Firefox login profiles from Chrome and removes all browser profiles on logout', async () => {
+  it('isolates Edge and Firefox login profiles from Chrome, cleans disposable Twitch profiles, and removes reusable profiles on logout', async () => {
     const twitchCookies: BrowserCookie[] = [{ domain: '.twitch.tv', path: '/', name: 'auth-token', value: '0123456789abcdefghijklmnopqrst', secure: true, session: true }]
+    const douyuCookies: BrowserCookie[] = [
+      { domain: '.douyu.com', path: '/', name: 'acf_auth', value: 'synthetic-auth', session: true },
+      { domain: '.douyu.com', path: '/', name: 'acf_uid', value: '42', session: true },
+    ]
     const driver = { login: vi.fn<BrowserLoginDriver['login']>(async (_exec, profile, platform) => {
       fs.writeFileSync(path.join(profile, 'marker.txt'), platform)
-      return platform === 'twitch' ? twitchCookies : cookies
+      return platform === 'twitch' ? twitchCookies : platform === 'douyu' ? douyuCookies : cookies
     }) }
     let currentBrowser: { kind: 'chrome' | 'edge' | 'firefox'; executable: string } = { kind: 'edge', executable: 'C:\\Edge\\msedge.exe' }
     const manager = new LoginManager(root, { driver, findBrowser: () => currentBrowser })
@@ -167,28 +171,43 @@ describe('LoginManager', () => {
     await manager.login('youtube')
     expect(driver.login).toHaveBeenLastCalledWith('C:\\Edge\\msedge.exe', path.join(root, 'browser-profile', 'edge', 'youtube'), 'youtube', expect.any(AbortSignal), undefined, 'edge')
 
-    await manager.login('twitch')
+    // Disposable Twitch profiles are isolated per browser and wiped right after login exits.
     const edgeTwitchProfile = path.join(root, 'browser-profile', 'edge', 'twitch')
+    await manager.login('twitch')
     expect(driver.login).toHaveBeenLastCalledWith('C:\\Edge\\msedge.exe', edgeTwitchProfile, 'twitch', expect.any(AbortSignal), undefined, 'edge')
+    expect(fs.existsSync(edgeTwitchProfile)).toBe(false)
 
     currentBrowser = { kind: 'firefox', executable: 'C:\\Firefox\\firefox.exe' }
-    await manager.login('twitch')
     const firefoxTwitchProfile = path.join(root, 'browser-profile', 'firefox', 'twitch')
+    await manager.login('twitch')
     expect(driver.login).toHaveBeenLastCalledWith('C:\\Firefox\\firefox.exe', firefoxTwitchProfile, 'twitch', expect.any(AbortSignal), undefined, 'firefox')
+    expect(fs.existsSync(firefoxTwitchProfile)).toBe(false)
 
     currentBrowser = { kind: 'chrome', executable: 'C:\\Chrome\\chrome.exe' }
-    await manager.login('twitch')
     const chromeTwitchProfile = path.join(root, 'browser-profile', 'twitch')
+    await manager.login('twitch')
     expect(driver.login).toHaveBeenLastCalledWith('C:\\Chrome\\chrome.exe', chromeTwitchProfile, 'twitch', expect.any(AbortSignal), undefined)
-
-    expect(fs.existsSync(edgeTwitchProfile)).toBe(true)
-    expect(fs.existsSync(firefoxTwitchProfile)).toBe(true)
-    expect(fs.existsSync(chromeTwitchProfile)).toBe(true)
-
-    await manager.logout('twitch')
-    expect(fs.existsSync(edgeTwitchProfile)).toBe(false)
-    expect(fs.existsSync(firefoxTwitchProfile)).toBe(false)
     expect(fs.existsSync(chromeTwitchProfile)).toBe(false)
+
+    // Reusable Douyu profiles remain isolated across browsers and are all removed on logout.
+    currentBrowser = { kind: 'edge', executable: 'C:\\Edge\\msedge.exe' }
+    await manager.login('douyu')
+    const edgeDouyuProfile = path.join(root, 'browser-profile', 'edge', 'douyu')
+    currentBrowser = { kind: 'firefox', executable: 'C:\\Firefox\\firefox.exe' }
+    await manager.login('douyu')
+    const firefoxDouyuProfile = path.join(root, 'browser-profile', 'firefox', 'douyu')
+    currentBrowser = { kind: 'chrome', executable: 'C:\\Chrome\\chrome.exe' }
+    await manager.login('douyu')
+    const chromeDouyuProfile = path.join(root, 'browser-profile', 'douyu')
+
+    expect(fs.existsSync(edgeDouyuProfile)).toBe(true)
+    expect(fs.existsSync(firefoxDouyuProfile)).toBe(true)
+    expect(fs.existsSync(chromeDouyuProfile)).toBe(true)
+
+    await manager.logout('douyu')
+    expect(fs.existsSync(edgeDouyuProfile)).toBe(false)
+    expect(fs.existsSync(firefoxDouyuProfile)).toBe(false)
+    expect(fs.existsSync(chromeDouyuProfile)).toBe(false)
     await manager.dispose()
   })
 
@@ -1392,17 +1411,26 @@ describe('nickname and avatar of in-app logins', () => {
     await manager.dispose()
   })
 
-  it('passes DBSC-disable flag and aligned proxy settings for YouTube standalone login and fails closed on unsupported proxies', async () => {
+  it('passes DBSC-disable flag for YouTube, aligns proxy settings for YouTube and Twitch standalone login, and fails closed on unsupported proxies', async () => {
     // 1. resolveLoginBrowserProxy / format helpers
     expect(resolveLoginBrowserProxy({ ...DEFAULT_MEDIA_NETWORK, routing: 'direct' }, 'youtube')).toEqual({ kind: 'direct' })
-    expect(resolveLoginBrowserProxy({ ...DEFAULT_MEDIA_NETWORK, routing: 'direct' }, 'twitch')).toBeUndefined()
+    expect(resolveLoginBrowserProxy({ ...DEFAULT_MEDIA_NETWORK, routing: 'direct' }, 'twitch')).toEqual({ kind: 'direct' })
+    expect(resolveLoginBrowserProxy({ ...DEFAULT_MEDIA_NETWORK, routing: 'direct' }, 'douyu')).toBeUndefined()
     expect(resolveLoginBrowserProxy({ ...DEFAULT_MEDIA_NETWORK, routing: 'platform', youtubeProxyUrl: 'socks5://127.0.0.1:1080' }, 'youtube'))
       .toEqual({ kind: 'proxy', proxyUrl: 'socks5://127.0.0.1:1080' })
+    expect(resolveLoginBrowserProxy({ ...DEFAULT_MEDIA_NETWORK, routing: 'platform', youtubeProxyUrl: 'socks5://127.0.0.1:1080', twitchProxyUrl: 'http://127.0.0.1:7892' }, 'twitch'))
+      .toEqual({ kind: 'proxy', proxyUrl: 'http://127.0.0.1:7892' })
+    expect(resolveLoginBrowserProxy({ ...DEFAULT_MEDIA_NETWORK, routing: 'platform', youtubeProxyUrl: 'socks5://127.0.0.1:1080' }, 'twitch'))
+      .toBeUndefined()
     expect(resolveLoginBrowserProxy({ ...DEFAULT_MEDIA_NETWORK, routing: 'custom', proxyUrl: 'http://user:secret@127.0.0.1:8080' }, 'youtube'))
+      .toEqual({ kind: 'unsupported' })
+    expect(resolveLoginBrowserProxy({ ...DEFAULT_MEDIA_NETWORK, routing: 'platform', twitchProxyUrl: 'http://user:secret@127.0.0.1:8080' }, 'twitch'))
       .toEqual({ kind: 'unsupported' })
     expect(formatChromiumProxyArgs({ kind: 'direct' })).toEqual(['--no-proxy-server'])
     expect(formatChromiumProxyArgs({ kind: 'proxy', proxyUrl: 'http://127.0.0.1:7890' })).toEqual(['--proxy-server=http://127.0.0.1:7890'])
     expect(() => formatChromiumProxyArgs({ kind: 'unsupported' })).toThrow(LoginError)
+    expect(() => formatChromiumProxyArgs({ kind: 'unsupported' }, 'twitch'))
+      .toThrow(expect.objectContaining({ code: 'proxy-unsupported', message: expect.stringContaining('Twitch 自定义代理') }))
     expect(formatFirefoxProxyPrefs({ kind: 'direct' })).toEqual(['user_pref("network.proxy.type", 0);'])
     expect(formatFirefoxProxyPrefs({ kind: 'proxy', proxyUrl: 'socks5://127.0.0.1:1080' })).toEqual([
       'user_pref("network.proxy.type", 1);',
@@ -1412,6 +1440,8 @@ describe('nickname and avatar of in-app logins', () => {
       'user_pref("network.proxy.socks_remote_dns", true);',
     ])
     expect(() => formatFirefoxProxyPrefs({ kind: 'proxy', proxyUrl: 'https://proxy.example:8443' })).toThrow(LoginError)
+    expect(() => formatFirefoxProxyPrefs({ kind: 'proxy', proxyUrl: 'https://proxy.example:8443' }, 'twitch'))
+      .toThrow(expect.objectContaining({ code: 'proxy-unsupported', message: expect.stringContaining('Twitch 自定义代理') }))
 
     // 2. ChromeLoginDriver passes DBSC flag + proxy to BOTH interactive login and headless readCookies for YouTube only.
     const calls: string[][] = []
@@ -1438,6 +1468,8 @@ describe('nickname and avatar of in-app logins', () => {
                     { domain: '.youtube.com', name: 'LOGIN_INFO', value: 'ok-login', path: '/', secure: true, httpOnly: true, expires: 2_000_000_000 },
                     { domain: '.youtube.com', name: 'SAPISID', value: 'ok-sapisid', path: '/', secure: true, httpOnly: false, expires: 2_000_000_000 },
                     { domain: '.twitch.tv', name: 'auth-token', value: 'abcdefghijklmnopqrstuvwx', path: '/', secure: true, httpOnly: false, expires: 2_000_000_000 },
+                    { domain: '.douyu.com', name: 'acf_auth', value: 'synthetic-auth', path: '/', secure: true, httpOnly: false, expires: 2_000_000_000 },
+                    { domain: '.douyu.com', name: 'acf_uid', value: '42', path: '/', secure: true, httpOnly: false, expires: 2_000_000_000 },
                   ],
                 },
               })
@@ -1463,9 +1495,24 @@ describe('nickname and avatar of in-app logins', () => {
     expect(calls[1]).toContain(YOUTUBE_CHROMIUM_DISABLE_DBSC_FLAG)
     expect(calls[1]).toContain('--proxy-server=http://127.0.0.1:7890')
 
-    // Non-YouTube platforms do not receive YouTube DBSC disable flag.
+    // Twitch receives aligned proxy args on both interactive and headless runs without YouTube's DBSC flag.
     calls.length = 0
-    await ytDriver.login('/fake/chrome', path.join(root, 'twitch-profile'), 'twitch', new AbortController().signal, undefined, 'chrome')
+    const twitchDriver = makeDriver(platform => resolveLoginBrowserProxy({
+      ...DEFAULT_MEDIA_NETWORK,
+      routing: 'platform',
+      youtubeProxyUrl: 'http://127.0.0.1:7890',
+      twitchProxyUrl: 'socks5://127.0.0.1:7892',
+    }, platform))
+    await twitchDriver.login('/fake/chrome', path.join(root, 'twitch-profile'), 'twitch', new AbortController().signal, undefined, 'chrome')
+    expect(calls).toHaveLength(2)
+    expect(calls[0]).not.toContain(YOUTUBE_CHROMIUM_DISABLE_DBSC_FLAG)
+    expect(calls[0]).toContain('--proxy-server=socks5://127.0.0.1:7892')
+    expect(calls[1]).toContain('--proxy-server=socks5://127.0.0.1:7892')
+
+    // Domestic platforms (e.g. douyu) do not receive standalone login proxy flags.
+    calls.length = 0
+    const douyuDriver = makeDriver(platform => resolveLoginBrowserProxy({ ...DEFAULT_MEDIA_NETWORK, routing: 'custom', proxyUrl: 'http://127.0.0.1:7890' }, platform))
+    await douyuDriver.login('/fake/chrome', path.join(root, 'douyu-profile'), 'douyu', new AbortController().signal, undefined, 'chrome')
     expect(calls[0]).not.toContain(YOUTUBE_CHROMIUM_DISABLE_DBSC_FLAG)
     expect(calls[0]?.some(arg => arg.startsWith('--proxy-server='))).toBe(false)
 
@@ -1491,8 +1538,45 @@ describe('nickname and avatar of in-app logins', () => {
       resolveProxy: platform => resolveLoginBrowserProxy({ ...DEFAULT_MEDIA_NETWORK, routing: 'custom', proxyUrl: 'https://proxy.example:8443' }, platform),
     })
     await expect(firefoxHttpsDriver.login('/fake/firefox', path.join(root, 'ff-profile'), 'youtube', new AbortController().signal, undefined, 'firefox'))
-      .rejects.toMatchObject({ code: 'proxy-unsupported' })
+      .rejects.toMatchObject({ code: 'proxy-unsupported', message: expect.stringContaining('YouTube 自定义代理') })
+    await expect(firefoxHttpsDriver.login('/fake/firefox', path.join(root, 'ff-twitch-profile'), 'twitch', new AbortController().signal, undefined, 'firefox'))
+      .rejects.toMatchObject({ code: 'proxy-unsupported', message: expect.stringContaining('Twitch 自定义代理') })
     expect(spawnGuard).not.toHaveBeenCalled()
+  })
+
+  it('resets and cleans up disposable Twitch login profiles across both successful and failed attempts', async () => {
+    const profileDir = path.join(root, 'browser-profile', 'twitch')
+    fs.mkdirSync(profileDir, { recursive: true })
+    fs.writeFileSync(path.join(profileDir, 'Cookies'), 'stale-twitch-state')
+    const twitchCookies: BrowserCookie[] = [
+      { domain: '.twitch.tv', path: '/', name: 'auth-token', value: '0123456789abcdefghijklmnopqrst', secure: true, session: true },
+    ]
+    let shouldFail = false
+    const driver = {
+      login: vi.fn(async (_executable: string, profile: string) => {
+        expect(fs.existsSync(path.join(profile, 'Cookies'))).toBe(false)
+        fs.writeFileSync(path.join(profile, 'SessionData'), 'ephemeral')
+        if (shouldFail) throw new LoginError('login-incomplete', 'twitch')
+        return twitchCookies
+      }),
+    }
+    const manager = new LoginManager(root, { driver, chromeExecutable: 'test-chrome' })
+    try {
+      await manager.login('twitch')
+      expect(fs.existsSync(profileDir)).toBe(false)
+      expect((await manager.loginStatus()).twitch.loggedIn).toBe(true)
+
+      shouldFail = true
+      await expect(manager.login('twitch')).rejects.toMatchObject({
+        code: 'login-incomplete',
+        message: expect.stringContaining('Twitch 专用代理'),
+      })
+      expect(fs.existsSync(profileDir)).toBe(false)
+      // Failed re-login preserves the previously stored Twitch account.
+      expect((await manager.loginStatus()).twitch.loggedIn).toBe(true)
+    } finally {
+      await manager.dispose()
+    }
   })
 
   it('coordinates youtubeRotator lifecycle across login, importCookies, logout, withTemporaryCookies, and dispose', async () => {

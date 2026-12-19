@@ -19,7 +19,7 @@ import { activeQualityLabel, isDouyuQualitySteppedDown, sourceQualityUnavailable
 import { Popover, usePopover } from './kit'
 import { BrowserImportButton } from './login/BrowserLoginImport'
 import { isLoginPlatformKey, useLoginStatus } from './login/status'
-import { LOGIN_LABEL, ROLE_LABEL, spaced, useOptionalSourceLoader } from './sources'
+import { isLoginRetryableProblem, LOGIN_LABEL, ROLE_LABEL, spaced, useOptionalSourceLoader } from './sources'
 
 interface Choice {
   key: string
@@ -700,7 +700,8 @@ function SideQuality({ side, main }: { side: Side; main: boolean }): React.React
   }, [menu.popover.open, side])
   const loader = useOptionalSourceLoader()
   const load = loader?.state[side.role]
-  const canActOnAccount = Boolean(loader && !side.busy && !load?.problem && !load?.busy && !load?.loggingIn)
+  const loginRetryableProblem = isLoginRetryableProblem(load?.problem)
+  const canActOnAccount = Boolean(loader && !side.busy && (!load?.problem || loginRetryableProblem) && !load?.busy && !load?.loggingIn)
   const loginPlatform = canActOnAccount ? (load?.login ?? null) : null
   const label = `${ROLE_LABEL[side.role]}清晰度`
   const buttonTitle = [

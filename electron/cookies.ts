@@ -352,7 +352,14 @@ const MAX_SYNC_RETRY_BUDGET_MS = 400
 const MAX_PROFILE_WIPE_ENTRIES = 4096
 const MAX_FALLBACK_SWEEP_DIRS = 16
 const MAX_FALLBACK_SWEEP_MS = 150
-const YOUTUBE_FALLBACK_PROFILE_RE = /^youtube-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
+type DisposableLoginProfilePlatform = 'youtube' | 'twitch'
+const FALLBACK_PROFILE_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
+function isDisposableLoginProfilePlatform(platform: LoginPlatform): platform is DisposableLoginProfilePlatform {
+  return platform === 'youtube' || platform === 'twitch'
+}
+function isFallbackProfileName(platform: DisposableLoginProfilePlatform, name: string): boolean {
+  return name.startsWith(`${platform}-`) && FALLBACK_PROFILE_UUID_RE.test(name.slice(platform.length + 1))
+}
 const SENSITIVE_PROFILE_ENTRY_RE = /^(?:default|network|profile \d+|cookies(?:-journal|-wal|-shm)?|cookies\.sqlite(?:-wal|-shm)?|local state|login data(?:-journal)?|web data(?:-journal)?)$/i
 const VALID_COOKIE_NAME_RE = /^[!#$%&'*+.^_`|~a-z0-9-]+$/i
 const ENCRYPTED_COOKIE_SCHEMA_VERSION = 1
@@ -837,7 +844,11 @@ export class CookieStore {
     }
   }
 
-  private sweepFallbackYoutubeProfiles(parent: string, wipeRemaining: { entries: number }): void {
+  private sweepFallbackProfiles(
+    platform: DisposableLoginProfilePlatform,
+    parent: string,
+    wipeRemaining: { entries: number },
+  ): void {
     let entries: string[]
     try {
       entries = fs.readdirSync(parent)
@@ -851,7 +862,7 @@ export class CookieStore {
     const deadline = Date.now() + MAX_FALLBACK_SWEEP_MS
     let swept = 0
     for (const entry of entries) {
-      if (!YOUTUBE_FALLBACK_PROFILE_RE.test(entry)) continue
+      if (!isFallbackProfileName(platform, entry)) continue
       if (swept >= MAX_FALLBACK_SWEEP_DIRS || (swept > 0 && Date.now() >= deadline)) break
       swept++
       try {
@@ -869,15 +880,15 @@ export class CookieStore {
     } catch { throw storageFailure() }
   }
 
-  resetProfile(platform: 'youtube', browser: LoginBrowserKind = 'chrome'): string {
+  resetProfile(platform: DisposableLoginProfilePlatform, browser: LoginBrowserKind = 'chrome'): string {
     try {
-      if (platform !== 'youtube') throw storageFailure()
+      if (!isDisposableLoginProfilePlatform(platform)) throw storageFailure()
       const budget: SyncRetryBudget = { remainingMs: MAX_SYNC_RETRY_BUDGET_MS }
       const wipeRemaining = { entries: MAX_PROFILE_WIPE_ENTRIES }
       const canonical = this.profileDirectory(platform, browser)
       const parent = privateDirectory(this.root, path.dirname(canonical))
-      this.sweepFallbackYoutubeProfiles(parent, wipeRemaining)
-      const status = this.removeProfileDirectory(parent, 'youtube', { budget, wipeRemaining })
+      this.sweepFallbackProfiles(platform, parent, wipeRemaining)
+      const status = this.removeProfileDirectory(parent, platform, { budget, wipeRemaining })
       if (status === 'removed') {
         try {
           return retryTransientSync(() => {
@@ -903,25 +914,31 @@ export class CookieStore {
         }
       }
       // Canonical profile is held by an external lock or delete-pending handle; allocate a clean sibling.
-      const fallback = containedPath(this.root, path.join(parent, `youtube-${randomUUID()}`))
+      const fallback = containedPath(this.root, path.join(parent, `${platform}-${randomUUID()}`))
       return privateDirectory(this.root, fallback)
     } catch { throw storageFailure() }
   }
 
-  /** Best-effort cleanup of a disposable YouTube login profile after browser exit. */
-  cleanupYoutubeProfile(profile: string): void {
+  /** Best-effort cleanup of a disposable standalone login profile after browser exit. */
+  cleanupDisposableProfile(platform: DisposableLoginProfilePlatform, profile: string): void {
     try {
+      if (!isDisposableLoginProfilePlatform(platform)) return
       const resolved = path.resolve(profile)
       const parent = path.dirname(resolved)
       const name = path.basename(resolved)
-      if (name !== 'youtube' && !YOUTUBE_FALLBACK_PROFILE_RE.test(name)) return
+      if (name !== platform && !isFallbackProfileName(platform, name)) return
       const normalize = (value: string) => process.platform === 'win32' ? value.toLowerCase() : value
       const allowedParents = (['chrome', 'edge', 'firefox'] as const)
-        .map(browser => normalize(path.resolve(path.dirname(this.profileDirectory('youtube', browser)))))
+        .map(browser => normalize(path.resolve(path.dirname(this.profileDirectory(platform, browser)))))
       if (!allowedParents.includes(normalize(parent))) return
       if (!this.existingProfileParent(parent)) return
       this.removeProfileDirectory(parent, name, { budget: { remainingMs: MAX_SYNC_RETRY_BUDGET_MS } })
     } catch { /* Never mask a completed login or login error with profile cleanup failures. */ }
+  }
+
+  /** Best-effort cleanup of a disposable YouTube login profile after browser exit. */
+  cleanupYoutubeProfile(profile: string): void {
+    this.cleanupDisposableProfile('youtube', profile)
   }
 
   private get directory(): string {
@@ -2015,13 +2032,13 @@ export class CookieStore {
       this.removeCredentialFile(platform, budget)
       let failure: unknown
       // Only platforms that isolate/reset their profile on next login can safely tolerate a busy profile directory.
-      const allowDeferredProfileLock = platform === 'youtube'
+      const allowDeferredProfileLock = isDisposableLoginProfilePlatform(platform)
       for (const browser of ['chrome', 'edge', 'firefox'] as const) {
         const canonical = this.profileDirectory(platform, browser)
         const parent = path.dirname(canonical)
         try {
           if (!this.existingProfileParent(parent)) continue
-          if (platform === 'youtube') this.sweepFallbackYoutubeProfiles(parent, wipeRemaining)
+          if (isDisposableLoginProfilePlatform(platform)) this.sweepFallbackProfiles(platform, parent, wipeRemaining)
           const status = this.removeProfileDirectory(parent, platform, { budget, wipeRemaining })
           if (status === 'busy' && !allowDeferredProfileLock) failure ??= storageFailure()
         } catch (error) {

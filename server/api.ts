@@ -793,10 +793,14 @@ export function createDesktopService(deps: DesktopServiceDeps): DesktopService {
             'login-cancelled': '登录操作已取消',
             'login-incomplete': record(args) && args.platform === 'youtube'
               ? 'YouTube 登录未完成，原账号已保留。请在弹出的浏览器窗口完成登录后再关闭该窗口；如页面加载不出内容，请先确认系统代理或 YouTube 专用代理已生效'
-              : '登录未完成，原账号已保留，请重试',
+              : record(args) && args.platform === 'twitch'
+                ? 'Twitch 登录未完成，原账号已保留。请在弹出的浏览器窗口完成登录后再关闭该窗口；如页面加载不出内容，请先确认系统代理或 Twitch 专用代理已生效'
+                : '登录未完成，原账号已保留，请重试',
             'login-failed': record(args) && args.platform === 'douyin' ? '抖音内嵌登录未完成，请在应用内重试' : '平台登录失败，请关闭登录页面后重试',
             'cookie-storage-failed': '登录信息保存失败，请重试',
-            'proxy-unsupported': '当前 YouTube 自定义代理包含鉴权或不被所选登录浏览器支持，请改用无鉴权的本地 HTTP/SOCKS5 代理或换用 Chrome/Edge 后重试',
+            'proxy-unsupported': record(args) && args.platform === 'twitch'
+              ? '当前 Twitch 自定义代理包含鉴权或不被所选登录浏览器支持，请改用无鉴权的本地 HTTP/SOCKS5 代理或换用 Chrome/Edge 后重试'
+              : '当前 YouTube 自定义代理包含鉴权或不被所选登录浏览器支持，请改用无鉴权的本地 HTTP/SOCKS5 代理或换用 Chrome/Edge 后重试',
           }
           return fail(String(error.code), messages[String(error.code)] ?? '账号操作失败', detail)
         }

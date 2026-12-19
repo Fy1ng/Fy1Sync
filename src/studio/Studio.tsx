@@ -142,6 +142,59 @@ const SHIFT_MODIFIER_ACTIONS: ReadonlySet<ShortcutAction> = new Set([
 ])
 
 const INTERACTIVE_CONTROL_SELECTOR = 'button, a[href], summary, [role="button"], [role="link"], [role="menuitem"], [role="tab"], [role="switch"], [role="checkbox"], [role="radio"]'
+const MAIN_STAGE_DBLCLICK_IGNORE_SELECTOR = [
+  'button',
+  'a[href]',
+  'input',
+  'textarea',
+  'select',
+  'summary',
+  '[contenteditable]:not([contenteditable="false"])',
+  '[role="button"]',
+  '[role="link"]',
+  '[role="menuitem"]',
+  '[role="menuitemradio"]',
+  '[role="tab"]',
+  '[role="switch"]',
+  '[role="checkbox"]',
+  '[role="radio"]',
+  '[role="dialog"]',
+  '[role="alertdialog"]',
+  '[role="toolbar"]',
+  'dialog',
+  '.topbar',
+  '.topbar-expand',
+  '.dock',
+  '.drawer-expand',
+  '.quick-say',
+  '.dm-menu',
+  '.danmaku-item',
+  '.pip',
+  '.camera-overlay',
+  '.theater-empty',
+  '.xs-primary-slotbar',
+  '.xs-window',
+  '.xs-empty-slot',
+  '.xs-divider',
+  '.xs-intersection',
+  '.stats-hud',
+  '.float-panel',
+  '.pop',
+].join(', ')
+const MAIN_STAGE_DBLCLICK_DRAG_PX = 8
+const MAIN_STAGE_DBLCLICK_WINDOW_MS = 700
+
+function hasDismissibleQuickDanmaku(theaterNode: HTMLElement | null): boolean {
+  return theaterNode?.querySelector('.quick-say[data-open="true"]:not([data-pinned="true"])') !== null
+}
+
+function isStageDragging(theaterNode: HTMLElement | null, primaryNode: HTMLElement | null): boolean {
+  return Boolean(
+    theaterNode?.hasAttribute('data-window-dragging')
+    || primaryNode?.hasAttribute('data-window-dragging')
+    || theaterNode?.querySelector('[data-window-dragging], [data-dragging="true"]') !== null,
+  )
+}
 
 function hasOpenOverlay(): boolean {
   if (typeof document === 'undefined') return false
@@ -573,7 +626,21 @@ function StudioView({ settingsAt, setSettingsAt, giftOpen, setGiftOpen, giftBusy
     }
   }, [chatPopout, session])
   // Never reveal the chat drawer while 添加直播间 is covering the stage or while popped out to its own window.
-  const chatOpen = snapshot.settings.sidebarVisible && (hasRoom || manualChatDrawer) && !intakeBlocking && !chatPopout.open
+  // Entering fullscreen temporarily collapses the sidebar so 16:9 video fills the screen without black bars,
+  // preserving the persisted `sidebarVisible` preference unless the user manually toggles it during fullscreen.
+  const [fullscreenSidebarCollapsed, setFullscreenSidebarCollapsed] = useState(false)
+  const prevFullscreenRef = useRef(fullscreen.active)
+  useLayoutEffect(() => {
+    const wasFullscreen = prevFullscreenRef.current
+    prevFullscreenRef.current = fullscreen.active
+    if (!wasFullscreen && fullscreen.active) {
+      if (session.settings.sidebarVisible) setFullscreenSidebarCollapsed(true)
+    } else if (wasFullscreen && !fullscreen.active) {
+      setFullscreenSidebarCollapsed(false)
+    }
+  }, [fullscreen.active, session])
+  const effectiveSidebarVisible = snapshot.settings.sidebarVisible && !fullscreenSidebarCollapsed
+  const chatOpen = effectiveSidebarVisible && (hasRoom || manualChatDrawer) && !intakeBlocking && !chatPopout.open
   const showQuickDanmaku = !chatOpen && !chatPopout.open && !intakeBlocking && quickDanmakuPlatform !== null
   useEffect(() => {
     if (!showQuickDanmaku || upperModalOpen) setQuickDanmakuOpen(false)
@@ -588,6 +655,7 @@ function StudioView({ settingsAt, setSettingsAt, giftOpen, setGiftOpen, giftBusy
   const drawerMounted = (chatOpen || drawerRetracting) && !chatPopout.open
   const drawerInMotion = (drawerAnimating || chatOpenChanged) && !intakeBlocking
   const setChat = useCallback((open: boolean) => {
+    setFullscreenSidebarCollapsed(false)
     if (hasSidebar && !intakeBlocking && open !== chatOpen) {
       setDrawerAnimating(true)
       setDrawerClosing(!open)
@@ -1264,6 +1332,126 @@ function StudioView({ settingsAt, setSettingsAt, giftOpen, setGiftOpen, giftBusy
     else setIntake(true)
   }, [splitWindow])
 
+  const mainPressStateRef = useRef<{
+    startedOnMain: boolean
+    suppressDblClick: boolean
+    suppressedAt: number | null
+    overlayDismissedOnPointerDown: boolean
+    activePress: { pointerId: number; x: number; y: number } | null
+  }>({
+    startedOnMain: false,
+    suppressDblClick: false,
+    suppressedAt: null,
+    overlayDismissedOnPointerDown: false,
+    activePress: null,
+  })
+  const resetMainPressState = useCallback(() => {
+    const state = mainPressStateRef.current
+    state.startedOnMain = false
+    state.suppressDblClick = false
+    state.suppressedAt = null
+    state.overlayDismissedOnPointerDown = false
+    state.activePress = null
+  }, [])
+  useEffect(() => {
+    window.addEventListener('blur', resetMainPressState)
+    return () => window.removeEventListener('blur', resetMainPressState)
+  }, [resetMainPressState])
+  const isMainStageDblClickBlocked = useCallback((): boolean => (
+    overlayOpen
+    || hasOpenOverlay()
+    || hasDismissibleQuickDanmaku(theater.current)
+    || isStageDragging(theater.current, primary.current)
+  ), [overlayOpen])
+  const handleTheaterMouseDownCapture = useCallback((event: React.MouseEvent<HTMLElement>) => {
+    if (event.button !== 0 || event.detail !== 1) return
+    const target = event.target
+    const mainNode = mainHostRef.current
+    if (!mainNode || !(target instanceof Node) || !mainNode.contains(target)) {
+      // Any first press on a sibling control/overlay (e.g. PreviewPip hide, CameraOverlay) invalidates main-stage double-click ownership.
+      mainPressStateRef.current.startedOnMain = false
+      mainPressStateRef.current.overlayDismissedOnPointerDown = false
+      mainPressStateRef.current.activePress = null
+    }
+  }, [])
+  const handleMainStagePointerDown = useCallback((event: React.PointerEvent<HTMLDivElement>) => {
+    if (event.button !== 0) return
+    const state = mainPressStateRef.current
+    const now = performance.now()
+    if (isMainStageDblClickBlocked()) {
+      // A first press that dismisses a popover/panel/quick-danmaku bar must not trigger fullscreen on double-click.
+      state.overlayDismissedOnPointerDown = true
+      state.startedOnMain = false
+      state.suppressDblClick = true
+      state.suppressedAt = now
+      state.activePress = null
+      return
+    }
+    state.overlayDismissedOnPointerDown = false
+    state.activePress = { pointerId: event.pointerId, x: event.clientX, y: event.clientY }
+  }, [isMainStageDblClickBlocked])
+  const handleMainStagePointerMove = useCallback((event: React.PointerEvent<HTMLDivElement>) => {
+    const state = mainPressStateRef.current
+    const press = state.activePress
+    if (!press || press.pointerId !== event.pointerId) return
+    if (Math.hypot(event.clientX - press.x, event.clientY - press.y) > MAIN_STAGE_DBLCLICK_DRAG_PX) {
+      state.suppressDblClick = true
+      state.suppressedAt = performance.now()
+      state.startedOnMain = false
+      state.activePress = null
+    }
+  }, [])
+  const clearMainStageActivePress = useCallback((pointerId?: number) => {
+    const state = mainPressStateRef.current
+    if (!state.activePress) return
+    if (pointerId === undefined || state.activePress.pointerId === pointerId) {
+      state.activePress = null
+    }
+  }, [])
+  const handleMainStageMouseDown = useCallback((event: React.MouseEvent<HTMLDivElement>) => {
+    if (event.button !== 0) return
+    const state = mainPressStateRef.current
+    const now = performance.now()
+    if (event.detail === 1) {
+      if (state.overlayDismissedOnPointerDown) {
+        state.overlayDismissedOnPointerDown = false
+        state.startedOnMain = false
+        state.suppressDblClick = true
+        state.suppressedAt = now
+        return
+      }
+      const blocked = isMainStageDblClickBlocked()
+      state.suppressDblClick = blocked
+      state.suppressedAt = blocked ? now : null
+      state.startedOnMain = !blocked
+      return
+    }
+    if (event.detail >= 2 && !state.startedOnMain) {
+      // Suppress when the first click hit a floating overlay (e.g. camera/PiP) that unmounted before the second click.
+      state.suppressDblClick = true
+      state.suppressedAt = now
+    }
+  }, [isMainStageDblClickBlocked])
+  const handleMainStageDoubleClick = useCallback((split: boolean, event: React.MouseEvent<HTMLDivElement>) => {
+    const state = mainPressStateRef.current
+    const now = performance.now()
+    const suppressed = state.suppressDblClick
+      && state.suppressedAt !== null
+      && now - state.suppressedAt <= MAIN_STAGE_DBLCLICK_WINDOW_MS
+    state.suppressDblClick = false
+    state.suppressedAt = null
+    state.startedOnMain = false
+    state.overlayDismissedOnPointerDown = false
+    state.activePress = null
+    if (split || suppressed) return
+    if (event.defaultPrevented || event.button !== 0) return
+    if (event.ctrlKey || event.altKey || event.metaKey || event.shiftKey) return
+    const target = event.target
+    if (target instanceof Element && target.closest(MAIN_STAGE_DBLCLICK_IGNORE_SELECTOR)) return
+    if (isMainStageDblClickBlocked()) return
+    fullscreen.toggle()
+  }, [fullscreen, isMainStageDblClickBlocked])
+
   const revealChrome = chrome.handlers.onKeyDown
   useEffect(() => {
     const onKey = (event: KeyboardEvent): void => {
@@ -1343,8 +1531,15 @@ function StudioView({ settingsAt, setSettingsAt, giftOpen, setGiftOpen, giftBusy
           break
         case 'toggleDanmaku': session.updateDanmakuSettings({ enabled: !session.settings.danmaku.enabled }); break
         case 'toggleSidebar':
+          if (event.repeat) break
           if (chatPopout.open) chatPopout.focusPopout()
-          else setChat(!session.settings.sidebarVisible)
+          else if (chatOpen) closeChatDrawer()
+          else if (hasSidebar) {
+            setManualChatDrawer(true)
+            setChat(true)
+          } else {
+            setChat(!effectiveSidebarVisible)
+          }
           break
         case 'quickDanmaku':
           if (!event.repeat) {
@@ -1386,7 +1581,7 @@ function StudioView({ settingsAt, setSettingsAt, giftOpen, setGiftOpen, giftBusy
       window.removeEventListener('keyup', onKeyUp)
       window.removeEventListener('blur', onBlur)
     }
-  }, [chatOpen, chatPopout.focusPopout, chatPopout.open, composer, douyinComposer, fullscreen, huyaComposer, nudge, openQuickDanmaku, overlayOpen, platformComposer, quickDanmakuPlatform, revealChrome, session, setChat])
+  }, [chatOpen, chatPopout.focusPopout, chatPopout.open, closeChatDrawer, composer, douyinComposer, effectiveSidebarVisible, fullscreen, hasSidebar, huyaComposer, nudge, openQuickDanmaku, overlayOpen, platformComposer, quickDanmakuPlatform, revealChrome, session, setChat])
 
   useEffect(() => {
     const ignoreFiles = (event: DragEvent): void => {
@@ -1419,6 +1614,7 @@ function StudioView({ settingsAt, setSettingsAt, giftOpen, setGiftOpen, giftBusy
       <BrowserLoginImportProvider onOpenChange={setBrowserImportOpen}>
         <DanmakuActionsProvider onOpenRecords={openRecords} getClipboardWindow={() => chatPopout.childWindow}>
         <main className="theater" ref={theater} data-chrome={chrome.visible ? 'on' : 'off'} {...chrome.handlers}
+          onMouseDownCapture={handleTheaterMouseDownCapture}
           onPointerMove={(event) => {
             if (onChrome && !(event.target instanceof Element && event.target.closest('.topbar, .topbar-expand, .dock, .drawer-expand, .quick-say-tab'))) setOnChrome(false)
             chrome.handlers.onPointerMove()
@@ -1693,7 +1889,18 @@ function StudioView({ settingsAt, setSettingsAt, giftOpen, setGiftOpen, giftBusy
             {(split) => {
               const stageInsets = split ? ZERO_INSETS : chromeInsets
               return <>
-                <div className="theater-main" ref={mainHostRef} data-role={mainRole} />
+                <div
+                  className="theater-main"
+                  ref={mainHostRef}
+                  data-role={mainRole}
+                  onPointerDown={split ? undefined : handleMainStagePointerDown}
+                  onPointerMove={split ? undefined : handleMainStagePointerMove}
+                  onPointerUp={split ? undefined : (event) => clearMainStageActivePress(event.pointerId)}
+                  onPointerCancel={split ? undefined : (event) => clearMainStageActivePress(event.pointerId)}
+                  onPointerLeave={split ? undefined : () => clearMainStageActivePress()}
+                  onMouseDown={split ? undefined : handleMainStageMouseDown}
+                  onDoubleClick={split ? undefined : (event) => handleMainStageDoubleClick(split, event)}
+                />
                 <DanmakuStage
                   onReply={() => {
                     if (chatPopout.open) { chatPopout.focusPopout(); return }

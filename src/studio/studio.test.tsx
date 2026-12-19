@@ -2010,4 +2010,197 @@ describe('the studio', () => {
       reqSpy.mockRestore()
     }
   })
+
+  it('toggles fullscreen when double-clicking the main video stage while ignoring controls, overlays, drags, and split-wall mode', async () => {
+    const session = makeSession()
+    for (const role of ['official', 'commentary'] as const) {
+      await session.loadSource(role, {
+        kind: 'test', url: `/test-sources/${role}.mp4`, input: role, label: role, loop: true, viaProxy: false, platform: 'test',
+      })
+    }
+    session.connectDanmaku('288016')
+    session.flush()
+
+    const { container } = renderStudio(session)
+    await flush()
+
+    const studio = container.querySelector('.studio') as HTMLElement
+    const theaterMain = container.querySelector('.theater-main') as HTMLElement
+    const officialVideo = session.engine.element('official')
+    expect(theaterMain.contains(officialVideo)).toBe(true)
+
+    let fsElement: Element | null = null
+    const originalFsDesc = Object.getOwnPropertyDescriptor(document, 'fullscreenElement')
+    Object.defineProperty(document, 'fullscreenElement', {
+      configurable: true,
+      get: () => fsElement,
+    })
+    const requestFullscreen = vi.fn(async function (this: Element) {
+      fsElement = this
+      document.dispatchEvent(new Event('fullscreenchange'))
+    })
+    const exitFullscreen = vi.fn(async () => {
+      fsElement = null
+      document.dispatchEvent(new Event('fullscreenchange'))
+    })
+    const originalExitDesc = Object.getOwnPropertyDescriptor(document, 'exitFullscreen')
+    Object.defineProperty(studio, 'requestFullscreen', { configurable: true, value: requestFullscreen })
+    Object.defineProperty(document, 'exitFullscreen', { configurable: true, value: exitFullscreen })
+
+    try {
+      // 1. Double-clicking the main stage enters fullscreen; double-clicking the video inside exits fullscreen.
+      fireEvent.doubleClick(theaterMain)
+      expect(requestFullscreen).toHaveBeenCalledTimes(1)
+      expect(fsElement).toBe(studio)
+
+      fireEvent.doubleClick(officialVideo)
+      expect(exitFullscreen).toHaveBeenCalledTimes(1)
+      expect(fsElement).toBeNull()
+
+      // 2. Modifier keys and interactive sibling controls do not toggle fullscreen.
+      fireEvent.doubleClick(theaterMain, { ctrlKey: true })
+      fireEvent.doubleClick(screen.getByRole('button', { name: '播放' }))
+      fireEvent.doubleClick(screen.getByRole('button', { name: '收藏直播间' }))
+      fireEvent.doubleClick(screen.getByRole('button', { name: '将解说切换为主画面' }))
+      expect(requestFullscreen).toHaveBeenCalledTimes(1)
+
+      // 3. First click dismissing an open floating panel (弹幕设置) must not escalate into fullscreen on rapid double-click.
+      fireEvent.click(screen.getByRole('button', { name: '弹幕设置' }))
+      expect(screen.getByRole('complementary', { name: '弹幕设置' })).toBeInTheDocument()
+      fireEvent.pointerDown(theaterMain, { button: 0, pointerId: 1, clientX: 200, clientY: 200 })
+      fireEvent.mouseDown(theaterMain, { button: 0, detail: 1, clientX: 200, clientY: 200 })
+      fireEvent.pointerDown(theaterMain, { button: 0, pointerId: 1, clientX: 200, clientY: 200 })
+      fireEvent.mouseDown(theaterMain, { button: 0, detail: 2, clientX: 200, clientY: 200 })
+      fireEvent.doubleClick(theaterMain, { button: 0, clientX: 200, clientY: 200 })
+      expect(screen.queryByRole('complementary', { name: '弹幕设置' })).toBeNull()
+      expect(requestFullscreen).toHaveBeenCalledTimes(1)
+
+      // 4. Dragging across the video stage suppresses double-click fullscreen.
+      fireEvent.pointerDown(theaterMain, { button: 0, pointerId: 2, clientX: 100, clientY: 100 })
+      fireEvent.mouseDown(theaterMain, { button: 0, detail: 1, clientX: 100, clientY: 100 })
+      fireEvent.pointerMove(theaterMain, { button: 0, pointerId: 2, clientX: 130, clientY: 100 })
+      fireEvent.pointerUp(theaterMain, { button: 0, pointerId: 2, clientX: 130, clientY: 100 })
+      fireEvent.doubleClick(theaterMain, { button: 0, clientX: 130, clientY: 100 })
+      expect(requestFullscreen).toHaveBeenCalledTimes(1)
+
+      // 5. Clicking the main stage once, then immediately double-clicking a floating control (隐藏小画面)
+      //    whose first click unmounts PreviewPip and exposes .theater-main for click 2, must not trigger fullscreen.
+      fireEvent.pointerDown(theaterMain, { button: 0, pointerId: 3, clientX: 200, clientY: 200 })
+      fireEvent.mouseDown(theaterMain, { button: 0, detail: 1, clientX: 200, clientY: 200 })
+      fireEvent.pointerUp(theaterMain, { button: 0, pointerId: 3, clientX: 200, clientY: 200 })
+      const hidePreviewBtn = screen.getByRole('button', { name: '隐藏小画面' })
+      fireEvent.mouseDown(hidePreviewBtn, { button: 0, detail: 1, clientX: 220, clientY: 220 })
+      fireEvent.click(hidePreviewBtn)
+      expect(screen.queryByRole('button', { name: '隐藏小画面' })).toBeNull()
+      fireEvent.pointerDown(theaterMain, { button: 0, pointerId: 3, clientX: 220, clientY: 220 })
+      fireEvent.mouseDown(theaterMain, { button: 0, detail: 2, clientX: 220, clientY: 220 })
+      fireEvent.doubleClick(theaterMain, { button: 0, clientX: 220, clientY: 220 })
+      expect(requestFullscreen).toHaveBeenCalledTimes(1)
+
+      // 5b. First click dismissing an open unpinned QuickDanmakuBar must not escalate into fullscreen on rapid double-click.
+      await act(async () => { session.updateSettings({ sidebarVisible: false }); session.flush() })
+      fireEvent.click(screen.getByRole('button', { name: '快捷发弹幕' }))
+      expect(container.querySelector('.quick-say[data-open="true"]')).not.toBeNull()
+      fireEvent.pointerDown(theaterMain, { button: 0, pointerId: 4, clientX: 240, clientY: 240 })
+      fireEvent.mouseDown(theaterMain, { button: 0, detail: 1, clientX: 240, clientY: 240 })
+      fireEvent.pointerDown(theaterMain, { button: 0, pointerId: 4, clientX: 240, clientY: 240 })
+      fireEvent.mouseDown(theaterMain, { button: 0, detail: 2, clientX: 240, clientY: 240 })
+      fireEvent.doubleClick(theaterMain, { button: 0, clientX: 240, clientY: 240 })
+      expect(container.querySelector('.quick-say[data-open="true"]')).toBeNull()
+      expect(requestFullscreen).toHaveBeenCalledTimes(1)
+
+      // 6. Restore preview, join wall split mode, and verify wall split disables main-stage double-click fullscreen.
+      const commentaryChip = screen.getByRole('button', { name: /^解说：/ })
+      fireEvent.click(commentaryChip)
+      const commentaryPanel = screen.getByRole('dialog', { name: '解说片源' })
+      fireEvent.click(within(commentaryPanel).getByRole('switch', { name: '显示小画面' }))
+      fireEvent.click(commentaryChip)
+      fireEvent.click(screen.getByRole('button', { name: '并入分屏' }))
+      await waitFor(() => expect(container.querySelector('.streams-stage[data-split="wall"]')).not.toBeNull())
+      fireEvent.doubleClick(theaterMain)
+      expect(requestFullscreen).toHaveBeenCalledTimes(1)
+    } finally {
+      if (originalFsDesc) Object.defineProperty(document, 'fullscreenElement', originalFsDesc)
+      else Reflect.deleteProperty(document, 'fullscreenElement')
+      if (originalExitDesc) Object.defineProperty(document, 'exitFullscreen', originalExitDesc)
+      else Reflect.deleteProperty(document, 'exitFullscreen')
+    }
+  })
+
+  it('auto-collapses the chat drawer on fullscreen without mutating sidebarVisible, restores on exit, and honors manual fullscreen toggles', async () => {
+    const session = makeSession()
+    await session.loadSource('official', {
+      kind: 'test', url: '/test-sources/official.mp4', input: 'official', label: 'official', loop: true, viaProxy: false, platform: 'test',
+    })
+    session.connectDanmaku('288016')
+    session.updateSettings({ sidebarVisible: true })
+    session.flush()
+
+    const { container } = renderStudio(session)
+    await flush()
+
+    const studio = container.querySelector('.studio') as HTMLElement
+    let fsElement: Element | null = null
+    const originalFsDesc = Object.getOwnPropertyDescriptor(document, 'fullscreenElement')
+    Object.defineProperty(document, 'fullscreenElement', {
+      configurable: true,
+      get: () => fsElement,
+    })
+    const setFullscreen = (active: boolean): void => {
+      act(() => {
+        fsElement = active ? studio : null
+        document.dispatchEvent(new Event('fullscreenchange'))
+      })
+    }
+
+    try {
+      expect(studio).toHaveAttribute('data-chat', 'open')
+      expect(session.settings.sidebarVisible).toBe(true)
+
+      // 1. Entering fullscreen auto-collapses the sidebar without overwriting persisted sidebarVisible.
+      setFullscreen(true)
+      expect(studio).toHaveAttribute('data-chat', 'closed')
+      expect(session.settings.sidebarVisible).toBe(true)
+      expect(JSON.parse(window.localStorage.getItem(SETTINGS_KEY) ?? '{}').sidebarVisible).toBe(true)
+      expect(screen.getByRole('button', { name: '展开弹幕' })).toBeVisible()
+      expect(screen.getByRole('button', { name: '快捷发弹幕' })).toBeVisible()
+
+      // 2. Exiting fullscreen with no manual sidebar changes automatically restores the sidebar.
+      setFullscreen(false)
+      expect(studio).toHaveAttribute('data-chat', 'open')
+      expect(session.settings.sidebarVisible).toBe(true)
+
+      // 3. During fullscreen, pressing the toggleSidebar shortcut (KeyC) manually opens it,
+      //    and pressing KeyC again closes it and persists the manual choice past fullscreen exit.
+      setFullscreen(true)
+      expect(studio).toHaveAttribute('data-chat', 'closed')
+
+      await act(async () => { fireEvent.keyDown(window, { code: 'KeyC' }); session.flush() })
+      expect(studio).toHaveAttribute('data-chat', 'open')
+      expect(session.settings.sidebarVisible).toBe(true)
+
+      await act(async () => { fireEvent.keyDown(window, { code: 'KeyC' }); session.flush() })
+      expect(studio).toHaveAttribute('data-chat', 'closed')
+      expect(session.settings.sidebarVisible).toBe(false)
+
+      setFullscreen(false)
+      expect(studio).toHaveAttribute('data-chat', 'closed')
+      expect(session.settings.sidebarVisible).toBe(false)
+
+      // 4. Starting windowed with sidebarVisible=false stays closed across fullscreen,
+      //    and manually clicking 展开弹幕 during fullscreen keeps it open on exit.
+      setFullscreen(true)
+      expect(studio).toHaveAttribute('data-chat', 'closed')
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: '展开弹幕' })); session.flush() })
+      expect(studio).toHaveAttribute('data-chat', 'open')
+      expect(session.settings.sidebarVisible).toBe(true)
+
+      setFullscreen(false)
+      expect(studio).toHaveAttribute('data-chat', 'open')
+      expect(session.settings.sidebarVisible).toBe(true)
+    } finally {
+      if (originalFsDesc) Object.defineProperty(document, 'fullscreenElement', originalFsDesc)
+      else Reflect.deleteProperty(document, 'fullscreenElement')
+    }
+  })
 })

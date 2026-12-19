@@ -347,6 +347,45 @@ describe('desktop main-process service', () => {
     })
   })
 
+  it('formats Twitch-specific proxy and login-incomplete messages at the desktop service boundary', async () => {
+    const login = vi.fn<NonNullable<Parameters<typeof createDesktopService>[0]['acquisition']>['login']>()
+    const other = setup({
+      acquisition: {
+        resolve: vi.fn(),
+        switchQuality: vi.fn(),
+        stop: vi.fn(),
+        subscribe: () => () => {},
+        login,
+        loginStatus: vi.fn(),
+        logout: vi.fn(),
+      },
+    })
+    try {
+      const makeLoginError = (code: string, platform: 'twitch' | 'youtube') =>
+        Object.assign(new Error(code), { name: 'LoginError', code, platform })
+
+      login.mockRejectedValueOnce(makeLoginError('login-incomplete', 'twitch'))
+      const incomplete = await other.invoke('login', { platform: 'twitch' })
+      expect(incomplete).toMatchObject({ ok: false, code: 'login-incomplete' })
+      if (!incomplete.ok) expect(incomplete.message).toContain('Twitch 专用代理')
+
+      login.mockRejectedValueOnce(makeLoginError('proxy-unsupported', 'twitch'))
+      const proxyErr = await other.invoke('login', { platform: 'twitch' })
+      expect(proxyErr).toMatchObject({ ok: false, code: 'proxy-unsupported' })
+      if (!proxyErr.ok) {
+        expect(proxyErr.message).toContain('Twitch 自定义代理')
+        expect(proxyErr.message).not.toContain('YouTube')
+      }
+
+      login.mockRejectedValueOnce(makeLoginError('proxy-unsupported', 'youtube'))
+      const ytProxyErr = await other.invoke('login', { platform: 'youtube' })
+      expect(ytProxyErr).toMatchObject({ ok: false, code: 'proxy-unsupported' })
+      if (!ytProxyErr.ok) expect(ytProxyErr.message).toContain('YouTube 自定义代理')
+    } finally {
+      other.dispose()
+    }
+  })
+
   it('returns a stable error after disposal', async () => {
     service.dispose()
     expect(await service.invoke('health', undefined)).toMatchObject({ ok: false, code: 'service-closed' })

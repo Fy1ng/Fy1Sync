@@ -1,8 +1,9 @@
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import type { Notice } from '../app/session'
+import { FeedbackEntryProvider } from '../ui/feedbackEntry'
 import { NotificationRack, SESSION_NOTICE_LIFETIME_MS, type PersistentNotice } from './NotificationCenter'
 import { Toasts } from './Toasts'
 
@@ -28,6 +29,60 @@ describe('error notifications', () => {
     render(<Toasts />)
     expect(screen.getAllByRole('button', { name: '关闭提示' })).toHaveLength(3)
     expect(screen.queryByRole('button', { name: '查看原始错误' })).toBeNull()
+  })
+
+  it('hides raw error and feedback actions for danmaku platform business filters while preserving them for technical failures', () => {
+    const onOpenFeedback = vi.fn()
+    state.notices = [
+      {
+        id: 4,
+        kind: 'warn',
+        text: '弹幕触发哔哩哔哩全站敏感词，已被平台过滤未上屏（属于平台官方风控，非软件故障）。不会自动重发。',
+        at: 4,
+        detail: { reason: 'silent-filtered', status: 200, platformCode: 0, filterType: 'global-keyword' },
+      },
+      {
+        id: 3,
+        kind: 'warn',
+        text: '发送过于频繁，请稍后再试。不会自动重发。',
+        at: 3,
+        detail: { reason: 'rate-limited', status: 429, retryAfter: '12' },
+      },
+      {
+        id: 2,
+        kind: 'warn',
+        text: '弹幕超出当前直播间字数限制。不会自动重发。',
+        at: 2,
+        detail: { reason: 'length-exceeded', status: 200, platformCode: 1003212 },
+      },
+    ]
+    const { rerender } = render(
+      <FeedbackEntryProvider onOpenFeedback={onOpenFeedback}>
+        <Toasts />
+      </FeedbackEntryProvider>,
+    )
+    const rack = screen.getByRole('region', { name: '通知栏' })
+    expect(within(rack).getByText(/全站敏感词.*非软件故障/)).toBeInTheDocument()
+    expect(within(rack).queryByRole('button', { name: '查看原始错误' })).toBeNull()
+    expect(within(rack).queryByRole('button', { name: '反馈问题' })).toBeNull()
+
+    state.notices = [
+      {
+        id: 5,
+        kind: 'warn',
+        text: '未能确认发送结果。请先到官方直播间核对，不要重复发送。',
+        at: 5,
+        detail: { reason: 'http-rejected', status: 502, statusText: 'Bad Gateway' },
+      },
+    ]
+    rerender(
+      <FeedbackEntryProvider onOpenFeedback={onOpenFeedback}>
+        <Toasts />
+      </FeedbackEntryProvider>,
+    )
+    expect(screen.getByRole('button', { name: '查看原始错误' })).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: '反馈问题' }))
+    expect(onOpenFeedback).toHaveBeenCalledOnce()
   })
 
   it('keeps an expanded warning available while its original fields are being read', () => {

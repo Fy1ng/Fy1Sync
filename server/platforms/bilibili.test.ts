@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { resolveBilibili } from './bilibili'
+import { isBilibiliPcdnUrl, resolveBilibili } from './bilibili'
 import type { ResolverDeps } from './types'
 import { StreamFailureError } from '../networkFailure'
 
@@ -1010,5 +1010,146 @@ describe('Bilibili actual upstream quality', () => {
     })
     expect(requestedQns).toEqual([150, 10000])
     expect(compactFallback).toMatchObject({ ok: true, stream: { quality: '10000', url: 'https://cdn.bilivideo.com/live_10000.m3u8' } })
+  })
+
+  it('prefers official-CDN FLV/TS over PCDN-only fMP4 on equal quality and codec while keeping fMP4 > TS > FLV when official CDNs exist', async () => {
+    const pcdnFmp4VsOfficialFlv = {
+      code: 0,
+      data: {
+        live_status: 1,
+        playurl_info: {
+          playurl: {
+            g_qn_desc: [{ qn: 10000, desc: '原画' }],
+            stream: [
+              {
+                protocol_name: 'http_hls',
+                format: [{
+                  format_name: 'fmp4',
+                  codec: [{
+                    codec_name: 'avc',
+                    current_qn: 10000,
+                    accept_qn: [10000],
+                    base_url: '/live.m3u8',
+                    url_info: [
+                      { host: 'https://xy112x34x56x78xy.mcdn.bilivideo.cn:486', extra: '?node=mcdn' },
+                      { host: 'https://node01.edge.mountaintoys.cn:4480', extra: '?node=mt' },
+                    ],
+                  }],
+                }],
+              },
+              {
+                protocol_name: 'http_stream',
+                format: [{
+                  format_name: 'flv',
+                  codec: [{
+                    codec_name: 'avc',
+                    current_qn: 10000,
+                    accept_qn: [10000],
+                    base_url: '/live.flv',
+                    url_info: [
+                      { host: 'https://d1--cn-gotcha04.bilivideo.com', extra: '?node=gotcha' },
+                    ],
+                  }],
+                }],
+              },
+            ],
+          },
+        },
+      },
+    }
+    expect(await resolveBilibili('12345', dependencies('10000', pcdnFmp4VsOfficialFlv))).toMatchObject({
+      ok: true,
+      stream: {
+        kind: 'progressive',
+        inputContainer: 'flv',
+        url: 'https://d1--cn-gotcha04.bilivideo.com/live.flv?node=gotcha',
+      },
+    })
+
+    // When both TS and FLV have official CDNs while fMP4 is PCDN-only, official TS beats official FLV and PCDN fMP4.
+    const withOfficialTs = structuredClone(pcdnFmp4VsOfficialFlv)
+    withOfficialTs.data.playurl_info.playurl.stream[0]!.format.push({
+      format_name: 'ts',
+      codec: [{
+        codec_name: 'avc',
+        current_qn: 10000,
+        accept_qn: [10000],
+        base_url: '/live-ts.m3u8',
+        url_info: [{ host: 'https://cn-sh-ct-01-12.bilivideo.com', extra: '?node=ts-official' }],
+      }],
+    })
+    expect(await resolveBilibili('12345', dependencies('10000', withOfficialTs))).toMatchObject({
+      ok: true,
+      stream: {
+        kind: 'hls',
+        inputContainer: 'ts',
+        url: 'https://cn-sh-ct-01-12.bilivideo.com/live-ts.m3u8?node=ts-official',
+      },
+    })
+
+    // When fMP4 also has an official CDN alongside PCDN, fMP4 still wins and selects the official URL first.
+    const fmp4WithOfficial = structuredClone(withOfficialTs)
+    fmp4WithOfficial.data.playurl_info.playurl.stream[0]!.format[0]!.codec[0]!.url_info.push({
+      host: 'https://d1--cn-gotcha208.bilivideo.com',
+      extra: '?node=fmp4-official',
+    })
+    expect(await resolveBilibili('12345', dependencies('10000', fmp4WithOfficial))).toMatchObject({
+      ok: true,
+      stream: {
+        kind: 'hls',
+        inputContainer: 'fmp4',
+        url: 'https://d1--cn-gotcha208.bilivideo.com/live.m3u8?node=fmp4-official',
+      },
+    })
+
+    // Official-vs-PCDN tie-break never overrides AVC-over-HEVC or exact-qn priority.
+    const avcPcdnVsHevcOfficial = structuredClone(pcdnFmp4VsOfficialFlv)
+    avcPcdnVsHevcOfficial.data.playurl_info.playurl.stream[1]!.format[0]!.codec[0]!.codec_name = 'hevc'
+    expect(await resolveBilibili('12345', dependencies('10000', avcPcdnVsHevcOfficial))).toMatchObject({
+      ok: true,
+      stream: {
+        inputContainer: 'fmp4',
+        url: 'https://xy112x34x56x78xy.mcdn.bilivideo.cn:486/live.m3u8?node=mcdn',
+      },
+    })
+  })
+
+  it('classifies common Bilibili PCDN/MCDN URLs accurately without misclassifying official CDNs', () => {
+    const pcdnUrls = [
+      'https://xy112x34x56x78xy.mcdn.bilivideo.cn:486/live.m3u8',
+      'https://xy112x34x56x78xy.bilivideo.cn/live.m3u8',
+      'https://xy240ex3b0x1x2x3x4xy.bilivideo.cn/live.m3u8',
+      'https://pcdn-node.szbdyd.com/live.m3u8',
+      'https://edge.szbdyd.com./live.m3u8',
+      'https://node01.edge.mountaintoys.cn:4480/live.m3u8',
+      'https://node01.edge.mountaintoys.cn/live.m3u8',
+      'https://node.nexusedgeio.com/live.m3u8',
+      'https://node.ahdohpiechei.com/live.m3u8',
+      'https://cn-hbwh-ct-pcdn-01.bilivideo.cn/live.m3u8',
+      'https://d1--cn-pcdn01.bilivideo.com/live.m3u8',
+      'https://112.34.56.78:4480/live.m3u8',
+      'https://112.34.56.78/live.m3u8',
+      'https://[240e:1234::1]:4480/live.m3u8',
+      'https://edge.bilivideo.cn:4480/live.m3u8',
+      'https://upos-node.bilivideo.com/live.m3u8?os=mcdn',
+      'https://upos-node.bilivideo.com/live.m3u8?os=pcdn',
+    ]
+    for (const url of pcdnUrls) {
+      expect(isBilibiliPcdnUrl(url), url).toBe(true)
+    }
+
+    const officialUrls = [
+      'https://d1--cn-gotcha01.bilivideo.com/live.flv',
+      'https://d1--cn-gotcha01.bilivideo.com:443/live.m3u8',
+      'https://d1--cn-gotcha204-1.bilivideo.com/live.m3u8',
+      'https://d1--ov-gotcha05.bilivideo.com/live.flv',
+      'https://cn-sh-ct-01-12.bilivideo.com/live.flv',
+      'http://cn-bj-ct-01-01.bilivideo.com:80/live.flv',
+      'https://d1-ov-gotcha210.akamaized.net/live.m3u8',
+      'https://fixture.bilivideo.com/avc.m3u8?sig=fixture',
+    ]
+    for (const url of officialUrls) {
+      expect(isBilibiliPcdnUrl(url), url).toBe(false)
+    }
   })
 })

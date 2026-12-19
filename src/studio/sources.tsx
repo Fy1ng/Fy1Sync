@@ -829,8 +829,18 @@ export function SourceLoaderProvider({ children, onOpenSettings, onSourceAttachi
       || currentLoad.login === platform
       || currentLoad.qualityDowngrade?.platform === platform
     if (!matchesPlatform) return false
-    // Error branches (resolver problem or media decode error) are handled by subscribeLoginStateChanged.
-    if (currentLoad.problem || currentSnapshot.media[role].status === 'error') return false
+    // Error branches (resolver problem or media decode error) are handled by subscribeLoginStateChanged,
+    // except when an active stream without `load.login` (e.g. downgrade or manual quality mismatch) has
+    // a stale login-retryable problem for the same platform.
+    const recoverableActiveStreamLoginProblem = Boolean(
+      currentLoad.problem
+      && isLoginRetryableProblem(currentLoad.problem)
+      && currentLoad.problem.platform === platform
+      && currentLoad.login !== platform
+      && currentSnapshot.media[role].status !== 'error'
+      && (currentLoad.qualityDowngrade?.platform === platform || currentDescriptor?.platform === platform),
+    )
+    if ((currentLoad.problem && !recoverableActiveStreamLoginProblem) || currentSnapshot.media[role].status === 'error') return false
     if (currentLoad.busy || currentLoad.loggingIn || currentLoad.updatingTool || currentSnapshot.qualityBusy[role]) {
       pendingImportReloads.current[role] = {
         platform,
@@ -841,7 +851,20 @@ export function SourceLoaderProvider({ children, onOpenSettings, onSourceAttachi
       }
       return false
     }
-    const retryTarget = resolveRetryInput(role, asked.current[role])
+    // Prefer the active playing descriptor when it matches the imported platform so a previously
+    // dismissed failed load of another room on the same platform cannot hijack recovery, while
+    // cross-platform imports (e.g. YouTube retry while watching Bilibili) still use asked.current.
+    const activeTarget: { input: string; platform?: RoomPlatform; direct?: DirectStreamOptions } | undefined =
+      currentDescriptor?.input && currentDescriptor.platform === platform
+        ? {
+            input: currentDescriptor.input,
+            platform: currentDescriptor.platform === 'douyu' || currentDescriptor.platform === 'bilibili'
+              || currentDescriptor.platform === 'huya' || currentDescriptor.platform === 'douyin'
+              ? currentDescriptor.platform as RoomPlatform
+              : undefined,
+          }
+        : undefined
+    const retryTarget = activeTarget ?? resolveRetryInput(role, asked.current[role])
     if (!retryTarget) return false
     delete pendingImportReloads.current[role]
     return await loadInput(role, retryTarget.input, retryTarget.platform, ...(retryTarget.direct ? [retryTarget.direct] : []))
@@ -1282,6 +1305,16 @@ function isDecodingMediaError(mediaError: Pick<MediaError, 'detail'> | boolean |
   return Boolean(mediaError.detail)
 }
 
+/** Login failures that should leave account retry/import actions available on an active stream. */
+export function isLoginRetryableProblem(problem: Pick<RoleProblem, 'code'> | null | undefined): boolean {
+  const code = problem?.code
+  return typeof code === 'string' && (
+    code.startsWith('login-')
+    || code === 'proxy-unsupported'
+    || code === 'chrome-not-found'
+  )
+}
+
 export function deriveProblemActions(problem: RoleProblem | null, mediaError: Pick<MediaError, 'detail'> | boolean | null, load: RoleLoad) {
   const code = problem?.code ?? ''
   const reason = problem?.reason ?? ''
@@ -1445,7 +1478,7 @@ export function SourceIssue({ role, className }: { role: SourceRole; className?:
   const browserLoginHint = load.loggingIn && (activeLoginPlatform === 'youtube' || activeLoginPlatform === 'twitch')
     ? activeLoginPlatform === 'youtube'
       ? '请在弹出的浏览器窗口中登录 YouTube，登录完成后将自动关闭窗口并继续载入（如未自动关闭请手动关闭；独立窗口不加载浏览器代理插件，如页面无内容请确认系统代理或 YouTube 专用代理已开启）'
-      : '请在弹出的浏览器窗口中登录 Twitch，完成后关闭该窗口'
+      : '请在弹出的浏览器窗口中登录 Twitch，完成后关闭该窗口（独立窗口不加载浏览器代理插件，如页面无内容请确认系统代理或 Twitch 专用代理已开启）'
     : null
   if (!problem && !mediaError && showToolProgress) {
     return (
@@ -1504,14 +1537,25 @@ export function SourceIssue({ role, className }: { role: SourceRole; className?:
       <p className="source-issue-text">{text}</p>
       <div className="tool-update-slot">
         <ErrorActionRow error={rawError} summary={text}>
-          {actions.canLoginRetry && load.login && (
-            <>
-              <button type="button" className="btn-solid small" disabled={busy} onClick={() => void loader.login(role)}>
-                {load.signedIn ? `重新登录${loginName}并重试` : `登录${loginName}并重试`}
-              </button>
-              <BrowserImportButton platform={load.login} disabled={busy} hideWhenUnavailable />
-            </>
-          )}
+          {actions.canLoginRetry && load.login && (() => {
+            const loginPlatform = load.login
+            const importReload = !mediaError && isLoginRetryableProblem(problem) && loader.captureImportReload
+              ? loader.captureImportReload
+              : null
+            return (
+              <>
+                <button type="button" className="btn-solid small" disabled={busy} onClick={() => void loader.login(role)}>
+                  {load.signedIn ? `重新登录${loginName}并重试` : `登录${loginName}并重试`}
+                </button>
+                <BrowserImportButton
+                  platform={loginPlatform}
+                  disabled={busy}
+                  prepareImport={importReload ? () => ({ onImported: importReload(role, loginPlatform) }) : undefined}
+                  hideWhenUnavailable
+                />
+              </>
+            )
+          })()}
           {actions.canUpdateYtDlp && (
             <button
               type="button"

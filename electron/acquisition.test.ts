@@ -5,7 +5,7 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { PassThrough } from 'node:stream'
-import { BufferManager, type BufferChild, type BufferInput, type BufferState } from './bufferManager'
+import { BufferManager, type BufferChild, type BufferInput, type BufferResolveOptions, type BufferState } from './bufferManager'
 import { Acquisition } from './acquisition'
 import { YtDlpRunner } from './ytdlp'
 import { resolveConfig } from '../server/config'
@@ -21,7 +21,7 @@ vi.mock('node:dns/promises', () => ({ lookup: vi.fn(async () => [{ address: '8.8
 function harness(overrides: Partial<ConstructorParameters<typeof Acquisition>[0]> = {}) {
   const listeners = new Set<(state: BufferState) => void>()
   const inputs: BufferInput[] = []
-  let resolver: ((hlsOnly?: boolean) => Promise<BufferInput>) | undefined
+  let resolver: ((hlsOnly?: boolean, options?: BufferResolveOptions) => Promise<BufferInput>) | undefined
   const emit = (state: BufferState) => { for (const listener of listeners) listener(state) }
   const buffer = {
     subscribe: (listener: (state: BufferState) => void) => {
@@ -55,7 +55,7 @@ function harness(overrides: Partial<ConstructorParameters<typeof Acquisition>[0]
   const proxy = { ...resolveConfig({}).proxy, hosts: ['*'] }
   const acquisition = new Acquisition({ buffer, logins, runYtDlp, proxy, dns: async () => ['8.8.8.8'], ...overrides })
   return { acquisition, buffer, logins, inputs, runYtDlp, proxy, emit, listeners,
-    reconnect: async (hlsOnly?: boolean) => resolver!(hlsOnly) }
+    reconnect: async (hlsOnly?: boolean, options?: BufferResolveOptions) => resolver!(hlsOnly, options) }
 }
 
 describe('main acquisition boundary', () => {
@@ -5497,6 +5497,692 @@ describe('audit regressions: signal isolation, release hygiene, YouTube fallback
     } finally {
       service.dispose()
       h.acquisition.dispose()
+    }
+  })
+
+  it('resets reconnect CDN rotation after stable runs for Bilibili and Douyu without drifting onto PCDN/scdn, and ignores source-resolve-failed blips', async () => {
+    let failBiliResolve = false
+    const biliPayload = {
+      code: 0,
+      data: {
+        live_status: 1,
+        playurl_info: {
+          playurl: {
+            g_qn_desc: [{ qn: 10000, desc: '原画' }],
+            stream: [{
+              protocol_name: 'http_hls',
+              format: [{
+                format_name: 'fmp4',
+                codec: [{
+                  codec_name: 'avc',
+                  current_qn: 10000,
+                  accept_qn: [10000],
+                  base_url: '/live.m3u8',
+                  url_info: [
+                    { host: 'https://d1--cn-gotcha04.bilivideo.com', extra: '?node=official-0' },
+                    { host: 'https://cn-sh-ct-01-12.bilivideo.com', extra: '?node=official-1' },
+                    { host: 'https://xy112x34x56x78xy.mcdn.bilivideo.cn:486', extra: '?node=mcdn' },
+                  ],
+                }],
+              }],
+            }],
+          },
+        },
+      },
+    }
+    const hBili = harness({
+      fetchImpl: async () => {
+        if (failBiliResolve) return new Response('gateway error', { status: 502 })
+        return Response.json(biliPayload)
+      },
+    })
+    try {
+      const initial = await hBili.acquisition.resolve('123456', 'bilibili', 'commentary', '10000')
+      expect(initial.ok).toBe(true)
+      expect(hBili.inputs[0]?.url).toBe('https://d1--cn-gotcha04.bilivideo.com/live.m3u8?node=official-0')
+
+      // Routine reconnect after a stable run must stay on official-0, never drifting onto official-1 or mcdn.
+      const afterStable1 = await hBili.reconnect(false, {
+        lastRun: { published: true, stable: true, publishedDurationMs: 60_000, observedMedia: true, reason: 'upstream-ended' },
+      })
+      expect(afterStable1.url).toBe('https://d1--cn-gotcha04.bilivideo.com/live.m3u8?node=official-0')
+
+      // Transient API resolve failure must not advance the CDN offset into official-1 or mcdn.
+      failBiliResolve = true
+      await expect(hBili.reconnect(false, {
+        lastRun: { published: true, stable: true, publishedDurationMs: 60_000, observedMedia: true, reason: 'upstream-ended' },
+      })).rejects.toThrow()
+      failBiliResolve = false
+      const afterResolveBlip = await hBili.reconnect(false, {
+        lastRun: { published: false, stable: false, publishedDurationMs: 0, observedMedia: false, reason: 'source-resolve-failed' },
+      })
+      expect(afterResolveBlip.url).toBe('https://d1--cn-gotcha04.bilivideo.com/live.m3u8?node=official-0')
+
+      // Consecutive unstable media failures rotate official-0 -> official-1 -> mcdn (only after official CDNs are exhausted).
+      const afterUnstable1 = await hBili.reconnect(false, {
+        lastRun: { published: true, stable: false, publishedDurationMs: 5_000, observedMedia: true, reason: 'upstream-stalled' },
+      })
+      expect(afterUnstable1.url).toBe('https://cn-sh-ct-01-12.bilivideo.com/live.m3u8?node=official-1')
+
+      // On a single-format 3-CDN room, hitting format-fallback threshold still continues rotating onto index 2 (mcdn)
+      // instead of getting trapped cycling [0, 1].
+      const afterUnstable2 = await hBili.reconnect(false, {
+        lastRun: { published: false, stable: false, publishedDurationMs: 0, observedMedia: true, reason: 'upstream-ended' },
+      })
+      expect(afterUnstable2.url).toBe('https://xy112x34x56x78xy.mcdn.bilivideo.cn:486/live.m3u8?node=mcdn')
+
+      // Once a run stabilizes again, the next reconnect returns to official-0.
+      const recovered = await hBili.reconnect(false, {
+        lastRun: { published: true, stable: true, publishedDurationMs: 45_000, observedMedia: true, reason: 'upstream-ended' },
+      })
+      expect(recovered.url).toBe('https://d1--cn-gotcha04.bilivideo.com/live.m3u8?node=official-0')
+    } finally {
+      hBili.acquisition.dispose()
+    }
+
+    // Douyu: stable runs reset lineAttempt to 0 (regular CDN, avoiding scdn), while consecutive unstable runs rotate regular CDNs before scdn.
+    const seed = { rand_str: 'seed', key: 'key', enc_time: 1, is_special: 0, enc_data: 'enc' }
+    const douyuCdns = [{ name: '线路1', cdn: 'ws-h5' }, { name: '线路5', cdn: 'tct-h5' }, { name: '共享', cdn: 'scdncth5' }]
+    const hDouyu = harness({
+      resolveDouyuRoom: async () => ({ ok: true, identity: { room: '6979222', inputRoom: '6657' } }),
+      fetchImpl: async (input, init) => {
+        const url = String(input)
+        if (url.includes('getEncryption')) return Response.json({ error: 0, data: seed })
+        const reqCdn = new URLSearchParams(String(init?.body)).get('cdn') ?? ''
+        const actualCdn = reqCdn || 'ws-h5'
+        return Response.json({
+          error: 0,
+          data: {
+            rtmp_url: `https://${actualCdn}.douyucdn.invalid/live`,
+            rtmp_live: 'stream.flv',
+            rtmp_cdn: actualCdn,
+            rate: 0,
+            cdnsWithName: douyuCdns,
+          },
+        })
+      },
+    })
+    try {
+      expect((await hDouyu.acquisition.resolve('6657', 'douyu', 'official')).ok).toBe(true)
+      expect(hDouyu.inputs[0]?.url).toBe('https://ws-h5.douyucdn.invalid/live/stream.flv')
+
+      const stableReconnect = await hDouyu.reconnect(false, {
+        lastRun: { published: true, stable: true, publishedDurationMs: 60_000, observedMedia: true, reason: 'upstream-ended' },
+      })
+      expect(stableReconnect.url).toBe('https://ws-h5.douyucdn.invalid/live/stream.flv')
+
+      const unstable1 = await hDouyu.reconnect(false, {
+        lastRun: { published: true, stable: false, publishedDurationMs: 4_000, observedMedia: true, reason: 'upstream-stalled' },
+      })
+      expect(unstable1.url).toBe('https://tct-h5.douyucdn.invalid/live/stream.flv')
+
+      const unstable2 = await hDouyu.reconnect(false, {
+        lastRun: { published: false, stable: false, publishedDurationMs: 0, observedMedia: true, reason: 'upstream-ended' },
+      })
+      expect(unstable2.url).toBe('https://scdncth5.douyucdn.invalid/live/stream.flv')
+
+      const stableAgain = await hDouyu.reconnect(false, {
+        lastRun: { published: true, stable: true, publishedDurationMs: 60_000, observedMedia: true, reason: 'upstream-ended' },
+      })
+      expect(stableAgain.url).toBe('https://ws-h5.douyucdn.invalid/live/stream.flv')
+    } finally {
+      hDouyu.acquisition.dispose()
+    }
+  })
+
+  it('falls back Bilibili fMP4 HLS to FLV post-publish without breaking DVR buffer boundary under lowLatencyByDefault, and clears exclusions after all formats exhaust', async () => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'syncer-bili-post-format-'))
+    const spawned: Array<{ url: string; child: BufferChild & EventEmitter & { stderr: PassThrough; stdout: PassThrough } }> = []
+    const spawn = vi.fn((_file: string, args: string[]) => {
+      const inputUrl = args[args.indexOf('-i') + 1]!
+      const child = Object.assign(new EventEmitter(), {
+        pid: 4820 + spawned.length,
+        stderr: new PassThrough(),
+        stdout: new PassThrough(),
+        kill: vi.fn(() => { child.emit('close', null, 'SIGKILL'); return true }),
+      }) as BufferChild & EventEmitter & { stderr: PassThrough; stdout: PassThrough }
+      spawned.push({ url: inputUrl, child })
+      const manifest = args.at(-1)!
+      const directory = path.dirname(manifest)
+      const run = /raw_(\d+)\.m3u8$/.exec(manifest)![1]!
+      const ext = args.includes('fmp4') ? 'm4s' : 'ts'
+      setImmediate(async () => {
+        // Run 0 (fmp4-0, #1), Run 2 (flv-0, #3), and Run 4 (recovered fmp4-0, #5) publish in legacy TS DVR.
+        // Run 1 (fmp4-mcdn, #2) and Run 3 (flv-1, #4) exit immediately before stabilizing.
+        if (spawned.length === 2 || spawned.length === 4) {
+          child.emit('close', 1)
+          return
+        }
+        const segment = `segment_${run}_000000000.${ext}`
+        await writeFile(path.join(directory, segment), `segment-bytes-${spawned.length}`)
+        await writeFile(manifest, `#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:4,\n${segment}\n`)
+        child.stdout.write('frame=60\nout_time_us=4000000\n')
+      })
+      return child
+    })
+    const manager = new BufferManager({
+      userDataDir: tmpDir,
+      ffmpegPath: 'fake-ffmpeg',
+      spawn,
+      killTree: async child => { child.kill('SIGKILL') },
+      pollIntervalMs: 15,
+      backoffMs: [10],
+      maxReconnects: 10,
+      deleteGraceMs: 0,
+      lowLatencyByDefault: true,
+    })
+    const biliPayload = {
+      code: 0,
+      data: {
+        live_status: 1,
+        playurl_info: {
+          playurl: {
+            g_qn_desc: [{ qn: 10000, desc: '原画' }],
+            stream: [
+              {
+                protocol_name: 'http_hls',
+                format: [{
+                  format_name: 'fmp4',
+                  codec: [{
+                    codec_name: 'avc',
+                    current_qn: 10000,
+                    accept_qn: [10000],
+                    base_url: '/live.m3u8',
+                    url_info: [
+                      { host: 'https://d1--cn-gotcha208.bilivideo.com', extra: '?node=fmp4-0' },
+                      { host: 'https://cn-sh-ct-01-12.bilivideo.com', extra: '?node=fmp4-1' },
+                      { host: 'https://xy112x34x56x78xy.mcdn.bilivideo.cn:486', extra: '?node=fmp4-2' },
+                    ],
+                  }],
+                }],
+              },
+              {
+                protocol_name: 'http_stream',
+                format: [{
+                  format_name: 'flv',
+                  codec: [{
+                    codec_name: 'avc',
+                    current_qn: 10000,
+                    accept_qn: [10000],
+                    base_url: '/live.flv',
+                    url_info: [
+                      { host: 'https://d1--cn-gotcha04.bilivideo.com', extra: '?node=flv-0' },
+                      { host: 'https://cn-bj-ct-01-01.bilivideo.com', extra: '?node=flv-1' },
+                    ],
+                  }],
+                }],
+              },
+            ],
+          },
+        },
+      },
+    }
+    const h = harness({
+      buffer: manager,
+      fetchImpl: async () => Response.json(biliPayload),
+      network: () => ({
+        route: async () => ({ kind: 'direct' as const }),
+        media: DEFAULT_MEDIA_NETWORK,
+      }),
+    })
+    try {
+      const initial = await h.acquisition.resolve('123456', 'bilibili', 'commentary', '10000')
+      expect(initial.ok).toBe(true)
+      const initialUrl = initial.ok ? initial.stream.url : ''
+      const initialGen = initial.ok ? initial.stream.bufferGeneration : 0
+      expect(initial.ok && initial.stream.lowLatency).toBeUndefined()
+      expect(spawned[0]!.url).toBe('https://d1--cn-gotcha208.bilivideo.com/live.m3u8?node=fmp4-0')
+
+      // Kill initial fMP4 before stabilizing -> triggers unstable #1 (fmp4-1) -> fails immediately ->
+      // triggers unstable #2 -> excludes fmp4 and switches to flv-0 without rotating the DVR buffer!
+      spawned[0]!.child.emit('close', 1)
+      await vi.waitFor(() => expect(spawned.length).toBeGreaterThanOrEqual(3))
+      expect(spawned[1]!.url).toBe('https://cn-sh-ct-01-12.bilivideo.com/live.m3u8?node=fmp4-1')
+      expect(spawned[2]!.url).toBe('https://d1--cn-gotcha04.bilivideo.com/live.flv?node=flv-0')
+      await vi.waitFor(() => expect(manager.stateOf('commentary')?.state).toBe('ready'))
+
+      // Verify established legacy DVR buffer generation and URL were NOT rotated when switching from fMP4 HLS to FLV!
+      const afterFlv = h.acquisition.describe('commentary')!
+      expect(afterFlv.url).toBe(initialUrl)
+      expect(afterFlv.bufferGeneration).toBe(initialGen)
+      expect(afterFlv.lowLatency).toBeUndefined()
+
+      // Now fail flv-0 before stabilizing -> rotates to flv-1 -> fails immediately -> clears exclusions and
+      // advances cycle offset so the 3rd CDN slot (fmp4-2) is reached instead of looping back to fmp4-0!
+      spawned[2]!.child.emit('close', 1)
+      await vi.waitFor(() => expect(spawned.length).toBeGreaterThanOrEqual(5))
+      expect(spawned[3]!.url).toBe('https://cn-bj-ct-01-01.bilivideo.com/live.flv?node=flv-1')
+      expect(spawned[4]!.url).toBe('https://xy112x34x56x78xy.mcdn.bilivideo.cn:486/live.m3u8?node=fmp4-2')
+      await vi.waitFor(() => expect(manager.stateOf('commentary')?.state).toBe('ready'))
+      expect(h.acquisition.describe('commentary')?.url).toBe(initialUrl)
+      expect(h.acquisition.describe('commentary')?.bufferGeneration).toBe(initialGen)
+    } finally {
+      h.acquisition.dispose()
+      await manager.dispose()
+      await rm(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  it('guards Bilibili post-publish format fallback against upward quality jumps, codec flips, and local DNS errors', async () => {
+    const gQnDesc = [{ qn: 250, desc: '超清' }, { qn: 400, desc: '蓝光' }]
+    const guardedPayload = {
+      code: 0,
+      data: {
+        live_status: 1,
+        playurl_info: {
+          playurl: {
+            g_qn_desc: gQnDesc,
+            stream: [
+              {
+                protocol_name: 'http_hls',
+                format: [
+                  {
+                    format_name: 'fmp4',
+                    codec: [{
+                      codec_name: 'avc',
+                      current_qn: 250,
+                      accept_qn: [250, 400],
+                      base_url: '/250-fmp4.m3u8',
+                      url_info: [
+                        { host: 'https://d1--cn-gotcha208.bilivideo.com', extra: '?node=fmp4-0' },
+                        { host: 'https://cn-sh-ct-01-12.bilivideo.com', extra: '?node=fmp4-1' },
+                      ],
+                    }],
+                  },
+                  {
+                    // TS only serves HEVC or upward qn=400 — must be rejected so fallback does not jump quality or flip codec!
+                    format_name: 'ts',
+                    codec: [{
+                      codec_name: 'hevc',
+                      current_qn: 400,
+                      accept_qn: [250, 400],
+                      base_url: '/400-ts-hevc.m3u8',
+                      url_info: [{ host: 'https://d1--cn-gotcha104.bilivideo.com', extra: '?node=ts-bad' }],
+                    }],
+                  },
+                ],
+              },
+              {
+                protocol_name: 'http_stream',
+                format: [{
+                  format_name: 'flv',
+                  codec: [{
+                    codec_name: 'avc',
+                    current_qn: 250,
+                    accept_qn: [250, 400],
+                    base_url: '/250-flv.flv',
+                    url_info: [{ host: 'https://d1--cn-gotcha04.bilivideo.com', extra: '?node=flv-ok' }],
+                  }],
+                }],
+              },
+            ],
+          },
+        },
+      },
+    }
+    const h = harness({
+      fetchImpl: async () => Response.json(guardedPayload),
+    })
+    try {
+      const initial = await h.acquisition.resolve('123456', 'bilibili', 'commentary', '250', false, undefined, undefined, undefined, true)
+      expect(initial).toMatchObject({ ok: true, stream: { quality: '250' } })
+      expect(h.inputs[0]?.url).toBe('https://d1--cn-gotcha208.bilivideo.com/250-fmp4.m3u8?node=fmp4-0')
+
+      // Pure local DNS failures must not exclude fmp4.
+      const afterDns1 = await h.reconnect(false, {
+        lastRun: {
+          published: false,
+          stable: false,
+          publishedDurationMs: 0,
+          observedMedia: false,
+          reason: 'upstream-ended',
+          failure: { stage: 'connect', code: 'dns-failed', message: '域名解析失败' },
+        },
+      })
+      expect(afterDns1.inputContainer).toBe('fmp4')
+      const afterDns2 = await h.reconnect(false, {
+        lastRun: {
+          published: false,
+          stable: false,
+          publishedDurationMs: 0,
+          observedMedia: false,
+          reason: 'upstream-ended',
+          failure: { stage: 'connect', code: 'dns-failed', message: '域名解析失败' },
+        },
+      })
+      expect(afterDns2.inputContainer).toBe('fmp4')
+
+      // Two real upstream stalls exclude fmp4, skip incompatible 400 HEVC TS, and pick compatible 250 AVC FLV with lowLatency: false!
+      await h.reconnect(false, {
+        lastRun: { published: true, stable: false, publishedDurationMs: 4_000, observedMedia: true, reason: 'upstream-stalled' },
+      })
+      const fallenBack = await h.reconnect(false, {
+        lastRun: { published: true, stable: false, publishedDurationMs: 4_000, observedMedia: true, reason: 'upstream-ended' },
+      })
+      expect(fallenBack.url).toBe('https://d1--cn-gotcha04.bilivideo.com/250-flv.flv?node=flv-ok')
+      expect(fallenBack.inputContainer).toBe('flv')
+      expect(fallenBack.lowLatency).toBe(false)
+      expect(fallenBack.videoCodec).toBeUndefined()
+    } finally {
+      h.acquisition.dispose()
+    }
+
+    // Exercise the probe rejection loop directly: published HEVC fMP4 10000 -> TS offers AVC 10000 (codec flip, rejected)
+    // -> probe continues to FLV HEVC 10000 (same codec, accepted without rotating buffer)!
+    const hevcFallbackPayload = {
+      code: 0,
+      data: {
+        live_status: 1,
+        playurl_info: {
+          playurl: {
+            g_qn_desc: [{ qn: 10000, desc: '原画' }],
+            stream: [
+              {
+                protocol_name: 'http_hls',
+                format: [
+                  {
+                    format_name: 'fmp4',
+                    codec: [{
+                      codec_name: 'hevc',
+                      current_qn: 10000,
+                      accept_qn: [10000],
+                      base_url: '/10000-fmp4-hevc.m3u8',
+                      url_info: [{ host: 'https://d1--cn-gotcha208.bilivideo.com' }],
+                    }],
+                  },
+                  {
+                    format_name: 'ts',
+                    codec: [{
+                      codec_name: 'avc',
+                      current_qn: 10000,
+                      accept_qn: [10000],
+                      base_url: '/10000-ts-avc.m3u8',
+                      url_info: [{ host: 'https://d1--cn-gotcha104.bilivideo.com' }],
+                    }],
+                  },
+                ],
+              },
+              {
+                protocol_name: 'http_stream',
+                format: [{
+                  format_name: 'flv',
+                  codec: [{
+                    codec_name: 'hevc',
+                    current_qn: 10000,
+                    accept_qn: [10000],
+                    base_url: '/10000-flv-hevc.flv',
+                    url_info: [{ host: 'https://d1--cn-gotcha04.bilivideo.com' }],
+                  }],
+                }],
+              },
+            ],
+          },
+        },
+      },
+    }
+    // Simulate room initially serving only HEVC fMP4, then on reconnect TS offers AVC (codec flip, rejected)
+    // and probe continues to FLV HEVC (same codec, accepted without rotating buffer).
+    const onlyHevcInitial = structuredClone(hevcFallbackPayload)
+    onlyHevcInitial.data.playurl_info.playurl.stream[0]!.format.splice(1, 1)
+    let useFull = false
+    const hHevcSwitch = harness({
+      fetchImpl: async () => Response.json(useFull ? hevcFallbackPayload : onlyHevcInitial),
+    })
+    try {
+      const initHevc = await hHevcSwitch.acquisition.resolve('123456', 'bilibili', 'commentary', '10000')
+      expect(initHevc).toMatchObject({ ok: true, stream: { quality: '10000', videoCodec: 'hevc' } })
+      await hHevcSwitch.reconnect(false, {
+        lastRun: { published: true, stable: false, publishedDurationMs: 4_000, observedMedia: true, reason: 'upstream-stalled' },
+      })
+      useFull = true
+      const switched = await hHevcSwitch.reconnect(false, {
+        lastRun: { published: true, stable: false, publishedDurationMs: 4_000, observedMedia: true, reason: 'upstream-ended' },
+      })
+      // Must skip AVC TS (codec flip) and land on HEVC FLV with lowLatency: false!
+      expect(switched.url).toBe('https://d1--cn-gotcha04.bilivideo.com/10000-flv-hevc.flv')
+      expect(switched.videoCodec).toBe('hevc')
+      expect(switched.inputContainer).toBe('flv')
+      expect(switched.lowLatency).toBe(false)
+    } finally {
+      hHevcSwitch.acquisition.dispose()
+    }
+
+    // Upward-only alternative format (published 250 fMP4, only TS 400 exists): must reject upward 400 and clear exclusions back to 250 fMP4!
+    const upwardOnlyPayload = {
+      code: 0,
+      data: {
+        live_status: 1,
+        playurl_info: {
+          playurl: {
+            g_qn_desc: gQnDesc,
+            stream: [{
+              protocol_name: 'http_hls',
+              format: [
+                {
+                  format_name: 'fmp4',
+                  codec: [{
+                    codec_name: 'avc',
+                    current_qn: 250,
+                    accept_qn: [250, 400],
+                    base_url: '/250-fmp4.m3u8',
+                    url_info: [{ host: 'https://d1--cn-gotcha208.bilivideo.com' }],
+                  }],
+                },
+                {
+                  format_name: 'ts',
+                  codec: [{
+                    codec_name: 'avc',
+                    current_qn: 400,
+                    accept_qn: [250, 400],
+                    base_url: '/400-ts-upward.m3u8',
+                    url_info: [{ host: 'https://d1--cn-gotcha104.bilivideo.com' }],
+                  }],
+                },
+              ],
+            }],
+          },
+        },
+      },
+    }
+    const hUpward = harness({ fetchImpl: async () => Response.json(upwardOnlyPayload) })
+    try {
+      const init250 = await hUpward.acquisition.resolve('123456', 'bilibili', 'commentary', '250')
+      expect(init250).toMatchObject({ ok: true, stream: { quality: '250' } })
+      await hUpward.reconnect(false, {
+        lastRun: { published: true, stable: false, publishedDurationMs: 4_000, observedMedia: true, reason: 'upstream-stalled' },
+      })
+      const afterReject = await hUpward.reconnect(false, {
+        lastRun: { published: true, stable: false, publishedDurationMs: 4_000, observedMedia: true, reason: 'upstream-ended' },
+      })
+      expect(afterReject.url).toBe('https://d1--cn-gotcha208.bilivideo.com/250-fmp4.m3u8')
+      expect(afterReject.inputContainer).toBe('fmp4')
+    } finally {
+      hUpward.acquisition.dispose()
+    }
+
+    // When original 250 fMP4 disappears completely and API returns ONLY upward HEVC 400, the hard
+    // quality ceiling must stay latched across BOTH exhaustion reset AND subsequent source-resolve-failed
+    // retries; once compatible 250 returns (even alongside 250 HEVC), the established 250 AVC wins.
+    let dropMode: 'normal' | 'upward-hevc-400' | 'mixed-250' = 'normal'
+    const onlyUpwardHevc400 = {
+      code: 0,
+      data: {
+        live_status: 1,
+        playurl_info: {
+          playurl: {
+            g_qn_desc: gQnDesc,
+            stream: [{
+              protocol_name: 'http_hls',
+              format: [{
+                format_name: 'ts',
+                codec: [{
+                  codec_name: 'hevc',
+                  current_qn: 400,
+                  accept_qn: [250, 400],
+                  base_url: '/400-only-hevc.m3u8',
+                  url_info: [{ host: 'https://d1--cn-gotcha104.bilivideo.com' }],
+                }],
+              }],
+            }],
+          },
+        },
+      },
+    }
+    const mixed250Payload = {
+      code: 0,
+      data: {
+        live_status: 1,
+        playurl_info: {
+          playurl: {
+            g_qn_desc: gQnDesc,
+            stream: [{
+              protocol_name: 'http_hls',
+              format: [
+                {
+                  format_name: 'fmp4',
+                  codec: [
+                    {
+                      codec_name: 'hevc',
+                      current_qn: 250,
+                      accept_qn: [250, 400],
+                      base_url: '/250-fmp4-hevc.m3u8',
+                      url_info: [{ host: 'https://d1--cn-gotcha208.bilivideo.com' }],
+                    },
+                    {
+                      codec_name: 'avc',
+                      current_qn: 250,
+                      accept_qn: [250, 400],
+                      base_url: '/250-fmp4.m3u8',
+                      url_info: [{ host: 'https://d1--cn-gotcha208.bilivideo.com' }],
+                    },
+                  ],
+                },
+                {
+                  format_name: 'ts',
+                  codec: [{
+                    codec_name: 'avc',
+                    current_qn: 400,
+                    accept_qn: [250, 400],
+                    base_url: '/400-ts-upward.m3u8',
+                    url_info: [{ host: 'https://d1--cn-gotcha104.bilivideo.com' }],
+                  }],
+                },
+              ],
+            }],
+          },
+        },
+      },
+    }
+    const hDrop250 = harness({
+      fetchImpl: async () => Response.json(
+        dropMode === 'upward-hevc-400'
+          ? onlyUpwardHevc400
+          : dropMode === 'mixed-250'
+            ? mixed250Payload
+            : upwardOnlyPayload,
+      ),
+    })
+    try {
+      const init250 = await hDrop250.acquisition.resolve('123456', 'bilibili', 'commentary', '250')
+      expect(init250).toMatchObject({ ok: true, stream: { quality: '250' } })
+      await hDrop250.reconnect(false, {
+        lastRun: { published: true, stable: false, publishedDurationMs: 4_000, observedMedia: true, reason: 'upstream-stalled' },
+      })
+      dropMode = 'upward-hevc-400'
+      await expect(hDrop250.reconnect(false, {
+        lastRun: { published: true, stable: false, publishedDurationMs: 4_000, observedMedia: true, reason: 'upstream-ended' },
+      })).rejects.toMatchObject({ failure: { code: 'upstream-error' } })
+      // Subsequent retries after exhaustion reset MUST still reject persistent upward 400 HEVC!
+      await expect(hDrop250.reconnect(false, {
+        lastRun: { published: false, stable: false, publishedDurationMs: 0, observedMedia: false, reason: 'source-resolve-failed' },
+      })).rejects.toMatchObject({ failure: { code: 'upstream-error' } })
+      // Once compatible 250 returns (even alongside 250 HEVC and upward 400 AVC), established 250 AVC wins.
+      dropMode = 'mixed-250'
+      const recovered = await hDrop250.reconnect(false, {
+        lastRun: { published: false, stable: false, publishedDurationMs: 0, observedMedia: false, reason: 'source-resolve-failed' },
+      })
+      expect(recovered.url).toBe('https://d1--cn-gotcha208.bilivideo.com/250-fmp4.m3u8')
+      expect(recovered.inputContainer).toBe('fmp4')
+      expect(recovered.videoCodec ?? 'avc').toBe('avc')
+    } finally {
+      hDrop250.acquisition.dispose()
+    }
+
+    // Same-container mixed-codec fallback: published HEVC 10000 fMP4 fails twice, while TS advertises
+    // BOTH 400 AVC and 400 HEVC (and no FLV). Resolver must pick 400 HEVC TS instead of discarding TS.
+    const mixedCodecTsPayload = {
+      code: 0,
+      data: {
+        live_status: 1,
+        playurl_info: {
+          playurl: {
+            g_qn_desc: gQnDesc,
+            stream: [{
+              protocol_name: 'http_hls',
+              format: [
+                {
+                  format_name: 'fmp4',
+                  codec: [{
+                    codec_name: 'hevc',
+                    current_qn: 10000,
+                    accept_qn: [10000, 400],
+                    base_url: '/10000-fmp4-hevc.m3u8',
+                    url_info: [{ host: 'https://d1--cn-gotcha208.bilivideo.com' }],
+                  }],
+                },
+                {
+                  format_name: 'ts',
+                  codec: [
+                    {
+                      codec_name: 'avc',
+                      current_qn: 400,
+                      accept_qn: [10000, 400],
+                      base_url: '/400-ts-avc.m3u8',
+                      url_info: [{ host: 'https://d1--cn-gotcha104.bilivideo.com' }],
+                    },
+                    {
+                      codec_name: 'hevc',
+                      current_qn: 400,
+                      accept_qn: [10000, 400],
+                      base_url: '/400-ts-hevc.m3u8',
+                      url_info: [{ host: 'https://d1--cn-gotcha104.bilivideo.com' }],
+                    },
+                  ],
+                },
+              ],
+            }],
+          },
+        },
+      },
+    }
+    const hMixedTs = harness({ fetchImpl: async () => Response.json(mixedCodecTsPayload) })
+    try {
+      const initHevc = await hMixedTs.acquisition.resolve('123456', 'bilibili', 'commentary', '10000')
+      expect(initHevc).toMatchObject({ ok: true, stream: { quality: '10000', videoCodec: 'hevc' } })
+      await hMixedTs.reconnect(false, {
+        lastRun: { published: true, stable: false, publishedDurationMs: 4_000, observedMedia: true, reason: 'upstream-stalled' },
+      })
+      const switched = await hMixedTs.reconnect(false, {
+        lastRun: { published: true, stable: false, publishedDurationMs: 4_000, observedMedia: true, reason: 'upstream-ended' },
+      })
+      expect(switched.url).toBe('https://d1--cn-gotcha104.bilivideo.com/400-ts-hevc.m3u8')
+      expect(switched.inputContainer).toBe('ts')
+      expect(switched.videoCodec).toBe('hevc')
+
+      // Once the stepped-down 400 HEVC TS actually publishes, the ceiling clamps monotonically to 400:
+      // even if TS subsequently fails twice and resets format exclusions, it must NOT climb back to 10000 fMP4.
+      switched.onRunPublished?.({ url: 'app://app/buffer/commentary/index.m3u8', generation: 'g2', containerRotated: false, lowLatency: false })
+      await hMixedTs.reconnect(false, {
+        lastRun: { published: true, stable: false, publishedDurationMs: 4_000, observedMedia: true, reason: 'upstream-stalled' },
+      })
+      const afterExhaust = await hMixedTs.reconnect(false, {
+        lastRun: { published: true, stable: false, publishedDurationMs: 4_000, observedMedia: true, reason: 'upstream-ended' },
+      })
+      expect(afterExhaust.url).toBe('https://d1--cn-gotcha104.bilivideo.com/400-ts-hevc.m3u8')
+      expect(afterExhaust.inputContainer).toBe('ts')
+      expect(afterExhaust.videoCodec).toBe('hevc')
+    } finally {
+      hMixedTs.acquisition.dispose()
     }
   })
 })

@@ -28,12 +28,16 @@ export class LoginError extends Error {
       ? '抖音登录未完成，请在应用内重试'
       : platform === 'youtube' && code === 'login-incomplete'
         ? 'YouTube 登录未完成，原账号已保留。请在弹出的浏览器窗口完成登录（成功后将自动关闭窗口，如未自动关闭请手动关闭该窗口）；如页面加载不出内容，请先确认系统代理或 YouTube 专用代理已生效'
-        : { 'chrome-not-found': '未找到系统 Chrome、Edge 或 Firefox 浏览器，请先安装其中之一后重试',
-          'login-busy': '该平台正在登录，请先关闭已有的登录页面', 'login-cancelled': '登录已取消',
-          'login-failed': '平台登录或账号读取失败，请关闭此平台的登录页面后重试',
-          'login-incomplete': '登录未完成，原账号已保留，请重试',
-          'cookie-storage-failed': '登录信息保存失败，请重试',
-          'proxy-unsupported': '当前 YouTube 自定义代理包含鉴权或不被所选登录浏览器支持，请改用无鉴权的本地 HTTP/SOCKS5 代理或换用 Chrome/Edge 后重试' }[code])
+        : platform === 'twitch' && code === 'login-incomplete'
+          ? 'Twitch 登录未完成，原账号已保留。请在弹出的浏览器窗口完成登录后再关闭该窗口；如页面加载不出内容，请先确认系统代理或 Twitch 专用代理已生效'
+          : platform === 'twitch' && code === 'proxy-unsupported'
+            ? '当前 Twitch 自定义代理包含鉴权或不被所选登录浏览器支持，请改用无鉴权的本地 HTTP/SOCKS5 代理或换用 Chrome/Edge 后重试'
+            : { 'chrome-not-found': '未找到系统 Chrome、Edge 或 Firefox 浏览器，请先安装其中之一后重试',
+              'login-busy': '该平台正在登录，请先关闭已有的登录页面', 'login-cancelled': '登录已取消',
+              'login-failed': '平台登录或账号读取失败，请关闭此平台的登录页面后重试',
+              'login-incomplete': '登录未完成，原账号已保留，请重试',
+              'cookie-storage-failed': '登录信息保存失败，请重试',
+              'proxy-unsupported': '当前 YouTube 自定义代理包含鉴权或不被所选登录浏览器支持，请改用无鉴权的本地 HTTP/SOCKS5 代理或换用 Chrome/Edge 后重试' }[code])
     this.name = 'LoginError'
     if (cause !== undefined) this.detail = diagnosticDetails(cause)
   }
@@ -469,36 +473,40 @@ export type LoginBrowserProxy =
   | { kind: 'proxy'; proxyUrl: string }
   | { kind: 'unsupported' }
 
-/** Align standalone YouTube login egress with Fy1Sync's explicit YouTube media routing without ever exposing credentials. */
+/** Align standalone YouTube/Twitch login egress with Fy1Sync's explicit media routing without ever exposing credentials. */
 export function resolveLoginBrowserProxy(
   media: Readonly<MediaNetworkOptions>,
   platform: LoginPlatform,
 ): LoginBrowserProxy | undefined {
-  if (platform !== 'youtube') return undefined
+  if (platform !== 'youtube' && platform !== 'twitch') return undefined
   if (media.routing === 'direct') return { kind: 'direct' }
+  const platformProxy = platform === 'youtube' ? media.youtubeProxyUrl : media.twitchProxyUrl
   const explicit = media.routing === 'custom'
     ? media.proxyUrl
-    : media.routing === 'platform' && media.youtubeProxyUrl
-      ? media.youtubeProxyUrl
+    : media.routing === 'platform' && platformProxy
+      ? platformProxy
       : undefined
   if (explicit === undefined) return undefined
   if (!validMediaProxyUrl(explicit) || proxyUrlHasCredentials(explicit)) return { kind: 'unsupported' }
   return { kind: 'proxy', proxyUrl: explicit }
 }
 
-function parseUncredentialedBrowserProxy(proxyUrl: string): { scheme: 'http' | 'https' | 'socks5'; hostname: string; bareHost: string; port: number } {
+function parseUncredentialedBrowserProxy(
+  proxyUrl: string,
+  platform: LoginPlatform = 'youtube',
+): { scheme: 'http' | 'https' | 'socks5'; hostname: string; bareHost: string; port: number } {
   if (!validMediaProxyUrl(proxyUrl) || proxyUrlHasCredentials(proxyUrl)) {
-    throw new LoginError('proxy-unsupported', 'youtube')
+    throw new LoginError('proxy-unsupported', platform)
   }
   const url = new URL(proxyUrl)
   const scheme = url.protocol === 'https:' ? 'https' : url.protocol === 'socks5:' ? 'socks5' : url.protocol === 'http:' ? 'http' : null
-  if (!scheme) throw new LoginError('proxy-unsupported', 'youtube')
+  if (!scheme) throw new LoginError('proxy-unsupported', platform)
   const defaultPort = scheme === 'https' ? 443 : scheme === 'socks5' ? 1080 : 80
   const port = url.port ? Number(url.port) : defaultPort
   const hostname = url.hostname
   const bareHost = hostname.replace(/^\[|\]$/g, '')
   if (!bareHost || /[\s\x00-\x1f\x7f;,"']/.test(hostname) || !Number.isInteger(port) || port < 1 || port > 65535) {
-    throw new LoginError('proxy-unsupported', 'youtube')
+    throw new LoginError('proxy-unsupported', platform)
   }
   return { scheme, hostname, bareHost, port }
 }
@@ -514,20 +522,20 @@ export function browserSupportsLoginProxy(browser: LoginBrowserKind, proxy: Logi
   }
 }
 
-export function formatChromiumProxyArgs(proxy: LoginBrowserProxy | undefined): string[] {
+export function formatChromiumProxyArgs(proxy: LoginBrowserProxy | undefined, platform: LoginPlatform = 'youtube'): string[] {
   if (!proxy) return []
   if (proxy.kind === 'direct') return ['--no-proxy-server']
-  if (proxy.kind === 'unsupported') throw new LoginError('proxy-unsupported', 'youtube')
-  const { scheme, hostname, port } = parseUncredentialedBrowserProxy(proxy.proxyUrl)
+  if (proxy.kind === 'unsupported') throw new LoginError('proxy-unsupported', platform)
+  const { scheme, hostname, port } = parseUncredentialedBrowserProxy(proxy.proxyUrl, platform)
   return [`--proxy-server=${scheme}://${hostname}:${port}`]
 }
 
-export function formatFirefoxProxyPrefs(proxy: LoginBrowserProxy | undefined): string[] {
+export function formatFirefoxProxyPrefs(proxy: LoginBrowserProxy | undefined, platform: LoginPlatform = 'youtube'): string[] {
   if (!proxy) return []
   if (proxy.kind === 'direct') return ['user_pref("network.proxy.type", 0);']
-  if (proxy.kind === 'unsupported') throw new LoginError('proxy-unsupported', 'youtube')
-  const { scheme, bareHost, port } = parseUncredentialedBrowserProxy(proxy.proxyUrl)
-  if (scheme === 'https') throw new LoginError('proxy-unsupported', 'youtube')
+  if (proxy.kind === 'unsupported') throw new LoginError('proxy-unsupported', platform)
+  const { scheme, bareHost, port } = parseUncredentialedBrowserProxy(proxy.proxyUrl, platform)
+  if (scheme === 'https') throw new LoginError('proxy-unsupported', platform)
   if (scheme === 'socks5') {
     return [
       'user_pref("network.proxy.type", 1);',
@@ -1265,14 +1273,14 @@ export class ChromeLoginDriver implements BrowserLoginDriver {
         ]
     const chromiumExtraArgs = browser === 'firefox'
       ? []
-      : [...chromiumStabilityArgs, ...(platform === 'youtube' ? [YOUTUBE_CHROMIUM_DISABLE_DBSC_FLAG] : []), ...formatChromiumProxyArgs(proxy)]
+      : [...chromiumStabilityArgs, ...(platform === 'youtube' ? [YOUTUBE_CHROMIUM_DISABLE_DBSC_FLAG] : []), ...formatChromiumProxyArgs(proxy, platform)]
     const liveYoutube = platform === 'youtube' && !destination
     let liveDebugPort: number | null = null
     if (liveYoutube && browser !== 'firefox') {
       liveDebugPort = await (this.options.allocateDebugPort ? this.options.allocateDebugPort() : allocateLoopbackPort())
       cancelled(signal)
     }
-    if (browser === 'firefox') this.prepareFirefoxProfile(profile, formatFirefoxProxyPrefs(proxy))
+    if (browser === 'firefox') this.prepareFirefoxProfile(profile, formatFirefoxProxyPrefs(proxy, platform))
     const args = browser === 'firefox'
       ? ['-profile', profile, '-no-remote', ...(this.platform === 'win32' ? ['-wait-for-browser'] : []), url]
       : [
@@ -1382,16 +1390,20 @@ export class LoginManager {
             browser = findSystemBrowser(process.env, process.platform, preferred, loginProxy)
           }
           if (!browser) throw new LoginError('chrome-not-found')
+          const disposableProfile = platform === 'youtube' || platform === 'twitch'
           let profile: string
           try {
-            profile = platform === 'youtube' ? this.store.resetProfile('youtube', browser.kind) : this.store.prepareProfile(platform, browser.kind)
+            profile = disposableProfile ? this.store.resetProfile(platform, browser.kind) : this.store.prepareProfile(platform, browser.kind)
           } catch (error) { throw new LoginError('cookie-storage-failed', platform, error) }
           try {
             cookies = browser.kind === 'chrome'
               ? await this.driver.login(browser.executable, profile, platform, controller.signal, destination)
               : await this.driver.login(browser.executable, profile, platform, controller.signal, destination, browser.kind)
           } finally {
-            if (platform === 'youtube') this.store.cleanupYoutubeProfile?.(profile)
+            if (disposableProfile) {
+              if (this.store.cleanupDisposableProfile) this.store.cleanupDisposableProfile(platform, profile)
+              else if (platform === 'youtube') this.store.cleanupYoutubeProfile?.(profile)
+            }
           }
         }
         cancelled(controller.signal)

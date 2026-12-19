@@ -243,7 +243,7 @@ export class DouyinMessageSender {
       if (!pageResponse.ok) return outcome('failed', '无法核对抖音目标房间，未发送弹幕', null, await httpErrorDetails(pageResponse))
       const room = parseDouyinPage(await readPlatformText(pageResponse, signal), webRoom)
       check()
-      if (!room || room.webRoom !== webRoom || !validId(room.roomId)) return outcome('failed', '无法确认抖音房间身份，未发送弹幕')
+      if (!room || room.webRoom !== webRoom || !validId(room.roomId)) return outcome('failed', '无法确认抖音房间身份，未发送弹幕', null, { code: 'douyin-room-invalid', status: pageResponse.status })
       if (room.status !== 2 && room.status !== '2') return outcome('waiting-user', '抖音房间当前未开播，未发送弹幕')
       let header = await this.header(SEND_URL, signal)
       check()
@@ -269,8 +269,11 @@ export class DouyinMessageSender {
       // Never return upstream text, headers or challenge payloads through IPC.
       const report = (value: DouyinMessageOutcome, reason: NonNullable<DouyinMessageOutcome['diagnostic']>['reason'], platformCode?: number): DouyinMessageOutcome => ({
         ...value, diagnostic:{ reason,httpStatus:response.status,...(platformCode === undefined ? {} : { platformCode }), ...douyinGuardDiagnostics(response.headers) },
-        ...(value.status === 'accepted' ? {} : { detail: diagnosticDetails(value.detail ?? { reason, status: response.status,
-          statusText: response.statusText, ...(platformCode === undefined ? {} : { platformCode }), ...douyinGuardDiagnostics(response.headers) }) }),
+        ...(value.status === 'accepted' ? {} : { detail: diagnosticDetails(
+          value.detail
+            ? { ...value.detail, reason }
+            : { reason, status: response.status, statusText: response.statusText, ...(platformCode === undefined ? {} : { platformCode }), ...douyinGuardDiagnostics(response.headers) },
+        ) }),
       })
       const challenge = !!(response.headers.get('bdturing-verify')?.trim() || response.headers.get('x-tt-verify-passport-decision')?.trim())
       if (challenge) {
