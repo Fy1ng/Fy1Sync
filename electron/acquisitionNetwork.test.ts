@@ -1,12 +1,21 @@
+import { EventEmitter } from 'node:events'
+import type { ChildProcess, spawn } from 'node:child_process'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { resolveConfig } from '../server/config'
 import { NetworkPolicy, type DomesticRouting, type NetworkContext } from '../server/networkPolicy'
+import { createDirectIpv4Controller } from '../server/directIpv4Probe'
 import * as platforms from '../server/platforms'
 import { Acquisition } from './acquisition'
+import { YtDlpRunner } from './ytdlp'
 import type { BufferInput, BufferState } from './bufferManager'
 import { DEFAULT_MEDIA_NETWORK } from '../server/mediaNetworkOptions'
 
 vi.mock('node:dns/promises', () => ({ lookup: vi.fn(async () => [{ address: '8.8.8.8', family: 4 }]) }))
+vi.mock('./toolLocator', async actual => ({
+  ...await actual<object>(),
+  locateTool: vi.fn(async () => '/tools/yt-dlp.exe'),
+  locateYouTubePotProvider: vi.fn(async () => undefined),
+}))
 
 type Dependencies = ConstructorParameters<typeof Acquisition>[0]
 const instances: Acquisition[] = []
@@ -15,7 +24,7 @@ const metadata = () => ({ is_live: true, id: 'abcdefghijk', live_status: 'is_liv
   { format_id: '301', protocol: 'm3u8_native', height: 1080, fps: 60, vcodec: 'avc1.64002a', acodec: 'mp4a.40.2', url: 'https://media.googlevideo.com/live.m3u8?signature=PRIVATE' },
 ] })
 
-function fixture(overrides: Partial<Dependencies> = {}, ready = true) {
+function fixture(overrides: Partial<Dependencies> = {}, ready = true, readySeconds = 4) {
   const listeners = new Set<(state: BufferState) => void>()
   const inputs: BufferInput[] = []
   let prepare: ((hlsOnly?: boolean) => Promise<BufferInput>) | undefined
@@ -25,7 +34,7 @@ function fixture(overrides: Partial<Dependencies> = {}, ready = true) {
     start: vi.fn(async (role, resolve) => {
       prepare = resolve
       inputs.push(await resolve())
-      if (ready) emit({ role, state: 'ready', seconds: 4, hasVideo: true, completeSegments: 1 })
+      if (ready) emit({ role, state: 'ready', seconds: readySeconds, hasVideo: true, completeSegments: 1 })
       return { url: `app://app/buffer/fixture/${role}/generation/index.m3u8` }
     }),
     stop: vi.fn(async () => {}),
@@ -212,5 +221,156 @@ describe('acquisition network and readiness integration', () => {
     expect(JSON.stringify(failure)).not.toContain('PRIVATE')
     if (!failure.ok) expect(failure.failure.detail).toBeDefined()
     expect(h.buffer.start).not.toHaveBeenCalled()
+  })
+
+  it('propagates auto-fallback direct IPv4 from YtDlpRunner into subsequent YouTube media pulls even after cache invalidation', async () => {
+    const directIpv4 = createDirectIpv4Controller({
+      resolve: async () => ['2607:f8b0::200e', '142.250.72.142'],
+      probeTls: async address => address === '142.250.72.142',
+    })
+    const runner = new YtDlpRunner({
+      electronPath: '/electron.exe',
+      networkRuntimePath: '/application/runtime/network-runtime.cjs',
+      cookies: { withTemporaryCookies: async (_p, cb) => cb(undefined) },
+      directIpv4,
+      spawn: vi.fn(() => {
+        const child = Object.assign(new EventEmitter(), { stdout: new EventEmitter(), stderr: new EventEmitter(), kill: vi.fn() }) as unknown as ChildProcess
+        queueMicrotask(() => {
+          const { formats, ...meta } = metadata()
+          child.stdout!.emit('data', Buffer.from(JSON.stringify({ metadata: meta, formats })))
+          child.emit('close', 0)
+        })
+        return child
+      }) as unknown as typeof spawn,
+    })
+    const policy = new NetworkPolicy(async () => 'DIRECT', () => 'direct', Date.now, 15_000, undefined, () => DEFAULT_MEDIA_NETWORK, undefined, directIpv4)
+    const h = fixture({
+      network: platform => policy.mediaContext(platform),
+      runYtDlp: (url, adaptive, net) => runner.resolve(url, adaptive, net),
+    })
+
+    const result = await h.acquisition.resolve('https://www.youtube.com/watch?v=abcdefghijk', 'youtube', 'official')
+    expect(result.ok).toBe(true)
+    const mediaNetwork = h.mediaInput.mock.calls[0]?.[2]
+    expect(mediaNetwork).toBeDefined()
+    expect(await mediaNetwork!.route('https://media.googlevideo.com/live.m3u8')).toEqual({ kind: 'direct', ipFamily: 4 })
+
+    // Even if the global directIpv4 cache expires/invalidates mid-stream, this running stream stays IPv4-pinned.
+    policy.invalidate()
+    expect(await mediaNetwork!.route('https://media.googlevideo.com/live.m3u8')).toEqual({ kind: 'direct', ipFamily: 4 })
+  })
+
+  it('invalidates cached YouTube metadata when youtubeForceIpv4 is toggled between switches', async () => {
+    let forceIpv4 = false
+    const multiFormatMetadata = () => ({
+      is_live: true,
+      id: 'abcdefghijk',
+      live_status: 'is_live',
+      formats: [
+        { format_id: '301', protocol: 'm3u8_native', height: 1080, fps: 60, vcodec: 'avc1.64002a', acodec: 'mp4a.40.2', url: 'https://media.googlevideo.com/1080.m3u8' },
+        { format_id: '300', protocol: 'm3u8_native', height: 720, fps: 60, vcodec: 'avc1.4d4020', acodec: 'mp4a.40.2', url: 'https://media.googlevideo.com/720.m3u8' },
+      ],
+    })
+    const runYtDlp = vi.fn(async () => multiFormatMetadata())
+    const h = fixture({
+      runYtDlp,
+      logins: {
+        cookieHeader: vi.fn(async () => ''),
+        login: vi.fn(),
+        logout: vi.fn(),
+        loginStatus: vi.fn(async () => ({ youtube: { loggedIn: false, cookieCount: 0 } }) as never),
+      },
+      network: () => ({
+        route: async () => (forceIpv4 ? { kind: 'direct' as const, ipFamily: 4 as const, ipFamilyStrict: true } : { kind: 'direct' as const }),
+        media: { ...DEFAULT_MEDIA_NETWORK, routing: 'direct', youtubeForceIpv4: forceIpv4 },
+      }),
+    })
+
+    const initial = await h.acquisition.resolve('https://www.youtube.com/watch?v=abcdefghijk', 'youtube', 'official', '1080p')
+    expect(initial).toMatchObject({ ok: true, stream: { quality: '301' } })
+    expect(runYtDlp).toHaveBeenCalledTimes(1)
+
+    // Same setting hits YouTube switch cache (no second yt-dlp extraction).
+    const cachedSwitch = await h.acquisition.switchQuality('official', '300')
+    expect(cachedSwitch).toMatchObject({ ok: true, stream: { quality: '300' } })
+    expect(runYtDlp).toHaveBeenCalledTimes(1)
+
+    // Toggling youtubeForceIpv4 invalidates the cache and triggers a fresh extraction.
+    forceIpv4 = true
+    const forcedSwitch = await h.acquisition.switchQuality('official', '301')
+    expect(forcedSwitch).toMatchObject({ ok: true, stream: { quality: '301' } })
+    expect(runYtDlp).toHaveBeenCalledTimes(2)
+  })
+
+  it('clears stale IPv4 pinning atomically during proactive adaptive refresh when extraction returns to default dual-stack', async () => {
+    let ipv6Healthy = false
+    const directIpv4 = createDirectIpv4Controller({
+      resolve: async () => ['2607:f8b0::200e', '142.250.72.142'],
+      probeTls: async address => (ipv6Healthy ? true : address === '142.250.72.142'),
+    })
+    let extractionCount = 0
+    const adaptiveMetadata = (tag: string) => ({
+      is_live: true,
+      id: 'abcdefghijk',
+      live_status: 'is_live',
+      formats: [
+        { format_id: '301', protocol: 'm3u8_native', height: 1080, fps: 60, vcodec: 'avc1.64002a', acodec: 'mp4a.40.2', url: `https://media.googlevideo.com/${tag}.m3u8` },
+        { format_id: '140', protocol: 'https', ext: 'm4a', height: 0, fps: 0, vcodec: 'none', acodec: 'mp4a.40.2', tbr: 128, url: `https://rr1.googlevideo.com/videoplayback?itag=140&tag=${tag}` },
+        { format_id: '308', protocol: 'https', ext: 'webm', height: 1440, fps: 60, tbr: 8000, vcodec: 'vp9', acodec: 'none', url: `https://rr1.googlevideo.com/videoplayback?itag=308&tag=${tag}` },
+      ],
+    })
+    const runner = new YtDlpRunner({
+      electronPath: '/electron.exe',
+      networkRuntimePath: '/application/runtime/network-runtime.cjs',
+      cookies: { withTemporaryCookies: async (_p, cb) => cb(undefined) },
+      directIpv4,
+      spawn: vi.fn(() => {
+        const tag = `run${++extractionCount}`
+        const child = Object.assign(new EventEmitter(), { stdout: new EventEmitter(), stderr: new EventEmitter(), kill: vi.fn() }) as unknown as ChildProcess
+        queueMicrotask(() => {
+          const { formats, ...meta } = adaptiveMetadata(tag)
+          child.stdout!.emit('data', Buffer.from(JSON.stringify({ metadata: meta, formats })))
+          child.emit('close', 0)
+        })
+        return child
+      }) as unknown as typeof spawn,
+    })
+    const policy = new NetworkPolicy(async () => 'DIRECT', () => 'direct', Date.now, 15_000, undefined, () => DEFAULT_MEDIA_NETWORK, undefined, directIpv4)
+    const h = fixture({
+      network: platform => policy.mediaContext(platform),
+      runYtDlp: (url, adaptive, net) => runner.resolve(url, adaptive, net),
+      logins: {
+        cookieHeader: vi.fn(async () => ''),
+        login: vi.fn(),
+        logout: vi.fn(),
+        loginStatus: vi.fn(async () => ({ youtube: { loggedIn: false, cookieCount: 0 } }) as never),
+      },
+    }, true, 6)
+
+    // 1. Initial 1080p populates YouTube switch cache under auto IPv4.
+    const initial = await h.acquisition.resolve('https://www.youtube.com/watch?v=abcdefghijk', 'youtube', 'official', '1080p', true)
+    expect(initial.ok).toBe(true)
+    expect(extractionCount).toBe(1)
+
+    // 2. Switching to cached 1440p adaptive creates a cacheBoundRoute locked to auto IPv4.
+    const switched = await h.acquisition.switchQuality('official', '308')
+    expect(switched.ok).toBe(true)
+    expect(extractionCount).toBe(1)
+    const adaptiveInput = h.inputs[1]!
+    expect(adaptiveInput.refreshAdaptive).toBeDefined()
+    expect(await adaptiveInput.network!.route('https://rr1.googlevideo.com/videoplayback?itag=308&tag=run1&sq=10')).toEqual({ kind: 'direct', ipFamily: 4 })
+
+    // 3. Auto preference expires/invalidates and IPv6 recovers; proactive refresh extracts default dual-stack.
+    ipv6Healthy = true
+    policy.invalidate()
+    const refreshed = await adaptiveInput.refreshAdaptive!(new AbortController().signal)
+    expect(refreshed?.videoUrl).toContain('tag=run2')
+    expect(extractionCount).toBe(2)
+
+    // 4. Subsequent adaptive segment pulls must switch cleanly to default direct route without throwing proxy-route-changed,
+    //    even if another stream later re-enables global auto IPv4 preference.
+    expect(await adaptiveInput.network!.route('https://rr1.googlevideo.com/videoplayback?itag=308&tag=run2&sq=11')).toEqual({ kind: 'direct' })
+    directIpv4.markPreferred()
+    expect(await adaptiveInput.network!.route('https://rr1.googlevideo.com/videoplayback?itag=308&tag=run2&sq=12')).toEqual({ kind: 'direct' })
   })
 })

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { localMediaAddress, MediaAccessScope } from './mediaAccess'
+import { isFakeIpv6Address, localMediaAddress, MediaAccessScope } from './mediaAccess'
 
 describe('per-source media network authority', () => {
   it('accepts an explicitly selected LAN source and same-origin resources on its chosen port', () => {
@@ -25,7 +25,13 @@ describe('per-source media network authority', () => {
     expect(scope.permits(new URL('https://cdn.example/segment.ts'), [], false)).toBe(true)
     expect(scope.permits(new URL('http://localhost/secret'), [], false)).toBe(false)
     expect(scope.permits(new URL('https://cdn.example/segment.ts'), ['198.18.0.2'], false)).toBe(true)
+    expect(scope.permits(new URL('https://cdn.example/segment.ts'), ['fc00::1'], false)).toBe(true)
+    expect(scope.permits(new URL('https://cdn.example/segment.ts'), ['fdfe:dcba:9876::1'], false)).toBe(true)
+    // Cross-origin literal IPv6 Fake-IP URLs remain blocked; exemption is restricted to DNS results on real hostnames.
+    expect(scope.permits(new URL('http://[fc00::1]:8080/admin'), ['fc00::1'], false)).toBe(false)
+    expect(scope.permits(new URL('http://[fdfe:dcba:9876::1]:8080/admin'), ['fdfe:dcba:9876::1'], false)).toBe(false)
     expect(scope.permits(new URL('https://media.example/segment.ts'), ['192.168.1.1'], false)).toBe(false)
+    expect(scope.permits(new URL('https://media.example/segment.ts'), ['fd00::1'], false)).toBe(false)
   })
   it('rejects a public hostname resolving to loopback or private IP on hop 0 without elevating localOrigin', () => {
     const scope = new MediaAccessScope('https://evil.example:8080/live.m3u8')
@@ -58,15 +64,29 @@ describe('per-source media network authority', () => {
     expect(rtmpPort80.permits(new URL('rtmp://127.0.0.1:1935/live/obs'), ['127.0.0.1'], false)).toBe(false)
   })
   it.each([
-    '::1', '::', 'fc00::1', 'fe80::1', 'fec0::1',
+    '::1', '::', 'fd00::1', 'fc00:4000::1', 'fc01::1', 'fdfe:dcba:9877::1', 'fe80::1', 'fec0::1',
     '::ffff:127.0.0.1', '::ffff:c0a8:101', '::ffff:0:127.0.0.1', '::ffff:0:c0a8:101',
     '64:ff9b::c0a8:101', '64:ff9b:1::127.0.0.1', '64:ff9b:1::8.8.8.8',
     '2002:7f00:1::1', '2002:c0a8:101::1', '2002:a00:1::1',
     '2001:0000:4136:e378:8000:63bf:80ff:fffe', '2001::1',
   ])('recognizes local IPv6 target %s', address => {
     expect(localMediaAddress(address)).toBe(true)
+    expect(isFakeIpv6Address(address)).toBe(false)
   })
-  it.each(['198.18.1.2', '198.19.0.3', '93.184.216.34', '2606:4700:4700::1111', '::ffff:8.8.8.8', '2002:5db8:d822::1'])('does not classify %s as a local service', address => {
+  it.each([
+    '198.18.1.2', '198.19.0.3', '93.184.216.34',
+    'fc00::1', 'fc00:3fff:ffff::1', 'fdfe:dcba:9876::1', '2001:2::1',
+    '2606:4700:4700::1111', '::ffff:8.8.8.8', '2002:5db8:d822::1',
+  ])('does not classify %s as a local service', address => {
     expect(localMediaAddress(address)).toBe(false)
+  })
+  it('identifies transparent-proxy Fake-IPv6 prefix boundaries accurately', () => {
+    expect(isFakeIpv6Address('fc00::1')).toBe(true)
+    expect(isFakeIpv6Address('fc00:3fff:ffff:ffff::1')).toBe(true)
+    expect(isFakeIpv6Address('fdfe:dcba:9876::1')).toBe(true)
+    expect(isFakeIpv6Address('fc00:4000::1')).toBe(false)
+    expect(isFakeIpv6Address('fdfe:dcba:9877::1')).toBe(false)
+    expect(isFakeIpv6Address('fd00::1')).toBe(false)
+    expect(isFakeIpv6Address('198.18.0.1')).toBe(false)
   })
 })

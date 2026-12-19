@@ -471,8 +471,24 @@ describe('network settings simplified auto-save', () => {
     const details = summary.closest('details') as HTMLDetailsElement | null
     expect(details).not.toBeNull()
     expect(details?.open).toBe(false)
+    expect(screen.getByRole('switch', { name: /^YouTube 直连强制使用 IPv4/, hidden: true })).not.toBeChecked()
     expect(screen.getByRole('switch', { name: /^代理连接失败后允许直连/, hidden: true })).not.toBeChecked()
     expect(screen.getByRole('switch', { name: /^允许媒体访问本机和局域网/, hidden: true })).toBeChecked()
+  })
+
+  it('toggles YouTube 直连强制使用 IPv4 inside 高级选项 and persists youtubeForceIpv4', async () => {
+    const save = vi.spyOn(apiClient, 'setNetworkPreferences').mockResolvedValueOnce({
+      ok: true,
+      value: { ...networkPreferences, media: { ...DEFAULT_MEDIA_NETWORK, youtubeForceIpv4: true } },
+    })
+    await mountNetwork()
+    fireEvent.click(screen.getByText('高级选项'))
+    const ipv4Switch = screen.getByRole('switch', { name: /^YouTube 直连强制使用 IPv4/ })
+    expect(ipv4Switch).not.toBeChecked()
+    fireEvent.click(ipv4Switch)
+    await screen.findByText('已自动保存')
+    expect(save).toHaveBeenCalledExactlyOnceWith({ patch: { media: { youtubeForceIpv4: true } } })
+    expect(ipv4Switch).toBeChecked()
   })
 
   it('auto-saves switches immediately and coalesces rapid toggles serially without dropping clicks', async () => {

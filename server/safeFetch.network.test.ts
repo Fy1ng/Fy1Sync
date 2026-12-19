@@ -539,4 +539,39 @@ describe('safeFetch actual DNS-bound connections', () => {
     })).rejects.toThrow()
     expect(directHits).toEqual([])
   })
+
+  it('pins IPv4-only addresses on direct routes with ipFamily: 4 and handles strict vs auto IPv6-only hosts', async () => {
+    const ipv4Server = await listen('127.0.0.1', (_request, response) => response.end('ipv4-ok'))
+    const ipv6Server = await listen('::1', (_request, response) => response.end('ipv6-ok')).catch(() => null)
+    const pool = new PinnedDispatcherPool()
+    cleanups.push(() => pool.dispose())
+
+    // Dual-stack DNS with IPv6 first: ipFamily 4 filters out IPv6 and connects directly to IPv4.
+    const dualResult = await safeFetch(`http://fixture.invalid:${ipv4Server.port}/live.ts`, config, {
+      resolve: async () => ['::1', '127.0.0.1'],
+      dispatcherPool: pool,
+      network: { route: async () => ({ kind: 'direct', ipFamily: 4 }) },
+    })
+    expect(await dualResult.response.text()).toBe('ipv4-ok')
+
+    // Strict IPv4 fails cleanly with transient dns-failed when DNS returns IPv6-only records.
+    await expect(safeFetch(`http://fixture.invalid:${ipv4Server.port}/live.ts`, config, {
+      resolve: async () => ['2001:db8::1'],
+      network: { route: async () => ({ kind: 'direct', ipFamily: 4, ipFamilyStrict: true }) },
+    })).rejects.toMatchObject({ name: 'ProxyError', reason: 'dns-failed', transient: true })
+
+    // Strict IPv4 also rejects a literal IPv6 URL on a direct route.
+    await expect(safeFetch(`http://[::1]:${ipv4Server.port}/live.ts`, { ...config, hosts: ['*'] }, {
+      network: { route: async () => ({ kind: 'direct', ipFamily: 4, ipFamilyStrict: true }) },
+    })).rejects.toMatchObject({ name: 'ProxyError', reason: 'dns-failed', transient: true })
+
+    // Auto (non-strict) ipFamily 4 retains IPv6 when a host has no IPv4 records at all.
+    if (ipv6Server) {
+      const autoV6 = await safeFetch(`http://fixture.invalid:${ipv6Server.port}/live.ts`, config, {
+        resolve: async () => ['::1'],
+        network: { route: async () => ({ kind: 'direct', ipFamily: 4 }) },
+      })
+      expect(await autoV6.response.text()).toBe('ipv6-ok')
+    }
+  })
 })

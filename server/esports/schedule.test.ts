@@ -375,6 +375,17 @@ describe('shared schedule service', () => {
     expect(await privateService.getStreamTitles({ streams: [{ platform: 'huya', channel: '825801', videoId: null }] }))
       .toEqual([{ platform: 'huya', channel: '825801', videoId: null, title: null, stage: null, live: null }])
     expect(privateFetch).not.toHaveBeenCalled()
+
+    // Transparent-proxy Fake-IPv6 pools pass even when allowPrivate is disabled.
+    const fakeV6Fetch = vi.fn<typeof fetch>(async () => new Response(huyaHtml(825801, '官方频道一', 'Major Live', 'ON')))
+    const fakeV6Service = new EsportsService({
+      userDataDir: directory, version: '0.1.3', logos: null, request: fakeV6Fetch, now: () => now,
+      resolve: async () => ['fc00::1', 'fdfe:dcba:9876::1'], log: () => {},
+    })
+    services.push(fakeV6Service)
+    expect(await fakeV6Service.getStreamTitles({ streams: [{ platform: 'huya', channel: '825801', videoId: null }] }))
+      .toEqual([{ platform: 'huya', channel: '825801', videoId: null, title: 'Major Live', stage: '主舞台', live: true }])
+    expect(fakeV6Fetch).toHaveBeenCalledTimes(1)
   })
   it('limits concurrent title requests across calls to four', async () => {
     let active = 0, peak = 0

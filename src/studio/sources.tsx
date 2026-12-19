@@ -117,7 +117,7 @@ const NETWORK_SETTING_CODES = new Set([
   'bot-check', 'geo-restricted', 'socks4-unsupported', 'proxy-type-unsupported', 'network-credentials-unavailable',
   'media-network-boundary', 'proxy-resolution-failed', 'proxy-unreachable', 'proxy-rejected',
   'proxy-failed', 'dns-failed', 'connection-refused', 'connection-timeout', 'connection-failed',
-  'tls-certificate', 'tls-failed', 'rtmp-handshake-failed', 'rtmp-protocol-error',
+  'tls-certificate', 'tls-failed', 'http-403', 'http-429', 'rtmp-handshake-failed', 'rtmp-protocol-error',
 ])
 
 const DECODE_SETTING_CODES = new Set(['media-codec-unsupported', 'media-format-invalid'])

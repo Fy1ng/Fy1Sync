@@ -342,6 +342,9 @@ export async function resolveYouTube(input: string, deps: ResolverDeps): Promise
   try { info = await deps.runYtDlp(url) }
   catch (error) {
     if (error instanceof StreamFailureError) throw error
+    if (error && typeof error === 'object' && 'code' in error && (error as { code?: unknown }).code === 'timeout') {
+      throw new StreamFailureError({ stage: 'connect', code: 'connection-timeout', message: '网络连接超时', detail: diagnosticDetails(error) })
+    }
     // Extractor errors can contain cookies, headers or signed URLs. Classify but never echo them.
     const message = error instanceof Error ? error.message : ''
     const refusal = refusalFor(message)

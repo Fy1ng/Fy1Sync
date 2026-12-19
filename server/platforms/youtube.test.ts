@@ -386,6 +386,14 @@ describe('YouTube recorded live formats', () => {
       expect(withAdaptiveRes.stream.qualities?.map(q => q.id)).toEqual(['308-hls', '248'])
     }
   })
+  it('classifies yt-dlp child timeout code as a connect-stage connection-timeout StreamFailureError', async () => {
+    await expect(resolveYouTube('youtu.be/abcdefghijk', deps({
+      runYtDlp: async () => { throw Object.assign(new Error('yt-dlp 超时或已取消'), { code: 'timeout' }) },
+    }))).rejects.toMatchObject({
+      name: 'StreamFailureError',
+      failure: { stage: 'connect', code: 'connection-timeout' },
+    })
+  })
 })
 
 describe('YouTube explicit low-bitrate codec preference (AV1/VP9)', () => {

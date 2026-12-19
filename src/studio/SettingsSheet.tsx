@@ -909,6 +909,7 @@ function withNetworkDefaults(media?: Partial<MediaNetworkOptions>): MediaNetwork
   twitchProxyUrl: string
   twitchDirectSegments: boolean
   youtubePreferLowBitrate: boolean
+  youtubeForceIpv4: boolean
 } {
   return {
     ...DEFAULT_MEDIA_NETWORK,
@@ -917,6 +918,7 @@ function withNetworkDefaults(media?: Partial<MediaNetworkOptions>): MediaNetwork
     twitchProxyUrl: media?.twitchProxyUrl ?? '',
     twitchDirectSegments: media?.twitchDirectSegments ?? false,
     youtubePreferLowBitrate: media?.youtubePreferLowBitrate ?? false,
+    youtubeForceIpv4: media?.youtubeForceIpv4 ?? false,
   }
 }
 
@@ -1529,6 +1531,12 @@ function Network(): React.ReactNode {
           <details className="fh-details">
             <summary className="fh-summary">高级选项</summary>
             <div className="fh-details-body">
+              <Switch
+                label="YouTube 直连强制使用 IPv4"
+                detail="仅在未使用代理直连 YouTube（如路由器透明代理）时生效，同时作用于解析、拉流与账号验证；默认会在检测到 IPv6 异常时自动回退 IPv4"
+                checked={effectiveMedia.youtubeForceIpv4}
+                onChange={value => enqueuePatch({ media: { youtubeForceIpv4: value } })}
+              />
               <Switch
                 label="代理连接失败后允许直连"
                 checked={effectiveMedia.fallbackDirect}

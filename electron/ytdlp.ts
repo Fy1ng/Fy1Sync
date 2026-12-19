@@ -1,6 +1,8 @@
 import { createHash } from 'node:crypto'
 import { lstat, readdir, rm } from 'node:fs/promises'
-import { cleanProxyEnvironment, networkContext, routeCandidates, type NetworkContext, type NetworkRoute } from '../server/networkPolicy'
+import { cleanProxyEnvironment, networkContext, routeCandidates, withDirectRouteIpv4, withoutDirectRouteIpv4, type NetworkContext, type NetworkRoute } from '../server/networkPolicy'
+import { DEFAULT_DIRECT_IPV4_PROBE_HOST, isDirectIpv4RetryableError, type DirectIpv4Controller } from '../server/directIpv4Probe'
+import type { CaBundleLease, SystemCaController } from '../server/systemCa'
 import { credentialedHttpsProxy, mediaTlsPolicy, proxyUrlHasCredentials, type MediaNetworkOptions } from '../server/mediaNetworkOptions'
 import { StreamFailureError, classifyFfmpegStderr, classifyNetworkFailure } from '../server/networkFailure'
 import { diagnosticDetails } from '../server/errorDetails'
@@ -87,6 +89,8 @@ export interface YouTubeExtractionBinding {
   authReliable: boolean
   cookiesInvalidated: boolean
   adaptiveAttempted: boolean
+  ipv4Preferred: boolean
+  ipv4Strict: boolean
 }
 
 const youtubeExtractionBindings = new WeakMap<object, YouTubeExtractionBinding>()
@@ -101,8 +105,9 @@ export function youtubeSingleRouteDigest(route: NetworkRoute): string | null {
   if (candidates.length !== 1) return null
   const sole = candidates[0]!
   if (sole.kind === 'unsupported') return null
+  const ipv4 = sole.kind === 'direct' && sole.ipFamily === 4 ? (sole.ipFamilyStrict ? 'ipv4-strict' : 'ipv4-auto') : ''
   return createHash('sha256')
-    .update(JSON.stringify([sole.kind, sole.proxyUrl ?? '', sole.reason ?? '']))
+    .update(JSON.stringify(ipv4 ? [sole.kind, sole.proxyUrl ?? '', sole.reason ?? '', ipv4] : [sole.kind, sole.proxyUrl ?? '', sole.reason ?? '']))
     .digest('hex')
 }
 
@@ -115,6 +120,7 @@ type DiagnosticContext = {
   cookiesInvalidated?: () => boolean
   signal?: AbortSignal
   sourceUrl?: string
+  tlsVerified?: { active: boolean }
 }
 type ChildStage = 'hls' | 'hls-fallback' | 'adaptive' | 'huya'
 type YtDlpPlatform = 'youtube' | 'huya'
@@ -285,6 +291,10 @@ function fatalStderr(stderr: string): string {
   return errors || stderr
 }
 
+function isTlsCertificateFailure(error: unknown): boolean {
+  return error instanceof StreamFailureError && error.failure.code === 'tls-certificate'
+}
+
 /** Captured metadata is private and bounded; stderr is classified, never returned. */
 export class YtDlpRunner {
   private readonly children = new Set<ChildProcess>()
@@ -305,6 +315,8 @@ export class YtDlpRunner {
     timeoutMs?: number
     killTree?: (child: ChildProcess) => Promise<void>
     diagnostic?: (event: YtDlpDiagnostic) => void
+    directIpv4?: DirectIpv4Controller
+    systemCa?: SystemCaController
   }) {}
 
   async resolve(url: string, adaptive = true, network?: NetworkContext, diagnostic?: (event: YtDlpDiagnostic) => void): Promise<unknown> {
@@ -341,6 +353,9 @@ export class YtDlpRunner {
   private async run(url: string, target: YtDlpPlatform, adaptive: boolean, network: NetworkContext, context: DiagnosticContext): Promise<unknown> {
     if (this.disposed) throw new Error('取流服务已关闭')
     if (context.signal?.aborted) throw Object.assign(new Error('yt-dlp 超时或已取消'), { code: 'cancelled' })
+    // Capture cache generations BEFORE any async route lookup or probe so concurrent invalidate() is always observed.
+    const ipv4Gen = this.options.directIpv4?.currentGeneration()
+    const caGen = this.options.systemCa?.currentGeneration()
     context.emit({ stage: 'route', status: 'started' })
     let route: Awaited<ReturnType<NetworkContext['route']>>
     try { route = await raceAbort(network.route(url), context.signal) }
@@ -360,9 +375,97 @@ export class YtDlpRunner {
       if (candidate.kind === 'unsupported' && index + 1 < candidates.length) continue
       context.emit({ stage: 'route', status: candidate.kind === 'unsupported' ? 'failed' : 'resolved', route: candidate.kind,
         ...(candidate.reason ? { routeReason: candidate.reason } : {}) })
-      const deterministicRouteKey = candidates.length === 1 && index === 0 ? youtubeSingleRouteDigest(route) : null
-      try { return await this.runOnRoute(url, target, adaptive, ytDlpProxyUrl(candidate), context, deterministicRouteKey) }
-      catch (error) {
+      const proxyUrl = ytDlpProxyUrl(candidate)
+      let forceIpv4 = false
+      let ipv4Strict = false
+      let fromAutoPreference = false
+      if (target === 'youtube' && candidate.kind === 'direct') {
+        const probeHost = URL.parse(url)?.hostname || DEFAULT_DIRECT_IPV4_PROBE_HOST
+        const ipv4GenCurrent = !this.options.directIpv4 || this.options.directIpv4.currentGeneration() === ipv4Gen
+        if (context.media?.youtubeForceIpv4 || candidate.ipFamilyStrict) {
+          forceIpv4 = true
+          ipv4Strict = true
+        } else if (ipv4GenCurrent && (candidate.ipFamily === 4 || this.options.directIpv4?.isPreferred())) {
+          if (this.options.directIpv4) {
+            const hasIpv4 = await raceAbort(this.options.directIpv4.hasIpv4Address(probeHost, context.signal), context.signal).catch(lookupError => {
+              if (this.disposed || context.signal?.aborted) throw lookupError
+              return false
+            })
+            if (hasIpv4) {
+              forceIpv4 = true
+              fromAutoPreference = true
+            } else if (ipv4Gen !== undefined) {
+              this.options.directIpv4.invalidate(ipv4Gen)
+            }
+          } else {
+            forceIpv4 = true
+            fromAutoPreference = true
+          }
+        } else if (ipv4GenCurrent && this.options.directIpv4) {
+          const probedIpv4 = await raceAbort(this.options.directIpv4.probe(probeHost, context.signal), context.signal)
+          if (probedIpv4) {
+            forceIpv4 = true
+            fromAutoPreference = true
+          }
+        }
+      }
+      const routeKeyFor = (useIpv4: boolean, strict: boolean): string | null => {
+        if (candidates.length !== 1 || index !== 0) return null
+        return youtubeSingleRouteDigest(useIpv4 ? withDirectRouteIpv4(route, strict) : withoutDirectRouteIpv4(route))
+      }
+      const initialUseSystemCa = Boolean(this.options.systemCa?.isPreferred())
+      let useSystemCa = initialUseSystemCa
+      let triedCaFallback = false
+      const persistSystemCaOutcome = (verified: boolean) => {
+        if (!verified || !this.options.systemCa || useSystemCa === initialUseSystemCa) return
+        if (useSystemCa) this.options.systemCa.markPreferred(caGen)
+        else this.options.systemCa.invalidate(caGen)
+      }
+      const runWithSystemCaFallback = async (useIpv4: boolean, strict: boolean): Promise<unknown> => {
+        const tlsVerified = { active: false }
+        const attemptContext: DiagnosticContext = { ...context, tlsVerified }
+        try {
+          const result = await this.runOnRoute(url, target, adaptive, proxyUrl, attemptContext, routeKeyFor(useIpv4, strict), useIpv4, strict, useSystemCa)
+          persistSystemCaOutcome(tlsVerified.active)
+          return result
+        } catch (error) {
+          if (!triedCaFallback && tlsVerified.active && this.options.systemCa && !this.disposed && !context.signal?.aborted
+            && isTlsCertificateFailure(error)) {
+            triedCaFallback = true
+            // Update active CA mode BEFORE retrying so any subsequent IPv4 fallback retains the switched CA store.
+            useSystemCa = !useSystemCa
+            const retryTlsVerified = { active: false }
+            const recovered = await this.runOnRoute(
+              url, target, adaptive, proxyUrl, { ...context, tlsVerified: retryTlsVerified },
+              routeKeyFor(useIpv4, strict), useIpv4, strict, useSystemCa,
+            )
+            persistSystemCaOutcome(retryTlsVerified.active)
+            return recovered
+          }
+          throw error
+        }
+      }
+      try {
+        return await runWithSystemCaFallback(forceIpv4, ipv4Strict)
+      } catch (error) {
+        if (target === 'youtube' && candidate.kind === 'direct' && this.options.directIpv4
+          && !this.disposed && !context.signal?.aborted && isDirectIpv4RetryableError(error)) {
+          if (!forceIpv4) {
+            const retryHost = URL.parse(url)?.hostname || DEFAULT_DIRECT_IPV4_PROBE_HOST
+            const hasIpv4 = await raceAbort(this.options.directIpv4.hasIpv4Address(retryHost, context.signal), context.signal).catch(lookupError => {
+              if (this.disposed || context.signal?.aborted) throw lookupError
+              return false
+            })
+            if (hasIpv4 && !this.disposed && !context.signal?.aborted) {
+              const recovered = await runWithSystemCaFallback(true, false)
+              this.options.directIpv4.markPreferred(ipv4Gen)
+              return recovered
+            }
+          } else if (fromAutoPreference && !ipv4Strict) {
+            if (ipv4Gen !== undefined) this.options.directIpv4.invalidate(ipv4Gen)
+            return await runWithSystemCaFallback(false, false)
+          }
+        }
         if (this.disposed || context.signal?.aborted
           || candidate.kind === 'direct' || candidate.kind === 'unsupported' || index + 1 === candidates.length
           || !isProxyConnectFailure(error)) throw error
@@ -371,7 +474,18 @@ export class YtDlpRunner {
     throw new StreamFailureError({ stage: 'proxy', code: 'proxy-type-unsupported', message: '系统代理没有可用的出网方式' })
   }
 
-  private async runOnRoute(url: string, target: YtDlpPlatform, adaptive: boolean, proxyUrl: string, context: DiagnosticContext, extractionRouteKey: string | null): Promise<unknown> {
+  private async runOnRoute(
+    url: string,
+    target: YtDlpPlatform,
+    adaptive: boolean,
+    proxyUrl: string,
+    context: DiagnosticContext,
+    extractionRouteKey: string | null,
+    forceIpv4 = false,
+    ipv4Strict = false,
+    useSystemCa = false,
+  ): Promise<unknown> {
+    const applyForceIpv4 = target === 'youtube' && forceIpv4 && !proxyUrl
     const executable = await locateTool('yt-dlp', this.options.settings, this.options.env, this.options.toolContext)
     if (target === 'huya') {
       // Huya's last-resort extractor is anonymous and never loads YouTube cookies,
@@ -381,7 +495,7 @@ export class YtDlpRunner {
         '--socket-timeout', '20', '--retries', '1', '--extractor-retries', '1',
         '--no-plugin-dirs', '--no-js-runtimes', '--no-remote-components',
         '--skip-download', '--print', YOUTUBE_METADATA_TEMPLATE, '--', url,
-      ], 'huya', proxyUrl, context)
+      ], 'huya', proxyUrl, context, false, useSystemCa)
     }
     const provider = adaptive ? await locateYouTubePotProvider(this.options.env, this.options.toolContext) : undefined
     context.emit({ stage: 'provider', status: !adaptive ? 'skipped' : provider ? 'available' : 'unavailable',
@@ -437,6 +551,8 @@ export class YtDlpRunner {
               authReliable: !cookiePath || Boolean(controls?.signal),
               cookiesInvalidated: invalidated,
               adaptiveAttempted,
+              ipv4Preferred: applyForceIpv4,
+              ipv4Strict: applyForceIpv4 && ipv4Strict,
             })
           }
           return result
@@ -455,7 +571,7 @@ export class YtDlpRunner {
               // Keep the web-only compatibility retry for clients that still omit the pairs.
               const extract = (client: 'default' | 'web', stage: ChildStage, childContext: DiagnosticContext = context) => this.runChild(executable,
                 [...args.slice(0, -2), ...providerArgs, '--extractor-args', `youtube:player_client=${client};formats=incomplete`, ...args.slice(-2)],
-                stage, proxyUrl, childContext)
+                stage, proxyUrl, childContext, applyForceIpv4, useSystemCa)
               let info: unknown
               let providerFailed = false
               let supplementaryFailed = false
@@ -467,7 +583,7 @@ export class YtDlpRunner {
                 primaryCheckpoint = controls?.checkpoint?.()
                 // A broken provider must not disable the plain, cookie-aware HLS path.
                 providerFailed = true
-                info = await this.runChild(executable, args, 'hls', proxyUrl, context)
+                info = await this.runChild(executable, args, 'hls', proxyUrl, context, applyForceIpv4, useSystemCa)
               }
               protectPrimaryAuthAfterSuccess()
               if (!providerFailed && isLiveMetadata(info) && !youtubeAdaptiveFormats(info, 0).length) {
@@ -494,7 +610,7 @@ export class YtDlpRunner {
                   if (!hasPlayableHls && shouldSkipPlainFallback(error) && !isCookiesInvalidatedError(error)) throw error
                 }
               }
-              const recovered = await this.recoverHls(executable, args, info, proxyUrl, adaptive, context, providerFailed ? undefined : provider, controls)
+              const recovered = await this.recoverHls(executable, args, info, proxyUrl, adaptive, context, providerFailed ? undefined : provider, controls, applyForceIpv4, useSystemCa)
               return bindResult(recovered, !providerFailed && !supplementaryFailed)
             } catch (error) {
               if (plugin) throw error
@@ -504,9 +620,9 @@ export class YtDlpRunner {
           }
           if (this.disposed || context.signal?.aborted) throw Object.assign(new Error('yt-dlp 超时或已取消'), { code: 'cancelled' })
           context.emit({ stage: 'adaptive', status: 'skipped', client: 'web', providerConfigured: false, providerOutcome: 'not-requested' })
-          const primaryInfo = await this.runChild(executable, args, 'hls', proxyUrl, context)
+          const primaryInfo = await this.runChild(executable, args, 'hls', proxyUrl, context, applyForceIpv4, useSystemCa)
           protectPrimaryAuthAfterSuccess()
-          const recovered = await this.recoverHls(executable, args, primaryInfo, proxyUrl, adaptive, context, undefined, controls)
+          const recovered = await this.recoverHls(executable, args, primaryInfo, proxyUrl, adaptive, context, undefined, controls, applyForceIpv4, useSystemCa)
           return bindResult(recovered, false)
         } catch (error) {
           const failureCode = errorCode(error, 'extractor-failed')
@@ -550,7 +666,7 @@ export class YtDlpRunner {
   }
 
   /** Retry Safari once only when live metadata has no currently usable playback path. */
-  private async recoverHls(executable: string, args: string[], info: unknown, proxyUrl: string, adaptive: boolean, context: DiagnosticContext, provider?: YouTubePotProvider, controls?: YoutubeCookieControls): Promise<unknown> {
+  private async recoverHls(executable: string, args: string[], info: unknown, proxyUrl: string, adaptive: boolean, context: DiagnosticContext, provider?: YouTubePotProvider, controls?: YoutubeCookieControls, forceIpv4 = false, useSystemCa = false): Promise<unknown> {
     if (this.disposed || context.signal?.aborted) throw Object.assign(new Error('yt-dlp 超时或已取消'), { code: 'cancelled' })
     if (!isLiveMetadata(info) || youtubeFormats(info).length
       || youtubeSeparatedHlsFormats(info, 0).length
@@ -574,18 +690,18 @@ export class YtDlpRunner {
       const fallbackArgs = [
         ...(plugin && provider ? ['--plugin-dirs', plugin.pluginDir, '--extractor-args', `youtubepot-bgutilscript:server_home=${provider.serverHome}`] : []),
         '--extractor-args', 'youtube:player_client=web_safari']
-      const recovered = await this.runChild(executable, [...args.slice(0, -2), ...fallbackArgs, ...args.slice(-2)], 'hls-fallback', proxyUrl, supplementaryContext)
+      const recovered = await this.runChild(executable, [...args.slice(0, -2), ...fallbackArgs, ...args.slice(-2)], 'hls-fallback', proxyUrl, supplementaryContext, forceIpv4, useSystemCa)
       finishCheckpoint?.({ keep: !supplementaryInvalidated, allowAuthLoss: false })
       return mergeAdaptiveFormats(info, recovered, Boolean(context.media?.youtubePreferLowBitrate))
     } catch (error) {
       finishCheckpoint?.({ keep: false })
-      if (this.disposed || context.signal?.aborted) throw error
+      if (this.disposed || context.signal?.aborted || isTlsCertificateFailure(error)) throw error
       // Retain the original live metadata so the resolver can classify its format limitation.
       return info
     } finally { await plugin?.dispose().catch(() => {}) }
   }
 
-  private async runChild(executable: string, args: string[], stage: ChildStage, proxyUrl: string, context: DiagnosticContext): Promise<unknown> {
+  private async runChild(executable: string, args: string[], stage: ChildStage, proxyUrl: string, context: DiagnosticContext, forceIpv4 = false, useSystemCa = false): Promise<unknown> {
     if (context.media) {
       const media = context.media
       const tls = mediaTlsPolicy(media, context.sourceUrl ?? '', Boolean(context.credentialed))
@@ -604,16 +720,48 @@ export class YtDlpRunner {
         '--extractor-retries', stepRetries, ...filtered,
       ]
     }
+    const skipCertCheck = args.includes('--no-check-certificates')
+    if (context.tlsVerified) {
+      context.tlsVerified.active = !skipCertCheck
+    }
+    const applySystemCa = useSystemCa && !skipCertCheck
+    if (applySystemCa) {
+      args = ['--compat-options', 'no-certifi', ...args]
+    }
+    if (forceIpv4 && !proxyUrl && stage !== 'huya') {
+      args = ['--force-ipv4', ...args]
+    }
     const client = stage === 'adaptive' ? 'web' : stage === 'hls-fallback' ? 'web_safari' : stage === 'huya' ? 'huya' : 'default'
     const providerConfigured = args.includes('--plugin-dirs')
     const event = (value: Omit<YtDlpDiagnostic, 'stage' | 'client' | 'extractionId'>) => context.emit({ ...value, stage, client, providerConfigured })
+    let caBundleLease: CaBundleLease | undefined
+    if (applySystemCa && this.options.systemCa?.acquireCaBundle) {
+      let abortedWait = false
+      const pendingLease = Promise.resolve(this.options.systemCa.acquireCaBundle(context.signal)).then(
+        lease => {
+          if (abortedWait || this.disposed || context.signal?.aborted) {
+            lease?.release()
+            return undefined
+          }
+          return lease
+        },
+        () => undefined,
+      )
+      try {
+        caBundleLease = await raceAbort(pendingLease, context.signal)
+      } catch {
+        abortedWait = true
+      }
+    }
     if (this.disposed || context.signal?.aborted) {
+      caBundleLease?.release()
       event({ status: 'cancelled', code: 'cancelled', stopReason: 'cancelled', stopped: true })
       throw Object.assign(new Error('yt-dlp 超时或已取消'), { code: 'cancelled' })
     }
     event({ status: 'started', providerOutcome: providerConfigured ? 'unconfirmed' : 'not-requested' })
     // Only this child (and its JS runtime) inherits Electron's Node mode.
-    const env: NodeJS.ProcessEnv = { ...cleanProxyEnvironment(this.options.env ?? process.env), ELECTRON_RUN_AS_NODE: '1', PYTHONIOENCODING: 'utf-8',
+    const env: NodeJS.ProcessEnv = { ...cleanProxyEnvironment(this.options.env ?? process.env), ELECTRON_RUN_AS_NODE: '1', NODE_USE_SYSTEM_CA: '1', PYTHONIOENCODING: 'utf-8',
+      ...(caBundleLease ? { SSL_CERT_FILE: caBundleLease.path } : {}),
       ...(this.options.toolContext?.providerCacheHome ? { XDG_CACHE_HOME: this.options.toolContext.providerCacheHome } : {}) }
     // EJS rejects any runtime stderr, including Node's FORCE_COLOR/NO_COLOR conflict warning.
     delete env.FORCE_COLOR
@@ -621,29 +769,34 @@ export class YtDlpRunner {
     if (proxyUrl) { env.HTTP_PROXY = proxyUrl; env.HTTPS_PROXY = proxyUrl; env.ALL_PROXY = proxyUrl }
     const runtime = this.options.networkRuntimePath
     if (!path.isAbsolute(runtime) || /["\r\n\0]/.test(runtime)) {
+      caBundleLease?.release()
       event({ status: 'failed', code: 'runtime-unavailable' })
       throw Object.assign(new Error('取流网络运行时不可用'), { code: 'runtime-unavailable' })
     }
     // Strip inherited host NODE_OPTIONS (e.g. --trace-warnings / --inspect) so EJS never
     // receives unexpected stderr noise. Forward slashes keep Windows paths intact with spaces.
     env.NODE_OPTIONS = `--require="${runtime.replace(/\\/g, '/')}"`
-    if (!proxyUrlHasCredentials(proxyUrl)) {
-      return this.spawnChild(executable, ['--proxy', proxyUrl, ...args], stage, proxyUrl, context, env, event, providerConfigured)
+    try {
+      if (!proxyUrlHasCredentials(proxyUrl)) {
+        return await this.spawnChild(executable, ['--proxy', proxyUrl, ...args], stage, proxyUrl, context, env, event, providerConfigured)
+      }
+      // Keep credentialed proxy URLs off process argv and disk by piping a one-shot config on stdin.
+      const quoted = `'${proxyUrl.replaceAll("'", `'"'"'`)}'`
+      const argsWithoutIgnoreConfig = args.filter(arg => arg !== '--ignore-config')
+      return await this.spawnChild(
+        executable,
+        ['--ignore-config', '--config-locations', '-', ...argsWithoutIgnoreConfig],
+        stage,
+        proxyUrl,
+        context,
+        env,
+        event,
+        providerConfigured,
+        `--proxy ${quoted}\n`,
+      )
+    } finally {
+      caBundleLease?.release()
     }
-    // Keep credentialed proxy URLs off process argv and disk by piping a one-shot config on stdin.
-    const quoted = `'${proxyUrl.replaceAll("'", `'"'"'`)}'`
-    const argsWithoutIgnoreConfig = args.filter(arg => arg !== '--ignore-config')
-    return this.spawnChild(
-      executable,
-      ['--ignore-config', '--config-locations', '-', ...argsWithoutIgnoreConfig],
-      stage,
-      proxyUrl,
-      context,
-      env,
-      event,
-      providerConfigured,
-      `--proxy ${quoted}\n`,
-    )
   }
 
   private spawnChild(
@@ -894,6 +1047,7 @@ export class YtDlpRunner {
     for (const stopChild of [...this.activeStops.values()]) stopChild()
     await Promise.allSettled([...this.children].map((child) => this.terminate(child)))
     await Promise.allSettled([...this.pending])
+    await this.options.systemCa?.dispose?.().catch(() => {})
   }
 }
 

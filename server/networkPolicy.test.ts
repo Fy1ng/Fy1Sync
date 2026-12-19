@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from 'vitest'
 import { DEFAULT_MEDIA_NETWORK, type MediaNetworkOptions } from './mediaNetworkOptions'
-import { NetworkPolicy, parseProxyResult, routeCandidates, routeUsesRemoteDns, twitchDirectSegmentTarget, type DomesticRouting } from './networkPolicy'
+import { NetworkPolicy, parseProxyResult, routeCandidates, routeUsesRemoteDns, twitchDirectSegmentTarget, withDirectRouteIpv4, type DomesticRouting } from './networkPolicy'
+import { createDirectIpv4Controller } from './directIpv4Probe'
+import { createSystemCaController } from './systemCa'
 
 describe('twitch direct segment routing', () => {
   const segment = 'https://cdn-a.hls.ttvnw.net/live/segment.ts'
@@ -260,5 +262,59 @@ describe('system proxy route policy', () => {
     media = { ...DEFAULT_MEDIA_NETWORK, routing: 'platform', twitchProxyUrl: 'socks5://127.0.0.1:7892' }
     expect(await policy.mediaContext('youtube').route('https://www.youtube.com/')).toEqual({ kind: 'http', proxyUrl: 'http://127.0.0.1:9999/' })
     expect(await policy.mediaContext('twitch').route('https://gql.twitch.tv/')).toEqual({ kind: 'socks5', proxyUrl: 'socks5://127.0.0.1:7892' })
+  })
+
+  it('applies YouTube direct IPv4 only to direct candidates, updates dynamically after auto-fallback, and clears on invalidate()', async () => {
+    let proxyResult = 'DIRECT'
+    let media: MediaNetworkOptions = { ...DEFAULT_MEDIA_NETWORK }
+    const directIpv4 = createDirectIpv4Controller({ resolve: async () => ['142.250.0.1'], probeTls: async () => false })
+    const systemCa = createSystemCaController({ platform: 'win32' })
+    const policy = new NetworkPolicy(async () => proxyResult, () => 'direct', Date.now, 15_000, undefined, () => media, undefined, directIpv4, systemCa)
+
+    // Existing YouTube mediaContext sees dynamic transition once directIpv4.markPreferred() fires.
+    const ytMedia = policy.mediaContext('youtube')
+    expect(await ytMedia.route('https://www.youtube.com/watch?v=1')).toEqual({ kind: 'direct' })
+    directIpv4.markPreferred()
+    expect(await ytMedia.route('https://www.youtube.com/watch?v=1')).toEqual({ kind: 'direct', ipFamily: 4 })
+    expect(await ytMedia.route('https://rr1.googlevideo.com/videoplayback')).toEqual({ kind: 'direct', ipFamily: 4 })
+    // Strict YouTube auth context mirrors direct IPv4 preference without adding media relaxations.
+    const ytAuth = policy.youtubeAuthContext()
+    expect(ytAuth.media).toBeUndefined()
+    expect(await ytAuth.route('https://www.youtube.com/account')).toEqual({ kind: 'direct', ipFamily: 4 })
+    // Twitch is unaffected by YouTube IPv4 preference.
+    expect(await policy.mediaContext('twitch').route('https://gql.twitch.tv/gql')).toEqual({ kind: 'direct' })
+
+    // Invalidating the policy clears both auto-detected direct IPv4 and yt-dlp system CA caches.
+    systemCa.markPreferred()
+    expect(systemCa.isPreferred()).toBe(true)
+    policy.invalidate()
+    expect(directIpv4.isPreferred()).toBe(false)
+    expect(systemCa.isPreferred()).toBe(false)
+    expect(await ytMedia.route('https://www.youtube.com/watch?v=1')).toEqual({ kind: 'direct' })
+
+    // Manual youtubeForceIpv4 marks direct routes strict IPv4 and never mutates proxy routes.
+    media = { ...DEFAULT_MEDIA_NETWORK, youtubeForceIpv4: true, fallbackDirect: true }
+    expect(await policy.mediaContext('youtube').route('https://www.youtube.com/watch?v=1')).toEqual({
+      kind: 'direct', ipFamily: 4, ipFamilyStrict: true,
+    })
+    expect(await policy.youtubeAuthContext().route('https://www.youtube.com/account')).toEqual({
+      kind: 'direct', ipFamily: 4, ipFamilyStrict: true,
+    })
+
+    proxyResult = 'PROXY 127.0.0.1:7890'
+    policy.invalidate()
+    expect(await policy.mediaContext('youtube').route('https://www.youtube.com/watch?v=1')).toEqual({
+      kind: 'http',
+      proxyUrl: 'http://127.0.0.1:7890/',
+      alternatives: [{ kind: 'direct', ipFamily: 4, ipFamilyStrict: true }],
+    })
+    expect(await policy.youtubeAuthContext().route('https://www.youtube.com/account')).toEqual({
+      kind: 'http',
+      proxyUrl: 'http://127.0.0.1:7890/',
+    })
+    // Strict IPv4 is never downgraded to non-strict by subsequent wrapping.
+    expect(withDirectRouteIpv4({ kind: 'direct', ipFamily: 4, ipFamilyStrict: true }, false)).toEqual({
+      kind: 'direct', ipFamily: 4, ipFamilyStrict: true,
+    })
   })
 })

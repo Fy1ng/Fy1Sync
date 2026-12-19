@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { DEFAULT_MEDIA_NETWORK } from '../server/mediaNetworkOptions'
 import type { BrowserCookie } from './cookies'
 import {
   AUTH_REJECTED_BACKOFF_MS,
@@ -310,6 +311,44 @@ describe('YouTubeCookieRotator', () => {
     expect(result).toBeNull()
     expect(resolve).toHaveBeenCalledWith('accounts.youtube.com')
     rotator.dispose()
+
+    const okResponse = () => responseWithSetCookies(200, `)]}'\n[["identity.hfcr",600]]`, [
+      `__Secure-1PSIDTS=rotated-ok; Domain=.youtube.com; Path=/; Secure; HttpOnly; Max-Age=7200`,
+    ])
+
+    // 1. Fake-IPv6 pools (fc00::/18, fdfe:dcba:9876::/48) pass through default safeFetch even when allowPrivate is false.
+    const fakeV6Fetch = vi.fn<typeof fetch>(async () => okResponse())
+    const fakeV6Rotator = new YouTubeCookieRotator({
+      resolve: async () => ['fc00::1', 'fdfe:dcba:9876::1'],
+      transportFetch: fakeV6Fetch,
+      network: () => ({ route: async () => ({ kind: 'direct' }), media: { ...DEFAULT_MEDIA_NETWORK, allowPrivate: false } }),
+    })
+    const fakeV6Rotated = await fakeV6Rotator.ensureFreshForExtraction({ cookies: baseYoutubeCookies(), loginSource: 'official' })
+    expect(fakeV6Fetch).toHaveBeenCalledTimes(1)
+    expect(fakeV6Rotated?.find(cookie => cookie.name === '__Secure-1PSIDTS')?.value).toBe('rotated-ok')
+    fakeV6Rotator.dispose()
+
+    // 2. Custom transparent-proxy private IPs (e.g. 10.x / fd00::) follow media.allowPrivate.
+    const allowPrivateFetch = vi.fn<typeof fetch>(async () => okResponse())
+    const allowPrivateRotator = new YouTubeCookieRotator({
+      resolve: async () => ['10.0.0.5', 'fd00::1'],
+      transportFetch: allowPrivateFetch,
+      network: () => ({ route: async () => ({ kind: 'direct' }), media: { ...DEFAULT_MEDIA_NETWORK, allowPrivate: true } }),
+    })
+    const allowPrivateRotated = await allowPrivateRotator.ensureFreshForExtraction({ cookies: baseYoutubeCookies(), loginSource: 'official' })
+    expect(allowPrivateFetch).toHaveBeenCalledTimes(1)
+    expect(allowPrivateRotated?.find(cookie => cookie.name === '__Secure-1PSIDTS')?.value).toBe('rotated-ok')
+    allowPrivateRotator.dispose()
+
+    const denyPrivateFetch = vi.fn<typeof fetch>(async () => okResponse())
+    const denyPrivateRotator = new YouTubeCookieRotator({
+      resolve: async () => ['10.0.0.5', 'fd00::1'],
+      transportFetch: denyPrivateFetch,
+      network: () => ({ route: async () => ({ kind: 'direct' }), media: { ...DEFAULT_MEDIA_NETWORK, allowPrivate: false } }),
+    })
+    expect(await denyPrivateRotator.ensureFreshForExtraction({ cookies: baseYoutubeCookies(), loginSource: 'official' })).toBeNull()
+    expect(denyPrivateFetch).not.toHaveBeenCalled()
+    denyPrivateRotator.dispose()
   })
 
   it('rotates browser-import sessions only when isolated keepalive is explicitly opted in', async () => {

@@ -3,6 +3,8 @@ import type { PlatformKind } from './platforms/types'
 import { DEFAULT_MEDIA_NETWORK, validMediaProxyUrl, type MediaNetworkOptions, type UnavailableMediaCredentials } from './mediaNetworkOptions'
 import { SCHEDULE_RELAY_HOST, SYNC_RELAY_HOST } from './config'
 import type { HlsResourceKind } from './hlsRewrite'
+import type { DirectIpv4Controller } from './directIpv4Probe'
+import type { SystemCaController } from './systemCa'
 
 export type DomesticRouting = 'direct' | 'system'
 export interface NetworkRoute {
@@ -14,6 +16,8 @@ export interface NetworkRoute {
   readonly dnsProxyRoute?: NetworkRoute
   readonly connectTimeoutMs?: number
   readonly onFallback?: () => void
+  readonly ipFamily?: 4
+  readonly ipFamilyStrict?: boolean
 }
 export interface NetworkContext { route(url: string, options?: { resourceKind?: HlsResourceKind }): Promise<NetworkRoute>; media?: Readonly<MediaNetworkOptions>; signal?: AbortSignal }
 export interface ProxySummary { type: 'direct' | 'HTTP' | 'SOCKS' | 'PAC'; fallbackReason?: string }
@@ -97,13 +101,81 @@ export function routeCandidates(route: NetworkRoute): readonly NetworkRoute[] {
 
 export function routeUsesRemoteDns(route: NetworkRoute): boolean { return route.kind === 'http' || route.kind === 'socks5' }
 
+/** Constrain only direct candidates to IPv4 without altering proxy routes or downgrading strictness. */
+export function withDirectRouteIpv4(route: NetworkRoute, strict = false): NetworkRoute {
+  const nextAlternatives = route.alternatives?.map(alt => withDirectRouteIpv4(alt, strict))
+  const alternativesChanged = Boolean(nextAlternatives?.some((alt, index) => alt !== route.alternatives![index]))
+  if (route.kind !== 'direct') {
+    return alternativesChanged ? { ...route, alternatives: nextAlternatives } : route
+  }
+  const effectiveStrict = strict || route.ipFamilyStrict === true
+  if (route.ipFamily === 4 && Boolean(route.ipFamilyStrict) === effectiveStrict && !alternativesChanged) return route
+  return {
+    ...route,
+    ipFamily: 4,
+    ...(effectiveStrict ? { ipFamilyStrict: true } : {}),
+    ...(nextAlternatives ? { alternatives: nextAlternatives } : {}),
+  }
+}
+
+export function withNetworkDirectIpv4(network: NetworkContext, strict = false): NetworkContext {
+  return {
+    ...network,
+    route: (url, options) => network.route(url, options).then(resolved => withDirectRouteIpv4(resolved, strict)),
+  }
+}
+
+/** Remove non-strict or strict direct IPv4 hints from direct candidates without altering proxy routes. */
+export function withoutDirectRouteIpv4(route: NetworkRoute): NetworkRoute {
+  const nextAlternatives = route.alternatives?.map(alt => withoutDirectRouteIpv4(alt))
+  const alternativesChanged = Boolean(nextAlternatives?.some((alt, index) => alt !== route.alternatives![index]))
+  if (route.kind !== 'direct') {
+    return alternativesChanged ? { ...route, alternatives: nextAlternatives } : route
+  }
+  if (route.ipFamily === undefined && route.ipFamilyStrict === undefined && !alternativesChanged) return route
+  const { ipFamily: _family, ipFamilyStrict: _strict, ...rest } = route
+  return {
+    ...rest,
+    ...(nextAlternatives ? { alternatives: nextAlternatives } : {}),
+  }
+}
+
+export function withoutNetworkDirectIpv4(network: NetworkContext): NetworkContext {
+  return {
+    ...network,
+    route: (url, options) => network.route(url, options).then(resolved => withoutDirectRouteIpv4(resolved)),
+  }
+}
+
 export class NetworkPolicy {
   private readonly cache = new Map<string, { expires: number; value: Promise<NetworkRoute> }>()
   constructor(private readonly resolveProxy: (url: string) => Promise<string>, private readonly mode: () => DomesticRouting,
     private readonly now = Date.now, private readonly ttlMs = 15_000, private readonly proxyMode?: () => Promise<'PAC' | undefined>,
     private readonly mediaOptions: () => Readonly<MediaNetworkOptions> = () => DEFAULT_MEDIA_NETWORK,
-    private readonly unavailableCredentials?: () => Readonly<UnavailableMediaCredentials>) {}
-  invalidate(): void { this.cache.clear() }
+    private readonly unavailableCredentials?: () => Readonly<UnavailableMediaCredentials>,
+    private readonly directIpv4?: DirectIpv4Controller,
+    private readonly systemCa?: Pick<SystemCaController, 'invalidate'>) {}
+  invalidate(): void {
+    this.cache.clear()
+    this.directIpv4?.invalidate()
+    this.systemCa?.invalidate()
+  }
+  youtubeDirectIpv4State(): { active: boolean; strict: boolean } {
+    try {
+      if (this.mediaOptions().youtubeForceIpv4 === true) return { active: true, strict: true }
+    } catch { /* Fail closed to non-forced when preferences cannot be read. */ }
+    return this.directIpv4?.isPreferred() ? { active: true, strict: false } : { active: false, strict: false }
+  }
+  /** Strict account-verification context for YouTube that retains TLS/allowlist checks while applying direct IPv4 preference. */
+  youtubeAuthContext(): NetworkContext {
+    const base = this.context('youtube')
+    return {
+      route: (url, options) => base.route(url, options).then(resolved => {
+        const ipv4 = this.youtubeDirectIpv4State()
+        return ipv4.active ? withDirectRouteIpv4(resolved, ipv4.strict) : resolved
+      }),
+    }
+  }
   private system(url: string, bypassCache = false): Promise<NetworkRoute> {
     if (!bypassCache) {
       const old = this.cache.get(url)
@@ -231,6 +303,13 @@ export class NetworkPolicy {
       const credentialFailure = credentialFailureFor(url)
       if (credentialFailure) return Promise.reject(credentialFailure)
       const base = baseRouteFor(url)
+      if (platform === 'youtube') {
+        return base.then(baseRoute => {
+          if (media.youtubeForceIpv4) return withDirectRouteIpv4(baseRoute, true)
+          if (this.directIpv4?.isPreferred()) return withDirectRouteIpv4(baseRoute, false)
+          return baseRoute
+        })
+      }
       if (platform !== 'twitch' || !media.twitchDirectSegments || options?.resourceKind !== 'segment' || !twitchDirectSegmentTarget(url)) return base
       const hostname = new URL(url).hostname.toLowerCase()
       return base.then(baseRoute => {

@@ -25,6 +25,8 @@ export interface MediaNetworkOptions {
   twitchProxyUrl?: string
   twitchDirectSegments?: boolean
   youtubePreferLowBitrate?: boolean
+  /** Force IPv4 on direct (non-proxied) YouTube extraction, media pulls, and account verification. */
+  youtubeForceIpv4?: boolean
   /** Experimental opt-in: sub-second CMAF/LL-HLS local DVR buffering for continuous streams (default false). */
   lowLatencyLocalBuffer?: boolean
 }
@@ -38,7 +40,7 @@ export const DEFAULT_MEDIA_NETWORK: Readonly<MediaNetworkOptions> = Object.freez
 
 export const OPTIONAL_MEDIA_PROXY_KEYS = ['youtubeProxyUrl', 'twitchProxyUrl'] as const
 export type OptionalMediaProxyKey = (typeof OPTIONAL_MEDIA_PROXY_KEYS)[number]
-export const OPTIONAL_MEDIA_BOOLEAN_KEYS = ['twitchDirectSegments', 'youtubePreferLowBitrate', 'lowLatencyLocalBuffer'] as const
+export const OPTIONAL_MEDIA_BOOLEAN_KEYS = ['twitchDirectSegments', 'youtubePreferLowBitrate', 'youtubeForceIpv4', 'lowLatencyLocalBuffer'] as const
 export type OptionalMediaBooleanKey = (typeof OPTIONAL_MEDIA_BOOLEAN_KEYS)[number]
 export const PROXY_URL_KEYS = ['proxyUrl', 'youtubeProxyUrl', 'twitchProxyUrl'] as const
 export type ProxyUrlKey = (typeof PROXY_URL_KEYS)[number]
@@ -60,7 +62,7 @@ export function isOptionalMediaProxyKey(key: string): key is OptionalMediaProxyK
 }
 
 export function isOptionalMediaBooleanKey(key: string): key is OptionalMediaBooleanKey {
-  return key === 'twitchDirectSegments' || key === 'youtubePreferLowBitrate' || key === 'lowLatencyLocalBuffer'
+  return key === 'twitchDirectSegments' || key === 'youtubePreferLowBitrate' || key === 'youtubeForceIpv4' || key === 'lowLatencyLocalBuffer'
 }
 
 export function isOptionalMediaOptionKey(key: string): key is OptionalMediaProxyKey | OptionalMediaBooleanKey {
