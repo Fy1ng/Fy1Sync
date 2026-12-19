@@ -54,7 +54,7 @@ export const mediaChild = (parent: MediaAccess): MediaAccess => ({ scope: parent
 
 export function localMediaHost(hostname: string): boolean {
   const host = hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '')
-  if (isIP(host)) return localMediaAddress(host)
+  if (isIP(host)) return localMediaAddress(host) || isFakeIpv6Address(host)
   return !host.includes('.') || /(?:^|\.)(?:localhost|local|localdomain|internal|home|lan|home\.arpa)$/.test(host)
 }
 
@@ -62,7 +62,22 @@ function ipv4FromWords(high: number, low: number): string {
   return `${high >>> 8}.${high & 255}.${low >>> 8}.${low & 255}`
 }
 
-/** Fake-IP ranges such as 198.18/15 are not evidence of a local target. */
+/** Standard transparent-proxy Fake-IPv6 pools (sing-box/Mihomo fc00::/18 and Mihomo classic fdfe:dcba:9876::/48). */
+export function isFakeIpv6Address(raw: string): boolean {
+  const address = raw.toLowerCase().replace(/^\[|\]$/g, '').split('%')[0]!
+  if (isIP(address) !== 6) return false
+  const words = ipv6Words(address)
+  if (!words) return false
+  return isFakeIpv6Words(words)
+}
+
+function isFakeIpv6Words(words: readonly number[]): boolean {
+  // fc00::/18 (sing-box / Mihomo default inet6_range) and fdfe:dcba:9876::/48 (Mihomo classic fake-ip-range6).
+  return (words[0] === 0xfc00 && (words[1]! & 0xc000) === 0)
+    || (words[0] === 0xfdfe && words[1] === 0xdcba && words[2] === 0x9876)
+}
+
+/** Fake-IP ranges such as IPv4 198.18/15 and IPv6 fc00::/18, fdfe:dcba:9876::/48 are not evidence of a local target. */
 export function localMediaAddress(raw: string): boolean {
   const address = raw.toLowerCase().replace(/^\[|\]$/g, '').split('%')[0]!
   if (isIP(address) === 4) {
@@ -99,6 +114,10 @@ export function localMediaAddress(raw: string): boolean {
   // Teredo (2001:0000::/32, RFC 4380)
   if (first === 0x2001 && words[1] === 0x0000) {
     return true
+  }
+  // Transparent-proxy Fake-IPv6 pools mirror IPv4 198.18/15 and must not be treated as LAN targets.
+  if (isFakeIpv6Words(words)) {
+    return false
   }
   return (first! & 0xfe00) === 0xfc00 || (first! & 0xffc0) === 0xfe80
     || (first! & 0xffc0) === 0xfec0 || (first! & 0xff00) === 0xff00

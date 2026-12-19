@@ -6,6 +6,7 @@ import type { ChildProcess, spawn } from 'node:child_process'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { getYouTubeExtractionBinding, YOUTUBE_METADATA_TEMPLATE, youtubeSingleRouteDigest, YtDlpRunner, type YtDlpDiagnostic } from './ytdlp'
 import { createDirectIpv4Controller } from '../server/directIpv4Probe'
+import { createSystemCaController } from '../server/systemCa'
 import { CookieStore } from './cookies'
 import { locateYouTubePotProvider } from './toolLocator'
 import adaptiveFixture from '../server/platforms/fixtures/youtube-adaptive-live.json'
@@ -1681,5 +1682,373 @@ describe('optional yt-dlp PO token script integration', () => {
     await raceRunner.resolve(url, false, { route: async () => ({ kind: 'direct' }) })
     expect(raceAttempt).toBe(2)
     expect(raceController.isPreferred()).toBe(false)
+  })
+
+  it('enables NODE_USE_SYSTEM_CA for child JS runtimes and auto-falls back to --compat-options no-certifi on tls-certificate', async () => {
+    const url = 'https://www.youtube.com/watch?v=abcdefghijk'
+    const cookies = { withTemporaryCookies: vi.fn(async (_p, cb) => cb('/private/copy.txt')) }
+    const systemCa = createSystemCaController({ platform: 'win32' })
+    const launches: Array<{ args: string[]; env: NodeJS.ProcessEnv | undefined }> = []
+    const runner = new YtDlpRunner({
+      electronPath: '/electron.exe',
+      networkRuntimePath: '/application/runtime/network-runtime.cjs',
+      cookies,
+      systemCa,
+      spawn: vi.fn((_exec, args, opts) => {
+        launches.push({ args: [...args], env: opts?.env })
+        const attempt = launches.length
+        const child = Object.assign(new EventEmitter(), { stdout: new EventEmitter(), stderr: new EventEmitter(), kill: vi.fn() }) as unknown as ChildProcess
+        queueMicrotask(() => {
+          if (attempt === 1) {
+            child.stderr!.emit('data', Buffer.from('ERROR: Unable to download webpage: [SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed\n'))
+            child.emit('close', 1)
+          } else {
+            child.stdout!.emit('data', metadataOutput(adaptiveFixture))
+            child.emit('close', 0)
+          }
+        })
+        return child
+      }) as unknown as typeof spawn,
+    })
+
+    // 1. First logged-in extraction fails with certifi, automatically retries with --compat-options no-certifi, and caches preference.
+    const first = await runner.resolve(url, false, { route: async () => ({ kind: 'direct' }), media: DEFAULT_MEDIA_NETWORK })
+    expect(first).toEqual(adaptiveFixture)
+    expect(launches).toHaveLength(2)
+    expect(launches[0]!.env?.NODE_USE_SYSTEM_CA).toBe('1')
+    expect(launches[0]!.args).not.toContain('--compat-options')
+    expect(launches[0]!.args).not.toContain('--no-check-certificates')
+    expect(launches[1]!.args).toContain('--compat-options')
+    expect(launches[1]!.args).toContain('no-certifi')
+    expect(launches[1]!.args).not.toContain('--no-check-certificates')
+    expect(systemCa.isPreferred()).toBe(true)
+
+    // 2. Subsequent extraction reuses cached system-CA mode directly on attempt 1.
+    await runner.resolve(url, false, { route: async () => ({ kind: 'direct' }), media: DEFAULT_MEDIA_NETWORK })
+    expect(launches).toHaveLength(3)
+    expect(launches[2]!.args).toContain('no-certifi')
+
+    // 3. Truly untrusted cert still fails cleanly after one fallback attempt without disabling TLS verification.
+    const failSystemCa = createSystemCaController({ platform: 'win32' })
+    const failArgs: string[][] = []
+    const failRunner = new YtDlpRunner({
+      electronPath: '/electron.exe',
+      networkRuntimePath: '/application/runtime/network-runtime.cjs',
+      cookies,
+      systemCa: failSystemCa,
+      spawn: vi.fn((_exec, args) => {
+        failArgs.push([...args])
+        const child = Object.assign(new EventEmitter(), { stdout: new EventEmitter(), stderr: new EventEmitter(), kill: vi.fn() }) as unknown as ChildProcess
+        queueMicrotask(() => {
+          child.stderr!.emit('data', Buffer.from('ERROR: Unable to download webpage: [SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed\n'))
+          child.emit('close', 1)
+        })
+        return child
+      }) as unknown as typeof spawn,
+    })
+    await expect(failRunner.resolve(url, false, { route: async () => ({ kind: 'direct' }), media: DEFAULT_MEDIA_NETWORK }))
+      .rejects.toMatchObject({ name: 'StreamFailureError', failure: { stage: 'connect', code: 'tls-certificate' } })
+    expect(failArgs).toHaveLength(2)
+    expect(failArgs.every(argv => !argv.includes('--no-check-certificates'))).toBe(true)
+    expect(failSystemCa.isPreferred()).toBe(false)
+
+    // 4. Cached system-CA mode hitting tls-certificate falls back once to certifi and clears stale preference.
+    const flipSystemCa = createSystemCaController({ platform: 'win32' })
+    flipSystemCa.markPreferred()
+    const flipArgs: string[][] = []
+    const flipRunner = new YtDlpRunner({
+      electronPath: '/electron.exe',
+      networkRuntimePath: '/application/runtime/network-runtime.cjs',
+      cookies,
+      systemCa: flipSystemCa,
+      spawn: vi.fn((_exec, args) => {
+        flipArgs.push([...args])
+        const attempt = flipArgs.length
+        const child = Object.assign(new EventEmitter(), { stdout: new EventEmitter(), stderr: new EventEmitter(), kill: vi.fn() }) as unknown as ChildProcess
+        queueMicrotask(() => {
+          if (attempt === 1) {
+            child.stderr!.emit('data', Buffer.from('ERROR: Unable to download webpage: [SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed\n'))
+            child.emit('close', 1)
+          } else {
+            child.stdout!.emit('data', metadataOutput(adaptiveFixture))
+            child.emit('close', 0)
+          }
+        })
+        return child
+      }) as unknown as typeof spawn,
+    })
+    await flipRunner.resolve(url, false, { route: async () => ({ kind: 'direct' }), media: DEFAULT_MEDIA_NETWORK })
+    expect(flipArgs).toHaveLength(2)
+    expect(flipArgs[0]).toContain('no-certifi')
+    expect(flipArgs[1]).not.toContain('no-certifi')
+    expect(flipSystemCa.isPreferred()).toBe(false)
+
+    // 5. Combined direct IPv4 fallback + system-CA fallback heals in one resolve call, and macOS caBundle lease sets SSL_CERT_FILE and releases on exit.
+    const comboIpv4 = createDirectIpv4Controller({ resolve: async () => ['142.250.72.142', '2607:f8b0::200e'], probeTls: async () => false })
+    const leaseRelease = vi.fn()
+    const comboCa = {
+      ...createSystemCaController({ platform: 'win32' }),
+      acquireCaBundle: vi.fn(async () => ({ path: '/tmp/fy1sync-ca/cacert.pem', release: leaseRelease })),
+    }
+    const comboLaunches: Array<{ args: string[]; env: NodeJS.ProcessEnv | undefined }> = []
+    const comboRunner = new YtDlpRunner({
+      electronPath: '/electron.exe',
+      networkRuntimePath: '/application/runtime/network-runtime.cjs',
+      cookies,
+      directIpv4: comboIpv4,
+      systemCa: comboCa,
+      spawn: vi.fn((_exec, args, opts) => {
+        comboLaunches.push({ args: [...args], env: opts?.env })
+        const attempt = comboLaunches.length
+        const child = Object.assign(new EventEmitter(), { stdout: new EventEmitter(), stderr: new EventEmitter(), kill: vi.fn() }) as unknown as ChildProcess
+        queueMicrotask(() => {
+          if (attempt === 1) {
+            child.stderr!.emit('data', Buffer.from('ERROR: Unable to download webpage: [WinError 10054] 远程主机强迫关闭了一个现有的连接\n'))
+            child.emit('close', 1)
+          } else if (attempt === 2) {
+            child.stderr!.emit('data', Buffer.from('ERROR: Unable to download webpage: [SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed\n'))
+            child.emit('close', 1)
+          } else {
+            child.stdout!.emit('data', metadataOutput(adaptiveFixture))
+            child.emit('close', 0)
+          }
+        })
+        return child
+      }) as unknown as typeof spawn,
+    })
+    await comboRunner.resolve(url, false, { route: async () => ({ kind: 'direct' }), media: DEFAULT_MEDIA_NETWORK })
+    expect(comboLaunches).toHaveLength(3)
+    expect(comboLaunches[1]!.args).toContain('--force-ipv4')
+    expect(comboLaunches[1]!.args).not.toContain('no-certifi')
+    expect(comboLaunches[2]!.args).toContain('--force-ipv4')
+    expect(comboLaunches[2]!.args).toContain('no-certifi')
+    expect(comboLaunches[2]!.env?.SSL_CERT_FILE).toBe('/tmp/fy1sync-ca/cacert.pem')
+    expect(leaseRelease).toHaveBeenCalledTimes(1)
+    expect(comboIpv4.isPreferred()).toBe(true)
+    expect(comboCa.isPreferred()).toBe(true)
+
+    // 6. Reverse combo: tls-certificate switches to system CA -> hits WinError 10054 -> IPv4 retry RETAINS --compat-options no-certifi and persists both.
+    const revIpv4 = createDirectIpv4Controller({ resolve: async () => ['142.250.72.142', '2607:f8b0::200e'], probeTls: async () => false })
+    const revCa = createSystemCaController({ platform: 'win32' })
+    const revArgs: string[][] = []
+    const revRunner = new YtDlpRunner({
+      electronPath: '/electron.exe',
+      networkRuntimePath: '/application/runtime/network-runtime.cjs',
+      cookies,
+      directIpv4: revIpv4,
+      systemCa: revCa,
+      spawn: vi.fn((_exec, args) => {
+        revArgs.push([...args])
+        const attempt = revArgs.length
+        const child = Object.assign(new EventEmitter(), { stdout: new EventEmitter(), stderr: new EventEmitter(), kill: vi.fn() }) as unknown as ChildProcess
+        queueMicrotask(() => {
+          if (attempt === 1) {
+            child.stderr!.emit('data', Buffer.from('ERROR: Unable to download webpage: [SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed\n'))
+            child.emit('close', 1)
+          } else if (attempt === 2) {
+            child.stderr!.emit('data', Buffer.from('ERROR: Unable to download webpage: [WinError 10054] 远程主机强迫关闭了一个现有的连接\n'))
+            child.emit('close', 1)
+          } else {
+            child.stdout!.emit('data', metadataOutput(adaptiveFixture))
+            child.emit('close', 0)
+          }
+        })
+        return child
+      }) as unknown as typeof spawn,
+    })
+    await revRunner.resolve(url, false, { route: async () => ({ kind: 'direct' }), media: DEFAULT_MEDIA_NETWORK })
+    expect(revArgs).toHaveLength(3)
+    expect(revArgs[1]).toContain('no-certifi')
+    expect(revArgs[1]).not.toContain('--force-ipv4')
+    expect(revArgs[2]).toContain('--force-ipv4')
+    expect(revArgs[2]).toContain('no-certifi')
+    expect(revIpv4.isPreferred()).toBe(true)
+    expect(revCa.isPreferred()).toBe(true)
+
+    // 7. Unauthenticated run passing --no-check-certificates must NOT trigger CA fallback or cache systemCa preference.
+    const noCheckCa = createSystemCaController({ platform: 'win32' })
+    const noCheckArgs: string[][] = []
+    const noCheckRunner = new YtDlpRunner({
+      electronPath: '/electron.exe',
+      networkRuntimePath: '/application/runtime/network-runtime.cjs',
+      cookies: { withTemporaryCookies: vi.fn(async (_p, cb) => cb(undefined)) },
+      systemCa: noCheckCa,
+      spawn: vi.fn((_exec, args) => {
+        noCheckArgs.push([...args])
+        const child = Object.assign(new EventEmitter(), { stdout: new EventEmitter(), stderr: new EventEmitter(), kill: vi.fn() }) as unknown as ChildProcess
+        queueMicrotask(() => {
+          child.stderr!.emit('data', Buffer.from('ERROR: Unable to download webpage: [SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed\n'))
+          child.emit('close', 1)
+        })
+        return child
+      }) as unknown as typeof spawn,
+    })
+    await expect(noCheckRunner.resolve(url, false, { route: async () => ({ kind: 'direct' }), media: DEFAULT_MEDIA_NETWORK }))
+      .rejects.toMatchObject({ name: 'StreamFailureError', failure: { stage: 'connect', code: 'tls-certificate' } })
+    expect(noCheckArgs).toHaveLength(1)
+    expect(noCheckArgs[0]).toContain('--no-check-certificates')
+    expect(noCheckCa.isPreferred()).toBe(false)
+
+    // 8. Concurrent invalidate() during async route lookup prevents stale CA retry from repopulating systemCa cache.
+    const genRaceCa = createSystemCaController({ platform: 'win32' })
+    let genRaceCalls = 0
+    const genRaceRunner = new YtDlpRunner({
+      electronPath: '/electron.exe',
+      networkRuntimePath: '/application/runtime/network-runtime.cjs',
+      cookies,
+      systemCa: genRaceCa,
+      spawn: vi.fn(() => {
+        genRaceCalls++
+        const child = Object.assign(new EventEmitter(), { stdout: new EventEmitter(), stderr: new EventEmitter(), kill: vi.fn() }) as unknown as ChildProcess
+        queueMicrotask(() => {
+          if (genRaceCalls === 1) {
+            child.stderr!.emit('data', Buffer.from('ERROR: Unable to download webpage: [SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed\n'))
+            child.emit('close', 1)
+          } else {
+            child.stdout!.emit('data', metadataOutput(adaptiveFixture))
+            child.emit('close', 0)
+          }
+        })
+        return child
+      }) as unknown as typeof spawn,
+    })
+    await genRaceRunner.resolve(url, false, {
+      route: async () => {
+        // Invalidate after run() captured caGen at entry, before child spawns.
+        genRaceCa.invalidate()
+        return { kind: 'direct' }
+      },
+      media: DEFAULT_MEDIA_NETWORK,
+    })
+    expect(genRaceCalls).toBe(2)
+    expect(genRaceCa.isPreferred()).toBe(false)
+
+    // 9. Safari recoverHls hitting tls-certificate propagates so CA fallback retries with system CA.
+    const safariCa = createSystemCaController({ platform: 'win32' })
+    const safariArgs: string[][] = []
+    const unplayableLive = { id: 'abcdefghijk', is_live: true, live_status: 'is_live', formats: [] }
+    const safariRunner = new YtDlpRunner({
+      electronPath: '/electron.exe',
+      networkRuntimePath: '/application/runtime/network-runtime.cjs',
+      cookies,
+      systemCa: safariCa,
+      spawn: vi.fn((_exec, args) => {
+        safariArgs.push([...args])
+        const isSafari = args.includes('youtube:player_client=web_safari')
+        const hasNoCertifi = args.includes('no-certifi')
+        const child = Object.assign(new EventEmitter(), { stdout: new EventEmitter(), stderr: new EventEmitter(), kill: vi.fn() }) as unknown as ChildProcess
+        queueMicrotask(() => {
+          if (!isSafari) {
+            child.stdout!.emit('data', metadataOutput(unplayableLive))
+            child.emit('close', 0)
+          } else if (!hasNoCertifi) {
+            child.stderr!.emit('data', Buffer.from('ERROR: Unable to download webpage: [SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed\n'))
+            child.emit('close', 1)
+          } else {
+            child.stdout!.emit('data', metadataOutput(adaptiveFixture))
+            child.emit('close', 0)
+          }
+        })
+        return child
+      }) as unknown as typeof spawn,
+    })
+    const safariRecovered = await safariRunner.resolve(url, false, { route: async () => ({ kind: 'direct' }), media: DEFAULT_MEDIA_NETWORK })
+    expect(youtubeFormats(safariRecovered).length).toBeGreaterThan(0)
+    expect(safariCa.isPreferred()).toBe(true)
+    expect(safariArgs.some(argv => argv.includes('youtube:player_client=web_safari') && argv.includes('no-certifi'))).toBe(true)
+
+    // 10. Aborting while acquireCaBundle() is pending still releases a late-resolving lease (prevents macOS dir leak).
+    let resolveLateLease!: (lease: { path: string; release: () => void }) => void
+    const lateLeaseRelease = vi.fn()
+    const baseAbortCa = createSystemCaController({ platform: 'win32' })
+    baseAbortCa.markPreferred()
+    const abortCa = {
+      ...baseAbortCa,
+      acquireCaBundle: vi.fn(() => new Promise<{ path: string; release: () => void }>(resolve => { resolveLateLease = resolve })),
+    }
+    const abortSignal = new AbortController()
+    const abortRunner = new YtDlpRunner({
+      electronPath: '/electron.exe',
+      networkRuntimePath: '/application/runtime/network-runtime.cjs',
+      cookies,
+      systemCa: abortCa,
+      spawn: vi.fn() as unknown as typeof spawn,
+    })
+    const pendingAbortRun = abortRunner.resolve(url, false, { route: async () => ({ kind: 'direct' }), media: DEFAULT_MEDIA_NETWORK, signal: abortSignal.signal })
+    await vi.waitFor(() => expect(abortCa.acquireCaBundle).toHaveBeenCalledTimes(1))
+    abortSignal.abort()
+    await expect(pendingAbortRun).rejects.toMatchObject({ code: 'cancelled' })
+    resolveLateLease({ path: '/tmp/fy1sync-ca-late/cacert.pem', release: lateLeaseRelease })
+    await vi.waitFor(() => expect(lateLeaseRelease).toHaveBeenCalledTimes(1))
+
+    // 11. Concurrent directIpv4.invalidate() during async route lookup must not let the stale request probe and write to the new generation.
+    const probeTls = vi.fn(async (address: string) => !address.includes(':'))
+    const staleRouteIpv4 = createDirectIpv4Controller({ resolve: async () => ['142.250.72.142', '2607:f8b0::200e'], probeTls })
+    const staleRouteArgs: string[][] = []
+    const staleRouteRunner = new YtDlpRunner({
+      electronPath: '/electron.exe',
+      networkRuntimePath: '/application/runtime/network-runtime.cjs',
+      cookies,
+      directIpv4: staleRouteIpv4,
+      spawn: vi.fn((_exec, args) => {
+        staleRouteArgs.push([...args])
+        const child = Object.assign(new EventEmitter(), { stdout: new EventEmitter(), stderr: new EventEmitter(), kill: vi.fn() }) as unknown as ChildProcess
+        queueMicrotask(() => {
+          child.stdout!.emit('data', metadataOutput(adaptiveFixture))
+          child.emit('close', 0)
+        })
+        return child
+      }) as unknown as typeof spawn,
+    })
+    await staleRouteRunner.resolve(url, false, {
+      route: async () => {
+        staleRouteIpv4.invalidate()
+        return { kind: 'direct', ipFamily: 4 as const }
+      },
+      media: DEFAULT_MEDIA_NETWORK,
+    })
+    expect(probeTls).not.toHaveBeenCalled()
+    expect(staleRouteArgs).toHaveLength(1)
+    expect(staleRouteArgs[0]).not.toContain('--force-ipv4')
+    expect(staleRouteIpv4.isPreferred()).toBe(false)
+
+    // 12. When cookies vanish before a CA fallback retry (switching child to --no-check-certificates), success must not mutate systemCa cache in either direction.
+    for (const startPreferred of [false, true]) {
+      const ca = createSystemCaController({ platform: 'win32' })
+      if (startPreferred) ca.markPreferred()
+      let cookieAttempt = 0
+      const flakyCookies = {
+        withTemporaryCookies: async <T,>(_platform: string, cb: (cookiePath: string | undefined) => Promise<T>) => {
+          cookieAttempt++
+          return cb(cookieAttempt === 1 ? '/tmp/cookies.txt' : undefined)
+        },
+      }
+      const retryArgs: string[][] = []
+      const runner = new YtDlpRunner({
+        electronPath: '/electron.exe',
+        networkRuntimePath: '/application/runtime/network-runtime.cjs',
+        cookies: flakyCookies,
+        systemCa: ca,
+        spawn: vi.fn((_exec, args) => {
+          retryArgs.push([...args])
+          const child = Object.assign(new EventEmitter(), { stdout: new EventEmitter(), stderr: new EventEmitter(), kill: vi.fn() }) as unknown as ChildProcess
+          queueMicrotask(() => {
+            if (retryArgs.length === 1) {
+              child.stderr!.emit('data', Buffer.from('ERROR: Unable to download webpage: [SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed\n'))
+              child.emit('close', 1)
+            } else {
+              child.stdout!.emit('data', metadataOutput(adaptiveFixture))
+              child.emit('close', 0)
+            }
+          })
+          return child
+        }) as unknown as typeof spawn,
+      })
+      await runner.resolve(url, false, { route: async () => ({ kind: 'direct' }), media: DEFAULT_MEDIA_NETWORK })
+      expect(retryArgs).toHaveLength(2)
+      expect(retryArgs[0]).not.toContain('--no-check-certificates')
+      expect(retryArgs[1]).toContain('--no-check-certificates')
+      expect(ca.isPreferred()).toBe(startPreferred)
+    }
   })
 })

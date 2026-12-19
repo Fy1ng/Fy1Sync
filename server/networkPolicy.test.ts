@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { DEFAULT_MEDIA_NETWORK, type MediaNetworkOptions } from './mediaNetworkOptions'
 import { NetworkPolicy, parseProxyResult, routeCandidates, routeUsesRemoteDns, twitchDirectSegmentTarget, withDirectRouteIpv4, type DomesticRouting } from './networkPolicy'
 import { createDirectIpv4Controller } from './directIpv4Probe'
+import { createSystemCaController } from './systemCa'
 
 describe('twitch direct segment routing', () => {
   const segment = 'https://cdn-a.hls.ttvnw.net/live/segment.ts'
@@ -267,7 +268,8 @@ describe('system proxy route policy', () => {
     let proxyResult = 'DIRECT'
     let media: MediaNetworkOptions = { ...DEFAULT_MEDIA_NETWORK }
     const directIpv4 = createDirectIpv4Controller({ resolve: async () => ['142.250.0.1'], probeTls: async () => false })
-    const policy = new NetworkPolicy(async () => proxyResult, () => 'direct', Date.now, 15_000, undefined, () => media, undefined, directIpv4)
+    const systemCa = createSystemCaController({ platform: 'win32' })
+    const policy = new NetworkPolicy(async () => proxyResult, () => 'direct', Date.now, 15_000, undefined, () => media, undefined, directIpv4, systemCa)
 
     // Existing YouTube mediaContext sees dynamic transition once directIpv4.markPreferred() fires.
     const ytMedia = policy.mediaContext('youtube')
@@ -282,9 +284,12 @@ describe('system proxy route policy', () => {
     // Twitch is unaffected by YouTube IPv4 preference.
     expect(await policy.mediaContext('twitch').route('https://gql.twitch.tv/gql')).toEqual({ kind: 'direct' })
 
-    // Invalidating the policy clears auto-detected direct IPv4 cache.
+    // Invalidating the policy clears both auto-detected direct IPv4 and yt-dlp system CA caches.
+    systemCa.markPreferred()
+    expect(systemCa.isPreferred()).toBe(true)
     policy.invalidate()
     expect(directIpv4.isPreferred()).toBe(false)
+    expect(systemCa.isPreferred()).toBe(false)
     expect(await ytMedia.route('https://www.youtube.com/watch?v=1')).toEqual({ kind: 'direct' })
 
     // Manual youtubeForceIpv4 marks direct routes strict IPv4 and never mutates proxy routes.

@@ -79,6 +79,7 @@ interface Dependencies {
   now?: () => number
   request?: typeof fetch
   resolve?: Resolver
+  allowPrivate?: () => boolean
   onEvent?: (event: Cs2ScheduleEvent) => void
 }
 

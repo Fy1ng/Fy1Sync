@@ -4,6 +4,7 @@ import { DEFAULT_MEDIA_NETWORK, validMediaProxyUrl, type MediaNetworkOptions, ty
 import { SCHEDULE_RELAY_HOST, SYNC_RELAY_HOST } from './config'
 import type { HlsResourceKind } from './hlsRewrite'
 import type { DirectIpv4Controller } from './directIpv4Probe'
+import type { SystemCaController } from './systemCa'
 
 export type DomesticRouting = 'direct' | 'system'
 export interface NetworkRoute {
@@ -152,10 +153,12 @@ export class NetworkPolicy {
     private readonly now = Date.now, private readonly ttlMs = 15_000, private readonly proxyMode?: () => Promise<'PAC' | undefined>,
     private readonly mediaOptions: () => Readonly<MediaNetworkOptions> = () => DEFAULT_MEDIA_NETWORK,
     private readonly unavailableCredentials?: () => Readonly<UnavailableMediaCredentials>,
-    private readonly directIpv4?: DirectIpv4Controller) {}
+    private readonly directIpv4?: DirectIpv4Controller,
+    private readonly systemCa?: Pick<SystemCaController, 'invalidate'>) {}
   invalidate(): void {
     this.cache.clear()
     this.directIpv4?.invalidate()
+    this.systemCa?.invalidate()
   }
   youtubeDirectIpv4State(): { active: boolean; strict: boolean } {
     try {

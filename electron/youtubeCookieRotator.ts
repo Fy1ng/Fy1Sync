@@ -54,6 +54,7 @@ export interface YouTubeCookieRotatorOptions {
   proxy?: ProxyConfig
   network?: () => NetworkContext
   fetchImpl?: RotateCookiesFetch
+  transportFetch?: typeof fetch
   resolve?: Resolver
   now?: () => number
   onDemandTimeoutMs?: number
@@ -287,8 +288,11 @@ export class YouTubeCookieRotator implements YouTubeCookieRotatorLike {
     this.onDemandTimeoutMs = options.onDemandTimeoutMs ?? ON_DEMAND_TIMEOUT_MS
     this.backgroundTimeoutMs = options.backgroundTimeoutMs ?? BACKGROUND_TIMEOUT_MS
     this.initialBackgroundDelayMs = options.initialBackgroundDelayMs ?? INITIAL_BACKGROUND_DELAY_MS
-    const resolve = publicOnlyResolver(options.resolve ?? dnsResolver)
+    const baseResolve = options.resolve ?? dnsResolver
+    const publicResolve = publicOnlyResolver(baseResolve)
     this.request = options.fetchImpl ?? (async (url, init, timeoutMs) => {
+      const network = options.network?.()
+      const allowPrivate = network?.media?.allowPrivate === true
       const proxyConfig: ProxyConfig = {
         enabled: true,
         allowNonStandardPorts: false,
@@ -303,9 +307,10 @@ export class YouTubeCookieRotator implements YouTubeCookieRotatorLike {
         body: init.body,
         signal: init.signal,
         manualRedirect: true,
-        network: options.network?.(),
+        network,
         maxHeaderSize: 256 * 1024,
-        resolve,
+        resolve: allowPrivate ? baseResolve : publicResolve,
+        ...(options.transportFetch ? { fetchImpl: options.transportFetch } : {}),
       })
       return response
     })

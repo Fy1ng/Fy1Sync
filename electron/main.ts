@@ -2,6 +2,7 @@ import { systemProxyMode } from './systemProxy'
 import { DEBUG_BUILD } from '../src/core/buildMode'
 import { NetworkPolicy, installNetworkPolicy } from '../server/networkPolicy'
 import { createDirectIpv4Controller, runWithDirectIpv4Fallback } from '../server/directIpv4Probe'
+import { createSystemCaController, installNodeSystemCaCertificates } from '../server/systemCa'
 import { NetworkPreferences } from './networkPreferences'
 import { installExternalNavigation } from './externalNavigation'
 import { createPopoutBoundsStore, createSecondaryPopoutController, parsePopoutWindowControlAction, SECONDARY_POPOUT_PATH, type SecondaryPopoutController } from './secondaryPopout'
@@ -404,6 +405,8 @@ if (shouldBoot) {
 }
 
 async function start(): Promise<void> {
+  // Additively trust OS-installed root CAs alongside Node's bundled Mozilla CAs (matching Chromium/Edge).
+  installNodeSystemCaCertificates()
   const clientDir = resolve(__dirname, '../client')
   const config = resolveConfig(process.env, resolve(__dirname, '../..'))
   // All routes retain domain, protocol and port validation.
@@ -421,6 +424,7 @@ async function start(): Promise<void> {
     },
   })
   const youtubeDirectIpv4 = createDirectIpv4Controller()
+  const ytdlpSystemCa = createSystemCaController()
   const network = new NetworkPolicy(
     url => session.defaultSession.resolveProxy(url),
     preferences.domesticRouting,
@@ -430,6 +434,7 @@ async function start(): Promise<void> {
     preferences.mediaOptions,
     preferences.unavailableCredentials,
     youtubeDirectIpv4,
+    ytdlpSystemCa,
   )
   preferences.attach(network)
   installNetworkPolicy(network)
@@ -938,6 +943,7 @@ async function start(): Promise<void> {
   const youtubeDiagnostics: YtDlpDiagnostic[] = []
   const ytdlp = new YtDlpRunner({ electronPath: process.execPath, networkRuntimePath, cookies: logins, settings: toolSettings, toolContext,
     directIpv4: youtubeDirectIpv4,
+    systemCa: ytdlpSystemCa,
     diagnostic: e2e ? event => { youtubeDiagnostics.push(event); if (youtubeDiagnostics.length > 100) youtubeDiagnostics.shift() } : undefined,
   })
   const bufferDiagnostics: unknown[] = []
@@ -1126,6 +1132,9 @@ async function start(): Promise<void> {
       return { ...structuredClone(fixture), collectedAt: Date.now() }
     } : undefined,
     esportsResolve: offlineE2e ? async () => ['93.184.216.34'] : undefined,
+    allowPrivate: () => {
+      try { return preferences.mediaOptions().allowPrivate === true } catch { return false }
+    },
     bilibiliCookieHeader,
     liveSearchRunner: offlineE2e ? async () => [] : undefined,
     ffmpegPath: () => locateTool('ffmpeg', toolSettings, process.env, toolContext),

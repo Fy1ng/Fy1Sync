@@ -88,6 +88,7 @@ export interface BackendRuntimeOptions {
   roomMetadataCollector?: RoomMetadataCollector
   roomMetadataEnabled?: boolean
   esportsResolve?: Resolver
+  allowPrivate?: () => boolean
   bilibiliCookieHeader?: (url: string) => Promise<string>
   liveSearchRunner?: PlatformSearchRunner
   onboardingBootstrap?: OnboardingBootstrap
@@ -98,7 +99,7 @@ export function createBackendRuntime(options: BackendRuntimeOptions) {
   const lifetime = new AbortController()
   const api = new FeatureApi()
   const esports = new RelayScheduleService({ userDataDir: options.userDataDir, bundledLogoDir: options.bundledLogoDir,
-    version: appPackage.version, resolve: options.esportsResolve, onEvent: event => api.publish(event) })
+    version: appPackage.version, resolve: options.esportsResolve, allowPrivate: options.allowPrivate, onEvent: event => api.publish(event) })
   const huyaOfficial = new HuyaOfficialStreamMatcher({ userDataDir: options.userDataDir,
     version: appPackage.version, getSchedule: () => esports.getCs2Schedule() })
   const liveSearch = new LiveSearchService({

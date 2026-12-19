@@ -76,7 +76,7 @@ export function streamTitleArguments(raw: unknown): { streams: StreamTitleInput[
   return { streams }
 }
 
-interface Dependencies { version: string; request?: typeof fetch; resolve?: Resolver }
+interface Dependencies { version: string; request?: typeof fetch; resolve?: Resolver; allowPrivate?: () => boolean }
 
 export class StreamTitles {
   private readonly titles = new Map<string, { at: number; value: StreamTitle }>()
@@ -110,13 +110,17 @@ export class StreamTitles {
       if (stream.platform === 'huya') {
         const signal = AbortSignal.any([this.signal, AbortSignal.timeout(10_000)])
         const baseResolve = this.options.resolve ?? dnsResolver
-        const resolvePublic: Resolver = async (hostname) => {
-          const addresses = await baseResolve(hostname)
-          if (!addresses.length || addresses.some(localMediaAddress)) {
-            throw new Error('Refused private address for Huya room title')
-          }
-          return addresses
-        }
+        let allowPrivate = false
+        try { allowPrivate = this.options.allowPrivate?.() === true } catch { allowPrivate = false }
+        const resolveHuya: Resolver = allowPrivate
+          ? baseResolve
+          : async (hostname) => {
+              const addresses = await baseResolve(hostname)
+              if (!addresses.length || addresses.some(localMediaAddress)) {
+                throw new Error('Refused private address for Huya room title')
+              }
+              return addresses
+            }
         const baseFetch = this.options.request ?? fetch
         const httpsOnlyFetch: typeof fetch = (input, init) => {
           const requestUrl = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
@@ -126,7 +130,7 @@ export class StreamTitles {
           return baseFetch(input, init)
         }
         const result = await safeFetch(`https://www.huya.com/${stream.channel}`, huyaTitlePolicy, {
-          signal, network: directNetwork, resolve: resolvePublic, dispatcherPool: this.pool,
+          signal, network: directNetwork, resolve: resolveHuya, dispatcherPool: this.pool,
           fetchImpl: httpsOnlyFetch,
           headers: { 'User-Agent': HUYA_UA, Referer: 'https://www.huya.com/' },
         })

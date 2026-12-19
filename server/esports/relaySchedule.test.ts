@@ -310,6 +310,30 @@ describe('relay client', () => {
     expect(urls).toContainEqual(['https://gql.twitch.tv/gql', 'POST'])
     expect(urls).toContainEqual(['https://www.youtube.com/oembed?url=https%3A%2F%2Fwww.youtube.com%2Fwatch%3Fv%3Dsx5tneE-ILg&format=json', 'GET'])
   })
+
+  it('respects allowPrivate for Huya room titles while keeping private IPs blocked when disabled', async () => {
+    const huyaPage = `<script>var TT_ROOM_DATA = ${JSON.stringify({ state: 'ON', profileRoom: 825801, introduction: 'Major' })};`
+      + `var hyPlayerConfig = { stream: ${JSON.stringify({ data: [{ gameLiveInfo: { nick: '官方频道一', introduction: 'Major' }, gameStreamInfoList: [] }], vMultiStreamInfo: [] })} };</script>`
+    const allowFetch = vi.fn<typeof fetch>(async () => new Response(huyaPage))
+    let allowPrivate = true
+    const service = new RelayScheduleService({
+      userDataDir: root,
+      version: '0.9.2',
+      request: allowFetch,
+      resolve: async () => ['10.0.0.5'],
+      allowPrivate: () => allowPrivate,
+    }, 'http://127.0.0.1:5032')
+    services.push(service)
+
+    const allowed = await service.getStreamTitles({ streams: [{ platform: 'huya', channel: '825801', videoId: null }] })
+    expect(allowed).toEqual([{ platform: 'huya', channel: '825801', videoId: null, title: 'Major', stage: '主舞台', live: true }])
+    expect(allowFetch).toHaveBeenCalledTimes(1)
+
+    allowPrivate = false
+    const denied = await service.getStreamTitles({ streams: [{ platform: 'huya', channel: '825802', videoId: null }] })
+    expect(denied).toEqual([{ platform: 'huya', channel: '825802', videoId: null, title: null, stage: null, live: null }])
+    expect(allowFetch).toHaveBeenCalledTimes(1)
+  })
 })
 
 describe('relay client logos', () => {
