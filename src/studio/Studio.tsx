@@ -1812,7 +1812,7 @@ function StudioView({ settingsAt, setSettingsAt, giftOpen, setGiftOpen, giftBusy
                     if (!official && !commentary) return undefined
                     return { ...(official ? { official } : {}), ...(commentary ? { commentary } : {}) }
                   }}
-                  onOpenCaptureSettings={() => setSettingsAt({ section: 'general', general: 'playback' })}
+                  onOpenCaptureSettings={() => setSettingsAt({ section: 'general', general: 'capture' })}
                   getFrameState={() => {
                     const current = session.snapshot
                     const cam = recordingCameraRef.current

@@ -169,7 +169,7 @@ test.describe('缓存复用录屏、设置面板与 FFmpeg 合成/无损导出',
     const running = await launchApplication('capture-settings-persist')
     try {
       await openPlayer(running.page)
-      const settings = await openSettings(running.page, '播放与对齐')
+      const settings = await openSettings(running.page, '录制与截图')
       const enableSwitch = settings.getByRole('switch', { name: /^启用录制与截图/ })
       await expect(enableSwitch).not.toBeChecked()
       await expect(settings.getByLabel('录屏参数设置')).toHaveCount(0)
@@ -247,8 +247,8 @@ test.describe('缓存复用录屏、设置面板与 FFmpeg 合成/无损导出',
     })
 
     await openPlayer(page)
-    // Enable capture via real Settings UI.
-    const settings = await openSettings(page, '播放与对齐')
+    // Enable capture via standalone 录制与截图 page inside Settings -> 通用.
+    const settings = await openSettings(page, '录制与截图')
     await setCheckedByLabel(settings.getByRole('switch', { name: /^启用录制与截图/ }))
     await settings.getByRole('button', { name: '关闭', exact: true }).click()
     await expect(settings).toBeHidden()
@@ -301,6 +301,19 @@ test.describe('缓存复用录屏、设置面板与 FFmpeg 合成/无损导出',
     await expect(popover.getByText('导出最近回看', { exact: true })).toBeVisible()
     await expect(popover.getByRole('button', { name: '录屏设置', exact: true })).toBeVisible()
     await page.screenshot({ path: '.runtime-cache/planb-verify-popover.png', animations: 'disabled' })
+
+    // Verify 录屏设置 quick jump opens Settings -> 通用 -> 录制与截图 directly.
+    await popover.getByRole('button', { name: '录屏设置', exact: true }).click()
+    const jumpedSettings = page.getByRole('dialog', { name: '设置', exact: true })
+    await expect(jumpedSettings).toBeVisible()
+    await expect(jumpedSettings.getByRole('tablist', { name: '通用', exact: true }).getByRole('tab', { name: '录制与截图', exact: true })).toHaveAttribute('aria-selected', 'true')
+    await expect(jumpedSettings.getByLabel('录屏参数设置')).toBeVisible()
+    await jumpedSettings.getByRole('button', { name: '关闭', exact: true }).click()
+    await expect(jumpedSettings).toBeHidden()
+
+    await revealOverlay(page)
+    await trigger.click()
+    await expect(popover).toBeVisible()
 
     // 1. Cache-backed recording -> stop -> auto-open Export Preview modal.
     await popover.getByRole('button', { name: '开始录屏', exact: true }).click()

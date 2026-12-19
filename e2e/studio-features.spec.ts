@@ -242,7 +242,7 @@ test('录制与截图仅在启用后以单入口出现，支持真实录屏保�
     }
   }, savedVideoPrefix)
 
-  const settings = await openSettings(page, '播放与对齐')
+  const settings = await openSettings(page, '录制与截图')
   await setCheckedByLabel(settings.getByRole('switch', { name: /^启用录制与截图/ }))
   await expect(settings.getByRole('switch', { name: /^启用录制与截图/ })).toBeEnabled()
   await settings.getByRole('button', { name: '关闭', exact: true }).click()

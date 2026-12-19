@@ -954,110 +954,121 @@ export function CaptureSettings(): React.ReactNode {
 
   return (
     <>
-      {!state && !loadError && <p className="muted" role="status">正在读取录制与截图状态</p>}
-      <Switch
-        label="启用录制与截图"
-        detail="开启后在底栏显示截图、录屏与 GIF 录制按钮；直播流复用回看缓存无损留档，不录制桌面"
-        checked={enabled}
-        disabled={pending || !state}
-        onChange={(next) => void toggle(next)}
-      />
+      <section className="group" aria-label="录制与截图">
+        <h3>录制与截图</h3>
+        {!state && !loadError && <p className="muted" role="status">正在读取录制与截图状态</p>}
+        <Switch
+          label="启用录制与截图"
+          detail="开启后在底栏显示截图、录屏与 GIF 录制按钮；直播流复用回看缓存无损留档，不录制桌面"
+          checked={enabled}
+          disabled={pending || !state}
+          onChange={(next) => void toggle(next)}
+        />
+        {loadError && <ReadError error={loadError} detail={loadErrorDetail} onRetry={retry} />}
+        {error && <p className="form-error" role="alert"><ErrorText error={errorDetail ?? error} message={error} /></p>}
+      </section>
+
       {enabled && (
-        <div className="capture-settings-panel" aria-label="录屏参数设置">
-          <div className="capture-settings-grid">
-            <div className="field-stack">
-              <span className="field-label">默认录制画面</span>
-              <Segmented<RecordingVideoSource>
-                label="默认录制画面"
-                value={prefs.videoSource}
-                onChange={(videoSource) => void updatePrefs({ videoSource })}
-                options={[
-                  { value: 'official', label: '源画面' },
-                  { value: 'commentary', label: '解说画面' },
-                ]}
-              />
+        <div className="capture-settings-sections" aria-label="录屏参数设置">
+          <section className="group" aria-label="默认录制内容">
+            <h3>默认录制内容</h3>
+            <div className="capture-settings-grid">
+              <div className="field-stack">
+                <span className="field-label">默认录制画面</span>
+                <Segmented<RecordingVideoSource>
+                  label="默认录制画面"
+                  value={prefs.videoSource}
+                  onChange={(videoSource) => void updatePrefs({ videoSource })}
+                  options={[
+                    { value: 'official', label: '源画面' },
+                    { value: 'commentary', label: '解说画面' },
+                  ]}
+                />
+              </div>
+              <div className="field-stack">
+                <span className="field-label">默认录制声音</span>
+                <Segmented<RecordingAudioSource>
+                  label="默认录制声音"
+                  value={prefs.audioSource}
+                  onChange={(audioSource) => void updatePrefs({ audioSource })}
+                  options={[
+                    { value: 'commentary', label: '解说声音' },
+                    { value: 'official', label: '源画面声音' },
+                  ]}
+                />
+              </div>
             </div>
-            <div className="field-stack">
-              <span className="field-label">默认录制声音</span>
-              <Segmented<RecordingAudioSource>
-                label="默认录制声音"
-                value={prefs.audioSource}
-                onChange={(audioSource) => void updatePrefs({ audioSource })}
-                options={[
-                  { value: 'commentary', label: '解说声音' },
-                  { value: 'official', label: '源画面声音' },
-                ]}
-              />
-            </div>
-          </div>
+            <Switch
+              label="默认包含框选后的摄像头"
+              detail="双路直播录制时自动保留解说流分片，停止后可在导出窗口自由拖拽调整摄像头位置、大小与开关"
+              checked={prefs.includeCamera}
+              disabled={pending}
+              onChange={(includeCamera) => void updatePrefs({ includeCamera })}
+            />
+          </section>
 
-          <Switch
-            label="默认包含框选后的摄像头"
-            detail="双路直播录制时自动保留解说流分片，停止后可在导出窗口自由拖拽调整摄像头位置、大小与开关"
-            checked={prefs.includeCamera}
-            disabled={pending}
-            onChange={(includeCamera) => void updatePrefs({ includeCamera })}
-          />
+          <section className="group" aria-label="默认导出规格">
+            <h3>默认导出规格</h3>
+            <div className="capture-settings-grid">
+              <div className="field-stack">
+                <span className="field-label">合成分辨率</span>
+                <Segmented<RecordingResolutionPreset>
+                  label="合成分辨率"
+                  value={prefs.resolution}
+                  onChange={(resolution) => void updatePrefs({ resolution })}
+                  options={[
+                    { value: 'source', label: '跟随原画' },
+                    { value: '1080p', label: '1080p' },
+                    { value: '720p', label: '720p' },
+                  ]}
+                />
+              </div>
+              <div className="field-stack">
+                <span className="field-label">合成帧率</span>
+                <Segmented<RecordingFpsPreset>
+                  label="合成帧率"
+                  value={prefs.fps}
+                  onChange={(fps) => void updatePrefs({ fps })}
+                  options={[
+                    { value: 'source', label: '跟随原画' },
+                    { value: '60', label: '60 帧' },
+                    { value: '30', label: '30 帧' },
+                  ]}
+                />
+              </div>
+            </div>
 
-          <div className="capture-settings-grid">
-            <div className="field-stack">
-              <span className="field-label">合成分辨率</span>
-              <Segmented<RecordingResolutionPreset>
-                label="合成分辨率"
-                value={prefs.resolution}
-                onChange={(resolution) => void updatePrefs({ resolution })}
-                options={[
-                  { value: 'source', label: '跟随原画' },
-                  { value: '1080p', label: '1080p' },
-                  { value: '720p', label: '720p' },
-                ]}
-              />
+            <div className="capture-settings-grid">
+              <div className="field-stack">
+                <span className="field-label">合成画质</span>
+                <Segmented<RecordingQualityPreset>
+                  label="合成画质"
+                  value={prefs.quality}
+                  onChange={(quality) => void updatePrefs({ quality })}
+                  options={[
+                    { value: 'high', label: '高画质' },
+                    { value: 'balanced', label: '均衡' },
+                    { value: 'compact', label: '省空间' },
+                  ]}
+                />
+              </div>
+              <div className="field-stack">
+                <span className="field-label">最近回看默认时长</span>
+                <Segmented<RecordingReplaySeconds>
+                  label="最近回看默认时长"
+                  value={prefs.replaySeconds}
+                  onChange={(replaySeconds) => void updatePrefs({ replaySeconds })}
+                  options={[...REPLAY_PRESETS]}
+                />
+              </div>
             </div>
-            <div className="field-stack">
-              <span className="field-label">合成帧率</span>
-              <Segmented<RecordingFpsPreset>
-                label="合成帧率"
-                value={prefs.fps}
-                onChange={(fps) => void updatePrefs({ fps })}
-                options={[
-                  { value: 'source', label: '跟随原画' },
-                  { value: '60', label: '60 帧' },
-                  { value: '30', label: '30 帧' },
-                ]}
-              />
-            </div>
-          </div>
+            <p className="muted capture-settings-hint">
+              关闭摄像头且分辨率与帧率均跟随原画时，将直接无损封装原画 MP4，不经过重编码。
+            </p>
+          </section>
 
-          <div className="capture-settings-grid">
-            <div className="field-stack">
-              <span className="field-label">合成画质</span>
-              <Segmented<RecordingQualityPreset>
-                label="合成画质"
-                value={prefs.quality}
-                onChange={(quality) => void updatePrefs({ quality })}
-                options={[
-                  { value: 'high', label: '高画质' },
-                  { value: 'balanced', label: '均衡' },
-                  { value: 'compact', label: '省空间' },
-                ]}
-              />
-            </div>
-            <div className="field-stack">
-              <span className="field-label">最近回看默认时长</span>
-              <Segmented<RecordingReplaySeconds>
-                label="最近回看默认时长"
-                value={prefs.replaySeconds}
-                onChange={(replaySeconds) => void updatePrefs({ replaySeconds })}
-                options={[...REPLAY_PRESETS]}
-              />
-            </div>
-          </div>
-          <p className="muted capture-settings-hint">
-            关闭摄像头且分辨率与帧率均跟随原画时，将直接无损封装原画 MP4，不经过重编码。
-          </p>
-
-          <div className="field-stack">
-            <span className="field-label">保存位置</span>
+          <section className="group" aria-label="保存位置">
+            <h3>保存位置</h3>
             <div className="capture-save-row">
               <Segmented<RecordingSaveMode>
                 label="录屏保存位置"
@@ -1077,11 +1088,9 @@ export function CaptureSettings(): React.ReactNode {
             {prefs.saveMode === 'directory' && prefs.saveDirectory && (
               <p className="muted capture-save-path" title={prefs.saveDirectory}>{prefs.saveDirectory}</p>
             )}
-          </div>
+          </section>
         </div>
       )}
-      {loadError && <ReadError error={loadError} detail={loadErrorDetail} onRetry={retry} />}
-      {error && <p className="form-error" role="alert"><ErrorText error={errorDetail ?? error} message={error} /></p>}
     </>
   )
 }

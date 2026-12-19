@@ -152,17 +152,10 @@
   transition: width 200ms var(--ease);
 }
 
-/* Recording preferences sub-panel inside 设置 -> 通用 -> 播放与对齐 */
+/* Recording settings standalone page inside 设置 -> 通用 -> 录制与截图 */
 
-.studio .capture-settings-panel {
-  display: flex;
-  flex-direction: column;
-  gap: 14px;
-  margin-top: 6px;
-  padding: 14px 16px;
-  background: rgb(255 255 255 / 2.5%);
-  border: 1px solid var(--line);
-  border-radius: var(--r-md);
+.studio .capture-settings-sections {
+  border-top: 1px solid var(--line);
 }
 
 .studio .capture-settings-grid {
@@ -178,7 +171,7 @@
 }
 
 .studio .capture-settings-hint {
-  margin: -4px 0 0;
+  margin: 0;
   font-size: 12px;
   line-height: 1.5;
 }

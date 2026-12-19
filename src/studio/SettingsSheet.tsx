@@ -49,7 +49,7 @@ import {
 import { ShortcutSettings } from './ShortcutSettings'
 
 export type SettingsSection = 'accounts' | 'records' | 'insights' | 'frame-matching' | 'general'
-export type GeneralPage = 'playback' | 'network' | 'shortcuts' | 'about'
+export type GeneralPage = 'playback' | 'capture' | 'network' | 'shortcuts' | 'about'
 
 /** Where 设置 opens, and for 弹幕记录 which page and user. */
 export interface SettingsTarget {
@@ -231,6 +231,7 @@ function AccountPages({ target, onWatch }: { target: SettingsTarget; onWatch: (r
 
 const GENERAL: { id: GeneralPage; label: string }[] = [
   { id: 'playback', label: '播放与对齐' },
+  { id: 'capture', label: '录制与截图' },
   { id: 'network', label: '网络' },
   { id: 'shortcuts', label: '快捷键' },
   { id: 'about', label: '关于与维护' },
@@ -274,6 +275,7 @@ function General({
     <SideTabs label="通用" value={page} onChange={setPage} tabs={GENERAL}>
       <div className="settings-page">
         {page === 'playback' && <PlaybackAndAlign compatFocusToken={compatFocusToken} />}
+        {page === 'capture' && <CaptureSettings />}
         {page === 'network' && <Network />}
         {page === 'shortcuts' && <ShortcutSettings />}
         {page === 'about' && <>
@@ -698,7 +700,7 @@ function PlaybackAndAlign({ compatFocusToken = 0 }: { compatFocusToken?: number 
   }
   return (
     <>
-      <Group title="画质与录制">
+      <Group title="画质">
         <Switch
           label="自动使用最高画质"
           detail="关闭后优先 1080p 或常规原画，兼顾流畅与省流"
@@ -711,7 +713,6 @@ function PlaybackAndAlign({ compatFocusToken = 0 }: { compatFocusToken?: number 
           checked={settings.performanceMode}
           onChange={(performanceMode) => session.updateSettings({ performanceMode })}
         />
-        <CaptureSettings />
       </Group>
       <Group title="本地回看缓存">
         <div className="field-stack">

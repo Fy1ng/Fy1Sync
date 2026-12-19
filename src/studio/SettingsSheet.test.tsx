@@ -139,7 +139,7 @@ describe('playback diagnostics settings', () => {
       generalPage('播放与对齐')
       section('账号')
       section('通用')
-      expect(screen.getByRole('region', { name: '画质与录制' })).toBeInTheDocument()
+      expect(screen.getByRole('region', { name: '画质' })).toBeInTheDocument()
     } finally {
       if (fallbackInvoke) invoke.mockImplementation(fallbackInvoke)
     }
@@ -212,7 +212,7 @@ describe('player shortcut settings', () => {
   it('lists all fifteen player actions across the four simplified general tabs with fixed default steps', () => {
     mount()
     const tabs = within(screen.getByRole('tablist', { name: '通用' })).getAllByRole('tab')
-    expect(tabs.map(tab => tab.textContent)).toEqual(['播放与对齐', '网络', '快捷键', '关于与维护'])
+    expect(tabs.map(tab => tab.textContent)).toEqual(['播放与对齐', '录制与截图', '网络', '快捷键', '关于与维护'])
     generalPage('快捷键')
     expect(screen.getByRole('switch', { name: '启用快捷键' })).toBeChecked()
     expect(screen.getByText(/同步后退／前进会保持两路相对同步一起回看或前进/)).toBeInTheDocument()
@@ -1136,8 +1136,12 @@ describe('settings account navigation', () => {
     mount()
     expect(screen.getByRole('switch', { name: /^自动使用最高画质/ })).toBeChecked()
     expect(screen.getByRole('switch', { name: /^极端流畅模式/ })).not.toBeChecked()
-    expect(screen.getByRole('switch', { name: /^启用录制与截图/ })).toBeInTheDocument()
+    expect(screen.queryByRole('switch', { name: /^启用录制与截图/ })).toBeNull()
     expect(screen.getByRole('radiogroup', { name: '本地回看缓存' })).toBeInTheDocument()
+
+    generalPage('录制与截图')
+    expect(screen.getByRole('switch', { name: /^启用录制与截图/ })).toBeInTheDocument()
+    generalPage('播放与对齐')
 
     expect(screen.queryByText('兼容与排障')).toBeNull()
     expect(screen.getByRole('region', { name: '解码与显示' })).toBeInTheDocument()
