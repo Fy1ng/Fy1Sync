@@ -262,6 +262,17 @@ describe('system proxy route policy', () => {
     media = { ...DEFAULT_MEDIA_NETWORK, routing: 'platform', twitchProxyUrl: 'socks5://127.0.0.1:7892' }
     expect(await policy.mediaContext('youtube').route('https://www.youtube.com/')).toEqual({ kind: 'http', proxyUrl: 'http://127.0.0.1:9999/' })
     expect(await policy.mediaContext('twitch').route('https://gql.twitch.tv/')).toEqual({ kind: 'socks5', proxyUrl: 'socks5://127.0.0.1:7892' })
+
+    // Disabling platformProxyEnabled temporarily bypasses dedicated platform proxies without erasing saved URLs.
+    media = {
+      ...DEFAULT_MEDIA_NETWORK,
+      routing: 'platform',
+      platformProxyEnabled: false,
+      youtubeProxyUrl: 'http://yt-user:yt-pass@127.0.0.1:7891',
+      twitchProxyUrl: 'socks5://127.0.0.1:7892',
+    }
+    expect(await policy.mediaContext('youtube').route('https://www.youtube.com/')).toEqual({ kind: 'http', proxyUrl: 'http://127.0.0.1:9999/' })
+    expect(await policy.mediaContext('twitch').route('https://gql.twitch.tv/')).toEqual({ kind: 'http', proxyUrl: 'http://127.0.0.1:9999/' })
   })
 
   it('applies YouTube direct IPv4 only to direct candidates, updates dynamically after auto-fallback, and clears on invalidate()', async () => {

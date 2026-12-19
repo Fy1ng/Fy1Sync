@@ -1,6 +1,6 @@
 import { StreamFailureError } from './networkFailure'
 import type { PlatformKind } from './platforms/types'
-import { DEFAULT_MEDIA_NETWORK, validMediaProxyUrl, type MediaNetworkOptions, type UnavailableMediaCredentials } from './mediaNetworkOptions'
+import { activePlatformProxyUrl, DEFAULT_MEDIA_NETWORK, isPlatformProxyEnabled, isTwitchDirectSegmentsEnabled, validMediaProxyUrl, type MediaNetworkOptions, type UnavailableMediaCredentials } from './mediaNetworkOptions'
 import { SCHEDULE_RELAY_HOST, SYNC_RELAY_HOST } from './config'
 import type { HlsResourceKind } from './hlsRewrite'
 import type { DirectIpv4Controller } from './directIpv4Probe'
@@ -27,6 +27,8 @@ const STRICT_FAIL_CLOSED_MEDIA: Readonly<MediaNetworkOptions> = Object.freeze({
   allowPrivate: false,
   verifyTls: true,
   verifyProxyTls: true,
+  twitchDirectSegments: false,
+  youtubePreferLowBitrate: false,
 })
 const DOMESTIC = /(^|\.)(douyu\.com|douyucdn[23]?\.cn|dyscdn\.com|edgesrv\.com|douyuscdn\.com|bytefcdnrd\.com|bilibili\.com|bilivideo\.com|hdslb\.com|huya\.com|msstatic\.com|douyin\.com|amemv\.com|douyincdn\.com)$/i
 export function scheduleRelayTarget(raw: string): boolean {
@@ -246,7 +248,8 @@ export class NetworkPolicy {
           nonRetryable: true,
         })
       }
-      if (media.routing === 'platform' && platform === 'youtube' && (unavailable.all || unavailable.proxyKeys.includes('youtubeProxyUrl'))) {
+      const platformProxyOn = isPlatformProxyEnabled(media, unavailable.proxyKeys)
+      if (media.routing === 'platform' && platformProxyOn && platform === 'youtube' && (unavailable.all || unavailable.proxyKeys.includes('youtubeProxyUrl'))) {
         return new StreamFailureError({
           stage: 'proxy',
           code: 'network-credentials-unavailable',
@@ -254,7 +257,7 @@ export class NetworkPolicy {
           nonRetryable: true,
         })
       }
-      if (media.routing === 'platform' && platform === 'twitch' && (unavailable.all || unavailable.proxyKeys.includes('twitchProxyUrl'))) {
+      if (media.routing === 'platform' && platformProxyOn && platform === 'twitch' && (unavailable.all || unavailable.proxyKeys.includes('twitchProxyUrl'))) {
         return new StreamFailureError({
           stage: 'proxy',
           code: 'network-credentials-unavailable',
@@ -277,7 +280,9 @@ export class NetworkPolicy {
     const platformNetwork = this.context(platform)
     const memo = new Map<string, Promise<NetworkRoute>>()
     const directCooldown = new Map<string, number>()
-    const platformProxy = platform === 'youtube' ? media.youtubeProxyUrl : platform === 'twitch' ? media.twitchProxyUrl : undefined
+    const platformProxy = platform === 'youtube' || platform === 'twitch'
+      ? activePlatformProxyUrl(media, platform)
+      : undefined
     const baseRouteFor = (url: string): Promise<NetworkRoute> => {
       let route = memo.get(url)
       if (!route) {
@@ -310,7 +315,7 @@ export class NetworkPolicy {
           return baseRoute
         })
       }
-      if (platform !== 'twitch' || !media.twitchDirectSegments || options?.resourceKind !== 'segment' || !twitchDirectSegmentTarget(url)) return base
+      if (platform !== 'twitch' || !isTwitchDirectSegmentsEnabled(media) || options?.resourceKind !== 'segment' || !twitchDirectSegmentTarget(url)) return base
       const hostname = new URL(url).hostname.toLowerCase()
       return base.then(baseRoute => {
         if (!routeUsesRemoteDns(baseRoute) || (directCooldown.get(hostname) ?? 0) > this.now()) return baseRoute

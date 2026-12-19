@@ -1,3 +1,4 @@
+import { mkdir, readFile } from 'node:fs/promises'
 import type { ElectronApplication, Page } from '@playwright/test'
 import type { ChatMessage } from '../server/danmaku/types'
 import { expect, test, visibleE2eWindows } from './electron'
@@ -214,30 +215,96 @@ test('增强画中画页面自行就绪, 切换音频归属并恢复视频', asy
   expect(await electronApp.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0]!.webContents.isAudioMuted())).toBe(false)
 })
 
-test('截图与 GIF 仅在启用后出现, 取消后清理录制且不保存', async ({ page, electronApp }, testInfo) => {
+test('录制与截图仅在启用后以单入口出现，支持真实录屏保存及取消清理', async ({ page, electronApp }, testInfo) => {
   await openPlayer(page)
   await loadBothFixtures(page)
+  await setPlaying(page, true)
+  await expect(page.getByRole('button', { name: '录制与截图', exact: true })).toHaveCount(0)
   await expect(page.getByRole('button', { name: '截图', exact: true })).toHaveCount(0)
-  await electronApp.evaluate(({ dialog }) => {
-    const state = globalThis as typeof globalThis & { __studioSaveDialogs?: number }
+  await expect(page.getByRole('button', { name: 'GIF 录制', exact: true })).toHaveCount(0)
+  await mkdir(testInfo.outputDir, { recursive: true })
+  const savedVideoPrefix = testInfo.outputPath('real-recording')
+  await electronApp.evaluate(({ dialog }, prefix) => {
+    const state = globalThis as typeof globalThis & { __studioSaveDialogs?: number; __studioNextVideoSave?: boolean; __studioSavedVideoPath?: string }
     state.__studioSaveDialogs = 0
-    dialog.showSaveDialog = async () => { state.__studioSaveDialogs!++; return { canceled: true, filePath: '' } }
-  })
-  const settings = await openSettings(page, '截图与 GIF')
-  await setCheckedByLabel(settings.getByRole('switch', { name: '启用截图与 GIF', exact: true }))
-  await expect(settings.getByRole('switch', { name: '启用截图与 GIF', exact: true })).toBeEnabled()
+    state.__studioNextVideoSave = false
+    state.__studioSavedVideoPath = ''
+    dialog.showSaveDialog = async (_win: unknown, options?: { defaultPath?: string }) => {
+      state.__studioSaveDialogs!++
+      if (state.__studioNextVideoSave) {
+        state.__studioNextVideoSave = false
+        const ext = options?.defaultPath?.endsWith('.webm') ? '.webm' : '.mp4'
+        const target = `${prefix}${ext}`
+        state.__studioSavedVideoPath = target
+        return { canceled: false, filePath: target }
+      }
+      return { canceled: true, filePath: '' }
+    }
+  }, savedVideoPrefix)
+
+  const settings = await openSettings(page, '录制与截图')
+  await setCheckedByLabel(settings.getByRole('switch', { name: /^启用录制与截图/ }))
+  await expect(settings.getByRole('switch', { name: /^启用录制与截图/ })).toBeEnabled()
   await settings.getByRole('button', { name: '关闭', exact: true }).click()
+
   await revealOverlay(page)
-  await page.getByRole('button', { name: '截图', exact: true }).click()
+  const trigger = page.locator('.dock').getByRole('button', { name: '录制与截图', exact: true })
+  await expect(trigger).toBeVisible()
+  await expect(page.locator('.dock').getByRole('button', { name: '截图', exact: true })).toHaveCount(0)
+  await expect(page.locator('.dock').getByRole('button', { name: 'GIF 录制', exact: true })).toHaveCount(0)
+
+  // 1. 截取当前画面
+  await trigger.click()
+  const popover = page.getByRole('dialog', { name: '录制与截图', exact: true })
+  await expect(popover).toBeVisible()
+  await popover.getByRole('button', { name: /^截取当前画面/ }).click()
   await expect(page.locator('.notice-center .toast').filter({ hasText: '已取消保存' })).toBeVisible()
-  // Saving the screenshot can outlast the dock's idle timer.
+
+  // 2. 真实 Chromium MediaRecorder 录屏：先测取消不弹窗且清理暂存，再测停止并保存到磁盘并校验真实容器头
   await revealOverlay(page)
-  await page.getByRole('button', { name: 'GIF 录制', exact: true }).click()
-  const gif = page.getByRole('dialog', { name: 'GIF 录制', exact: true })
-  await gif.getByRole('spinbutton', { name: '帧率', exact: true }).fill('2')
-  await gif.getByRole('spinbutton', { name: '时长', exact: true }).fill('10')
-  await gif.getByRole('spinbutton', { name: '宽度', exact: true }).fill('160')
-  await gif.getByRole('button', { name: '开始录制', exact: true }).click()
+  await trigger.click()
+  await expect(popover).toBeVisible()
+  await popover.getByRole('button', { name: '开始录屏', exact: true }).click()
+  await expect.poll(async () => {
+    const state = await invoke(page, 'getCaptureState', undefined)
+    return state.ok ? state.value.videoRecordings[0]?.bytes ?? 0 : 0
+  }, { timeout: 15_000 }).toBeGreaterThan(0)
+  await popover.getByRole('button', { name: '取消', exact: true }).click()
+  await expect(popover.getByRole('status')).toHaveText('录屏已取消')
+  await expect.poll(async () => {
+    const state = await invoke(page, 'getCaptureState', undefined)
+    return state.ok && state.value.videoRecordings.length
+  }).toBe(0)
+  expect(await electronApp.evaluate(() => (globalThis as typeof globalThis & { __studioSaveDialogs?: number }).__studioSaveDialogs)).toBe(1)
+
+  await electronApp.evaluate(() => {
+    const state = globalThis as typeof globalThis & { __studioNextVideoSave?: boolean }
+    state.__studioNextVideoSave = true
+  })
+  await popover.getByRole('button', { name: '开始录屏', exact: true }).click()
+  await expect.poll(async () => {
+    const state = await invoke(page, 'getCaptureState', undefined)
+    return state.ok ? state.value.videoRecordings[0]?.bytes ?? 0 : 0
+  }, { timeout: 15_000 }).toBeGreaterThan(0)
+  await popover.getByRole('button', { name: '停止并保存', exact: true }).click()
+  await expect(popover.getByRole('status')).toHaveText('录屏已保存', { timeout: 20_000 })
+  expect(await invoke(page, 'getCaptureState', undefined)).toMatchObject({ ok: true, value: { videoRecordings: [] } })
+  const savedVideoPath = await electronApp.evaluate(() => (globalThis as typeof globalThis & { __studioSavedVideoPath?: string }).__studioSavedVideoPath ?? '')
+  expect(savedVideoPath).toMatch(/\.(mp4|webm)$/)
+  const savedBytes = await readFile(savedVideoPath)
+  expect(savedBytes.byteLength).toBeGreaterThan(256)
+  if (savedVideoPath.endsWith('.mp4')) {
+    expect(savedBytes.subarray(4, 8).toString('ascii')).toBe('ftyp')
+  } else {
+    expect([...savedBytes.subarray(0, 4)]).toEqual([0x1a, 0x45, 0xdf, 0xa3])
+  }
+
+  // 3. 切到 GIF 标签页：保持底栏不自动隐藏、取消清理、停止取消保存
+  await popover.getByRole('radiogroup', { name: '录制模式' }).getByText('GIF', { exact: true }).click()
+  await popover.getByRole('spinbutton', { name: '帧率', exact: true }).fill('2')
+  await popover.getByRole('spinbutton', { name: '时长', exact: true }).fill('10')
+  await popover.getByRole('spinbutton', { name: '宽度', exact: true }).fill('160')
+  await popover.getByRole('button', { name: '开始录制', exact: true }).click()
   await expect.poll(async () => {
     const state = await invoke(page, 'getCaptureState', undefined)
     return state.ok ? state.value.recordings[0]?.frames ?? 0 : 0
@@ -245,20 +312,20 @@ test('截图与 GIF 仅在启用后出现, 取消后清理录制且不保存', a
   // Keep the pointer idle beyond the dock's 3.2-second auto-hide delay.
   await page.waitForTimeout(3500)
   await expect(page.locator('.dock')).toHaveCSS('opacity', '1')
-  await gif.getByRole('button', { name: '取消', exact: true }).click()
-  await expect(gif.getByRole('status')).toHaveText('录制已取消')
+  await popover.getByRole('button', { name: '取消', exact: true }).click()
+  await expect(popover.getByRole('status')).toHaveText('录制已取消')
   await expect.poll(async () => {
     const state = await invoke(page, 'getCaptureState', undefined)
     return state.ok && state.value.recordings.length
   }).toBe(0)
-  expect(await electronApp.evaluate(() => (globalThis as typeof globalThis & { __studioSaveDialogs?: number }).__studioSaveDialogs)).toBe(1)
-  await gif.getByRole('button', { name: '开始录制', exact: true }).click()
-  await expect(gif.getByRole('button', { name: '停止并保存', exact: true })).toBeEnabled()
-  await gif.getByRole('button', { name: '停止并保存', exact: true }).click()
-  await expect(gif.getByRole('status')).toHaveText('已取消保存', { timeout: 30_000 })
-  expect(await invoke(page, 'getCaptureState', undefined)).toMatchObject({ ok: true, value: { recordings: [] } })
   expect(await electronApp.evaluate(() => (globalThis as typeof globalThis & { __studioSaveDialogs?: number }).__studioSaveDialogs)).toBe(2)
-  await page.screenshot({ path: testInfo.outputPath('capture-cancelled.png') })
+  await popover.getByRole('button', { name: '开始录制', exact: true }).click()
+  await expect(popover.getByRole('button', { name: '停止并保存', exact: true })).toBeEnabled()
+  await popover.getByRole('button', { name: '停止并保存', exact: true }).click()
+  await expect(popover.getByRole('status')).toHaveText('已取消保存', { timeout: 30_000 })
+  expect(await invoke(page, 'getCaptureState', undefined)).toMatchObject({ ok: true, value: { recordings: [] } })
+  expect(await electronApp.evaluate(() => (globalThis as typeof globalThis & { __studioSaveDialogs?: number }).__studioSaveDialogs)).toBe(3)
+  await page.screenshot({ path: testInfo.outputPath('capture-unified.png') })
 })
 
 test('画面和列表弹幕菜单共用收藏, 回复仅填草稿', async ({ page, electronApp }, testInfo) => {

@@ -75,10 +75,10 @@ test('macOS packaging rejects cross-architecture tools, universal and unsupporte
   for (const args of [['--universal'], ['--arm64', '--x64'], ['dmg'], ['--publish']]) assert.throws(() => nativeMacArch(args, 'arm64', 'darwin'))
 })
 
-test('macOS configure keeps the locked LGPL/media settings and changes only native platform details', () => {
+test('macOS configure keeps the locked GPL/media settings and changes only native platform details', () => {
   for (const arch of ['arm64', 'x64']) {
     const options = macConfigure(lock, arch)
-    for (const option of lock.configure.filter(value => /^--(?:enable-(?:protocol|demuxer|muxer|decoder|encoder|parser|bsf|filter)=|disable-(?:gpl|nonfree|version3|autodetect|everything)|enable-shared|disable-static)/.test(value))) assert.ok(options.includes(option), option)
+    for (const option of lock.configure.filter(value => /^--(?:enable-(?:gpl|libx264|libdav1d|swresample|protocol|demuxer|muxer|decoder|encoder|parser|bsf|filter)(?:=|$)|disable-(?:nonfree|version3|autodetect|everything)|enable-shared|disable-static)/.test(value))) assert.ok(options.includes(option), option)
     assert.ok(options.includes('--enable-securetransport'))
     assert.ok(options.includes('--disable-asm'))
     assert.ok(options.includes('--install-name-dir=@rpath'))
@@ -87,8 +87,9 @@ test('macOS configure keeps the locked LGPL/media settings and changes only nati
   }
   assert.deepEqual(macCapabilities(lock).protocol, ['crypto', 'file', 'http', 'httpproxy', 'https', 'pipe', 'tcp', 'tls'])
   assert.deepEqual(macCapabilities(lock).decoder, lock.capabilities.decoder)
-  assert.equal(macRuntimeFiles(lock).length, 7)
+  assert.equal(macRuntimeFiles(lock).length, 8)
   assert.ok(macRuntimeFiles(lock).includes('libavcodec.63.dylib'))
+  assert.ok(macRuntimeFiles(lock).includes('libswresample.7.dylib'))
 })
 
 test('builder keeps Windows targets and exposes architecture-labelled macOS DMG/ZIP', () => {

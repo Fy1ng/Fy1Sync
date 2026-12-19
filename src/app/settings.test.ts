@@ -100,14 +100,12 @@ describe('mergeSettings', () => {
     expect(mergeSettings({ recognitionMode: 'basic' }).recognitionMode).toBe('frame-hash')
     expect(mergeSettings({ recognitionMode: 'style-pack' }).recognitionMode).toBe('frame-hash')
   })
-  it('defaults silent seekThresholdSeconds to 0.5 s while capping legacy wider thresholds at 2 s', () => {
+  it('fixes seekThresholdSeconds at the 0.5 s best default for all legacy and malformed blobs', () => {
     expect(DEFAULT_SETTINGS.seekThresholdSeconds).toBe(0.5)
     expect(mergeSettings({}).seekThresholdSeconds).toBe(0.5)
     expect(mergeSettings({ seekThresholdSeconds: 'bad' }).seekThresholdSeconds).toBe(0.5)
-    expect(mergeSettings({ seekThresholdSeconds: 0.1 }).seekThresholdSeconds).toBe(0.2)
-    expect(mergeSettings({ seekThresholdSeconds: 5 }).seekThresholdSeconds).toBe(2)
-    for (const threshold of [0.5, 1, 1.5, 2]) {
-      expect(mergeSettings({ seekThresholdSeconds: threshold }).seekThresholdSeconds).toBe(threshold)
+    for (const legacy of [0.1, 0.5, 1, 1.5, 2, 5]) {
+      expect(mergeSettings({ seekThresholdSeconds: legacy }).seekThresholdSeconds).toBe(0.5)
     }
   })
 
@@ -189,7 +187,7 @@ describe('mergeSettings', () => {
     expect(mergeSettings(undefined)).toEqual(DEFAULT_SETTINGS)
   })
 
-  it('keeps valid values', () => {
+  it('keeps valid values and converges removed step controls to fixed defaults', () => {
     const merged = mergeSettings({
       volume: { official: 0.4, commentary: 0.8 },
       audioRole: 'official',
@@ -202,15 +200,15 @@ describe('mergeSettings', () => {
     })
     expect(merged.volume).toEqual({ official: 0.4, commentary: 0.8 })
     expect(merged.audioRole).toBe('official')
-    expect(merged.smallStepSeconds).toBe(0.25)
-    expect(merged.largeStepSeconds).toBe(10)
+    expect(merged.smallStepSeconds).toBe(DEFAULT_SETTINGS.smallStepSeconds)
+    expect(merged.largeStepSeconds).toBe(DEFAULT_SETTINGS.largeStepSeconds)
     expect(merged.sidebarVisible).toBe(false)
     expect(merged.autoSyncEnabled).toBe(true)
     expect(merged.autoSyncIntervalSeconds).toBe(60)
     expect(merged.detectWindowSeconds).toBe(2)
   })
 
-  it('defaults auto-switch commentary off and return-to-official on, and repairs malformed values', () => {
+  it('defaults auto-switch commentary off, fixes return-to-official on, and repairs malformed values', () => {
     expect(DEFAULT_SETTINGS.autoSwitchCommentary).toBe(false)
     expect(DEFAULT_SETTINGS.autoSwitchBackToOfficial).toBe(true)
     expect(mergeSettings({})).toMatchObject({
@@ -219,7 +217,7 @@ describe('mergeSettings', () => {
     })
     expect(mergeSettings({ autoSwitchCommentary: true, autoSwitchBackToOfficial: false })).toMatchObject({
       autoSwitchCommentary: true,
-      autoSwitchBackToOfficial: false,
+      autoSwitchBackToOfficial: true,
     })
     for (const bad of [null, 'true', 1, {}, []]) {
       expect(mergeSettings({ autoSwitchCommentary: bad, autoSwitchBackToOfficial: bad } as unknown)).toMatchObject({
@@ -228,14 +226,14 @@ describe('mergeSettings', () => {
       })
     }
     const storage = fakeStorage()
-    saveSettings({ ...DEFAULT_SETTINGS, autoSwitchCommentary: true, autoSwitchBackToOfficial: false }, storage)
+    saveSettings({ ...DEFAULT_SETTINGS, autoSwitchCommentary: true }, storage)
     expect(loadSettings(storage)).toMatchObject({
       autoSwitchCommentary: true,
-      autoSwitchBackToOfficial: false,
+      autoSwitchBackToOfficial: true,
     })
   })
 
-  it('defaults autoSwitchSensitivity to balanced, clamps/snaps custom values, and repairs malformed blobs', () => {
+  it('defaults autoSwitchSensitivity to balanced, normalizes legacy custom blobs to balanced, and repairs malformed blobs', () => {
     expect(DEFAULT_SETTINGS.autoSwitchSensitivity).toEqual({
       preset: 'balanced',
       visual: 50,
@@ -251,23 +249,9 @@ describe('mergeSettings', () => {
       divergeSeconds: 4.5,
       recoverSeconds: 2.5,
     })
-    // Clamping & 0.5 s step snapping for custom bounds
     expect(mergeSettings({
       autoSwitchSensitivity: { preset: 'custom', visual: 140, divergeSeconds: 1.2, recoverSeconds: 12.8 },
-    }).autoSwitchSensitivity).toEqual({
-      preset: 'custom',
-      visual: 100,
-      divergeSeconds: 2,
-      recoverSeconds: 10,
-    })
-    expect(mergeSettings({
-      autoSwitchSensitivity: { preset: 'custom', visual: -15, divergeSeconds: 4.74, recoverSeconds: 2.26 },
-    }).autoSwitchSensitivity).toEqual({
-      preset: 'custom',
-      visual: 0,
-      divergeSeconds: 4.5,
-      recoverSeconds: 2.5,
-    })
+    }).autoSwitchSensitivity).toEqual(DEFAULT_SETTINGS.autoSwitchSensitivity)
     for (const bad of [null, 'sensitive', 42, [], { preset: 'invalid', visual: Number.NaN, divergeSeconds: 'x', recoverSeconds: null }]) {
       expect(mergeSettings({ autoSwitchSensitivity: bad } as unknown).autoSwitchSensitivity)
         .toEqual(DEFAULT_SETTINGS.autoSwitchSensitivity)
@@ -275,26 +259,23 @@ describe('mergeSettings', () => {
     const storage = fakeStorage()
     saveSettings({
       ...DEFAULT_SETTINGS,
-      autoSwitchSensitivity: { preset: 'custom', visual: 75, divergeSeconds: 4, recoverSeconds: 1.5 },
+      autoSwitchSensitivity: { preset: 'conservative', visual: 25, divergeSeconds: 9, recoverSeconds: 4 },
     }, storage)
     expect(loadSettings(storage).autoSwitchSensitivity).toEqual({
-      preset: 'custom',
-      visual: 75,
-      divergeSeconds: 4,
-      recoverSeconds: 1.5,
+      preset: 'conservative',
+      visual: 25,
+      divergeSeconds: 9,
+      recoverSeconds: 4,
     })
   })
 
-  it('enables liveAutoDriftCatchup by default, persists explicit toggles, and repairs malformed values', () => {
+  it('fixes liveAutoDriftCatchup enabled for all legacy and malformed blobs', () => {
     expect(DEFAULT_SETTINGS.liveAutoDriftCatchup).toBe(true)
     expect(mergeSettings({}).liveAutoDriftCatchup).toBe(true)
-    expect(mergeSettings({ liveAutoDriftCatchup: false }).liveAutoDriftCatchup).toBe(false)
+    expect(mergeSettings({ liveAutoDriftCatchup: false }).liveAutoDriftCatchup).toBe(true)
     for (const bad of [null, 'false', 0, {}, []]) {
       expect(mergeSettings({ liveAutoDriftCatchup: bad } as unknown).liveAutoDriftCatchup).toBe(true)
     }
-    const storage = fakeStorage()
-    saveSettings({ ...DEFAULT_SETTINGS, liveAutoDriftCatchup: false }, storage)
-    expect(loadSettings(storage).liveAutoDriftCatchup).toBe(false)
   })
 
   it('hides manual adjustment controls by default, persists explicit toggles, and repairs malformed values', () => {
@@ -428,9 +409,10 @@ describe('loadSettings', () => {
   })
 
   it('reads a stored blob through the merge', () => {
-    const storage = fakeStorage(JSON.stringify({ largeStepSeconds: 15, volume: { official: 9 } }))
+    const storage = fakeStorage(JSON.stringify({ largeStepSeconds: 15, volume: { official: 9 }, bufferRetentionSeconds: 300 }))
     const settings = loadSettings(storage)
-    expect(settings.largeStepSeconds).toBe(15)
+    expect(settings.largeStepSeconds).toBe(DEFAULT_SETTINGS.largeStepSeconds)
+    expect(settings.bufferRetentionSeconds).toBe(300)
     expect(settings.volume.official).toBe(1)
   })
 
@@ -453,10 +435,10 @@ describe('loadSettings', () => {
 
   it('round-trips through save', () => {
     const storage = fakeStorage()
-    saveSettings({ ...DEFAULT_SETTINGS, recognitionMode: 'frame-hash', smallStepSeconds: 0.1 }, storage)
+    saveSettings({ ...DEFAULT_SETTINGS, recognitionMode: 'audio', bufferRetentionSeconds: 240 }, storage)
     const restored = loadSettings(storage)
-    expect(restored.recognitionMode).toBe('frame-hash')
-    expect(restored.smallStepSeconds).toBe(0.1)
+    expect(restored.recognitionMode).toBe('audio')
+    expect(restored.bufferRetentionSeconds).toBe(240)
   })
 
   it('persists an explicitly enabled adaptive preference with the existing settings blob', () => {

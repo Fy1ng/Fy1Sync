@@ -517,11 +517,12 @@ describe('Session snapshot', () => {
     const storage = memoryStorage()
     storage.setItem(
       'stream-sync.settings.v1',
-      JSON.stringify({ smallStepSeconds: 0.25, sidebarVisible: false, profileId: 'cs2/iem' }),
+      JSON.stringify({ bufferRetentionSeconds: 300, smallStepSeconds: 0.25, sidebarVisible: false, profileId: 'cs2/iem' }),
     )
     const session = new Session({ engine, storage, createSampler: () => null })
     sessions.push(session)
-    expect(session.settings.smallStepSeconds).toBe(0.25)
+    expect(session.settings.bufferRetentionSeconds).toBe(300)
+    expect(session.settings.smallStepSeconds).toBe(0.5)
     expect(session.settings.sidebarVisible).toBe(false)
     expect(session.settings).not.toHaveProperty('profileId')
     expect(session.settings.recognitionMode).toBe('frame-hash')

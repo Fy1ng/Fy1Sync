@@ -110,7 +110,7 @@ test('application update check, mirror switching, bad signature/stale mirror ret
     expect(await readFile(path.join(seededUserData, 'online-updates', 'installers', 'keep-note.txt'), 'utf8')).toBe('untouched')
 
     await dismissOnboarding(running.page)
-    const settings = await openSettings(running.page, '关于')
+    const settings = await openSettings(running.page, '关于与维护')
     const source = settings.getByRole('combobox', { name: '更新来源' })
     await expect(source).toHaveValue('gitcode')
     await expect(settings.getByRole('button', { name: '回退界面' })).toHaveCount(0)

@@ -108,7 +108,7 @@ test('主界面应用全局禁选、白名单真实选区、深色原生主题�
     const settings = running.page.getByRole('dialog', { name: '设置', exact: true })
     await expect(settings).toBeVisible()
     await settings.getByRole('tab', { name: '通用', exact: true }).click()
-    await settings.getByRole('tab', { name: '关于', exact: true }).click()
+    await settings.getByRole('tab', { name: '关于与维护', exact: true }).click()
     await expect(settings.locator('.about-version-facts dd').first()).toBeVisible()
     const aboutSelect = await settings.evaluate(root => ({
       dialog: getComputedStyle(root).userSelect,

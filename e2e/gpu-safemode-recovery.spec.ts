@@ -3,7 +3,7 @@ import path from 'node:path'
 import { test } from '@playwright/test'
 import appPackage from '../package.json' with { type: 'json' }
 import { expect, launchApplication } from './electron'
-import { decodingStartup } from './decoderSettings'
+import { decodingRegion, decodingStartup } from './decoderSettings'
 import { invoke, openPlayer, openSettings } from './helpers'
 
 test('StartupGuard safe mode is visible in Decoding settings and recovers hardware acceleration on restart', async () => {
@@ -50,8 +50,9 @@ test('StartupGuard safe mode is visible in Decoding settings and recovers hardwa
       },
     })
 
-    const settings = await openSettings(running.page, '解码')
-    const region = settings.getByRole('region', { name: '解码', exact: true })
+    const settings = await openSettings(running.page, '播放与对齐')
+    const region = decodingRegion(settings)
+    await expect(region.getByText('GPU 硬件加速', { exact: true })).toBeVisible()
     await expect(region.getByText('当前处于安全兼容模式（已禁用硬件加速），可能导致高 CPU 占用或播放卡顿')).toBeVisible()
     await expect(region.getByText(/此前检测到 GPU 进程多次异常退出/)).toBeVisible()
 
@@ -77,10 +78,12 @@ test('StartupGuard safe mode is visible in Decoding settings and recovers hardwa
       },
     })
 
-    const settingsAfter = await openSettings(running.page, '解码')
-    const regionAfter = settingsAfter.getByRole('region', { name: '解码', exact: true })
-    await expect(regionAfter.getByText('已启用', { exact: true })).toBeVisible({ timeout: 8_000 })
+    const settingsAfter = await openSettings(running.page, '播放与对齐')
+    const regionAfter = decodingRegion(settingsAfter)
+    await expect(regionAfter.getByRole('switch', { name: /^软件解码/ })).toBeEnabled()
+    await expect(regionAfter.locator('.safe-mode-card')).toHaveCount(0)
     await expect(regionAfter.locator('.note-warn')).toHaveCount(0)
+    await expect(regionAfter.getByText('GPU 硬件加速', { exact: true })).toHaveCount(0)
   } finally {
     await running.close()
   }

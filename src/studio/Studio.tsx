@@ -360,7 +360,6 @@ function StudioView({ settingsAt, setSettingsAt, giftOpen, setGiftOpen, giftBusy
   const nudge = useNudge()
   const [intake, setIntake] = useState(false)
   const [intakeTemporarilyHidden, setIntakeTemporarilyHidden] = useState(false)
-  const [intakeHasRole, setIntakeHasRole] = useState(false)
   const [favorites, setFavorites] = useState(false)
   const [searchTarget, setSearchTarget] = useState<LiveSearchTarget | undefined>(undefined)
   const searchOpen = searchTarget !== undefined
@@ -944,6 +943,16 @@ function StudioView({ settingsAt, setSettingsAt, giftOpen, setGiftOpen, giftBusy
   const showCameraOverlay = camera.available
     && camera.config !== null
     && !(mainRole === 'commentary' && (quickSwitch.phase !== 'idle' || officialMedia.status !== 'empty'))
+  const recordingCameraRef = useRef({
+    visible: false,
+    config: camera.config,
+    safeInsets: chromeInsets,
+  })
+  recordingCameraRef.current = {
+    visible: showCameraOverlay && Boolean(camera.config?.enabled),
+    config: camera.config,
+    safeInsets: chromeInsets,
+  }
   const cameraQuickSwitchHint = canCameraQuickSwitch
     ? (officialHealth.degraded ? officialHealth.cameraHint : '点击切到解说')
     : null
@@ -1324,7 +1333,6 @@ function StudioView({ settingsAt, setSettingsAt, giftOpen, setGiftOpen, giftBusy
   const closeIntake = useCallback(() => {
     remember('studio:entered', true)
     setIntakeTemporarilyHidden(false)
-    setIntakeHasRole(false)
     setIntake(false)
   }, [])
   const openStartMenu = useCallback(() => {
@@ -1984,7 +1992,6 @@ function StudioView({ settingsAt, setSettingsAt, giftOpen, setGiftOpen, giftBusy
                 {snapshot.settings.showManualAdjustControls && <SyncCapsule />}
                 <AutoAlign
                   onOpenFrameSettings={() => openSettings('frame-matching')}
-                  onOpenAlignSettings={() => setSettingsAt({ section: 'general', general: 'align' })}
                 />
                 <PeerSyncControl />
               </div>
@@ -2000,7 +2007,45 @@ function StudioView({ settingsAt, setSettingsAt, giftOpen, setGiftOpen, giftBusy
                   stageRef={primary}
                   safeInsets={chromeInsets}
                 />
-                <CaptureControls source={() => session.engine.element(session.snapshot.mainRole)} />
+                <CaptureControls
+                  source={() => session.engine.element(session.snapshot.mainRole)}
+                  cameraOverlayActive={showCameraOverlay && Boolean(camera.config?.enabled)}
+                  cameraConfig={camera.config}
+                  sampleAnchors={() => {
+                    const pair = session.engine.castAnchorPair(undefined, { allowMicroRateNudge: true })
+                    if (pair) return { official: pair.official, commentary: pair.commentary }
+                    const official = session.engine.castAnchor('official', { allowMicroRateNudge: true })
+                    const commentary = session.engine.castAnchor('commentary', { allowMicroRateNudge: true })
+                    if (!official && !commentary) return undefined
+                    return { ...(official ? { official } : {}), ...(commentary ? { commentary } : {}) }
+                  }}
+                  onOpenCaptureSettings={() => setSettingsAt({ section: 'general', general: 'capture' })}
+                  getFrameState={() => {
+                    const current = session.snapshot
+                    const cam = recordingCameraRef.current
+                    const stageNode = primary.current
+                    return {
+                      mainRole: current.mainRole,
+                      mainStatus: current.media[current.mainRole].status,
+                      mainVideo: session.engine.element(current.mainRole),
+                      commentaryStatus: current.media.commentary.status,
+                      commentaryVideo: session.engine.element('commentary'),
+                      videos: {
+                        official: session.engine.element('official'),
+                        commentary: session.engine.element('commentary'),
+                      },
+                      camera: {
+                        visible: cam.visible,
+                        config: cam.config,
+                        stageSize: {
+                          width: stageNode?.clientWidth ?? 0,
+                          height: stageNode?.clientHeight ?? 0,
+                        },
+                        safeInsets: cam.safeInsets,
+                      },
+                    }
+                  }}
+                />
                 <PipButton />
                 <CastButton />
                 {douyuRoom && (
@@ -2068,10 +2113,6 @@ function StudioView({ settingsAt, setSettingsAt, giftOpen, setGiftOpen, giftBusy
               tourLockInput={onboarding.lockIntakeInput}
               onTourLockedInputClick={onboarding.notifyLockedInputClicked}
               onStartOnboarding={onboarding.startManualTour}
-              onRoleSelected={() => {
-                setIntakeHasRole(true)
-                onboarding.notifyIntakeRoleSelected()
-              }}
               onSourceSubmitted={onboarding.notifyIntakeSourceSubmitted}
             />
           )}
@@ -2149,7 +2190,6 @@ function StudioView({ settingsAt, setSettingsAt, giftOpen, setGiftOpen, giftBusy
           stepToken={onboarding.stepToken}
           canGoBack={onboarding.canGoBack}
           paused={tourPaused}
-          useNoRoleFallback={!intakeHasRole}
           onPrev={onboarding.prev}
           onNext={onboarding.next}
           onSkip={onboarding.skip}

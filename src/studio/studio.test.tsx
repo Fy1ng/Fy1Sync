@@ -497,20 +497,18 @@ describe('the studio', () => {
     expect(screen.getByRole('group', { name: '对齐' })).toBeInTheDocument()
     expect(screen.getByRole('button', { name: '回退画面' })).toBeEnabled()
     expect(screen.getByRole('button', { name: '回退解说' })).toBeEnabled()
-    // Close 对齐选项 before opening 设置.
+    // Turning off from 对齐选项 hides the capsule again and settings does not duplicate the switch.
+    await act(async () => { fireEvent.click(menuToggle) })
+    expect(menuToggle).not.toBeChecked()
+    expect(session.settings.showManualAdjustControls).toBe(false)
+    expect(screen.queryByRole('group', { name: '对齐' })).toBeNull()
     fireEvent.click(screen.getByRole('button', { name: '对齐选项' }))
 
-    // Opening 设置 -> 通用 -> 对齐 reflects the enabled state and turning it off hides the capsule and syncs back.
     await act(async () => { session.updateSettings({ sidebarVisible: false }) })
     fireEvent.click(screen.getByRole('button', { name: '设置' }))
     const settingsDialog = screen.getByRole('dialog', { name: '设置' })
     fireEvent.click(within(settingsDialog).getByRole('tab', { name: '通用' }))
-    fireEvent.click(within(settingsDialog).getByRole('tab', { name: '对齐' }))
-    const settingsToggle = within(settingsDialog).getByRole('switch', { name: /^显示手动调整按钮/ })
-    expect(settingsToggle).toBeChecked()
-    await act(async () => { fireEvent.click(settingsToggle) })
-    expect(settingsToggle).not.toBeChecked()
-    expect(session.settings.showManualAdjustControls).toBe(false)
+    expect(within(settingsDialog).queryByRole('switch', { name: /^显示手动调整按钮/ })).toBeNull()
     fireEvent.click(within(settingsDialog).getByRole('button', { name: '关闭' }))
 
     expect(screen.queryByRole('group', { name: '对齐' })).toBeNull()
@@ -531,9 +529,11 @@ describe('the studio', () => {
     await flush()
     const field = screen.getByLabelText('直播间链接')
     const add = screen.getByRole('button', { name: '添加' })
-    // Nothing to type into until a side is picked.
-    expect(field).toBeDisabled()
+    // 画面 is selected by default so the input is ready immediately.
+    expect(screen.getByRole('radio', { name: /画面/ })).toBeChecked()
+    expect(field).toBeEnabled()
     fireEvent.click(screen.getByRole('radio', { name: /解说/ }))
+    expect(screen.getByRole('radio', { name: /解说/ })).toBeChecked()
     expect(field).toBeEnabled()
     fireEvent.change(field, { target: { value: '6979222' } })
     const ask = screen.getByRole('radiogroup', { name: '选择房间号所属平台' })
@@ -1601,16 +1601,12 @@ describe('the studio', () => {
     expect(session.settings.autoSwitchCommentary).toBe(true)
     const quickSensitivity = screen.getByRole('radiogroup', { name: '切换灵敏度' })
     expect(within(quickSensitivity).getByRole('radio', { name: '标准' })).toBeChecked()
-    await act(async () => { fireEvent.click(within(quickSensitivity).getByRole('radio', { name: '自定义' })) })
-    expect(session.settings.autoSwitchSensitivity.preset).toBe('custom')
-    const fineTuneBtn = screen.getByRole('button', { name: '微调参数' })
-    fireEvent.click(fineTuneBtn)
-    await flush()
-    expect(screen.getByRole('dialog', { name: '设置' })).toBeInTheDocument()
-    expect(screen.getByRole('slider', { name: '画面差异灵敏度' })).toBeInTheDocument()
-    fireEvent.click(screen.getByRole('button', { name: '关闭' }))
-    await flush()
-    session.updateSettings({ autoSwitchSensitivity: { preset: 'balanced' } })
+    expect(within(quickSensitivity).queryByRole('radio', { name: '自定义' })).toBeNull()
+    await act(async () => { fireEvent.click(within(quickSensitivity).getByRole('radio', { name: '灵敏' })) })
+    expect(session.settings.autoSwitchSensitivity.preset).toBe('sensitive')
+    expect(screen.queryByRole('button', { name: '微调参数' })).toBeNull()
+    await act(async () => { fireEvent.click(within(quickSensitivity).getByRole('radio', { name: '标准' })) })
+    expect(session.settings.autoSwitchSensitivity.preset).toBe('balanced')
 
     // 2. Load both sources, hide the secondary preview -> secondary video stays connected in `.pip-parked`
     // across auto-switch to commentary and return to official (zero unmount/detach).

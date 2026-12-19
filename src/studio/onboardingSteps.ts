@@ -1,7 +1,6 @@
 export type TourStage = 'intake' | 'player'
 
 export type InteractiveTrigger =
-  | 'intake-slot'
   | 'intake-locked-input'
   | 'intake-schedule'
   | 'schedule-watch'
@@ -18,8 +17,6 @@ export interface OnboardingStep {
   stage: TourStage
   /** Ordered selector list; the first visible/interactable element is spotlighted. */
   targets: readonly string[]
-  /** Optional alternate selectors used when no role has been selected yet. */
-  fallbackTargetsWhenNoRole?: readonly string[]
   title: string
   body: string
   /** Short interactive action prompt shown under body copy. */
@@ -40,22 +37,11 @@ export interface OnboardingStep {
 
 const STAGE1_STEPS: readonly OnboardingStep[] = [
   {
-    id: 'pick-official',
-    stage: 'intake',
-    targets: ['[data-tour="intake-slot-official"]', '[data-tour="intake-slots"]'],
-    title: '第 1 步：点一下「画面」槽位',
-    body: '「画面」用来放官方高清比赛流，「解说」用来放喜欢的解说间。先选中「画面」展开输入框。',
-    actionHint: '直接点击高亮的「画面」即可进入下一步',
-    interactive: true,
-    trigger: 'intake-slot',
-  },
-  {
     id: 'add-official-teaser',
     stage: 'intake',
     targets: ['[data-tour="intake-field"]', '[data-tour="intake-input-group"]'],
-    fallbackTargetsWhenNoRole: ['[data-tour="intake-field"]', '[data-tour="intake-compose"]'],
-    title: '第 2 步：准备粘贴比赛链接？',
-    body: '平时可以在这里粘贴任意平台直播间链接、直链或房间号来载入「画面」——不过看 CS2 赛事前，先看一个更省事的办法。',
+    title: '第 1 步：准备添加比赛「画面」？',
+    body: '默认已选中「画面」用于放官方比赛流，「解说」用于放喜欢的解说间。平时可直接在这里粘贴直播间链接、直链或房间号——不过看 CS2 赛事前，先看一个更省事的办法。',
     actionHint: '点一下输入框，或点「下一步」继续',
     interactive: true,
     trigger: 'intake-locked-input',
@@ -88,7 +74,7 @@ const STAGE1_STEPS: readonly OnboardingStep[] = [
     stage: 'intake',
     targets: ['[data-tour="intake-compose"]', '[data-tour="intake-slot-commentary"]'],
     title: '再加一路「解说」间',
-    body: '选中「解说」并填入解说直播间链接或房间号。画面与解说都载入完毕后会自动进入播放画面；只想看单路时，点右下角「开始观看 / 跳过」按钮即可直接进入。',
+    body: '确认上方选中「解说」后，填入解说直播间链接或房间号即可。画面与解说都载入完毕后会自动进入播放画面；只想看单路时，点右下角「开始观看 / 跳过」按钮即可直接进入。',
     actionHint: '直接添加解说间，或点按钮留在本页自由操作',
     interactive: true,
     trigger: 'intake-submit-commentary',
@@ -145,7 +131,7 @@ const STAGE2_STEPS: readonly OnboardingStep[] = [
     stage: 'player',
     targets: ['[data-tour="preview-pip"]', '[data-tour="dock-right"]'],
     title: '副画面小窗、画质与弹幕控制',
-    body: '点击副画面小窗可互换主副画面或弹出独立窗口；右下角工具栏还提供清晰度切换、截图录像、画中画、投屏与弹幕外观设置。',
+    body: '点击副画面小窗可互换主副画面或弹出独立窗口；右下角工具栏还提供清晰度切换、录制与截图、画中画、投屏与弹幕外观设置。',
     actionHint: '点击高亮控件试试，或点「下一步」',
     interactive: true,
     trigger: 'player-view',
@@ -155,7 +141,7 @@ const STAGE2_STEPS: readonly OnboardingStep[] = [
     stage: 'player',
     targets: ['[data-tour="topbar-settings"]', '[data-tour="source-chips"]'],
     title: '换源、账号与「设置」中心',
-    body: '点顶栏「画面 / 解说」标签可快速换源或收藏，点右侧弹幕栏顶部房间名可切换或断开弹幕；需要登录各平台账号、导入浏览器 Cookie、配按平台代理、改快捷键或重看本引导，都在「设置」中。',
+    body: '点顶栏「画面 / 解说」标签可快速换源或收藏，点右侧弹幕栏顶部房间名可切换或断开弹幕；需要登录各平台账号、导入浏览器 Cookie、调整画质/缓存/录制与网络代理、改快捷键或重看本引导，都在「设置」中。',
     actionHint: '直接点「设置」打开，或点「完成引导」结束教学',
     interactive: true,
     trigger: 'player-settings',

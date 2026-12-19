@@ -9,6 +9,7 @@ import { Studio } from './studio/Studio'
 import { StartWindow } from './studio/StartWindow'
 import { TitleBar } from './studio/TitleBar'
 import { TooltipLayer } from './studio/TooltipLayer'
+import { installKeyboardNavModality } from './ui/keyboardNav'
 import { MONITOR_CHANNEL } from './sync/audioMonitor'
 import { DEBUG_BUILD } from './core/buildMode'
 import './studio/titlebar.css'
@@ -106,6 +107,8 @@ function App(): React.ReactNode {
     </SessionProvider>
   )
 }
+
+installKeyboardNavModality()
 
 const container = document.getElementById('root')
 if (!container) throw new Error('缺少 #root 挂载点')

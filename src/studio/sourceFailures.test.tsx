@@ -161,9 +161,9 @@ describe('source failure explanations', () => {
     fireEvent.change(field, { target: { value: 'https://example.com/live.m3u8' } })
     fireEvent.submit(field.closest('form')!)
 
-    const decodeBtn = await screen.findByRole('button', { name: '解码设置' })
+    const decodeBtn = await screen.findByRole('button', { name: '兼容与解码设置' })
     fireEvent.click(decodeBtn)
-    expect(onOpenSettings).toHaveBeenCalledWith({ section: 'general', general: 'decoding' })
+    expect(onOpenSettings).toHaveBeenCalledWith({ section: 'general', general: 'playback', focusCompat: expect.any(Number) })
   })
 
   it('distinguishes HLS buffer stalls from decode errors when offering decoding settings', () => {

@@ -66,6 +66,7 @@ export class ApiClient {
 
   getHardwareAccelerationState() { return this.request('getHardwareAccelerationState', undefined) }
   recoverHardwareAcceleration(restart: boolean) { return this.request('recoverHardwareAcceleration', { restart }) }
+  restartApplication() { return this.feature('restartApplication', undefined) }
 
   getDecoderPreferences() { return this.request('getDecoderPreferences', undefined) }
   getDouyinSendState(refresh = false) { return this.request('getDouyinSendState', refresh ? { refresh: true } : undefined) }

@@ -1,8 +1,8 @@
 {
   "schemaVersion": 1,
-  "buildId": "9.1-74e4393595-fy1sync.1",
+  "buildId": "9.1-74e4393595-fy1sync.2",
   "revision": "n9.1",
-  "extraVersion": "fy1sync.1",
+  "extraVersion": "fy1sync.2",
   "commit": "74e4393595cf2b5857f0da925c4e0dd74ea306e5",
   "sourceDateEpoch": 1795132800,
   "locale": "C",
@@ -23,6 +23,20 @@
       "url": "https://zlib.net/zlib-1.3.2.tar.gz",
       "size": 1502830,
       "sha256": "bb329a0a2cd0274d05519d61c667c062e06990d72e125ee2dfa8de64f0119d16"
+    },
+    {
+      "id": "x264",
+      "file": "x264-b35605ace3ddf7c1a5d67a2eb553f034aef41d55.tar.gz",
+      "url": "https://code.videolan.org/videolan/x264/-/archive/b35605ace3ddf7c1a5d67a2eb553f034aef41d55/x264-b35605ace3ddf7c1a5d67a2eb553f034aef41d55.tar.gz",
+      "size": 1040327,
+      "sha256": "cd71a7515b0e9a012e1ac9b1f8415bebcaf6fc97d4db32286642ac4c0fbe24f9"
+    },
+    {
+      "id": "dav1d",
+      "file": "dav1d-1.5.5.tar.gz",
+      "url": "https://code.videolan.org/videolan/dav1d/-/archive/1.5.5/dav1d-1.5.5.tar.gz",
+      "size": 1770880,
+      "sha256": "76ad07ab121d68407b64a6f50f540c90ca0b066d178bdc9adbea14acf4ce25a9"
     },
     {
       "id": "winlibs",
@@ -90,25 +104,27 @@
     "--disable-iconv",
     "--disable-bzlib",
     "--disable-lzma",
-    "--disable-gpl",
+    "--enable-gpl",
     "--disable-version3",
     "--disable-nonfree",
+    "--enable-libx264",
+    "--enable-libdav1d",
     "--enable-protocol=file,pipe,http,https,tcp,tls,crypto,httpproxy",
     "--enable-demuxer=hls,mpegts,mov,matroska,flv,image2",
     "--enable-muxer=hls,mpegts,mp4,gif,rawvideo",
-    "--enable-decoder=h264,hevc,vp9,av1,aac,png",
-    "--enable-encoder=gif,rawvideo",
-    "--enable-parser=h264,hevc,vp9,av1,aac",
+    "--enable-decoder=h264,hevc,vp9,av1,libdav1d,aac,ac3,eac3,opus,mp3,png",
+    "--enable-encoder=libx264,aac,gif,rawvideo",
+    "--enable-parser=h264,hevc,vp9,av1,aac,ac3,opus,mpegaudio",
     "--enable-bsf=aac_adtstoasc,h264_mp4toannexb,hevc_mp4toannexb,extract_extradata,vp9_superframe",
-    "--enable-filter=scale,split,palettegen,paletteuse,fps,format,crop,trim,atrim,null,anull,aformat",
+    "--enable-filter=scale,split,palettegen,paletteuse,fps,format,crop,trim,atrim,null,anull,aformat,alphamerge,alphaextract,overlay,setpts,asetpts,setsar,pad,aresample,amix,volume",
     "--disable-avdevice",
-    "--disable-swresample",
+    "--enable-swresample",
     "--enable-zlib",
     "--cpu=x86-64",
-    "--extra-cflags=-I../zlib-prefix/include",
-    "--extra-ldflags=-static-libgcc -L../zlib-prefix/lib -Wl,--no-insert-timestamp",
+    "--extra-cflags=-I../zlib-prefix/include -I../deps-prefix/include",
+    "--extra-ldflags=-static-libgcc -L../zlib-prefix/lib -L../deps-prefix/lib -Wl,--no-insert-timestamp",
     "--extra-libs=-Wl,-Bstatic -lwinpthread -Wl,-Bdynamic",
-    "--extra-version=fy1sync.1",
+    "--extra-version=fy1sync.2",
     "--prefix=../install"
   ],
   "capabilities": {
@@ -148,14 +164,21 @@
     ],
     "decoder": [
       "aac",
+      "ac3",
       "av1",
+      "eac3",
       "h264",
       "hevc",
+      "libdav1d",
+      "mp3",
+      "opus",
       "png",
       "vp9"
     ],
     "encoder": [
+      "aac",
       "gif",
+      "libx264",
       "rawvideo"
     ],
     "parser": [
@@ -164,6 +187,8 @@
       "av1",
       "h264",
       "hevc",
+      "mpegaudio",
+      "opus",
       "vp9"
     ],
     "bsf": [
@@ -177,35 +202,49 @@
     ],
     "filter": [
       "aformat",
+      "alphaextract",
       "alphamerge",
+      "amix",
       "anull",
+      "aresample",
+      "asetpts",
       "atrim",
       "crop",
       "format",
       "fps",
       "hflip",
       "null",
+      "overlay",
+      "pad",
       "palettegen",
       "paletteuse",
       "rotate",
       "scale",
+      "setpts",
+      "setsar",
       "split",
       "transpose",
       "trim",
-      "vflip"
+      "vflip",
+      "volume"
     ]
   },
   "externalLibraries": [
+    "libdav1d",
+    "libx264",
     "schannel",
     "zlib"
   ],
   "configAssertions": {
     "SCHANNEL": 1,
     "ZLIB": 1,
+    "LIBX264": 1,
+    "LIBDAV1D": 1,
+    "SWRESAMPLE": 1,
     "PNG_DECODER": 1,
     "SHARED": 1,
     "STATIC": 0,
-    "GPL": 0,
+    "GPL": 1,
     "NONFREE": 0,
     "VERSION3": 0
   },
@@ -216,6 +255,7 @@
     "avutil-61.dll",
     "ffmpeg.exe",
     "ffprobe.exe",
+    "swresample-7.dll",
     "swscale-10.dll"
   ],
   "systemImports": [
@@ -245,6 +285,7 @@
     "avcodec": "63.24.100",
     "avformat": "63.16.100",
     "avfilter": "12.8.100",
+    "swresample": "7.6.100",
     "swscale": "10.5.100"
   },
   "toolchain": {

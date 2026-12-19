@@ -682,7 +682,6 @@ function StartWindowContent({
   embeddedLogin: ReturnType<typeof useEmbeddedLoginState>
 }): React.ReactNode {
   const loader = useSourceLoader()
-  const [intakeHasRole, setIntakeHasRole] = useState(false)
   const playerEmpty = workspace.slots.official.status === 'empty' && workspace.slots.commentary.status === 'empty'
   const hasPlayableStream = workspace.slots.official.status === 'ready' || workspace.slots.commentary.status === 'ready'
   const closeScheduleForTour = useCallback(() => {
@@ -731,10 +730,6 @@ function StartWindowContent({
         tourLockInput={onboarding.lockIntakeInput}
         onTourLockedInputClick={onboarding.notifyLockedInputClicked}
         onStartOnboarding={onboarding.startManualTour}
-        onRoleSelected={() => {
-          setIntakeHasRole(true)
-          onboarding.notifyIntakeRoleSelected()
-        }}
         onSourceSubmitted={onboarding.notifyIntakeSourceSubmitted}
       />
 
@@ -773,7 +768,6 @@ function StartWindowContent({
         stepToken={onboarding.stepToken}
         canGoBack={onboarding.canGoBack}
         paused={tourPaused}
-        useNoRoleFallback={!intakeHasRole}
         onPrev={onboarding.prev}
         onNext={onboarding.next}
         onSkip={onboarding.skip}

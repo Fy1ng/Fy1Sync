@@ -95,20 +95,27 @@ export function ShortcutSettings(): React.ReactNode {
                 const keyLabel = code && shortcutKeyLabel(code)
                 const selected = active?.index === index
                 const recording = selected && active.kind === 'recording'
+                const isAddSlot = !code && !recording
                 const buttonLabel = recording ? '按下新按键' : keyLabel ?? (codes.length ? '添加' : '未设置')
-                return <span className="shortcut-key" key={index}>
-                  <button type="button" className={`btn small${recording ? ' shortcut-recording' : ''}`}
+                const ariaLabel = `${label}：${recording ? buttonLabel : keyLabel ? `修改 ${keyLabel}` : `添加按键${codes.length ? '' : '（未设置）'}`}`
+                return <span className={isAddSlot ? 'shortcut-slot-add' : `shortcut-chip${recording ? ' is-recording' : ''}`} key={index}>
+                  <button
+                    type="button"
+                    className={isAddSlot ? `shortcut-add${codes.length ? '' : ' is-empty'}` : `shortcut-cap${recording ? ' shortcut-recording' : ''}`}
                     ref={selected ? trigger : undefined}
-                    aria-label={`${label}：${recording ? buttonLabel : keyLabel ? `修改 ${keyLabel}` : `添加按键${codes.length ? '' : '（未设置）'}`}`}
-                    title={recording ? '按 Esc 取消' : undefined}
+                    aria-label={ariaLabel}
+                    title={recording ? '按 Esc 取消' : keyLabel ? `点击修改 ${keyLabel}` : undefined}
                     onClick={event => {
                       event.currentTarget.focus()
                       setEdit(recording ? null : { action, index, kind: 'recording' })
                     }}
                     onBlur={() => {
                       if (recording) setEdit(previous => previous?.kind === 'recording' && previous.action === action && previous.index === index ? null : previous)
-                    }}>{buttonLabel}</button>
-                  {code && !recording && <button type="button" className="icon-btn small" aria-label={`${label}：清除 ${keyLabel}`} title={`清除 ${keyLabel}`}
+                    }}
+                  >
+                    {isAddSlot && codes.length ? <><span className="shortcut-add-plus" aria-hidden="true">+</span><span>添加</span></> : buttonLabel}
+                  </button>
+                  {code && !recording && <button type="button" className="shortcut-clear" aria-label={`${label}：清除 ${keyLabel}`} title={`清除 ${keyLabel}`}
                     onClick={() => {
                       setEdit(null)
                       session.updateSettings({ shortcuts: { [action]: codes.filter(key => key !== code) } })
@@ -119,7 +126,7 @@ export function ShortcutSettings(): React.ReactNode {
             {active?.kind === 'recording' && active.error && <p className="form-error" role="alert">{active.error}</p>}
             {active?.kind === 'conflict' && <div className="shortcut-conflict">
               <p className="note-warn" role="status">{shortcutKeyLabel(active.code)} 已被「{SHORTCUT_LABELS[active.owner]}」占用</p>
-              <button type="button" className="btn small" autoFocus onClick={() => bind(active, active.code)}>替换</button>
+              <button type="button" className="btn-solid small" autoFocus onClick={() => bind(active, active.code)}>替换</button>
               <button type="button" className="btn-quiet small" onClick={cancel}>取消</button>
             </div>}
           </td>

@@ -554,7 +554,7 @@ describe('Session auto-switch commentary integration', () => {
     }
   })
 
-  it('arbitrates ownership cleanly with S5 quick-switch, enhanced PiP, backToOfficial=false, and unloadSource', async () => {
+  it('arbitrates ownership cleanly with S5 quick-switch, enhanced PiP, converged backToOfficial=true, and unloadSource', async () => {
     const h = await createHarness({
       settings: {
         autoSwitchCommentary: true,
@@ -564,6 +564,7 @@ describe('Session auto-switch commentary integration', () => {
       },
     })
     try {
+      expect(h.session.settings.autoSwitchBackToOfficial).toBe(true)
       // 1. S5 quick-switch suppresses auto-switch completely and stale return tokens cannot overwrite ownership.
       const t1 = h.session.enterCameraQuickSwitch()
       expect(t1).not.toBeNull()
@@ -583,7 +584,7 @@ describe('Session auto-switch commentary integration', () => {
       expect(h.session.returnCameraQuickSwitch(t1)).toBe(false)
       expect(h.session.flush().mainRole).toBe('commentary')
 
-      // Return to official manually, trigger auto-switch, then verify backToOfficial=false shifts only auto-switch -> manual and releases auto-mute!
+      // Return to official manually, trigger auto-switch, then verify converged backToOfficial=true returns cleanly to official and releases auto-mute!
       h.session.setMainRole('official')
       h.session.flush()
       h.setRelation('matched')
@@ -595,9 +596,9 @@ describe('Session auto-switch commentary integration', () => {
       expect(h.session.snapshot.autoSwitchMutedOfficial).toBe(true)
 
       h.setRelation('matched')
-      await h.tick(7) // 3 s continuous matched -> releases auto-switch silently to manual + unmutes official
-      expect(h.session.flush().mainRole).toBe('commentary')
-      expect(h.session.snapshot.mainRoleOwner).toBe('manual')
+      await h.tick(10) // past min dwell + 3 s continuous matched -> returns to official + unmutes official
+      expect(h.session.flush().mainRole).toBe('official')
+      expect(h.session.snapshot.mainRoleOwner).toBe('default')
       expect(h.session.snapshot.autoSwitchedToCommentary).toBe(false)
       expect(h.session.snapshot.autoSwitchMutedOfficial).toBe(false)
       expect(h.session.engine.element('official').muted).toBe(false)

@@ -903,25 +903,25 @@ describe('persistent domestic network preferences', () => {
     expect(reconstructed).toBe('2026-12-12T10:00:00.000Z [WARN] network-preferences-storage {"stage":"parse","reason":"invalid-json"}')
   })
 
-  it('persists twitchDirectSegments, youtubePreferLowBitrate and youtubeForceIpv4 in the single atomic file and omits false defaults', async () => {
+  it('defaults twitchDirectSegments and youtubePreferLowBitrate to true, persists explicit false and youtubeForceIpv4 across reloads, and omits default youtubeForceIpv4', async () => {
     const location = await directory()
     const preferences = await NetworkPreferences.open(location)
-    const saved = await preferences.patch({
-      media: { twitchDirectSegments: true, youtubePreferLowBitrate: true, youtubeForceIpv4: true },
+    expect(preferences.mediaOptions()).toMatchObject({ twitchDirectSegments: true, youtubePreferLowBitrate: true })
+
+    const updated = await preferences.patch({
+      media: { twitchDirectSegments: false, youtubePreferLowBitrate: false, youtubeForceIpv4: true },
     })
-    expect(saved.media).toMatchObject({ twitchDirectSegments: true, youtubePreferLowBitrate: true, youtubeForceIpv4: true })
+    expect(updated.media).toMatchObject({ twitchDirectSegments: false, youtubePreferLowBitrate: false, youtubeForceIpv4: true })
     expect(await readdir(location)).toEqual(['network-preferences.json'])
     const onDisk = JSON.parse(await readFile(path.join(location, 'network-preferences.json'), 'utf8'))
-    expect(onDisk.media).toMatchObject({ twitchDirectSegments: true, youtubePreferLowBitrate: true, youtubeForceIpv4: true })
+    expect(onDisk.media).toMatchObject({ twitchDirectSegments: false, youtubePreferLowBitrate: false, youtubeForceIpv4: true })
 
     const reloaded = await NetworkPreferences.open(location)
-    expect(reloaded.mediaOptions()).toMatchObject({ twitchDirectSegments: true, youtubePreferLowBitrate: true, youtubeForceIpv4: true })
+    expect(reloaded.mediaOptions()).toMatchObject({ twitchDirectSegments: false, youtubePreferLowBitrate: false, youtubeForceIpv4: true })
 
-    await reloaded.patch({ media: { twitchDirectSegments: false, youtubePreferLowBitrate: false, youtubeForceIpv4: false } })
+    await reloaded.patch({ media: { twitchDirectSegments: true, youtubePreferLowBitrate: true, youtubeForceIpv4: false } })
     expect(reloaded.mediaOptions()).toEqual(DEFAULT_MEDIA_NETWORK)
     const cleared = JSON.parse(await readFile(path.join(location, 'network-preferences.json'), 'utf8'))
-    expect('twitchDirectSegments' in cleared.media).toBe(false)
-    expect('youtubePreferLowBitrate' in cleared.media).toBe(false)
     expect('youtubeForceIpv4' in cleared.media).toBe(false)
     expect(await readdir(location)).toEqual(['network-preferences.json'])
   })
@@ -966,8 +966,80 @@ describe('persistent domestic network preferences', () => {
       allowPrivate: false,
       verifyTls: true,
       verifyProxyTls: true,
+      twitchDirectSegments: false,
       youtubePreferLowBitrate: true,
     })
-    expect(loaded.mediaOptions().twitchDirectSegments).toBeUndefined()
+  })
+
+  it('preserves saved encrypted platform proxies when platformProxyEnabled is toggled off and does not re-enable on corrupt core recovery', async () => {
+    const location = await directory()
+    const { protection } = makeProtection('p1:')
+    const prefs = await NetworkPreferences.open(location, { protection })
+    await prefs.patch({
+      media: {
+        routing: 'platform',
+        platformProxyEnabled: true,
+        youtubeProxyUrl: 'http://yt-user:yt-pass@127.0.0.1:7891',
+        twitchProxyUrl: 'socks5://127.0.0.1:7892',
+      },
+    })
+
+    // Toggling off sends only platformProxyEnabled: false, preserves encrypted proxy on disk, and stops routing through it.
+    const disabledState = await prefs.patch({ media: { platformProxyEnabled: false } })
+    expect(disabledState.media?.platformProxyEnabled).toBe(false)
+    expect(disabledState.media?.youtubeProxyUrl).toBe('[已保存凭据] http://127.0.0.1:7891')
+    expect(disabledState.media?.twitchProxyUrl).toBe('socks5://127.0.0.1:7892')
+
+    const reloaded = await NetworkPreferences.open(location, { protection })
+    expect(reloaded.mediaOptions().platformProxyEnabled).toBe(false)
+    expect(reloaded.mediaOptions().youtubeProxyUrl).toBe('http://yt-user:yt-pass@127.0.0.1:7891')
+    const policy = new NetworkPolicy(async () => 'PROXY 127.0.0.1:9999', reloaded.domesticRouting, Date.now, 15_000, undefined, reloaded.mediaOptions, reloaded.unavailableCredentials)
+    await expect(policy.mediaContext('youtube').route('https://www.youtube.com/')).resolves.toEqual({ kind: 'http', proxyUrl: 'http://127.0.0.1:9999/' })
+    await expect(policy.mediaContext('twitch').route('https://gql.twitch.tv/')).resolves.toEqual({ kind: 'http', proxyUrl: 'http://127.0.0.1:9999/' })
+
+    // Corrupt a sibling core field while platformProxyEnabled is false: recovery must NOT re-enable the decrypted platform proxy.
+    const parsed = JSON.parse(await readFile(path.join(location, 'network-preferences.json'), 'utf8'))
+    parsed.media.requestTimeoutMs = -1
+    await writeFile(path.join(location, 'network-preferences.json'), JSON.stringify(parsed))
+    const recovered = await NetworkPreferences.open(location, { protection })
+    expect(recovered.mediaOptions().platformProxyEnabled).toBe(false)
+    expect(recovered.mediaOptions().youtubeProxyUrl).toBe('http://yt-user:yt-pass@127.0.0.1:7891')
+    const recoveredPolicy = new NetworkPolicy(async () => 'PROXY 127.0.0.1:9999', recovered.domesticRouting, Date.now, 15_000, undefined, recovered.mediaOptions, recovered.unavailableCredentials)
+    await expect(recoveredPolicy.mediaContext('youtube').route('https://www.youtube.com/')).resolves.toEqual({ kind: 'http', proxyUrl: 'http://127.0.0.1:9999/' })
+
+    // Re-enabling restores the saved encrypted proxy immediately.
+    await recovered.patch({ media: { platformProxyEnabled: true } })
+    await expect(recoveredPolicy.mediaContext('youtube').route('https://www.youtube.com/')).resolves.toEqual({ kind: 'http', proxyUrl: 'http://yt-user:yt-pass@127.0.0.1:7891/' })
+  })
+
+  it('bypasses undecryptable platform proxies when platformProxyEnabled is false while still protecting sourceRules and custom proxies', async () => {
+    const location = await directory()
+    const key1 = makeProtection('k1:')
+    const key2 = makeProtection('k2:')
+    const prefs = await NetworkPreferences.open(location, { protection: key1.protection })
+    await prefs.patch({
+      media: {
+        routing: 'platform',
+        platformProxyEnabled: false,
+        youtubeProxyUrl: 'http://yt:secret@127.0.0.1:7891',
+      },
+      sourceRules: {
+        upsert: [{ origin: 'https://locked.invalid', headers: { Authorization: 'Bearer token' }, verifyTls: true, verifyProxyTls: true }],
+        remove: [],
+      },
+    })
+
+    const locked = await NetworkPreferences.open(location, { protection: key2.protection })
+    const policy = new NetworkPolicy(async () => 'PROXY 127.0.0.1:9999', locked.domesticRouting, Date.now, 15_000, undefined, locked.mediaOptions, locked.unavailableCredentials)
+    // Platform proxy is explicitly disabled, so YouTube falls through to system proxy.
+    await expect(policy.mediaContext('youtube').route('https://www.youtube.com/')).resolves.toEqual({ kind: 'http', proxyUrl: 'http://127.0.0.1:9999/' })
+    // Source-rule header protection remains strictly enforced!
+    await expect(policy.mediaContext('direct').route('https://locked.invalid/live.m3u8'))
+      .rejects.toMatchObject({ failure: { code: 'network-credentials-unavailable' } })
+
+    // Re-enabling platformProxyEnabled immediately re-engages fail-closed credential protection without clobbering envelope.
+    await locked.patch({ media: { platformProxyEnabled: true } })
+    await expect(policy.mediaContext('youtube').route('https://www.youtube.com/'))
+      .rejects.toMatchObject({ failure: { code: 'network-credentials-unavailable' } })
   })
 })

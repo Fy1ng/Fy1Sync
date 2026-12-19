@@ -13,7 +13,7 @@ import { assertRegularPath, containedPath, powershellEnvironment } from './priva
 import type { EmbeddedLoginDriver } from './embeddedLoginContracts'
 import { diagnosticDetails } from '../server/errorDetails'
 import { douyinCookieFingerprint, parseDouyinSigningSnapshot, type DouyinSigningLookup, type DouyinSigningMaterial, type DouyinSigningSnapshot } from '../server/douyin/signingMaterial'
-import { proxyUrlHasCredentials, validMediaProxyUrl, type MediaNetworkOptions } from '../server/mediaNetworkOptions'
+import { activePlatformProxyUrl, proxyUrlHasCredentials, validMediaProxyUrl, type MediaNetworkOptions } from '../server/mediaNetworkOptions'
 import type { DouyinSigningStore } from './douyinSigningStore'
 import type { YouTubeCookieRotatorLike } from './youtubeCookieRotator'
 
@@ -480,12 +480,9 @@ export function resolveLoginBrowserProxy(
 ): LoginBrowserProxy | undefined {
   if (platform !== 'youtube' && platform !== 'twitch') return undefined
   if (media.routing === 'direct') return { kind: 'direct' }
-  const platformProxy = platform === 'youtube' ? media.youtubeProxyUrl : media.twitchProxyUrl
   const explicit = media.routing === 'custom'
     ? media.proxyUrl
-    : media.routing === 'platform' && platformProxy
-      ? platformProxy
-      : undefined
+    : activePlatformProxyUrl(media, platform)
   if (explicit === undefined) return undefined
   if (!validMediaProxyUrl(explicit) || proxyUrlHasCredentials(explicit)) return { kind: 'unsupported' }
   return { kind: 'proxy', proxyUrl: explicit }

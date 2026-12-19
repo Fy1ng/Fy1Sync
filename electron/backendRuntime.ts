@@ -4,7 +4,8 @@ import type { Acquisition } from './acquisition'
 import { StreamSessions } from './streamSessions'
 import { isStreamId, type StreamId } from './streamIdentity'
 import { PipManager, type PipWindowPort } from './pipManager'
-import { MediaCapture, encodeGifWithFfmpeg, type CaptureSettings } from './mediaCapture'
+import { MediaCapture, encodeGifWithFfmpeg, saveFileAtomically, type CaptureDestinationKind, type CaptureSettings } from './mediaCapture'
+import { RecordingManager, RecordingError, type RecordingBufferSource } from './recordingManager'
 import { AppUpdateService, type AppUpdateSource } from './appUpdateService'
 import { AutomationManager, type AutomationStorage } from './automationManager'
 import type { ActivityPreferencesStore } from './activityPreferences'
@@ -77,11 +78,12 @@ export interface BackendRuntimeOptions {
   maxExtraStreams?: number | (() => number)
   updateSource?: AppUpdateSource | null
   createPipWindow: () => PipWindowPort
-  chooseCaptureDestination: (kind: 'png' | 'gif') => Promise<string | null>
+  chooseCaptureDestination: (kind: CaptureDestinationKind, defaultFileName?: string) => Promise<string | null>
+  chooseCaptureDirectory?: () => Promise<string | null>
   validatePng: (bytes: Buffer) => boolean
   ffmpegPath: () => Promise<string>
   ffprobePath?: () => Promise<string>
-  buffer?: CastBufferSource
+  buffer?: CastBufferSource & Partial<Pick<RecordingBufferSource, 'acquireFileLease'>>
   openExternal: (url: string) => Promise<void>
   notifyLive: (event: DouyuLiveNotification) => void
   notifySavedRoomLive?: (event: SavedRoomLiveEvent) => void
@@ -208,7 +210,7 @@ export function createBackendRuntime(options: BackendRuntimeOptions) {
   try {
     captureStore = new PrivateJsonStore<CaptureSettings>(options.userDataDir, 'capture/settings.json')
     capture = new MediaCapture({ root: options.userDataDir, load: () => captureStore!.load(), save: value => captureStore!.save(value),
-      chooseDestination: options.chooseCaptureDestination, validatePng: options.validatePng,
+      chooseDestination: options.chooseCaptureDestination, chooseDirectory: options.chooseCaptureDirectory, validatePng: options.validatePng,
       encode: async (input, signal) => encodeGifWithFfmpeg(await options.ffmpegPath(), input, signal) })
   } catch (error) {
     const backup = captureStore?.quarantineCorrupt() ?? null
@@ -221,10 +223,38 @@ export function createBackendRuntime(options: BackendRuntimeOptions) {
         captureStore.save(value)
       },
       chooseDestination: options.chooseCaptureDestination,
+      chooseDirectory: options.chooseCaptureDirectory,
       validatePng: options.validatePng,
       encode: async (input, signal) => encodeGifWithFfmpeg(await options.ffmpegPath(), input, signal),
     })
   }
+  const recordingBufferSource: RecordingBufferSource | undefined = options.buffer
+    ? {
+        snapshot: role => options.buffer!.snapshot(role),
+        subscribeSnapshots: listener => options.buffer!.subscribeSnapshots(listener),
+        acquireFileLease: options.buffer.acquireFileLease
+          ? (dir, uris) => options.buffer!.acquireFileLease!(dir, uris)
+          : (dir, uris) => ({ directory: dir, uris, release: () => {} }),
+      }
+    : undefined
+  const recording = recordingBufferSource
+    ? new RecordingManager({
+        root: options.userDataDir,
+        bufferSource: recordingBufferSource,
+        ffmpegPath: options.ffmpegPath,
+        ffprobePath: options.ffprobePath ?? options.ffmpegPath,
+        chooseDestination: defaultName => options.chooseCaptureDestination('mp4', defaultName),
+        saveFileAtomically,
+        isCaptureEnabled: () => capture.isEnabled(),
+        isShuttingDown: () => capture.isShuttingDown(),
+        hasOtherActiveCapture: () => capture.hasActiveDirectCapture(),
+        getPreferences: () => capture.preferences(),
+        onChange: () => {
+          if (!lifetime.signal.aborted) api.publish({ topic: 'capture', data: capture.state() })
+        },
+      })
+    : undefined
+  if (recording) capture.attachRecordingManager(recording)
   const update = new AppUpdateService({ currentVersion: appPackage.version, source: options.updateSource ?? null })
   const insightsGateway = new DouyuInsightsGateway({ proxy: options.proxy, cookieHeader })
   const insights = new DouyuInsightsService({ gateway: insightsGateway, onNotification: options.notifyLive })
@@ -504,11 +534,57 @@ export function createBackendRuntime(options: BackendRuntimeOptions) {
     },
     getCaptureState: args => { noArgs(args); return capture.state() },
     setCaptureEnabled: args => { fields(args, ['enabled']); return captureChanged(() => capture.configure(args.enabled)) },
+    setCapturePreferences: args => captureChanged(() => capture.configurePreferences(args)),
+    chooseCaptureSaveDirectory: args => { noArgs(args); return capture.chooseSaveDirectory() },
     savePlaybackScreenshot: args => { fields(args, ['png']); return capture.screenshot(args.png) },
-    beginGifRecording: args => capture.begin(args),
-    appendGifFrame: args => { fields(args, ['id', 'index', 'png']); return capture.append(string(args.id, 128), args.index, args.png) },
-    finishGifRecording: args => captureChanged(() => capture.finish(string(fields(args, ['id']).id, 128))),
-    cancelGifRecording: args => captureChanged(() => capture.cancel(string(fields(args, ['id']).id, 128))),
+    beginGifRecording: (args, context) => captureChanged(() => capture.begin(args, context.senderId)),
+    appendGifFrame: (args, context) => { fields(args, ['id', 'index', 'png']); return capture.append(string(args.id, 128), args.index, args.png, context.senderId) },
+    finishGifRecording: (args, context) => captureChanged(() => capture.finish(string(fields(args, ['id']).id, 128), context.senderId)),
+    cancelGifRecording: (args, context) => captureChanged(() => capture.cancel(string(fields(args, ['id']).id, 128), context.senderId)),
+    beginVideoRecording: (args, context) => captureChanged(() => capture.beginVideo(args, context.senderId)),
+    appendVideoChunk: (args, context) => {
+      const value = fields(args, ['id', 'index', 'chunk'])
+      return capture.appendVideoChunk(string(value.id, 128), value.index as number, value.chunk as Uint8Array, context.senderId)
+    },
+    finishVideoRecording: (args, context) => captureChanged(() => capture.finishVideo(string(fields(args, ['id']).id, 128), context.senderId)),
+    cancelVideoRecording: (args, context) => captureChanged(() => capture.cancelVideo(string(fields(args, ['id']).id, 128), context.senderId)),
+    startCacheRecording: (args, context) => {
+      if (!recording) throw new RecordingError('buffer-unavailable')
+      return captureChanged(() => recording.startRecording(args ?? {}, context.senderId))
+    },
+    createReplayClip: (args, context) => {
+      if (!recording) throw new RecordingError('buffer-unavailable')
+      const value = fields(args, ['seconds'], ['anchors', 'cameraCrop', 'cameraWindow', 'preferences'])
+      return captureChanged(() => recording.createReplayClip(value as unknown as Parameters<RecordingManager['createReplayClip']>[0], context.senderId))
+    },
+    stopCacheRecording: (args, context) => {
+      if (!recording) throw new RecordingError('buffer-unavailable')
+      const value = fields(args, ['id'], ['anchors'])
+      return captureChanged(() => recording.stopRecording({ id: string(value.id, 128), anchors: value.anchors as Parameters<RecordingManager['stopRecording']>[0]['anchors'] }, context.senderId))
+    },
+    getRecordingPreviewFrames: (args, context) => {
+      if (!recording) throw new RecordingError('buffer-unavailable')
+      const value = fields(args, ['id', 'timeSeconds'])
+      if (typeof value.timeSeconds !== 'number' || !Number.isFinite(value.timeSeconds) || value.timeSeconds < 0) {
+        throw new FeatureApiError('invalid-arguments')
+      }
+      return recording.getPreviewFrames(string(value.id, 128), value.timeSeconds, context.senderId)
+    },
+    exportCacheRecording: (args, context) => {
+      if (!recording) throw new RecordingError('buffer-unavailable')
+      const value = fields(args, ['id', 'overrides'])
+      return captureChanged(() => recording.exportRecording(string(value.id, 128), value.overrides as Parameters<RecordingManager['exportRecording']>[1], context.senderId))
+    },
+    cancelCacheRecordingExport: (args, context) => {
+      if (!recording) throw new RecordingError('buffer-unavailable')
+      const value = fields(args, ['id'])
+      return captureChanged(() => recording.cancelExport(string(value.id, 128), context.senderId))
+    },
+    discardCacheRecording: (args, context) => {
+      if (!recording) throw new RecordingError('buffer-unavailable')
+      const value = fields(args, ['id'])
+      return captureChanged(() => recording.discardJob(string(value.id, 128), context.senderId))
+    },
     getDouyuAutomations: args => { noArgs(args); return required(automations).snapshot() },
     createDouyuAutomation: args => {
       if (!args || !isDouyuAccountId(args.accountId) || !accounts().hasAccount(args.accountId)) throw new FeatureApiError('invalid-arguments')

@@ -99,6 +99,8 @@ export type DesktopService = {
 
 const MAX_INPUT_LENGTH = 8_192
 const MAX_ARGS_BYTES = 2 * 1_048_576 + 16_384
+const MAX_VIDEO_CHUNK_ARGS_BYTES = 8 * 1_048_576
+const MAX_VIDEO_CHUNK_BACKING_BYTES = 16 * 1_048_576
 const MAX_VALUE_DEPTH = 32
 
 function fail(code: string, message: string, detail?: unknown): ApiResult<never> {
@@ -123,6 +125,27 @@ function jsonData(value: unknown, seen = new Set<object>(), depth = 0): boolean 
   }
   seen.delete(value)
   return true
+}
+
+function validVideoChunkArgs(args: unknown): boolean {
+  if (!record(args) || utilTypes.isProxy(args)) return false
+  const keys = Reflect.ownKeys(args)
+  if (keys.length !== 3 || !keys.every(key => key === 'id' || key === 'index' || key === 'chunk')) return false
+  const idDesc = Object.getOwnPropertyDescriptor(args, 'id')
+  const indexDesc = Object.getOwnPropertyDescriptor(args, 'index')
+  const chunkDesc = Object.getOwnPropertyDescriptor(args, 'chunk')
+  if (!idDesc || !('value' in idDesc) || !indexDesc || !('value' in indexDesc) || !chunkDesc || !('value' in chunkDesc)) return false
+  const { value: id } = idDesc
+  const { value: index } = indexDesc
+  const { value: chunk } = chunkDesc
+  if (typeof id !== 'string' || id.length < 1 || id.length > 128) return false
+  if (typeof index !== 'number' || !Number.isSafeInteger(index) || index < 0) return false
+  if (!utilTypes.isUint8Array(chunk) || utilTypes.isProxy(chunk)) return false
+  const proto = Object.getPrototypeOf(chunk)
+  if (proto !== Uint8Array.prototype && !Buffer.isBuffer(chunk)) return false
+  return chunk.byteLength >= 1
+    && chunk.byteLength <= MAX_VIDEO_CHUNK_ARGS_BYTES
+    && chunk.buffer.byteLength <= MAX_VIDEO_CHUNK_BACKING_BYTES
 }
 
 function fields(args: unknown, required: string[], optional: string[] = []): args is Record<string, unknown> {
@@ -260,6 +283,11 @@ export function createDesktopService(deps: DesktopServiceDeps): DesktopService {
       if (disposed) return fail('service-closed', '本地服务已关闭')
       if (typeof method !== 'string') return fail('not-found', '未知本地接口')
       try {
+        if (method === 'appendVideoChunk') {
+          if (!validVideoChunkArgs(args)) return fail('invalid-arguments', '接口参数必须是有效的数据对象')
+          if (deps.features?.has(method)) return deps.features.invoke(method, args, context)
+          return fail('not-found', '未知本地接口')
+        }
         if (!jsonData(args)) return fail('invalid-arguments', '接口参数必须是有效的数据对象')
         const serialized = JSON.stringify(args)
         const argumentLimit = method === 'savePlaybackScreenshot' || method === 'appendGifFrame' ? 12 * 1_048_576 : MAX_ARGS_BYTES

@@ -89,6 +89,8 @@ const STRICT_RECOVERY_MEDIA: Readonly<MediaNetworkOptions> = Object.freeze({
   allowPrivate: false,
   verifyTls: true,
   verifyProxyTls: true,
+  twitchDirectSegments: false,
+  youtubePreferLowBitrate: false,
 })
 
 const EMPTY_UNAVAILABLE_CREDENTIALS: Readonly<UnavailableMediaCredentials> = Object.freeze({
@@ -455,6 +457,16 @@ function recoverPersistedV2Media(rawMedia: Record<string, unknown>): { validCore
       }
     }
     for (const key of OPTIONAL_MEDIA_BOOLEAN_KEYS) {
+      if (key === 'platformProxyEnabled') {
+        if (typeof safeRaw[key] === 'boolean') media[key] = safeRaw[key]
+        else if (Object.hasOwn(safeRaw, key)) media[key] = false
+        continue
+      }
+      if (key === 'twitchDirectSegments' || key === 'youtubePreferLowBitrate') {
+        if (typeof safeRaw[key] === 'boolean') media[key] = safeRaw[key]
+        else if (Object.hasOwn(safeRaw, key)) media[key] = false
+        continue
+      }
       if (safeRaw[key] === true) {
         media[key] = true
       }
@@ -464,6 +476,15 @@ function recoverPersistedV2Media(rawMedia: Record<string, unknown>): { validCore
 
   // Corrupted core recovery: never silently relax enabled TLS/private protections or source-level TLS overrides.
   const conservative: MediaNetworkOptions = { ...DEFAULT_MEDIA_NETWORK }
+  if (typeof safeRaw.platformProxyEnabled === 'boolean') {
+    conservative.platformProxyEnabled = safeRaw.platformProxyEnabled
+  } else if (Object.hasOwn(safeRaw, 'platformProxyEnabled')) {
+    conservative.platformProxyEnabled = false
+  }
+  for (const key of ['twitchDirectSegments', 'youtubePreferLowBitrate'] as const) {
+    if (typeof safeRaw[key] === 'boolean') conservative[key] = safeRaw[key]
+    else if (Object.hasOwn(safeRaw, key)) conservative[key] = false
+  }
   if (safeRaw.allowPrivate === false || (Object.hasOwn(safeRaw, 'allowPrivate') && typeof safeRaw.allowPrivate !== 'boolean')) {
     conservative.allowPrivate = false
   }

@@ -1,5 +1,6 @@
 import { systemProxyMode } from './systemProxy'
 import { DEBUG_BUILD } from '../src/core/buildMode'
+import { isPlatformProxyEnabled } from '../server/mediaNetworkOptions'
 import { NetworkPolicy, installNetworkPolicy } from '../server/networkPolicy'
 import { createDirectIpv4Controller, runWithDirectIpv4Fallback } from '../server/directIpv4Probe'
 import { createSystemCaController, installNodeSystemCaCertificates } from '../server/systemCa'
@@ -31,7 +32,7 @@ import { formatWindowTitle, getWindowState, resolveWindowMode, resolveWindowTitl
 import { applicationMenu, mainWindowChrome } from './applicationMenu'
 import { installContextMenu } from './contextMenu'
 import { LocalLoginCard } from './loginCardView'
-import { ApplicationLifecycle, ProcessExitCoordinator, createStartupFailureReporter } from './applicationLifecycle'
+import { ApplicationLifecycle, ProcessExitCoordinator, createRestartApplicationHandler, createStartupFailureReporter } from './applicationLifecycle'
 import { createWorkspaceHandlers, stopPlayerConnections, WindowWorkspace, type ManagedWindowPort } from './windowWorkspace'
 import { BufferManager } from './bufferManager'
 import { pullAdaptive, AdaptivePullError } from './adaptivePuller'
@@ -580,7 +581,8 @@ async function start(): Promise<void> {
       const unavailable = preferences.unavailableCredentials()
       const platformProxyKey = platform === 'youtube' ? 'youtubeProxyUrl' : 'twitchProxyUrl'
       if ((media.routing === 'custom' && (unavailable.all || unavailable.proxyKeys.includes('proxyUrl')))
-        || (media.routing === 'platform' && (unavailable.all || unavailable.proxyKeys.includes(platformProxyKey)))) {
+        || (media.routing === 'platform' && isPlatformProxyEnabled(media, unavailable.proxyKeys)
+          && (unavailable.all || unavailable.proxyKeys.includes(platformProxyKey)))) {
         return { kind: 'unsupported' }
       }
       return resolveLoginBrowserProxy(media, platform)
@@ -1142,14 +1144,30 @@ async function start(): Promise<void> {
     ffprobePath: () => locateTool('ffprobe', toolSettings, process.env, toolContext),
     buffer,
     validatePng: bytes => { const value = nativeImage.createFromBuffer(bytes); return !value.isEmpty() },
-    chooseCaptureDestination: async kind => {
+    chooseCaptureDestination: async (kind, defaultFileName) => {
       const scope = senderContext.getStore()
       const owner = resolveOwnerWindow(scope)
       if (scope !== undefined && !owner) return null
-      const dialogOptions = { title: kind === 'png' ? '保存播放截图' : '保存 GIF',
-        defaultPath: `Fy1Sync-${Date.now()}.${kind}`, filters: [{ name: kind.toUpperCase(), extensions: [kind] }] }
+      const title = kind === 'png' ? '保存播放截图' : kind === 'gif' ? '保存 GIF' : '保存录屏'
+      const filterName = kind === 'mp4' ? 'MP4 视频' : kind === 'webm' ? 'WebM 视频' : kind.toUpperCase()
+      const dialogOptions = { title,
+        defaultPath: defaultFileName && !defaultFileName.includes('/') && !defaultFileName.includes('\\')
+          ? defaultFileName
+          : `Fy1Sync-${Date.now()}.${kind}`,
+        filters: [{ name: filterName, extensions: [kind] }] }
       const result = owner ? await dialog.showSaveDialog(owner, dialogOptions) : await dialog.showSaveDialog(dialogOptions)
       return result.canceled || !result.filePath ? null : result.filePath
+    },
+    chooseCaptureDirectory: async () => {
+      const scope = senderContext.getStore()
+      const owner = resolveOwnerWindow(scope)
+      if (scope !== undefined && !owner) return null
+      const dialogOptions = {
+        title: '选择录屏默认保存文件夹',
+        properties: ['openDirectory', 'createDirectory'] as Array<'openDirectory' | 'createDirectory'>,
+      }
+      const result = owner ? await dialog.showOpenDialog(owner, dialogOptions) : await dialog.showOpenDialog(dialogOptions)
+      return result.canceled || !result.filePaths?.[0] ? null : result.filePaths[0]
     },
     openExternal: url => shell.openExternal(url),
     notifyLive: event => {
@@ -1447,6 +1465,17 @@ async function start(): Promise<void> {
     showItemInFolder: target => shell.showItemInFolder(target),
     openPath: target => shell.openPath(target),
   }))
+  features.register('restartApplication', createRestartApplicationHandler({
+    isPrimary: id => workspace.isPrimarySender(id),
+    isQuitting: () => quitting,
+    hasActiveCapture: () => Boolean(backend?.capture.hasActiveWork()),
+    exitCoordinator,
+    quit: () => app.quit(),
+    onRequested: () => {
+      backend?.capture.beginShutdown()
+      crashLogger.info('user-application-restart-requested', { reason: 'decoder-preferences' })
+    },
+  }))
   const service = createDesktopService({
     dataDir: process.env.STREAM_SYNC_DATA_DIR || userDataDir, proxy, relay, resolveDouyuRoom: roomResolver.resolve, resolveHuyaRoom,
     registerMedia: (url, access, headers) => media.register(url, headers, undefined, access), acquisition, decoderPreferences: effectiveDecoderPreferences, hardwareAcceleration, networkPreferences: preferences, tools, diagnostics, douyuAccounts, douyuTasks, douyuRenewal,
@@ -1612,7 +1641,11 @@ async function start(): Promise<void> {
       },
     } : {}),
     windowForContents: sender => BrowserWindow.fromWebContents(sender),
-    onWindowReleased: id => { backend?.watch.releaseSender(id); platformRooms?.releaseSender(id) },
+    onWindowReleased: id => {
+      backend?.watch.releaseSender(id)
+      platformRooms?.releaseSender(id)
+      void backend?.capture.releaseSender(id).catch(() => {})
+    },
     onMainRoomChanged: room => platformRooms?.select(room),
     resolveBilibiliRoom: async room => {
       if (bilibiliSendFixture?.enabled) return bilibiliSendFixture.resolveRoomNumber(room)
@@ -2146,10 +2179,19 @@ async function start(): Promise<void> {
     bufferDiagnostics: () => bufferDiagnostics,
     adaptiveStats: () => adaptiveStats,
     // A fixed fixture capability exists only in the main-process E2E harness.
-    bufferFixture: (options?: { lowLatency?: boolean; useUserDataFlv?: boolean }) => buffer.start('official', async () => ({
+    bufferFixture: (options?: {
+      role?: 'official' | 'commentary'
+      source?: 'official' | 'commentary' | 'commentary-hls'
+      lowLatency?: boolean
+      useUserDataFlv?: boolean
+    }) => buffer.start(options?.role ?? 'official', async () => ({
       url: pathToFileURL(options?.useUserDataFlv
         ? join(app.getPath('userData'), 'llhls-e2e-fixture.flv')
-        : join(clientDir, 'test-sources/commentary-hls/index.m3u8')).href,
+        : options?.source === 'official'
+          ? join(clientDir, 'test-sources/official.mp4')
+          : options?.source === 'commentary'
+            ? join(clientDir, 'test-sources/commentary.mp4')
+            : join(clientDir, 'test-sources/commentary-hls/index.m3u8')).href,
       realtime: true,
       ...(options?.useUserDataFlv ? { inputContainer: 'flv' as const } : {}),
       ...(options?.lowLatency !== undefined ? { lowLatency: options.lowLatency } : {}),
@@ -2308,7 +2350,7 @@ if (shouldBoot) {
       await lifecycle.quit()
       if (!fatalSessionCrash) startupGuard?.markCleanExit()
       if (!fatalSessionCrash && !bootCrashObserved && coreBoot?.phase === 'verifying') {
-        if (intent?.kind === 'relaunch' && intent.reason === 'hardware-acceleration-recovery') {
+        if (intent?.kind === 'relaunch' && (intent.reason === 'hardware-acceleration-recovery' || intent.reason === 'decoder-preferences')) {
           coreBoot.markSafeRestartHandoff(app.getPath('userData'))
         } else if (intent?.kind !== 'relaunch') {
           coreBoot.markCleanClose()

@@ -28,6 +28,7 @@ const invoke = vi.fn(async (method: string): Promise<unknown> => {
       repeatMinutes: null, createdAt: 1, status: 'paused', reason: null, lastRunAt: null, nextRunAt: null, lastResult: null,
     })) } }
   if (method === 'login' || method === 'loginDouyuAccount') return { ok: false, code: 'login-cancelled', message: '已取消登录' }
+  if (method === 'getCaptureState') return { ok: true, value: { settings: { enabled: false }, recordings: [], videoRecordings: [] } }
   return { ok: true, value: {} }
 })
 
@@ -72,7 +73,7 @@ function shortcutRow(action: string): ReturnType<typeof within> {
 }
 
 describe('playback diagnostics settings', () => {
-  it('shows stall summaries in general tools and consolidates feedback export into About', async () => {
+  it('shows stall summaries in 关于与维护, collapses feedback by default, and auto-expands feedback on jump', async () => {
     const current = new Session({ createSampler: () => null })
     sessions.push(current)
     const initial = current.snapshot
@@ -112,28 +113,33 @@ describe('playback diagnostics settings', () => {
     try {
       mount(null, current)
       expect(screen.queryByText(/最近卡顿/)).toBeNull()
-      generalPage('取流工具')
+      generalPage('关于与维护')
       const tools = within(screen.getByRole('region', { name: '取流工具' }))
       await tools.findByText('暂无取流工具')
+      const diagDetails = tools.getByText('组件与诊断详情').closest('details') as HTMLDetailsElement | null
+      expect(diagDetails?.open).toBe(true)
       expect(tools.getByText('画面最近卡顿').closest('div')).toHaveTextContent('2.5 秒，播放器未收到新数据')
       expect(tools.getByText('解说最近卡顿').closest('div')).toHaveTextContent('4.1 秒（尚未恢复），已收到数据但画面未更新')
       expect(tools.queryByRole('button', { name: '导出诊断报告' })).toBeNull()
       expect(tools.queryByRole('button', { name: '导出播放诊断' })).toBeNull()
-      generalPage('关于')
-      const feedback = within(screen.getAllByRole('region', { name: '反馈问题' })[0]!)
-      expect(await feedback.findByLabelText('反馈内容预览')).toHaveTextContent('Fy1Sync: 0.9.0')
-      expect(feedback.getByRole('button', { name: '在 GitHub 上反馈' })).toBeEnabled()
-      generalPage('对齐')
+
+      const feedbackSection = within(screen.getByRole('region', { name: '反馈问题' }))
+      const feedbackDetails = feedbackSection.getByText('展开反馈表单与脱敏诊断日志').closest('details') as HTMLDetailsElement | null
+      expect(feedbackDetails?.open).toBe(false)
+      expect(feedbackSection.queryByLabelText('反馈内容预览')).toBeNull()
+
+      generalPage('播放与对齐')
       expect(screen.queryByText(/最近卡顿/)).toBeNull()
       section('账号')
       fireEvent.click(screen.getByRole('button', { name: '反馈问题' }))
       const jumpedFeedback = within(screen.getAllByRole('region', { name: '反馈问题' })[0]!)
       expect(await jumpedFeedback.findByLabelText('反馈内容预览')).toHaveTextContent('Fy1Sync: 0.9.0')
+      expect(jumpedFeedback.getByRole('button', { name: '在 GitHub 上反馈' })).toBeEnabled()
       // One-shot jump does not replay after switching to another general sub-page and returning to 通用.
-      generalPage('对齐')
+      generalPage('播放与对齐')
       section('账号')
       section('通用')
-      expect(screen.getByRole('region', { name: '对齐' })).toBeInTheDocument()
+      expect(screen.getByRole('region', { name: '画质' })).toBeInTheDocument()
     } finally {
       if (fallbackInvoke) invoke.mockImplementation(fallbackInvoke)
     }
@@ -142,6 +148,12 @@ describe('playback diagnostics settings', () => {
   it('attaches and clears triggering error context when Settings opens directly to feedback', async () => {
     const fallbackInvoke = invoke.getMockImplementation()
     invoke.mockImplementation(async (method: string) => {
+      if (method === 'getToolsStatus') {
+        return { ok: true, value: {
+          tools: [], fixturesAvailable: false, provider: { available: true, source: 'bundled' },
+          update: { phase: 'idle', message: '', downloadedBytes: 0, totalBytes: 0 },
+        } }
+      }
       if (method === 'getOnlineUpdateState') {
         return { ok: true, value: {
           phase: 'idle', source: 'gitcode', availableSources: ['gitcode', 'github'], currentAppVersion: '0.9.0',
@@ -197,12 +209,10 @@ describe('playback diagnostics settings', () => {
 })
 
 describe('player shortcut settings', () => {
-  it('lists all fifteen player actions after the alignment tab and shows linked-seek guidance and steps', async () => {
+  it('lists all fifteen player actions across the four simplified general tabs with fixed default steps', () => {
     mount()
     const tabs = within(screen.getByRole('tablist', { name: '通用' })).getAllByRole('tab')
-    expect(tabs.slice(0, 4).map(tab => tab.textContent)).toEqual(['对齐', '画质', '快捷键', '网络'])
-    await act(async () => { fireEvent.click(screen.getByRole('radio', { name: '10 秒' })) })
-    await act(async () => { fireEvent.click(screen.getByRole('radio', { name: '0.25 秒' })) })
+    expect(tabs.map(tab => tab.textContent)).toEqual(['播放与对齐', '录制与截图', '网络', '快捷键', '关于与维护'])
     generalPage('快捷键')
     expect(screen.getByRole('switch', { name: '启用快捷键' })).toBeChecked()
     expect(screen.getByText(/同步后退／前进会保持两路相对同步一起回看或前进/)).toBeInTheDocument()
@@ -222,8 +232,8 @@ describe('player shortcut settings', () => {
       expect(shortcutRow(action).getByText('Shift：30 秒')).toBeInTheDocument()
     }
     for (const action of ['回退画面', '回退解说']) {
-      expect(shortcutRow(action).getByText('10 秒')).toBeInTheDocument()
-      expect(shortcutRow(action).getByText('Shift：0.25 秒')).toBeInTheDocument()
+      expect(shortcutRow(action).getByText('5 秒')).toBeInTheDocument()
+      expect(shortcutRow(action).getByText('Shift：0.5 秒')).toBeInTheDocument()
     }
   })
 
@@ -276,7 +286,7 @@ describe('player shortcut settings', () => {
 
   it('clears individual keys, accepts two distinct keys, toggles shortcuts on/off and restores defaults immediately', async () => {
     const { session } = mount()
-    await act(async () => session.updateSettings({ largeStepSeconds: 10 }))
+    await act(async () => session.updateSettings({ bufferRetentionSeconds: 300 }))
     generalPage('快捷键')
     const toggle = screen.getByRole('switch', { name: '启用快捷键' })
     expect(toggle).toBeChecked()
@@ -301,7 +311,7 @@ describe('player shortcut settings', () => {
     expect(loadSettings().shortcuts.nudgeBack).toEqual(['KeyJ', 'KeyK'])
     expect(row.queryByRole('button', { name: /添加按键/ })).not.toBeInTheDocument()
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: '恢复默认' })) })
-    expect(loadSettings()).toMatchObject({ shortcuts: DEFAULT_SETTINGS.shortcuts, largeStepSeconds: 10 })
+    expect(loadSettings()).toMatchObject({ shortcuts: DEFAULT_SETTINGS.shortcuts, bufferRetentionSeconds: 300 })
     expect(row.getByRole('button', { name: '回退画面：修改 ,' })).toBeInTheDocument()
   })
 
@@ -418,8 +428,11 @@ describe('account logout confirmation', () => {
 
 const networkPreferences: NetworkPreferenceState = { domesticRouting: 'direct', systemProxy: { type: 'direct' }, media: { ...DEFAULT_MEDIA_NETWORK } }
 
-async function mountNetwork(onClose: () => void = () => {}): Promise<ReturnType<typeof mount>> {
-  vi.spyOn(apiClient, 'getNetworkPreferences').mockResolvedValue({ ok: true, value: networkPreferences })
+async function mountNetwork(
+  onClose: () => void = () => {},
+  initial: NetworkPreferenceState = networkPreferences,
+): Promise<ReturnType<typeof mount>> {
+  vi.spyOn(apiClient, 'getNetworkPreferences').mockResolvedValue({ ok: true, value: initial })
   const view = mount(null, undefined, onClose)
   generalPage('网络')
   await screen.findByRole('combobox', { name: '取流连接方式' })
@@ -456,7 +469,7 @@ describe('network settings simplified auto-save', () => {
     expect(await screen.findByRole('combobox', { name: '取流连接方式' })).toHaveValue('platform')
   })
 
-  it('omits removed experimental/TLS/numeric/source-rule/save controls and collapses advanced switches under 高级选项', async () => {
+  it('omits removed experimental/TLS/numeric/source-rule/save/advanced controls, merges platform proxy into routing select, and defaults traffic-saving switches ON', async () => {
     await mountNetwork()
     expect(screen.queryByRole('button', { name: '保存取流网络设置' })).toBeNull()
     expect(screen.queryByRole('button', { name: '放弃改动' })).toBeNull()
@@ -466,28 +479,140 @@ describe('network settings simplified auto-save', () => {
     expect(screen.queryByRole('spinbutton', { name: '请求超时秒数' })).toBeNull()
     expect(screen.queryByRole('spinbutton', { name: '重定向次数' })).toBeNull()
     expect(screen.queryByRole('textbox', { name: '来源地址' })).toBeNull()
+    expect(screen.queryByText('高级选项')).toBeNull()
+    expect(screen.queryByText(/修改自动保存/)).toBeNull()
+    expect(screen.queryByText('已自动保存')).toBeNull()
+    expect(screen.queryByRole('switch', { name: /^代理连接失败后允许直连/ })).toBeNull()
+    expect(screen.queryByRole('switch', { name: /^允许媒体访问本机和局域网/ })).toBeNull()
+    expect(screen.queryByRole('switch', { name: /^为 YouTube \/ Twitch 单独指定代理/ })).toBeNull()
+    expect(screen.queryByRole('button', { name: '恢复默认网络策略' })).toBeNull()
 
-    const summary = screen.getByText('高级选项')
-    const details = summary.closest('details') as HTMLDetailsElement | null
-    expect(details).not.toBeNull()
-    expect(details?.open).toBe(false)
-    expect(screen.getByRole('switch', { name: /^YouTube 直连强制使用 IPv4/, hidden: true })).not.toBeChecked()
-    expect(screen.getByRole('switch', { name: /^代理连接失败后允许直连/, hidden: true })).not.toBeChecked()
-    expect(screen.getByRole('switch', { name: /^允许媒体访问本机和局域网/, hidden: true })).toBeChecked()
+    const routing = screen.getByRole('combobox', { name: '取流连接方式' }) as HTMLSelectElement
+    expect(routing).toHaveValue('platform')
+    expect(Array.from(routing.options).map(option => option.value)).toEqual(['platform', 'platform-proxy', 'system', 'direct', 'custom'])
+    expect(screen.queryByRole('textbox', { name: 'YouTube 专用代理地址' })).toBeNull()
+    expect(screen.queryByRole('textbox', { name: 'Twitch 专用代理地址' })).toBeNull()
+    expect(screen.getByRole('switch', { name: /^Twitch 视频分片尝试直连/ })).toBeChecked()
+    expect(screen.getByRole('switch', { name: /^YouTube 省流编码优先/ })).toBeChecked()
+    expect(screen.getByRole('switch', { name: /^YouTube 直连强制使用 IPv4/ })).not.toBeChecked()
   })
 
-  it('toggles YouTube 直连强制使用 IPv4 inside 高级选项 and persists youtubeForceIpv4', async () => {
+  it('shows a one-click reset warning only when legacy fallbackDirect or allowPrivate differs from defaults', async () => {
+    const legacy: NetworkPreferenceState = {
+      ...networkPreferences,
+      media: { ...DEFAULT_MEDIA_NETWORK, fallbackDirect: true, allowPrivate: false },
+    }
+    const save = vi.spyOn(apiClient, 'setNetworkPreferences').mockResolvedValueOnce({
+      ok: true,
+      value: networkPreferences,
+    })
+    await mountNetwork(() => {}, legacy)
+    expect(screen.getByText(/当前沿用旧版网络策略（代理连接失败后允许直连、已禁止访问本机和局域网）/)).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: '恢复默认网络策略' }))
+    await waitFor(() => expect(save).toHaveBeenCalledExactlyOnceWith({
+      patch: { media: { fallbackDirect: false, allowPrivate: true } },
+    }))
+    await waitFor(() => expect(screen.queryByRole('button', { name: '恢复默认网络策略' })).toBeNull())
+    expect(screen.queryByText('已自动保存')).toBeNull()
+  })
+
+  it('switches between 自动分流 and 为 YouTube / Twitch 单独指定代理 while preserving saved URLs and restoring them', async () => {
+    const save = vi.spyOn(apiClient, 'setNetworkPreferences')
+    await mountNetwork()
+
+    const routing = screen.getByRole('combobox', { name: '取流连接方式' })
+    expect(routing).toHaveValue('platform')
+    expect(screen.queryByLabelText('YouTube 专用代理地址')).toBeNull()
+
+    save.mockResolvedValueOnce({
+      ok: true,
+      value: { ...networkPreferences, media: { ...DEFAULT_MEDIA_NETWORK, platformProxyEnabled: true } },
+    })
+    fireEvent.change(routing, { target: { value: 'platform-proxy' } })
+    await waitFor(() => expect(save).toHaveBeenNthCalledWith(1, { patch: { media: { platformProxyEnabled: true } } }))
+    expect(routing).toHaveValue('platform-proxy')
+    const ytInput = screen.getByRole('textbox', { name: 'YouTube 专用代理地址' })
+
+    save.mockResolvedValueOnce({
+      ok: true,
+      value: { ...networkPreferences, media: { ...DEFAULT_MEDIA_NETWORK, platformProxyEnabled: true, youtubeProxyUrl: 'http://127.0.0.1:7891' } },
+    })
+    fireEvent.change(ytInput, { target: { value: 'http://127.0.0.1:7891' } })
+    fireEvent.keyDown(ytInput, { key: 'Enter' })
+    await waitFor(() => expect(save).toHaveBeenCalledTimes(2))
+
+    // Switching back to 自动分流 sends only platformProxyEnabled: false and keeps the stored address intact.
+    save.mockResolvedValueOnce({
+      ok: true,
+      value: { ...networkPreferences, media: { ...DEFAULT_MEDIA_NETWORK, platformProxyEnabled: false, youtubeProxyUrl: 'http://127.0.0.1:7891' } },
+    })
+    fireEvent.change(routing, { target: { value: 'platform' } })
+    await waitFor(() => expect(save).toHaveBeenNthCalledWith(3, { patch: { media: { platformProxyEnabled: false } } }))
+    expect(routing).toHaveValue('platform')
+    expect(screen.queryByLabelText('YouTube 专用代理地址')).toBeNull()
+
+    // Selecting 为 YouTube / Twitch 单独指定代理 again restores the previously saved address immediately.
+    save.mockResolvedValueOnce({
+      ok: true,
+      value: { ...networkPreferences, media: { ...DEFAULT_MEDIA_NETWORK, platformProxyEnabled: true, youtubeProxyUrl: 'http://127.0.0.1:7891' } },
+    })
+    fireEvent.change(routing, { target: { value: 'platform-proxy' } })
+    await waitFor(() => expect(save).toHaveBeenNthCalledWith(4, { patch: { media: { platformProxyEnabled: true } } }))
+    expect(screen.getByRole('textbox', { name: 'YouTube 专用代理地址' })).toHaveValue('http://127.0.0.1:7891')
+  })
+
+  it('pairs routing:platform with platformProxyEnabled when switching from direct through a failed platform save, and syncs 自动分流 label with 国内平台直接连接', async () => {
+    const initial: NetworkPreferenceState = {
+      ...networkPreferences,
+      media: { ...DEFAULT_MEDIA_NETWORK, routing: 'direct', platformProxyEnabled: false },
+    }
+    let resolveFirst!: (result: { ok: false; code: string; message: string }) => void
+    let resolveSecond!: (result: { ok: true; value: NetworkPreferenceState }) => void
+    const save = vi.spyOn(apiClient, 'setNetworkPreferences')
+      .mockImplementationOnce(() => new Promise(resolve => { resolveFirst = resolve }))
+      .mockImplementationOnce(() => new Promise(resolve => { resolveSecond = resolve }))
+    await mountNetwork(() => {}, initial)
+
+    const routing = screen.getByRole('combobox', { name: '取流连接方式' }) as HTMLSelectElement
+    expect(routing.options[0]?.textContent).toBe('自动分流（国内直连，海外走系统代理）')
+
+    // Pick platform (in flight), then immediately pick platform-proxy before #1 finishes.
+    fireEvent.change(routing, { target: { value: 'platform' } })
+    fireEvent.change(routing, { target: { value: 'platform-proxy' } })
+    expect(save).toHaveBeenNthCalledWith(1, { patch: { media: { routing: 'platform' } } })
+
+    // #1 fails -> #2 MUST still carry both routing:'platform' AND platformProxyEnabled:true!
+    await act(async () => resolveFirst({ ok: false, code: 'write-failed', message: '写入失败' }))
+    await waitFor(() => expect(save).toHaveBeenCalledTimes(2))
+    expect(save).toHaveBeenNthCalledWith(2, {
+      patch: { media: { routing: 'platform', platformProxyEnabled: true } },
+    })
+    await act(async () => resolveSecond({
+      ok: true,
+      value: { ...initial, media: { ...DEFAULT_MEDIA_NETWORK, routing: 'platform', platformProxyEnabled: true } },
+    }))
+    expect(routing).toHaveValue('platform-proxy')
+
+    // Turning off 国内平台直接连接 updates the 自动分流 option label so it stays truthful.
+    save.mockResolvedValueOnce({
+      ok: true,
+      value: { ...initial, domesticRouting: 'system', media: { ...DEFAULT_MEDIA_NETWORK, routing: 'platform', platformProxyEnabled: true } },
+    })
+    fireEvent.click(screen.getByRole('switch', { name: /^国内平台直接连接/ }))
+    await waitFor(() => expect(save).toHaveBeenCalledTimes(3))
+    expect(routing.options[0]?.textContent).toBe('自动分流（已关闭国内直连，均走系统代理）')
+  })
+
+  it('toggles YouTube 直连强制使用 IPv4 directly in network settings and persists youtubeForceIpv4', async () => {
     const save = vi.spyOn(apiClient, 'setNetworkPreferences').mockResolvedValueOnce({
       ok: true,
       value: { ...networkPreferences, media: { ...DEFAULT_MEDIA_NETWORK, youtubeForceIpv4: true } },
     })
     await mountNetwork()
-    fireEvent.click(screen.getByText('高级选项'))
     const ipv4Switch = screen.getByRole('switch', { name: /^YouTube 直连强制使用 IPv4/ })
     expect(ipv4Switch).not.toBeChecked()
     fireEvent.click(ipv4Switch)
-    await screen.findByText('已自动保存')
-    expect(save).toHaveBeenCalledExactlyOnceWith({ patch: { media: { youtubeForceIpv4: true } } })
+    await waitFor(() => expect(save).toHaveBeenCalledExactlyOnceWith({ patch: { media: { youtubeForceIpv4: true } } }))
     expect(ipv4Switch).toBeChecked()
   })
 
@@ -502,6 +627,8 @@ describe('network settings simplified auto-save', () => {
     const domestic = screen.getByRole('switch', { name: /^国内平台直接连接/ })
     const twitchDirect = screen.getByRole('switch', { name: /^Twitch 视频分片尝试直连/ })
     const ytLowBitrate = screen.getByRole('switch', { name: /^YouTube 省流编码优先/ })
+    expect(twitchDirect).toBeChecked()
+    expect(ytLowBitrate).toBeChecked()
 
     // First click starts request #1 immediately
     fireEvent.click(domestic)
@@ -513,8 +640,8 @@ describe('network settings simplified auto-save', () => {
     fireEvent.click(twitchDirect)
     fireEvent.click(ytLowBitrate)
     fireEvent.click(twitchDirect)
-    expect(twitchDirect).not.toBeChecked()
-    expect(ytLowBitrate).toBeChecked()
+    expect(twitchDirect).toBeChecked()
+    expect(ytLowBitrate).not.toBeChecked()
     expect(save).toHaveBeenCalledTimes(1)
 
     const afterFirst: NetworkPreferenceState = { ...networkPreferences, domesticRouting: 'system' }
@@ -522,18 +649,18 @@ describe('network settings simplified auto-save', () => {
 
     await waitFor(() => expect(save).toHaveBeenCalledTimes(2))
     expect(save).toHaveBeenNthCalledWith(2, {
-      patch: { media: { twitchDirectSegments: false, youtubePreferLowBitrate: true } },
+      patch: { media: { twitchDirectSegments: true, youtubePreferLowBitrate: false } },
     })
 
     const afterSecond: NetworkPreferenceState = {
       ...afterFirst,
-      media: { ...DEFAULT_MEDIA_NETWORK, twitchDirectSegments: false, youtubePreferLowBitrate: true },
+      media: { ...DEFAULT_MEDIA_NETWORK, twitchDirectSegments: true, youtubePreferLowBitrate: false },
     }
     await act(async () => resolveSecond({ ok: true, value: afterSecond }))
-    expect(await screen.findByText('已自动保存')).toBeInTheDocument()
+    expect(screen.queryByText('已自动保存')).toBeNull()
     expect(domestic).not.toBeChecked()
-    expect(twitchDirect).not.toBeChecked()
-    expect(ytLowBitrate).toBeChecked()
+    expect(twitchDirect).toBeChecked()
+    expect(ytLowBitrate).not.toBeChecked()
   })
 
   it('defers custom routing save until a valid 取流代理地址 is committed and saves atomically', async () => {
@@ -566,10 +693,12 @@ describe('network settings simplified auto-save', () => {
     fireEvent.change(proxyInputAgain, { target: { value: 'socks5://127.0.0.1:1080' } })
     fireEvent.keyDown(proxyInputAgain, { key: 'Enter' })
     fireEvent.blur(proxyInputAgain)
-    await screen.findByText('已自动保存')
+    await waitFor(() => expect(save).toHaveBeenCalledTimes(1))
     expect(save).toHaveBeenCalledExactlyOnceWith({
       patch: { media: { routing: 'custom', proxyUrl: 'socks5://127.0.0.1:1080' } },
     })
+    expect(screen.queryByRole('alert')).toBeNull()
+    expect(screen.queryByText('已自动保存')).toBeNull()
   })
 
   it('switches to custom routing without resending an already-saved masked proxyUrl', async () => {
@@ -587,7 +716,7 @@ describe('network settings simplified auto-save', () => {
     generalPage('网络')
     const routing = await screen.findByRole('combobox', { name: '取流连接方式' })
     fireEvent.change(routing, { target: { value: 'custom' } })
-    await screen.findByText('已自动保存')
+    await waitFor(() => expect(save).toHaveBeenCalledTimes(1))
     expect(save).toHaveBeenCalledExactlyOnceWith({ patch: { media: { routing: 'custom' } } })
     expect(screen.getByRole('textbox', { name: '取流代理地址' })).toHaveValue(maskedProxy)
   })
@@ -610,6 +739,7 @@ describe('network settings simplified auto-save', () => {
 
     const ytInput = await screen.findByLabelText('YouTube 专用代理地址') as HTMLInputElement
     const twInput = screen.getByLabelText('Twitch 专用代理地址') as HTMLInputElement
+    expect(screen.getByRole('combobox', { name: '取流连接方式' })).toHaveValue('platform-proxy')
     expect(ytInput.type).toBe('text')
     expect(ytInput.value).toBe(maskedYoutube)
     expect(screen.getByText(/已保存带账号凭据的代理地址/)).toBeInTheDocument()
@@ -621,10 +751,10 @@ describe('network settings simplified auto-save', () => {
     expect(save).not.toHaveBeenCalled()
 
     // Unrelated switch auto-save does NOT resend untouched masked youtubeProxyUrl
-    save.mockResolvedValueOnce({ ok: true, value: { ...initial, media: { ...initial.media!, fallbackDirect: true } } })
-    fireEvent.click(screen.getByRole('switch', { name: /^代理连接失败后允许直连/, hidden: true }))
-    await screen.findByText('已自动保存')
-    expect(save).toHaveBeenCalledExactlyOnceWith({ patch: { media: { fallbackDirect: true } } })
+    save.mockResolvedValueOnce({ ok: true, value: { ...initial, media: { ...initial.media!, twitchDirectSegments: false } } })
+    fireEvent.click(screen.getByRole('switch', { name: /^Twitch 视频分片尝试直连/ }))
+    await waitFor(() => expect(save).toHaveBeenCalledTimes(1))
+    expect(save).toHaveBeenCalledExactlyOnceWith({ patch: { media: { twitchDirectSegments: false } } })
 
     // Editing masked sentinel switches to password input, mousedown on reveal button prevents blur, and blur blocks saving
     fireEvent.change(ytInput, { target: { value: `${MASKED_PROXY_PREFIX}http://alice:123` } })
@@ -656,11 +786,11 @@ describe('network settings simplified auto-save', () => {
     save
       .mockResolvedValueOnce({
         ok: true,
-        value: { ...initial, media: { ...initial.media!, fallbackDirect: true, youtubeProxyUrl: maskedYoutube } },
+        value: { ...initial, media: { ...initial.media!, twitchDirectSegments: false, youtubeProxyUrl: maskedYoutube } },
       })
       .mockResolvedValueOnce({
         ok: true,
-        value: { ...initial, media: { ...initial.media!, fallbackDirect: true, youtubeProxyUrl: maskedYoutube, twitchProxyUrl: undefined } },
+        value: { ...initial, media: { ...initial.media!, twitchDirectSegments: false, youtubeProxyUrl: maskedYoutube, twitchProxyUrl: undefined } },
       })
     fireEvent.change(ytInput, { target: { value: 'http://user:@127.0.0.1:7891' } })
     fireEvent.keyDown(ytInput, { key: 'Enter' })
@@ -674,12 +804,16 @@ describe('network settings simplified auto-save', () => {
   })
 
   it('refreshes untouched fields after another window saves while preserving an unblurred proxy draft', async () => {
+    const initial: NetworkPreferenceState = {
+      ...networkPreferences,
+      media: { ...DEFAULT_MEDIA_NETWORK, platformProxyEnabled: true },
+    }
     const read = vi.spyOn(apiClient, 'getNetworkPreferences')
     let receive!: (event: FeatureEvent) => void
     const unsubscribe = vi.fn()
     vi.spyOn(apiClient, 'subscribeFeatures').mockImplementation(listener => { receive = listener; return unsubscribe })
     const save = vi.spyOn(apiClient, 'setNetworkPreferences')
-    const view = await mountNetwork()
+    const view = await mountNetwork(() => {}, initial)
 
     const ytInput = screen.getByRole('textbox', { name: 'YouTube 专用代理地址' })
     fireEvent.change(ytInput, { target: { value: 'http://127.0.0.1:17891' } })
@@ -687,13 +821,13 @@ describe('network settings simplified auto-save', () => {
     const updated: NetworkPreferenceState = {
       ...networkPreferences,
       domesticRouting: 'system',
-      media: { ...DEFAULT_MEDIA_NETWORK, twitchDirectSegments: true, twitchProxyUrl: 'socks5://127.0.0.1:7892' },
+      media: { ...DEFAULT_MEDIA_NETWORK, platformProxyEnabled: true, twitchDirectSegments: false, twitchProxyUrl: 'socks5://127.0.0.1:7892' },
     }
     read.mockResolvedValueOnce({ ok: true, value: updated })
     await act(async () => receive({ topic: 'network-preferences-changed', data: null }))
 
     expect(screen.getByRole('switch', { name: /^国内平台直接连接/ })).not.toBeChecked()
-    expect(screen.getByRole('switch', { name: /^Twitch 视频分片尝试直连/ })).toBeChecked()
+    expect(screen.getByRole('switch', { name: /^Twitch 视频分片尝试直连/ })).not.toBeChecked()
     expect(screen.getByRole('textbox', { name: 'Twitch 专用代理地址' })).toHaveValue('socks5://127.0.0.1:7892')
     expect(ytInput).toHaveValue('http://127.0.0.1:17891')
 
@@ -702,18 +836,23 @@ describe('network settings simplified auto-save', () => {
       value: { ...updated, media: { ...updated.media!, youtubeProxyUrl: 'http://127.0.0.1:17891' } },
     })
     fireEvent.blur(ytInput)
-    await screen.findByText('已自动保存')
+    await waitFor(() => expect(save).toHaveBeenCalledTimes(1))
     expect(save).toHaveBeenCalledExactlyOnceWith({ patch: { media: { youtubeProxyUrl: 'http://127.0.0.1:17891' } } })
 
+    const beforeUnmount = unsubscribe.mock.calls.length
     view.unmount()
-    expect(unsubscribe).toHaveBeenCalledOnce()
+    expect(unsubscribe).toHaveBeenCalledTimes(beforeUnmount + 1)
   })
 
   it.each(['result', 'rejected'] as const)('reverts failed switch, preserves typed proxy draft on %s save failure, and retries cleanly', async failure => {
+    const initial: NetworkPreferenceState = {
+      ...networkPreferences,
+      media: { ...DEFAULT_MEDIA_NETWORK, platformProxyEnabled: true },
+    }
     const save = vi.spyOn(apiClient, 'setNetworkPreferences')
     if (failure === 'result') save.mockResolvedValueOnce({ ok: false, code: 'write-failed', message: '网络设置保存失败' })
     else save.mockRejectedValueOnce(new Error('synthetic write failure'))
-    await mountNetwork()
+    await mountNetwork(() => {}, initial)
 
     const domestic = screen.getByRole('switch', { name: /^国内平台直接连接/ })
     fireEvent.click(domestic)
@@ -732,21 +871,23 @@ describe('network settings simplified auto-save', () => {
 
     save.mockResolvedValueOnce({
       ok: true,
-      value: { ...networkPreferences, media: { ...DEFAULT_MEDIA_NETWORK, youtubeProxyUrl: 'http://127.0.0.1:17891' } },
+      value: { ...networkPreferences, media: { ...DEFAULT_MEDIA_NETWORK, platformProxyEnabled: true, youtubeProxyUrl: 'http://127.0.0.1:17891' } },
     })
     fireEvent.keyDown(ytInput, { key: 'Enter' })
-    await screen.findByText('已自动保存')
-    expect(screen.queryByRole('alert')).toBeNull()
+    await waitFor(() => expect(screen.queryByRole('alert')).toBeNull())
     expect(save).toHaveBeenCalledTimes(3)
   })
 
   it('switches pages and closes without showing any unsaved confirmation dialog, while ignoring nested dialog cancel', async () => {
     const close = vi.fn()
-    await mountNetwork(close)
+    await mountNetwork(close, {
+      ...networkPreferences,
+      media: { ...DEFAULT_MEDIA_NETWORK, platformProxyEnabled: true },
+    })
     fireEvent.change(screen.getByRole('textbox', { name: 'YouTube 专用代理地址' }), { target: { value: 'socks4://invalid' } })
-    generalPage('对齐')
+    generalPage('播放与对齐')
     expect(screen.queryByRole('alertdialog')).toBeNull()
-    expect(screen.getByRole('radiogroup', { name: '单击步长' })).toBeInTheDocument()
+    expect(screen.getByRole('radiogroup', { name: '本地回看缓存' })).toBeInTheDocument()
 
     generalPage('网络')
     await screen.findByRole('combobox', { name: '取流连接方式' })
@@ -793,8 +934,8 @@ describe('network settings simplified auto-save', () => {
     await waitFor(() => expect(save).toHaveBeenCalledTimes(2))
     expect(save).toHaveBeenNthCalledWith(2, { patch: { media: { routing: 'custom' } } })
     await act(async () => resolveSecond({ ok: true, value: { ...initial, media: { ...initial.media!, routing: 'custom' } } }))
-    expect(await screen.findByText('已自动保存')).toBeInTheDocument()
     expect(routing2).toHaveValue('custom')
+    expect(screen.queryByText('已自动保存')).toBeNull()
   })
 
   it('keeps routing:custom on queued proxy B when proxy A fails, and prevents stale custom response from dropping pendingCustomRouting', async () => {
@@ -834,7 +975,7 @@ describe('network settings simplified auto-save', () => {
     fireEvent.change(proxyInput, { target: { value: '' } })
     fireEvent.change(routing, { target: { value: 'system' } })
     fireEvent.change(routing, { target: { value: 'custom' } })
-    await act(async () => resolveSwitch({ ok: true, value: { ...savedCustom, media: { ...savedCustom.media!, twitchDirectSegments: true } } }))
+    await act(async () => resolveSwitch({ ok: true, value: { ...savedCustom, media: { ...savedCustom.media!, twitchDirectSegments: false } } }))
     expect(save).toHaveBeenCalledTimes(3)
     expect(routing).toHaveValue('custom')
     expect(screen.getByRole('textbox', { name: '取流代理地址' })).toHaveValue('')
@@ -858,7 +999,7 @@ describe('network settings simplified auto-save', () => {
       value: { ...initial, media: { ...DEFAULT_MEDIA_NETWORK, routing: 'direct', proxyUrl: '' } },
     })
     fireEvent.change(screen.getByRole('combobox', { name: '取流连接方式' }), { target: { value: 'direct' } })
-    await screen.findByText('已自动保存')
+    await waitFor(() => expect(save).toHaveBeenCalledTimes(1))
     expect(save).toHaveBeenNthCalledWith(1, { patch: { media: { routing: 'direct', proxyUrl: '' } } })
 
     // Re-seed custom masked proxy and test the inline clear action button
@@ -866,23 +1007,26 @@ describe('network settings simplified auto-save', () => {
     vi.spyOn(apiClient, 'getNetworkPreferences').mockResolvedValue({ ok: true, value: initial })
     save.mockResolvedValueOnce({
       ok: true,
-      value: { ...initial, media: { ...DEFAULT_MEDIA_NETWORK, routing: 'platform', proxyUrl: '' } },
+      value: { ...initial, media: { ...DEFAULT_MEDIA_NETWORK, routing: 'platform', platformProxyEnabled: false, proxyUrl: '' } },
     })
     mount()
     generalPage('网络')
     const proxyInput2 = await screen.findByRole('textbox', { name: '取流代理地址' })
     fireEvent.change(proxyInput2, { target: { value: '' } })
-    fireEvent.click(screen.getByRole('button', { name: '清除代理并切回按平台连接' }))
-    await screen.findByText('已自动保存')
-    expect(save).toHaveBeenNthCalledWith(2, { patch: { media: { routing: 'platform', proxyUrl: '' } } })
+    fireEvent.click(screen.getByRole('button', { name: '清除代理并切回自动分流' }))
+    await waitFor(() => expect(save).toHaveBeenCalledTimes(2))
+    expect(save).toHaveBeenNthCalledWith(2, { patch: { media: { routing: 'platform', platformProxyEnabled: false, proxyUrl: '' } } })
     expect(screen.getByRole('combobox', { name: '取流连接方式' })).toHaveValue('platform')
   })
 
-  it('does not prematurely commit proxy credentials when Shift+Tab focuses the reveal button, and suppresses 已自动保存 alongside field errors', async () => {
+  it('does not prematurely commit proxy credentials when Shift+Tab focuses the reveal button and keeps field errors visible on switch save', async () => {
     let resolveToggle!: (result: { ok: true; value: NetworkPreferenceState }) => void
     const save = vi.spyOn(apiClient, 'setNetworkPreferences')
       .mockImplementationOnce(() => new Promise(resolve => { resolveToggle = resolve }))
-    await mountNetwork()
+    await mountNetwork(() => {}, {
+      ...networkPreferences,
+      media: { ...DEFAULT_MEDIA_NETWORK, platformProxyEnabled: true },
+    })
 
     const ytInput = screen.getByLabelText('YouTube 专用代理地址') as HTMLInputElement
     fireEvent.change(ytInput, { target: { value: 'http://alice:secret@127.0.0.1:7891' } })
@@ -896,14 +1040,14 @@ describe('network settings simplified auto-save', () => {
     fireEvent.blur(revealBtn, { relatedTarget: ytInput })
     expect(save).not.toHaveBeenCalled()
 
-    // Start an unrelated switch save, then commit an invalid proxy -> finishing switch save must NOT show 已自动保存 alongside the validation alert
+    // Start an unrelated switch save, then commit an invalid proxy -> finishing switch save keeps validation alert visible
     fireEvent.click(screen.getByRole('switch', { name: /^Twitch 视频分片尝试直连/ }))
     fireEvent.change(ytInput, { target: { value: 'socks4://127.0.0.1:1080' } })
     fireEvent.blur(ytInput, { relatedTarget: null })
     expect(screen.getByRole('alert')).toHaveTextContent('请检查 YouTube 专用代理地址')
     await act(async () => resolveToggle({
       ok: true,
-      value: { ...networkPreferences, media: { ...DEFAULT_MEDIA_NETWORK, twitchDirectSegments: true } },
+      value: { ...networkPreferences, media: { ...DEFAULT_MEDIA_NETWORK, platformProxyEnabled: true, twitchDirectSegments: false } },
     }))
     expect(screen.queryByText('已自动保存')).toBeNull()
     expect(screen.getByRole('alert')).toHaveTextContent('请检查 YouTube 专用代理地址')
@@ -929,10 +1073,10 @@ describe('network settings simplified auto-save', () => {
       const proxyInput = await screen.findByLabelText('取流代理地址')
       const routing = screen.getByRole('combobox', { name: '取流连接方式' })
 
-      // Clear custom proxy (in flight: routing='platform', proxyUrl='')
+      // Clear custom proxy (in flight: routing='platform', platformProxyEnabled=false, proxyUrl='')
       fireEvent.change(proxyInput, { target: { value: '' } })
-      fireEvent.click(screen.getByRole('button', { name: '清除代理并切回按平台连接' }))
-      expect(save).toHaveBeenNthCalledWith(1, { patch: { media: { routing: 'platform', proxyUrl: '' } } })
+      fireEvent.click(screen.getByRole('button', { name: '清除代理并切回自动分流' }))
+      expect(save).toHaveBeenNthCalledWith(1, { patch: { media: { routing: 'platform', platformProxyEnabled: false, proxyUrl: '' } } })
 
       // Before clear completes, re-select custom and enter new proxy B
       fireEvent.change(routing, { target: { value: 'custom' } })
@@ -951,7 +1095,7 @@ describe('network settings simplified auto-save', () => {
       clearSettled = true
       await act(async () => resolveClear({
         ok: true,
-        value: { ...networkPreferences, media: { ...DEFAULT_MEDIA_NETWORK, routing: 'platform', proxyUrl: '' } },
+        value: { ...networkPreferences, media: { ...DEFAULT_MEDIA_NETWORK, routing: 'platform', platformProxyEnabled: false, proxyUrl: '' } },
       }))
       await waitFor(() => expect(save).toHaveBeenCalledTimes(2))
       expect(save).toHaveBeenNthCalledWith(2, {
@@ -963,7 +1107,6 @@ describe('network settings simplified auto-save', () => {
         ok: true,
         value: { ...networkPreferences, media: { ...DEFAULT_MEDIA_NETWORK, routing: 'custom', proxyUrl: 'http://127.0.0.1:8888' } },
       }))
-      expect(await screen.findByText('已自动保存')).toBeInTheDocument()
       expect(save).toHaveBeenCalledTimes(2)
       expect(screen.getByRole('combobox', { name: '取流连接方式' })).toHaveValue('custom')
       expect(screen.getByLabelText('取流代理地址')).toHaveValue('http://127.0.0.1:8888')
@@ -998,26 +1141,33 @@ describe('network settings simplified auto-save', () => {
     await waitFor(() => expect(save).toHaveBeenCalledWith({
       patch: { resetUnavailableCredentials: true },
     }))
-    expect(await screen.findByText('已自动保存')).toBeInTheDocument()
-    expect(screen.queryByRole('button', { name: '清除无法读取的凭据' })).not.toBeInTheDocument()
+    await waitFor(() => expect(screen.queryByRole('button', { name: '清除无法读取的凭据' })).not.toBeInTheDocument())
   })
 })
 
 describe('settings account navigation', () => {
-  it('lists the normal step first and updates the large and Shift step settings under their matching labels', async () => {
-    const { session } = mount()
-    const normal = screen.getByRole('radiogroup', { name: '单击步长' })
-    const fine = screen.getByRole('radiogroup', { name: '按住 Shift 步长' })
-    expect(normal.compareDocumentPosition(fine) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
-    expect(within(normal).getByRole('radio', { name: `${session.settings.largeStepSeconds} 秒` })).toBeChecked()
-    expect(within(fine).getByRole('radio', { name: `${session.settings.smallStepSeconds} 秒` })).toBeChecked()
-    fireEvent.click(within(normal).getByRole('radio', { name: '10 秒' }))
-    expect(session.settings.largeStepSeconds).toBe(10)
-    await waitFor(() => expect(within(normal).getByRole('radio', { name: '10 秒' })).toBeChecked())
-    fireEvent.click(within(fine).getByRole('radio', { name: '0.25 秒' }))
-    expect(session.settings.smallStepSeconds).toBe(0.25)
-    expect(session.settings.largeStepSeconds).toBe(10)
-    expect(screen.queryByText('长按或 Shift 步长')).toBeNull()
+  it('omits removed low-frequency alignment controls from 播放与对齐 and renders 解码与显示 directly without a 兼容与排障 submenu', () => {
+    mount()
+    expect(screen.getByRole('switch', { name: /^自动使用最高画质/ })).toBeChecked()
+    expect(screen.getByRole('switch', { name: /^极端流畅模式/ })).not.toBeChecked()
+    expect(screen.queryByRole('switch', { name: /^启用录制与截图/ })).toBeNull()
+    expect(screen.getByRole('radiogroup', { name: '本地回看缓存' })).toBeInTheDocument()
+
+    generalPage('录制与截图')
+    expect(screen.getByRole('switch', { name: /^启用录制与截图/ })).toBeInTheDocument()
+    generalPage('播放与对齐')
+
+    expect(screen.queryByText('兼容与排障')).toBeNull()
+    expect(screen.getByRole('region', { name: '解码与显示' })).toBeInTheDocument()
+
+    expect(screen.queryByRole('radiogroup', { name: '单击步长' })).toBeNull()
+    expect(screen.queryByRole('radiogroup', { name: '按住 Shift 步长' })).toBeNull()
+    expect(screen.queryByRole('switch', { name: /画面不一致时自动切解说/ })).toBeNull()
+    expect(screen.queryByRole('switch', { name: /画面恢复后自动切回主画面/ })).toBeNull()
+    expect(screen.queryByRole('radiogroup', { name: '切换灵敏度' })).toBeNull()
+    expect(screen.queryByRole('radiogroup', { name: '保持对齐的跳转门槛' })).toBeNull()
+    expect(screen.queryByRole('switch', { name: /^显示手动调整按钮/ })).toBeNull()
+    expect(screen.queryByRole('switch', { name: /^直播卡顿后自动追回延迟/ })).toBeNull()
   })
 
   it.each([
@@ -1040,14 +1190,14 @@ describe('settings account navigation', () => {
     expect(read).toHaveBeenCalledTimes(2)
   })
 
-  it('moves highest quality into a global switch under 通用 > 画质 and removes the YouTube-only quality selector', async () => {
+  it('moves highest quality into a global switch under 通用 > 播放与对齐 and removes the YouTube-only quality selector', async () => {
     const { session } = mount()
     section('账号')
     platform('YouTube')
     expect(screen.queryByRole('radiogroup', { name: 'YouTube 默认清晰度' })).toBeNull()
 
     section('通用')
-    generalPage('画质')
+    generalPage('播放与对齐')
     const toggle = screen.getByRole('switch', { name: /^自动使用最高画质/ })
     expect(toggle).toBeChecked()
     await act(async () => { fireEvent.click(toggle) })
@@ -1065,7 +1215,7 @@ describe('settings account navigation', () => {
   it.each([
     { page: '网络', method: 'getNetworkPreferences' as const, loading: '正在读取', control: '取流连接方式',
       value: { domesticRouting: 'direct', systemProxy: { type: 'direct' }, media: { ...DEFAULT_MEDIA_NETWORK } } },
-    { page: '解码', method: 'getDecoderPreferences' as const, loading: '正在读取解码设置', control: '软件解码',
+    { page: '播放与对齐', method: 'getDecoderPreferences' as const, loading: '正在读取解码设置', control: '软件解码',
       value: { mode: 'auto', effectiveMode: 'auto', restartRequired: false, forcedByCommandLine: false } },
   ].flatMap(item => (['failure', 'rejected'] as const).map(failure => ({ ...item, failure }))))('retries $failure $page settings reads without keeping a loading state', async ({ page, method, loading, control, value, failure }) => {
     const read = vi.spyOn(apiClient, method)
@@ -1078,7 +1228,9 @@ describe('settings account navigation', () => {
     expect(await screen.findByRole('alert')).toHaveTextContent('读取失败')
     expect(screen.queryByText(loading)).toBeNull()
     if (page === '网络') expect(screen.queryByRole('combobox', { name: control })).toBeNull()
-    else expect(screen.getByRole('switch', { name: new RegExp('^' + control) })).toBeDisabled()
+    else {
+      expect(screen.getByRole('switch', { name: new RegExp('^' + control) })).toBeDisabled()
+    }
     fireEvent.click(screen.getByRole('button', { name: '重试' }))
     await waitFor(() => expect(screen.getByRole('switch', { name: page === '网络' ? /^国内平台直接连接/ : new RegExp('^' + control) })).toBeEnabled())
     if (page === '网络') expect(screen.getByRole('combobox', { name: control })).toBeEnabled()
@@ -1086,28 +1238,29 @@ describe('settings account navigation', () => {
     expect(read).toHaveBeenCalledTimes(2)
   })
 
-  it('auto-saves advanced switches and custom proxy through the bridge without explicit save buttons', async () => {
+  it('auto-saves network switches and custom proxy through the bridge without explicit save buttons', async () => {
     invoke.mockImplementationOnce(async () => ({ ok: true, value: { domesticRouting: 'direct', systemProxy: { type: 'direct' }, media: { ...DEFAULT_MEDIA_NETWORK } } }))
     mount()
     fireEvent.click(within(screen.getByRole('tablist', { name: '通用' })).getByRole('tab', { name: '网络' }))
     await waitFor(() => expect(screen.getByRole('combobox', { name: '取流连接方式' })).toBeEnabled())
-    expect(screen.getByRole('switch', { name: /^允许媒体访问本机和局域网/, hidden: true })).toBeChecked()
-    invoke.mockImplementationOnce(async () => ({ ok: true, value: { domesticRouting: 'direct', systemProxy: { type: 'direct' }, media: { ...DEFAULT_MEDIA_NETWORK, allowPrivate: false } } }))
-    fireEvent.click(screen.getByRole('switch', { name: /^允许媒体访问本机和局域网/, hidden: true }))
+    const twitchDirect = screen.getByRole('switch', { name: /^Twitch 视频分片尝试直连/ })
+    expect(twitchDirect).toBeChecked()
+    invoke.mockImplementationOnce(async () => ({ ok: true, value: { domesticRouting: 'direct', systemProxy: { type: 'direct' }, media: { ...DEFAULT_MEDIA_NETWORK, twitchDirectSegments: false } } }))
+    fireEvent.click(twitchDirect)
     await waitFor(() => expect(invoke).toHaveBeenCalledWith('setNetworkPreferences', {
-      patch: { media: { allowPrivate: false } },
+      patch: { media: { twitchDirectSegments: false } },
     }))
     fireEvent.change(screen.getByRole('combobox', { name: '取流连接方式' }), { target: { value: 'custom' } })
     const proxyInput = screen.getByRole('textbox', { name: '取流代理地址' })
     fireEvent.change(proxyInput, { target: { value: 'socks5://127.0.0.1:1080' } })
-    const media = { ...DEFAULT_MEDIA_NETWORK, routing: 'custom', proxyUrl: 'socks5://127.0.0.1:1080', allowPrivate: false }
+    const media = { ...DEFAULT_MEDIA_NETWORK, routing: 'custom', proxyUrl: 'socks5://127.0.0.1:1080', twitchDirectSegments: false }
     invoke.mockImplementationOnce(async () => ({ ok: true, value: { domesticRouting: 'direct', systemProxy: { type: 'direct' }, media } }))
     fireEvent.blur(proxyInput)
     await waitFor(() => expect(invoke).toHaveBeenCalledWith('setNetworkPreferences', {
       patch: { media: { routing: 'custom', proxyUrl: 'socks5://127.0.0.1:1080' } },
     }))
   })
-  it('omits the removed basic recognition panel switch from 对齐 settings', () => {
+  it('omits the removed basic recognition panel switch from 播放与对齐 settings', () => {
     mount()
     expect(screen.queryByRole('switch', { name: /^显示基础识别面板/ })).toBeNull()
   })
@@ -1225,47 +1378,48 @@ describe('settings account navigation', () => {
       subscribeDouyuAccounts: () => () => {},
       subscribeDouyuTasks: () => () => {},
     } satisfies StreamSyncerBridge)
-    invoke.mockResolvedValueOnce({
-      ok: true,
-      value: {
-        mode: 'auto',
-        effectiveMode: 'auto',
-        restartRequired: false,
-        forcedByCommandLine: false,
-        directComposition: 'auto',
-        effectiveDirectComposition: 'auto',
-        directCompositionRestartRequired: false,
-        directCompositionForcedByCommandLine: false,
-      },
+    const fallbackInvoke = invoke.getMockImplementation()
+    let nextDecoderValue: Record<string, unknown> = {
+      mode: 'auto',
+      effectiveMode: 'auto',
+      restartRequired: false,
+      forcedByCommandLine: false,
+      directComposition: 'auto',
+      effectiveDirectComposition: 'auto',
+      directCompositionRestartRequired: false,
+      directCompositionForcedByCommandLine: false,
+    }
+    invoke.mockImplementation(async (method: string) => {
+      if (method === 'getDecoderPreferences') return { ok: true, value: nextDecoderValue }
+      if (method === 'setDecoderPreferences') {
+        return { ok: true, value: {
+          mode: 'auto',
+          effectiveMode: 'auto',
+          restartRequired: false,
+          forcedByCommandLine: false,
+          directComposition: 'disabled',
+          effectiveDirectComposition: 'auto',
+          directCompositionRestartRequired: true,
+          directCompositionForcedByCommandLine: false,
+        } }
+      }
+      return fallbackInvoke ? fallbackInvoke(method) : { ok: true, value: {} }
     })
-    const view = mount()
-    generalPage('解码')
-    const compat = await screen.findByRole('switch', { name: /^防全屏闪烁兼容模式/ })
-    await waitFor(() => expect(compat).toBeEnabled())
-    expect(compat).not.toBeChecked()
-    invoke.mockResolvedValueOnce({
-      ok: true,
-      value: {
-        mode: 'auto',
-        effectiveMode: 'auto',
-        restartRequired: false,
-        forcedByCommandLine: false,
-        directComposition: 'disabled',
-        effectiveDirectComposition: 'auto',
-        directCompositionRestartRequired: true,
-        directCompositionForcedByCommandLine: false,
-      },
-    })
-    fireEvent.click(compat)
-    await waitFor(() => expect(invoke).toHaveBeenCalledWith('setDecoderPreferences', { directComposition: 'disabled' }))
-    expect(await screen.findByText('重启后启用防全屏闪烁兼容模式，当前仍是默认合成模式')).toBeInTheDocument()
-    view.unmount()
+    try {
+      const view = mount()
+      const compat = await screen.findByRole('switch', { name: /^防全屏闪烁兼容模式/ })
+      await waitFor(() => expect(compat).toBeEnabled())
+      expect(compat).not.toBeChecked()
+      expect(screen.queryByRole('button', { name: '立即重启生效' })).toBeNull()
+      fireEvent.click(compat)
+      await waitFor(() => expect(invoke).toHaveBeenCalledWith('setDecoderPreferences', { directComposition: 'disabled' }))
+      expect(await screen.findByText('重启后启用防全屏闪烁兼容模式，当前仍是默认合成模式')).toBeInTheDocument()
+      expect(screen.getByRole('button', { name: '立即重启生效' })).toBeEnabled()
+      view.unmount()
 
-    // Explicit --disable-direct-composition CLI flag explains how to revert instead of a misleading restart note.
-    forgetAll()
-    invoke.mockResolvedValueOnce({
-      ok: true,
-      value: {
+      // Explicit --disable-direct-composition CLI flag explains how to revert and omits immediate restart.
+      forgetAll()
+      nextDecoderValue = {
         mode: 'auto',
         effectiveMode: 'auto',
         restartRequired: false,
@@ -1274,25 +1428,22 @@ describe('settings account navigation', () => {
         effectiveDirectComposition: 'disabled',
         directCompositionRestartRequired: true,
         directCompositionForcedByCommandLine: true,
-      },
-    })
-    const cliView = mount()
-    generalPage('解码')
-    expect(await screen.findByText(/本次启动通过命令行参数 --disable-direct-composition 禁用了 DirectComposition 合成/)).toBeInTheDocument()
-    expect(screen.queryByText(/重启后恢复默认合成模式/)).toBeNull()
-    cliView.unmount()
+      }
+      const cliView = mount()
+      expect(await screen.findByText(/本次启动通过命令行参数 --disable-direct-composition 禁用了 DirectComposition 合成/)).toBeInTheDocument()
+      expect(screen.queryByText(/重启后恢复默认合成模式/)).toBeNull()
+      expect(screen.queryByRole('button', { name: '立即重启生效' })).toBeNull()
+      cliView.unmount()
 
-    forgetAll()
-    vi.stubGlobal('streamSyncer', {
-      platform: 'darwin',
-      invoke: invoke as StreamSyncerBridge['invoke'],
-      subscribeDanmaku: () => () => {},
-      subscribeDouyuAccounts: () => () => {},
-      subscribeDouyuTasks: () => () => {},
-    } satisfies StreamSyncerBridge)
-    invoke.mockResolvedValueOnce({
-      ok: true,
-      value: {
+      forgetAll()
+      vi.stubGlobal('streamSyncer', {
+        platform: 'darwin',
+        invoke: invoke as StreamSyncerBridge['invoke'],
+        subscribeDanmaku: () => () => {},
+        subscribeDouyuAccounts: () => () => {},
+        subscribeDouyuTasks: () => () => {},
+      } satisfies StreamSyncerBridge)
+      nextDecoderValue = {
         mode: 'auto',
         effectiveMode: 'auto',
         restartRequired: false,
@@ -1301,12 +1452,13 @@ describe('settings account navigation', () => {
         effectiveDirectComposition: 'auto',
         directCompositionRestartRequired: false,
         directCompositionForcedByCommandLine: false,
-      },
-    })
-    mount()
-    generalPage('解码')
-    await waitFor(() => expect(screen.getByRole('switch', { name: /^软件解码/ })).toBeEnabled())
-    expect(screen.queryByRole('switch', { name: /^防全屏闪烁兼容模式/ })).toBeNull()
+      }
+      mount()
+      await waitFor(() => expect(screen.getByRole('switch', { name: /^软件解码/ })).toBeEnabled())
+      expect(screen.queryByRole('switch', { name: /^防全屏闪烁兼容模式/ })).toBeNull()
+    } finally {
+      if (fallbackInvoke) invoke.mockImplementation(fallbackInvoke)
+    }
   })
 })
 
@@ -1325,7 +1477,11 @@ describe('decoding hardware acceleration safe-mode status and recovery', () => {
     canRestartToRecover: true,
   }
 
-  it('shows enabled hardware acceleration cleanly without warning cards in normal mode', async () => {
+  function decodingRegion(): HTMLElement {
+    return screen.getByRole('region', { name: '解码与显示' })
+  }
+
+  it('renders 解码与显示 directly and hides GPU 硬件加速 row when hardware acceleration is healthy', async () => {
     vi.spyOn(apiClient, 'getDecoderPreferences').mockResolvedValueOnce({ ok: true, value: defaultDecoder })
     vi.spyOn(apiClient, 'getHardwareAccelerationState').mockResolvedValueOnce({
       ok: true,
@@ -1343,11 +1499,95 @@ describe('decoding hardware acceleration safe-mode status and recovery', () => {
       },
     })
     mount()
-    generalPage('解码')
-    const region = screen.getByRole('region', { name: '解码' })
-    await within(region).findByText('已启用')
+    const region = decodingRegion()
+    await waitFor(() => expect(within(region).getByRole('switch', { name: /^软件解码/ })).toBeEnabled())
+    expect(screen.queryByText('兼容与排障')).toBeNull()
+    expect(within(region).queryByText('GPU 硬件加速')).toBeNull()
+    expect(within(region).queryByText('已启用')).toBeNull()
     expect(region.querySelector('.safe-mode-card')).toBeNull()
     expect(region.querySelector('.note-warn')).toBeNull()
+  })
+
+  it('shows a convenient 立即重启生效 button after toggling 软件解码 and handles restart failure cleanly', async () => {
+    vi.spyOn(apiClient, 'getDecoderPreferences').mockResolvedValueOnce({ ok: true, value: defaultDecoder })
+    vi.spyOn(apiClient, 'getHardwareAccelerationState').mockResolvedValueOnce({
+      ok: true,
+      value: {
+        enabled: true,
+        safeModeActive: false,
+        persistedSafeMode: false,
+        reason: null,
+        forcedByCommandLine: false,
+        recoveryPending: false,
+        probing: false,
+        probeTrigger: null,
+        canRecover: false,
+        canRestartToRecover: false,
+      },
+    })
+    const saveDecoder = vi.spyOn(apiClient, 'setDecoderPreferences').mockResolvedValueOnce({
+      ok: true,
+      value: { mode: 'software', effectiveMode: 'auto', restartRequired: true, forcedByCommandLine: false },
+    })
+    const restart = vi.spyOn(apiClient, 'restartApplication')
+      .mockResolvedValueOnce({ ok: false, code: 'busy', message: '已有操作正在执行，请稍后重试' })
+      .mockResolvedValueOnce({ ok: true, value: { restarting: true } })
+
+    mount()
+    const region = within(decodingRegion())
+    const toggle = region.getByRole('switch', { name: /^软件解码/ })
+    await waitFor(() => expect(toggle).toBeEnabled())
+    expect(region.queryByRole('button', { name: '立即重启生效' })).toBeNull()
+
+    fireEvent.click(toggle)
+    await waitFor(() => expect(saveDecoder).toHaveBeenCalledExactlyOnceWith({ mode: 'software' }))
+    expect(await region.findByText('重启后改为软件解码，当前仍是硬件解码')).toBeInTheDocument()
+    const restartBtn = region.getByRole('button', { name: '立即重启生效' })
+    expect(restartBtn).toBeEnabled()
+
+    // First click fails -> error alert shown and restart button restored
+    fireEvent.click(restartBtn)
+    expect(await region.findByRole('alert')).toHaveTextContent('已有操作正在执行，请稍后重试')
+    expect(region.getByRole('button', { name: '立即重启生效' })).toBeEnabled()
+
+    // Second click succeeds -> restarting status shown
+    fireEvent.click(region.getByRole('button', { name: '立即重启生效' }))
+    expect(await region.findByText('正在重启应用以应用解码设置…')).toBeInTheDocument()
+    expect(restart).toHaveBeenCalledTimes(2)
+  })
+
+  it('renders 解码与显示 directly enabled when Settings opens with focusCompat target', async () => {
+    vi.spyOn(apiClient, 'getDecoderPreferences').mockResolvedValueOnce({ ok: true, value: defaultDecoder })
+    vi.spyOn(apiClient, 'getHardwareAccelerationState').mockResolvedValueOnce({
+      ok: true,
+      value: {
+        enabled: true,
+        safeModeActive: false,
+        persistedSafeMode: false,
+        reason: null,
+        forcedByCommandLine: false,
+        recoveryPending: false,
+        probing: false,
+        probeTrigger: null,
+        canRecover: false,
+        canRestartToRecover: false,
+      },
+    })
+    const current = new Session({ createSampler: () => null })
+    sessions.push(current)
+    render(
+      <SessionProvider session={current}>
+        <SettingsSheet
+          target={{ section: 'general', general: 'playback', focusCompat: 1 }}
+          room={null}
+          onClose={() => {}}
+          onWatch={() => {}}
+          onFill={() => {}}
+        />
+      </SessionProvider>,
+    )
+    const region = decodingRegion()
+    await waitFor(() => expect(within(region).getByRole('switch', { name: /^软件解码/ })).toBeEnabled())
   })
 
   it('surfaces StartupGuard safe mode with deferred recovery and inline-confirmed immediate restart', async () => {
@@ -1364,9 +1604,9 @@ describe('decoding hardware acceleration safe-mode status and recovery', () => {
       .mockResolvedValueOnce({ ok: true, value: { state: pendingHw, restarting: false } })
       .mockResolvedValueOnce({ ok: true, value: { state: pendingHw, restarting: true } })
     mount(null, undefined, close)
-    generalPage('解码')
-    const region = within(screen.getByRole('region', { name: '解码' }))
+    const region = within(decodingRegion())
     expect(await region.findByText('当前处于安全兼容模式（已禁用硬件加速），可能导致高 CPU 占用或播放卡顿')).toBeInTheDocument()
+    expect(region.getByText('GPU 硬件加速')).toBeInTheDocument()
     expect(region.getByText(/此前检测到 GPU 进程多次异常退出/)).toBeInTheDocument()
 
     // Deferred recovery schedules hardware acceleration for next launch without interrupting playback.
@@ -1400,15 +1640,13 @@ describe('decoding hardware acceleration safe-mode status and recovery', () => {
       .mockResolvedValueOnce({ ok: false, code: 'unavailable', message: '硬件加速状态暂时不可用' })
       .mockResolvedValueOnce({ ok: true, value: safeModeState })
     const view = mount()
-    generalPage('解码')
-    const region = within(screen.getByRole('region', { name: '解码' }))
+    const region = within(decodingRegion())
     expect(await region.findByRole('button', { name: '恢复硬件加速（重启后生效）' })).toBeEnabled()
 
-    // Reopen Decoding when hardware state read fails: cached buttons stay disabled and retry is offered.
+    // Reopen 播放与对齐 when hardware state read fails: cached buttons stay disabled and retry is offered.
     view.unmount()
     mount()
-    generalPage('解码')
-    const reopened = within(screen.getByRole('region', { name: '解码' }))
+    const reopened = within(decodingRegion())
     expect(await reopened.findByRole('alert')).toHaveTextContent('硬件加速状态暂时不可用')
     expect(reopened.getByRole('button', { name: '恢复硬件加速（重启后生效）' })).toBeDisabled()
     fireEvent.click(reopened.getByRole('button', { name: '重试' }))
@@ -1437,8 +1675,7 @@ describe('decoding hardware acceleration safe-mode status and recovery', () => {
       value: { state: { ...cliWithPersisted, persistedSafeMode: false, recoveryPending: true, canRecover: false }, restarting: false },
     })
     mount()
-    generalPage('解码')
-    const region = within(screen.getByRole('region', { name: '解码' }))
+    const region = within(decodingRegion())
     expect(await region.findByText(/本次启动通过启动参数或环境变量禁用了硬件加速/)).toBeInTheDocument()
     expect(region.queryByRole('button', { name: /重启/ })).toBeNull()
     fireEvent.click(region.getByRole('button', { name: '清除安全兼容模式标记' }))
@@ -1455,8 +1692,7 @@ describe('decoding hardware acceleration safe-mode status and recovery', () => {
       message: '硬件加速恢复设置保存失败，请重试',
     })
     mount()
-    generalPage('解码')
-    const region = within(screen.getByRole('region', { name: '解码' }))
+    const region = within(decodingRegion())
     fireEvent.click(await region.findByRole('button', { name: '恢复硬件加速（重启后生效）' }))
     expect(await region.findByRole('alert')).toHaveTextContent('硬件加速恢复设置保存失败，请重试')
     expect(region.getByRole('button', { name: '恢复硬件加速（重启后生效）' })).toBeEnabled()
@@ -1494,147 +1730,6 @@ describe('decoding hardware acceleration safe-mode status and recovery', () => {
     expect(screen.queryByText(/当前登录态来自浏览器导入/)).toBeNull()
   })
 
-  it('exposes auto-switch commentary and return-to-official toggles under 对齐 settings', async () => {
-    const { session } = mount()
-    generalPage('对齐')
-    const master = screen.getByRole('switch', { name: /画面不一致时自动切解说/ })
-    const back = screen.getByRole('switch', { name: /画面恢复后自动切回主画面/ })
-    expect(master).not.toBeChecked()
-    expect(back).toBeDisabled()
-    expect(back).toBeChecked()
-
-    await act(async () => { fireEvent.click(master) })
-    expect(session.settings.autoSwitchCommentary).toBe(true)
-    expect(master).toBeChecked()
-    expect(back).toBeEnabled()
-
-    await act(async () => { fireEvent.click(back) })
-    expect(session.settings.autoSwitchBackToOfficial).toBe(false)
-    expect(back).not.toBeChecked()
-
-    await act(async () => { fireEvent.click(master) })
-    expect(session.settings.autoSwitchCommentary).toBe(false)
-    expect(back).toBeDisabled()
-  })
-
-  it('exposes auto-switch sensitivity presets and custom sliders under 对齐 settings', async () => {
-    const { session } = mount()
-    generalPage('对齐')
-    const master = screen.getByRole('switch', { name: /画面不一致时自动切解说/ })
-    const back = screen.getByRole('switch', { name: /画面恢复后自动切回主画面/ })
-    const group = screen.getByRole('radiogroup', { name: '切换灵敏度' })
-
-    expect(within(group).getByRole('radio', { name: '标准' })).toBeChecked()
-    for (const radio of within(group).getAllByRole('radio')) {
-      expect(radio).toBeDisabled()
-    }
-
-    await act(async () => { fireEvent.click(master) })
-    for (const radio of within(group).getAllByRole('radio')) {
-      expect(radio).toBeEnabled()
-    }
-
-    // Switching presets updates settings and persists.
-    await act(async () => { fireEvent.click(within(group).getByRole('radio', { name: '灵敏' })) })
-    expect(session.settings.autoSwitchSensitivity.preset).toBe('sensitive')
-    expect(loadSettings().autoSwitchSensitivity.preset).toBe('sensitive')
-    expect(screen.queryByRole('slider', { name: '画面差异灵敏度' })).toBeNull()
-
-    // Selecting 自定义 reveals all three custom sliders and reset button.
-    await act(async () => { fireEvent.click(within(group).getByRole('radio', { name: '自定义' })) })
-    const visualSlider = screen.getByRole('slider', { name: '画面差异灵敏度' })
-    const divergeSlider = screen.getByRole('slider', { name: '切至解说等待' })
-    const recoverSlider = screen.getByRole('slider', { name: '切回主画面等待' })
-    const resetBtn = screen.getByRole('button', { name: '恢复标准值' })
-    expect(resetBtn).toBeDisabled()
-
-    await act(async () => {
-      fireEvent.change(visualSlider, { target: { value: '80' } })
-      fireEvent.change(divergeSlider, { target: { value: '3.5' } })
-      fireEvent.change(recoverSlider, { target: { value: '2' } })
-    })
-    expect(session.settings.autoSwitchSensitivity).toEqual({
-      preset: 'custom',
-      visual: 80,
-      divergeSeconds: 3.5,
-      recoverSeconds: 2,
-    })
-    expect(loadSettings().autoSwitchSensitivity).toEqual({
-      preset: 'custom',
-      visual: 80,
-      divergeSeconds: 3.5,
-      recoverSeconds: 2,
-    })
-    expect(resetBtn).toBeEnabled()
-
-    // Disabling return-to-official disables only the recover wait slider.
-    await act(async () => { fireEvent.click(back) })
-    expect(recoverSlider).toBeDisabled()
-    expect(divergeSlider).toBeEnabled()
-    await act(async () => { fireEvent.click(back) })
-    expect(recoverSlider).toBeEnabled()
-
-    // Switching away to 保守 and back to 自定义 preserves custom fine-tuning values.
-    await act(async () => { fireEvent.click(within(group).getByRole('radio', { name: '保守' })) })
-    await act(async () => { fireEvent.click(within(group).getByRole('radio', { name: '自定义' })) })
-    expect(session.settings.autoSwitchSensitivity).toEqual({
-      preset: 'custom',
-      visual: 80,
-      divergeSeconds: 3.5,
-      recoverSeconds: 2,
-    })
-
-    // Clicking 恢复标准值 resets custom values to standard defaults while staying on 自定义.
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: '恢复标准值' })) })
-    expect(session.settings.autoSwitchSensitivity).toEqual({
-      preset: 'custom',
-      visual: 50,
-      divergeSeconds: 6,
-      recoverSeconds: 3,
-    })
-  })
-
-  it('offers 0.5 s through 2 s seekThresholdSeconds options under 对齐 settings with 0.5 s default', async () => {
-    const { session } = mount()
-    generalPage('对齐')
-    const group = screen.getByRole('radiogroup', { name: '保持对齐的跳转门槛' })
-    expect(within(group).getAllByRole('radio')).toHaveLength(4)
-    for (const label of ['0.5 秒', '1 秒', '1.5 秒', '2 秒']) {
-      expect(within(group).getByRole('radio', { name: label })).toBeInTheDocument()
-    }
-    expect(within(group).getByRole('radio', { name: '0.5 秒' })).toBeChecked()
-    expect(session.settings.seekThresholdSeconds).toBe(0.5)
-
-    await act(async () => { fireEvent.click(within(group).getByRole('radio', { name: '1.5 秒' })) })
-    expect(session.settings.seekThresholdSeconds).toBe(1.5)
-    expect(loadSettings().seekThresholdSeconds).toBe(1.5)
-
-    await act(async () => { fireEvent.click(within(group).getByRole('radio', { name: '0.5 秒' })) })
-    expect(session.settings.seekThresholdSeconds).toBe(0.5)
-    expect(loadSettings().seekThresholdSeconds).toBe(0.5)
-  })
-
-  it('exposes the manual adjustment button toggle under 对齐 settings with off default and keeps step controls enabled', async () => {
-    const { session } = mount()
-    generalPage('对齐')
-    const toggle = screen.getByRole('switch', { name: /^显示手动调整按钮/ })
-    expect(toggle).not.toBeChecked()
-    expect(session.settings.showManualAdjustControls).toBe(false)
-    // Manual step sizes still apply to keyboard shortcuts when the dock buttons are hidden.
-    expect(within(screen.getByRole('radiogroup', { name: '单击步长' })).getByRole('radio', { name: '5 秒' })).toBeEnabled()
-    expect(within(screen.getByRole('radiogroup', { name: '按住 Shift 步长' })).getByRole('radio', { name: '0.5 秒' })).toBeEnabled()
-
-    await act(async () => { fireEvent.click(toggle) })
-    expect(toggle).toBeChecked()
-    expect(session.settings.showManualAdjustControls).toBe(true)
-    expect(loadSettings().showManualAdjustControls).toBe(true)
-
-    await act(async () => { fireEvent.click(toggle) })
-    expect(toggle).not.toBeChecked()
-    expect(session.settings.showManualAdjustControls).toBe(false)
-    expect(loadSettings().showManualAdjustControls).toBe(false)
-  })
-
   it('displays calm keepalive status for manual YouTube import with youtubeKeepalive enabled', async () => {
     const base = { douyu: anonymous, bilibili: anonymous, huya: anonymous, douyin: anonymous, twitch: anonymous }
     vi.spyOn(apiClient, 'loginStatus').mockResolvedValue({
@@ -1661,65 +1756,22 @@ describe('decoding hardware acceleration safe-mode status and recovery', () => {
     expect(screen.getByText(/通过独立窗口登录 YouTube.*代理已开启/)).toBeInTheDocument()
   })
 
-  it('refreshes live OS system proxy state on 重新检测 and shows detailed SOCKS4 guidance', async () => {
-    const getPrefs = vi.spyOn(apiClient, 'getNetworkPreferences')
-      .mockResolvedValueOnce({
-        ok: true,
-        value: {
-          ...networkPreferences,
-          systemProxy: { type: 'SOCKS', fallbackReason: 'socks4-unsupported' },
-        },
-      })
-      .mockResolvedValueOnce({
-        ok: true,
-        value: {
-          ...networkPreferences,
-          systemProxy: { type: 'direct' },
-        },
-      })
+  it('omits the static 系统代理 status row and 重新检测 button while still showing SOCKS4 error guidance when abnormal', async () => {
+    vi.spyOn(apiClient, 'getNetworkPreferences').mockResolvedValueOnce({
+      ok: true,
+      value: {
+        ...networkPreferences,
+        systemProxy: { type: 'SOCKS', fallbackReason: 'socks4-unsupported' },
+      },
+    })
     mount()
     generalPage('网络')
     expect(await screen.findByText(/系统代理被识别为 SOCKS4.*HTTP／混合端口.*自定义代理/)).toBeInTheDocument()
-    const refreshBtn = screen.getByRole('button', { name: '重新检测' })
-    expect(refreshBtn).toBeEnabled()
-    fireEvent.click(refreshBtn)
-    await waitFor(() => expect(getPrefs).toHaveBeenCalledTimes(2))
-    expect(await screen.findByText('未设置，直接连接')).toBeInTheDocument()
-    expect(screen.queryByText(/系统代理被识别为 SOCKS4/)).toBeNull()
+    expect(screen.queryByRole('button', { name: '重新检测' })).toBeNull()
+    expect(screen.queryByText('系统代理')).toBeNull()
   })
 
-  it('re-enables 重新检测 even when an auto-save completes while a manual refresh request is still in flight', async () => {
-    let finishSecondRead!: (result: { ok: true; value: NetworkPreferenceState }) => void
-    const getPrefs = vi.spyOn(apiClient, 'getNetworkPreferences')
-      .mockResolvedValueOnce({ ok: true, value: networkPreferences })
-      .mockImplementationOnce(() => new Promise(resolve => { finishSecondRead = resolve }))
-    const save = vi.spyOn(apiClient, 'setNetworkPreferences').mockResolvedValueOnce({
-      ok: true,
-      value: { ...networkPreferences, domesticRouting: 'system' },
-    })
-
-    mount()
-    generalPage('网络')
-    const refreshBtn = await screen.findByRole('button', { name: '重新检测' })
-    expect(refreshBtn).toBeEnabled()
-
-    // Start manual refresh (stays in flight).
-    fireEvent.click(refreshBtn)
-    await waitFor(() => expect(getPrefs).toHaveBeenCalledTimes(2))
-    expect(screen.getByRole('button', { name: '检测中…' })).toBeDisabled()
-
-    // Trigger an auto-save that resolves BEFORE the earlier refresh completes.
-    fireEvent.click(screen.getByRole('switch', { name: /^国内平台直接连接/ }))
-    await waitFor(() => expect(save).toHaveBeenCalledTimes(1))
-    await screen.findByText('已自动保存')
-
-    // Refresh button must already be restored and stay enabled after the stale read finishes.
-    expect(screen.getByRole('button', { name: '重新检测' })).toBeEnabled()
-    await act(async () => { finishSecondRead({ ok: true, value: networkPreferences }) })
-    expect(screen.getByRole('button', { name: '重新检测' })).toBeEnabled()
-  })
-
-  it('configures 本地回看缓存 under 对齐 settings with presets, custom validation, dynamic alignment hints, and pending-reload notice', async () => {
+  it('configures 本地回看缓存 under 播放与对齐 settings with presets, custom validation, dynamic alignment hints, and pending-reload notice', async () => {
     const { session } = mount()
     // Mount an active local buffered stream at default 180 s before opening settings adjustments.
     await act(async () => {
@@ -1735,7 +1787,7 @@ describe('decoding hardware acceleration safe-mode status and recovery', () => {
       })
     })
 
-    generalPage('对齐')
+    generalPage('播放与对齐')
     const group = screen.getByRole('radiogroup', { name: '本地回看缓存' })
     for (const label of ['1 分钟', '3 分钟', '5 分钟', '10 分钟', '自定义']) {
       expect(within(group).getByRole('radio', { name: label })).toBeInTheDocument()

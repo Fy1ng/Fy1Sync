@@ -4,6 +4,16 @@ import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { deflateRawSync, zstdDecompressSync } from 'node:zlib';
+import {
+  DAV1D_VERSION,
+  X264_COMMIT,
+  renderDav1dConfigAsm,
+  renderDav1dConfigH,
+  renderDav1dMakefile,
+  renderDav1dPc,
+  renderDav1dVcsVersionH,
+  renderPkgConfigShim,
+} from './ffmpeg-deps-build.mjs';
 
 // This entry point deliberately does not import the product tool preparation code.
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -88,7 +98,7 @@ async function build(temp) {
   assert(!await exists(out), `Output directory already exists: ${out}`);
   await fs.mkdir(path.dirname(root), { recursive: true });
   await fs.mkdir(root);
-  for (const d of ['tmp', 'home', 'appdata', 'localappdata', 'logs', 'build', 'runtime', 'zlib-build']) await fs.mkdir(path.join(root, d));
+  for (const d of ['tmp', 'home', 'appdata', 'localappdata', 'logs', 'build', 'runtime', 'zlib-build', 'x264-build', 'dav1d-build', 'deps-prefix', 'shim-bin']) await fs.mkdir(path.join(root, d));
   const env = { SystemRoot: process.env.SystemRoot, WINDIR: process.env.SystemRoot,
     COMSPEC: path.join(process.env.SystemRoot, 'System32/cmd.exe'),
     PATH: path.join(process.env.SystemRoot, 'System32'), TEMP: `${root}/tmp`, TMP: `${root}/tmp`,
@@ -140,15 +150,49 @@ async function build(temp) {
   await fs.rename(`${root}/ffmpeg-unpack/FFmpeg-${lock.commit}`, `${root}/ffmpeg-source`);
   await extract(lockedTar, inputs.zlib, `${root}/zlib-unpack`, env);
   await fs.rename(`${root}/zlib-unpack/zlib-1.3.2`, `${root}/zlib-source`);
+  await extract(lockedTar, inputs.x264, `${root}/x264-unpack`, env);
+  await fs.rename(`${root}/x264-unpack/x264-${X264_COMMIT}`, `${root}/x264-source`);
+  await extract(lockedTar, inputs.dav1d, `${root}/dav1d-unpack`, env);
+  await fs.rename(`${root}/dav1d-unpack/dav1d-${DAV1D_VERSION}`, `${root}/dav1d-source`);
   await extract(lockedTar, inputs.mingwSource, `${root}/mingw-source`, env);
   const series = (await fs.readFile(path.join(lockDir, 'patches/series'), 'utf8')).split(/\r?\n/).map(s => s.trim()).filter(s => s && !s.startsWith('#'));
   assert(json(series) === json(lock.patches.map(p => path.basename(p.file))), 'Patch series differs from lock');
   for (const patch of lock.patches) await run(`${gitBin}/patch.exe`, ['--batch', '--fuzz=0', '-p1', '-i', path.join(lockDir, patch.file)], { cwd: `${root}/ffmpeg-source`, env, log: `${root}/logs/${path.basename(patch.file)}.txt` });
+  await exclusive(`${root}/shim-bin/pkg-config`, renderPkgConfigShim());
+  await fs.chmod(`${root}/shim-bin/pkg-config`, 0o755);
+  await exclusive(`${root}/dav1d-build/config.h`, renderDav1dConfigH({ platform: 'win32', arch: 'x64', enableAsm: true }));
+  await exclusive(`${root}/dav1d-build/config.asm`, renderDav1dConfigAsm({ platform: 'win32', arch: 'x64' }));
+  await exclusive(`${root}/dav1d-build/include/vcs_version.h`, renderDav1dVcsVersionH());
+  await exclusive(`${root}/dav1d-build/dav1d.pc`, renderDav1dPc({ prefix: '../deps-prefix' }));
+  await exclusive(`${root}/dav1d-build/Makefile`, renderDav1dMakefile({ platform: 'win32', enableAsm: true }));
   // All configure paths are relative, so a second neutral root gets identical buildconf.
+  const x264Configure = [
+    '../x264-source/configure',
+    '--prefix=../deps-prefix',
+    '--enable-static',
+    '--disable-cli',
+    '--disable-opencl',
+    '--disable-avs',
+    '--disable-swscale',
+    '--disable-lavf',
+    '--disable-ffms',
+    '--disable-gpac',
+    '--disable-lsmash',
+    '--bit-depth=8',
+    '--enable-pic',
+    '--extra-cflags=-march=x86-64 -static-libgcc',
+  ];
   const script = [
     '#!/usr/bin/env bash', 'set -euo pipefail',
-    'export PATH="$(cygpath -u "$FY1_ROOT/make/usr/bin"):$(cygpath -u "$FY1_ROOT/winlibs/mingw64/bin"):$(cygpath -u "$FY1_ROOT/git/usr/bin"):$(cygpath -u "$FY1_ROOT/git/mingw64/bin"):/c/Windows/System32"',
-    'export TMPDIR="$(cygpath -u "$FY1_ROOT/tmp")"', 'cd "$(cygpath -u "$FY1_ROOT")/build"',
+    'export PATH="$(cygpath -u "$FY1_ROOT/shim-bin"):$(cygpath -u "$FY1_ROOT/make/usr/bin"):$(cygpath -u "$FY1_ROOT/winlibs/mingw64/bin"):$(cygpath -u "$FY1_ROOT/git/usr/bin"):$(cygpath -u "$FY1_ROOT/git/mingw64/bin"):/c/Windows/System32"',
+    'export TMPDIR="$(cygpath -u "$FY1_ROOT/tmp")"',
+    'export PKG_CONFIG_PATH="$(cygpath -u "$FY1_ROOT/deps-prefix/lib/pkgconfig")"',
+    'cd "$(cygpath -u "$FY1_ROOT")/x264-build"',
+    `CC=gcc AS=nasm ${x264Configure.map(shellQuote).join(' ')} > ../logs/x264-configure.txt 2>&1`,
+    `make -j${lock.jobs} install-lib-static > ../logs/x264-build.txt 2>&1`,
+    'cd "$(cygpath -u "$FY1_ROOT")/dav1d-build"',
+    `make -j${lock.jobs} install > ../logs/dav1d-build.txt 2>&1`,
+    'cd "$(cygpath -u "$FY1_ROOT")/build"',
     `../ffmpeg-source/configure ${lock.configure.map(shellQuote).join(' ')} > ../logs/configure.txt 2>&1`,
     `make -j${lock.jobs} REVISION=${shellQuote(lock.revision)} > ../logs/make.txt 2>&1`,
     `make REVISION=${shellQuote(lock.revision)} install > ../logs/install.txt 2>&1`, ''
@@ -255,7 +299,7 @@ async function assertions(root, tools, env) {
           assert(match && match.slice(1, 4).join('.') === abi && match.slice(4, 7).join('.') === abi, `${exe}: ABI mismatch ${lib}`);
         }
       }
-      if (label === 'license') assert(/GNU Lesser General Public/.test(output) && /version 2\.1.*or/i.test(output), `${exe} is not LGPL 2.1+`);
+      if (label === 'license') assert(/GNU General Public License/.test(output) && /version 2.*or/i.test(output), `${exe} is not GPL 2.0+`);
       if (label === 'buildconf') {
         const text = output.split('\n').filter(line => /^\s+--/.test(line)).join('\n');
         assert(json(shellWords(text)) === json(lock.configure), `${exe} buildconf differs from lock: ${text}`);
@@ -270,7 +314,8 @@ async function assertions(root, tools, env) {
   await run(tools.gcc, ['parser-probe.c', '-Iinstall/include', '-Linstall/lib', '-lavcodec', '-lavutil', '-static-libgcc', '-Wl,--no-insert-timestamp', '-o', 'parser-probe.exe'], { cwd: root, env });
   const parserOutput = await run(`${root}/parser-probe.exe`, [], { cwd: runtime, env: { ...cleanEnv, PATH: `${runtime};${cleanEnv.PATH}` } });
   const actualParsers = parserOutput.trim().split('\n').sort();
-  assert(json(actualParsers) === json(lock.capabilities.parser), 'Runtime parser iterator differs from lock');
+  const expectedRuntimeParsers = lock.capabilities.parser.map(name => name === 'mpegaudio' ? 'mp1' : name).sort();
+  assert(json(actualParsers) === json(expectedRuntimeParsers), 'Runtime parser iterator differs from lock');
   evidence['parsers.txt'] = parserOutput;
   const listArgs = { protocol: 'protocols', demuxer: 'demuxers', muxer: 'muxers', decoder: 'decoders', encoder: 'encoders', bsf: 'bsfs', filter: 'filters' };
   const runtimeCapabilities = { parser: actualParsers };
@@ -307,7 +352,7 @@ async function assertions(root, tools, env) {
   for (const [name, text] of Object.entries(evidence)) { checkPaths(Buffer.from(text), name); await exclusive(`${root}/evidence/${name}`, text); }
   const ffversion = await fs.readFile(`${root}/build/libavutil/ffversion.h`, 'utf8');
   assert(ffversion.includes(`"${lock.revision}-${lock.extraVersion}"`), 'ffversion.h mismatch');
-  const result = { config: lock.configAssertions, externalLibraries: external, capabilities, runtimeCapabilities, files, tlsDefaultVerify: true, license: 'LGPL-2.1-or-later', privatePathsAbsent: true, cleanPath: true };
+  const result = { config: lock.configAssertions, externalLibraries: external, capabilities, runtimeCapabilities, files, tlsDefaultVerify: true, license: 'GPL-2.0-or-later', privatePathsAbsent: true, cleanPath: true };
   await exclusive(`${root}/evidence/assertions.json`, json(result));
   return result;
 }
@@ -358,9 +403,10 @@ async function walk(dir, prefix = '') {
 
 async function packageBuild(root, out, inputs, toolchain, result) {
   const source = [{ name: '.gitattributes', file: path.join(repo, '.gitattributes') }];
-  for (const id of ['ffmpeg', 'zlib', 'mingwSource']) source.push({ name: `upstream/${path.basename(inputs[id])}`, file: inputs[id] });
+  for (const id of ['ffmpeg', 'zlib', 'x264', 'dav1d', 'mingwSource']) source.push({ name: `upstream/${path.basename(inputs[id])}`, file: inputs[id] });
   for (const entry of await walk(lockDir)) source.push({ ...entry, name: `packaging/ffmpeg/${entry.name}` });
   source.push({ name: 'scripts/build-ffmpeg.mjs', file: fileURLToPath(import.meta.url) });
+  source.push({ name: 'scripts/ffmpeg-deps-build.mjs', file: path.join(repo, 'scripts/ffmpeg-deps-build.mjs') });
   for (const entry of await walk(path.join(repo, 'scripts/ffmpeg-smoke'))) source.push({ ...entry, name: `scripts/ffmpeg-smoke/${entry.name}` });
   for (const name of ['config.h', 'config_components.h', 'ffbuild/config.mak', 'libavutil/ffversion.h']) source.push({ name: `build/${name}`, file: `${root}/build/${name}` });
   source.push({ name: 'build/configure-command.txt', file: `${root}/configure-command.txt` }, { name: 'build/build.sh', file: `${root}/build.sh` });
@@ -368,11 +414,13 @@ async function packageBuild(root, out, inputs, toolchain, result) {
   for (const entry of await walk(`${root}/evidence`)) source.push({ ...entry, name: `evidence/${entry.name}` });
   for (const name of (await fs.readdir(`${root}/ffmpeg-source`)).filter(n => /^(?:COPYING|LICENSE)/.test(n))) source.push({ name: `licenses/ffmpeg/${name}`, file: `${root}/ffmpeg-source/${name}` });
   source.push({ name: 'licenses/zlib/LICENSE', file: `${root}/zlib-source/LICENSE` });
+  source.push({ name: 'licenses/x264/COPYING', file: `${root}/x264-source/COPYING` });
+  source.push({ name: 'licenses/dav1d/COPYING', file: `${root}/dav1d-source/COPYING` });
   const mingw = (await walk(`${root}/mingw-source`)).filter(e => /(?:^|\/)(?:COPYING[^/]*|LICENSE[^/]*|DISCLAIMER[^/]*)$/i.test(e.name));
   for (const entry of mingw) source.push({ ...entry, name: `licenses/mingw-w64/${entry.name}` });
   for (const id of ['gccLicense', 'gccRuntimeException']) source.push({ name: `licenses/gcc/${path.basename(inputs[id])}`, file: inputs[id] });
   source.push({ name: 'build/toolchain.json', data: Buffer.from(json(toolchain)) });
-  source.push({ name: 'README.md', data: Buffer.from('# Fy1Sync FFmpeg 构建材料\n\n此归档包含原始源码包, 本地补丁, 构建锁, 构建脚本, 配置和许可原文.\n\n在 Windows x64 和 Node.js 24.15.0 下解压到新的目录, 运行 `node scripts/build-ffmpeg.mjs`. 入口会下载并验证锁定工具链. 中性构建目录及输出目录必须不存在. `--build-root C:/fy1-ffmpeg-rebuild/' + lock.buildId + '` 可用于第二次构建, `--output-dir .runtime-cache/rebuild-out` 指定独立输出.\n\n`libzs.a` 复制为私有前缀 `libz.a`, 静态链接 zlib 和 GCC/winpthreads runtime. FFmpeg 共享库采用 LGPL-2.1-or-later. 原始包内保留完整上游许可; licenses/ 额外展开许可原文. 这不是整个 GCC 工具链的源码重建包.\n\n构建日志保留在中性构建根目录的 logs/. configure 使用相对路径, REVISION 显式传入 make 和 install. 归档顺序和时间戳固定, 使用 Node.js 内置 deflate; 入口同时核对锁定 Node 版本.\n') });
+  source.push({ name: 'README.md', data: Buffer.from('# Fy1Sync FFmpeg 构建材料\n\n此归档包含原始源码包, 本地补丁, 构建锁, 构建脚本, 配置和许可原文.\n\n在 Windows x64 和 Node.js 24.15.0 下解压到新的目录, 运行 `node scripts/build-ffmpeg.mjs`. 入口会下载并验证锁定工具链. 中性构建目录及输出目录必须不存在. `--build-root C:/fy1-ffmpeg-rebuild/' + lock.buildId + '` 可用于第二次构建, `--output-dir .runtime-cache/rebuild-out` 指定独立输出.\n\n`libzs.a` 复制为私有前缀 `libz.a`, 静态链接 zlib, x264, dav1d 和 GCC/winpthreads runtime. FFmpeg 共享库采用 GPL-2.0-or-later (与 Fy1Sync GPL-3.0-or-later 兼容). 原始包内保留完整上游许可; licenses/ 额外展开许可原文. 这不是整个 GCC 工具链的源码重建包.\n\n构建日志保留在中性构建根目录的 logs/. configure 使用相对路径, REVISION 显式传入 make 和 install. 归档顺序和时间戳固定, 使用 Node.js 内置 deflate; 入口同时核对锁定 Node 版本.\n') });
   await fs.mkdir(out, { recursive: true });
   const runtime = await zip(lock.runtimeFiles.map(name => ({ name, file: `${root}/runtime/${name}` })), path.join(out, `fy1sync-ffmpeg-${lock.buildId}-win-x64.zip`));
   const materials = await zip(source, path.join(out, `fy1sync-ffmpeg-${lock.buildId}-source.zip`));

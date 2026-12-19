@@ -7,6 +7,7 @@ import { ytdlpReleaseAsset, type YtdlpReleaseAsset } from './toolPlatform'
 import { diagnosticDetails } from '../server/errorDetails'
 import { httpErrorDetails } from '../server/httpError'
 import { StreamFailureError } from '../server/networkFailure'
+import { activePlatformProxyUrl } from '../server/mediaNetworkOptions'
 import { networkContext, routeCandidates, type NetworkContext, type NetworkRoute } from '../server/networkPolicy'
 import { ProxyError, safeFetch, type Resolver } from '../server/safeFetch'
 import type { ErrorDetails } from '../src/core/errorDetails'
@@ -169,9 +170,9 @@ function proxyProtocolLabel(protocol: 'http' | 'https' | 'socks5'): string {
  */
 export function createStrictToolNetwork(network: NetworkContext): NetworkContext {
   const invalidCustomProxy = network.media?.routing === 'custom' && !validateProxyUrl(network.media.proxyUrl).ok
-  const invalidPlatformProxy = network.media?.routing === 'platform'
-    && Boolean(network.media.youtubeProxyUrl)
-    && !validateProxyUrl(network.media.youtubeProxyUrl).ok
+  const platformYoutubeProxy = activePlatformProxyUrl(network.media, 'youtube')
+  const invalidPlatformProxy = Boolean(platformYoutubeProxy)
+    && !validateProxyUrl(platformYoutubeProxy).ok
   return {
     route: async (url) => {
       if (invalidCustomProxy || invalidPlatformProxy) {
@@ -231,8 +232,9 @@ export async function describeToolUpdateEgress(network: NetworkContext): Promise
       detail: '与海外取流共用自定义代理，始终校验官方域名与 TLS 证书。',
     }
   }
-  if (mode === 'platform' && network.media?.youtubeProxyUrl) {
-    const validated = validateProxyUrl(network.media.youtubeProxyUrl)
+  const platformYoutubeProxy = activePlatformProxyUrl(network.media, 'youtube')
+  if (mode === 'platform' && platformYoutubeProxy) {
+    const validated = validateProxyUrl(platformYoutubeProxy)
     if (!validated.ok) {
       return {
         mode: 'platform',

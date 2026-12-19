@@ -23,6 +23,7 @@ export interface MediaNetworkOptions {
   maxExtraStreams?: number
   youtubeProxyUrl?: string
   twitchProxyUrl?: string
+  platformProxyEnabled?: boolean
   twitchDirectSegments?: boolean
   youtubePreferLowBitrate?: boolean
   /** Force IPv4 on direct (non-proxied) YouTube extraction, media pulls, and account verification. */
@@ -36,11 +37,12 @@ export const DEFAULT_MEDIA_NETWORK: Readonly<MediaNetworkOptions> = Object.freez
   verifyTls: false, verifyProxyTls: false, allowPrivate: true,
   maxRedirects: 0, requestTimeoutMs: 0, startupTimeoutMs: 0, stallTimeoutMs: 0, reconnectAttempts: 0,
   sourceRules: [], maxExtraStreams: 0,
+  twitchDirectSegments: true, youtubePreferLowBitrate: true,
 })
 
 export const OPTIONAL_MEDIA_PROXY_KEYS = ['youtubeProxyUrl', 'twitchProxyUrl'] as const
 export type OptionalMediaProxyKey = (typeof OPTIONAL_MEDIA_PROXY_KEYS)[number]
-export const OPTIONAL_MEDIA_BOOLEAN_KEYS = ['twitchDirectSegments', 'youtubePreferLowBitrate', 'youtubeForceIpv4', 'lowLatencyLocalBuffer'] as const
+export const OPTIONAL_MEDIA_BOOLEAN_KEYS = ['twitchDirectSegments', 'youtubePreferLowBitrate', 'youtubeForceIpv4', 'lowLatencyLocalBuffer', 'platformProxyEnabled'] as const
 export type OptionalMediaBooleanKey = (typeof OPTIONAL_MEDIA_BOOLEAN_KEYS)[number]
 export const PROXY_URL_KEYS = ['proxyUrl', 'youtubeProxyUrl', 'twitchProxyUrl'] as const
 export type ProxyUrlKey = (typeof PROXY_URL_KEYS)[number]
@@ -62,7 +64,37 @@ export function isOptionalMediaProxyKey(key: string): key is OptionalMediaProxyK
 }
 
 export function isOptionalMediaBooleanKey(key: string): key is OptionalMediaBooleanKey {
-  return key === 'twitchDirectSegments' || key === 'youtubePreferLowBitrate' || key === 'youtubeForceIpv4' || key === 'lowLatencyLocalBuffer'
+  return key === 'twitchDirectSegments' || key === 'youtubePreferLowBitrate' || key === 'youtubeForceIpv4' || key === 'lowLatencyLocalBuffer' || key === 'platformProxyEnabled'
+}
+
+export function isPlatformProxyEnabled(
+  media: Readonly<MediaNetworkOptions> | undefined,
+  unavailableProxyKeys?: readonly ProxyUrlKey[],
+): boolean {
+  if (!media) return false
+  if (typeof media.platformProxyEnabled === 'boolean') return media.platformProxyEnabled
+  return Boolean(
+    media.youtubeProxyUrl
+    || media.twitchProxyUrl
+    || unavailableProxyKeys?.some(key => key === 'youtubeProxyUrl' || key === 'twitchProxyUrl'),
+  )
+}
+
+export function activePlatformProxyUrl(
+  media: Readonly<MediaNetworkOptions> | undefined,
+  platform: 'youtube' | 'twitch',
+): string | undefined {
+  if (!media || media.routing !== 'platform' || !isPlatformProxyEnabled(media)) return undefined
+  const value = platform === 'youtube' ? media.youtubeProxyUrl : media.twitchProxyUrl
+  return value || undefined
+}
+
+export function isTwitchDirectSegmentsEnabled(media: Readonly<MediaNetworkOptions> | undefined): boolean {
+  return media ? (media.twitchDirectSegments ?? true) : false
+}
+
+export function isYouTubePreferLowBitrateEnabled(media: Readonly<MediaNetworkOptions> | undefined): boolean {
+  return media ? (media.youtubePreferLowBitrate ?? true) : false
 }
 
 export function isOptionalMediaOptionKey(key: string): key is OptionalMediaProxyKey | OptionalMediaBooleanKey {
@@ -110,6 +142,14 @@ export function normalizeMediaNetwork(media: MediaNetworkOptions): MediaNetworkO
     if (normalized[key] === '' || normalized[key] === undefined) delete normalized[key]
   }
   for (const key of OPTIONAL_MEDIA_BOOLEAN_KEYS) {
+    if (key === 'platformProxyEnabled') {
+      if (normalized[key] === undefined) delete normalized[key]
+      continue
+    }
+    if (key === 'twitchDirectSegments' || key === 'youtubePreferLowBitrate') {
+      if (normalized[key] === undefined) normalized[key] = true
+      continue
+    }
     if (normalized[key] === false || normalized[key] === undefined) delete normalized[key]
   }
   return normalized
@@ -119,7 +159,7 @@ export function validMediaNetwork(value: unknown, options: { allowMaskedProxy?: 
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false
   const item = value as Record<string, unknown>
   if (Object.keys(item).some(key => !Object.hasOwn(DEFAULT_MEDIA_NETWORK, key) && !isOptionalMediaOptionKey(key))
-    || !Object.keys(DEFAULT_MEDIA_NETWORK).filter(key => !['sourceRules', 'maxExtraStreams'].includes(key)).every(key => Object.hasOwn(item, key))) return false
+    || !Object.keys(DEFAULT_MEDIA_NETWORK).filter(key => !['sourceRules', 'maxExtraStreams', ...OPTIONAL_MEDIA_BOOLEAN_KEYS].includes(key)).every(key => Object.hasOwn(item, key))) return false
   if (typeof item.routing !== 'string' || !['platform', 'system', 'direct', 'custom'].includes(item.routing)
     || typeof item.proxyUrl !== 'string') return false
   const validProxy = (raw: string): boolean => validMediaProxyUrl(raw) || (options.allowMaskedProxy === true && isMaskedProxyUrl(raw))

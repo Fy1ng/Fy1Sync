@@ -2,7 +2,16 @@ import type { StreamId } from './streamIdentity'
 import type { ResolvedStream, YouTubeLowBitrateCodec } from '../server/platforms'
 import type { OpenStreamInput, StreamSessionView, StreamSessionsSnapshot } from './streamSessions'
 import type { PipOptions, PipReport, PipState } from './pipManager'
-import type { CaptureExport, GifOptions, GifRecording, MediaCapture } from './mediaCapture'
+import type { CaptureExport, GifOptions, GifRecording, MediaCapture, VideoRecording, VideoRecordingOptions } from './mediaCapture'
+import type {
+  CacheExportResult,
+  CacheRecordingJobView,
+  CreateReplayClipInput,
+  PreviewFramesResponse,
+  StartCacheRecordingInput,
+  StopCacheRecordingInput,
+} from './recordingManager'
+import type { RecordingExportOverrides, RecordingPreferences } from '../src/core/recordingLayout'
 import type { AutomationSnapshot, CreateAutomation } from './automationManager'
 import type { ActivityPreferences } from './activityPreferences'
 import type { DouyuRenewalPlan } from '../server/douyu/renewalTypes'
@@ -26,11 +35,24 @@ export interface BackendMethods {
   reportEnhancedPip: { args: PipReport; result: PipState }
   getCaptureState: { args: undefined; result: ReturnType<MediaCapture['state']> }
   setCaptureEnabled: { args: { enabled: boolean }; result: ReturnType<MediaCapture['state']> }
+  setCapturePreferences: { args: Partial<RecordingPreferences>; result: ReturnType<MediaCapture['state']> }
+  chooseCaptureSaveDirectory: { args: undefined; result: { status: 'selected' | 'cancelled'; path: string | null } }
   savePlaybackScreenshot: { args: { png: string }; result: CaptureExport }
   beginGifRecording: { args: GifOptions; result: GifRecording }
   appendGifFrame: { args: { id: string; index: number; png: string }; result: GifRecording }
   finishGifRecording: { args: { id: string }; result: CaptureExport }
   cancelGifRecording: { args: { id: string }; result: { cancelled: boolean } }
+  beginVideoRecording: { args: VideoRecordingOptions; result: VideoRecording }
+  appendVideoChunk: { args: { id: string; index: number; chunk: Uint8Array }; result: VideoRecording }
+  finishVideoRecording: { args: { id: string }; result: CaptureExport }
+  cancelVideoRecording: { args: { id: string }; result: { cancelled: boolean } }
+  startCacheRecording: { args: StartCacheRecordingInput; result: CacheRecordingJobView }
+  createReplayClip: { args: CreateReplayClipInput; result: CacheRecordingJobView }
+  stopCacheRecording: { args: StopCacheRecordingInput; result: CacheRecordingJobView }
+  getRecordingPreviewFrames: { args: { id: string; timeSeconds: number }; result: PreviewFramesResponse }
+  exportCacheRecording: { args: { id: string; overrides: Partial<RecordingExportOverrides> }; result: CacheExportResult }
+  cancelCacheRecordingExport: { args: { id: string }; result: { cancelled: boolean } }
+  discardCacheRecording: { args: { id: string }; result: { discarded: boolean } }
   getDouyuAutomations: { args: undefined; result: AutomationSnapshot }
   createDouyuAutomation: { args: CreateAutomation; result: AutomationSnapshot }
   startDouyuAutomation: { args: { id: string }; result: AutomationSnapshot }
@@ -59,7 +81,11 @@ export const BACKEND_METHODS = [
   'openAppReleasePage',
   'getStreamSessions', 'openStreamSession', 'closeStreamSession', 'switchStreamSessionQuality', 'restartStreamSession', 'getStreamPlayback',
   'getEnhancedPip', 'openEnhancedPip', 'setEnhancedPipOptions', 'closeEnhancedPip', 'recoverEnhancedPip', 'reportEnhancedPip',
-  'getCaptureState', 'setCaptureEnabled', 'savePlaybackScreenshot', 'beginGifRecording', 'appendGifFrame', 'finishGifRecording', 'cancelGifRecording',
+  'getCaptureState', 'setCaptureEnabled', 'setCapturePreferences', 'chooseCaptureSaveDirectory', 'savePlaybackScreenshot',
+  'beginGifRecording', 'appendGifFrame', 'finishGifRecording', 'cancelGifRecording',
+  'beginVideoRecording', 'appendVideoChunk', 'finishVideoRecording', 'cancelVideoRecording',
+  'startCacheRecording', 'createReplayClip', 'stopCacheRecording', 'getRecordingPreviewFrames',
+  'exportCacheRecording', 'cancelCacheRecordingExport', 'discardCacheRecording',
   'getDouyuAutomations', 'createDouyuAutomation', 'startDouyuAutomation', 'pauseDouyuAutomation', 'removeDouyuAutomation',
   'getDouyuActivityOptions', 'setDouyuActivityOptions', 'previewDouyuRenewalEqual',
   'getDouyuInventory', 'getDouyuGiftCatalog', 'previewDouyuInventoryGift', 'previewDouyuPurchaseGift', 'executeDouyuGiftPlan', 'cancelDouyuGiftPlan',

@@ -2,9 +2,14 @@ import { expect, type RunningApplication } from './electron'
 import { invoke, openSettings, setCheckedByLabel } from './helpers'
 
 /** The production UI/IPC is the only writer; restart retains one disposable profile. */
+export function decodingRegion(dialog: ReturnType<RunningApplication['page']['getByRole']>) {
+  return dialog.getByRole('region', { name: '解码与显示', exact: true })
+}
+
 export async function selectSoftwareDecoding(running: RunningApplication, enabled: boolean) {
-  const dialog = await openSettings(running.page, '解码')
-  const checkbox = dialog.getByRole('switch', { name: /^软件解码/ })
+  const dialog = await openSettings(running.page, '播放与对齐')
+  const region = decodingRegion(dialog)
+  const checkbox = region.getByRole('switch', { name: /^软件解码/ })
   await expect(checkbox).toBeEnabled()
   await setCheckedByLabel(checkbox, enabled)
   await expect(checkbox).toBeEnabled()
