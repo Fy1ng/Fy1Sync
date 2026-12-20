@@ -1,6 +1,6 @@
 import { test } from '@playwright/test'
 import { expect, launchApplication, visibleE2eWindows } from './electron'
-import { installPilotPluginInUi, openDouyuTab, openPlayer, pilotPluginBuilt, setCheckedByLabel } from './helpers'
+import { installPilotPluginInUi, openDouyuExTab, openDouyuTab, openPlayer, pilotPluginBuilt, setCheckedByLabel } from './helpers'
 
 test('续牌赠送先预览再确认, 库存变化与未知回执停止余下操作', async ({}, testInfo) => {
   test.skip(!visibleE2eWindows, '续牌写操作需要真实窗口 foreground 所有权; 隐藏模式不抢占系统焦点, 设置 STREAM_SYNC_E2E_VISIBLE=1')
@@ -34,7 +34,7 @@ test('续牌赠送先预览再确认, 库存变化与未知回执停止余下操
     const account = tools.getByRole('group', { name: '斗鱼账号 默认账号', exact: true })
     await account.getByRole('button', { name: '登录', exact: true }).click()
     await expect(account).toContainText('已登录')
-    await openDouyuTab(running.page, '粉丝牌')
+    await openDouyuExTab(running.page, '粉丝牌')
     await tools.getByRole('button', { name: '读取 默认账号 的粉丝牌', exact: true }).click()
     await tools.getByRole('searchbox', { name: '筛选粉丝牌', exact: true }).fill('6979222')
     await expect(tools.locator('.badges').getByRole('checkbox')).toHaveCount(1)

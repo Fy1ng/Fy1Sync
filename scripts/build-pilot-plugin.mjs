@@ -162,6 +162,9 @@ async function verifyBundleIsolation(outDir) {
   if (frontendImports.length > 0) {
     throw new Error(`Plugin frontend.mjs must have zero external ESM imports, found: ${frontendImports.join(', ')}`)
   }
+  if (/\bAsyncLocalStorage\b|__vite-browser-external|__commonJSMin/.test(frontendCode)) {
+    throw new Error('Plugin frontend.mjs leaked a Node builtin or backend-only module stub')
+  }
 }
 
 export async function buildPilotPlugin(options = {}) {

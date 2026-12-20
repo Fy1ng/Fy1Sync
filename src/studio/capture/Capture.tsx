@@ -145,6 +145,7 @@ export function CaptureControls({
   cameraConfig = null,
   sampleAnchors,
   onOpenCaptureSettings,
+  hidden = false,
 }: {
   source: () => HTMLVideoElement | null
   getFrameState?: () => VideoRecorderFrameState
@@ -152,6 +153,7 @@ export function CaptureControls({
   cameraConfig?: CameraConfig | null
   sampleAnchors?: () => CacheRecordingAnchors | undefined
   onOpenCaptureSettings?: () => void
+  hidden?: boolean
 }): React.ReactNode {
   const session = useOptionalSession()
   const sessionRef = useRef(session)
@@ -635,14 +637,22 @@ export function CaptureControls({
     }
   }
 
+  const cacheRecordingInProgress = cacheJob?.phase === 'recording' || cacheJob?.phase === 'finalizing'
+  const cacheReadyOrExporting = cacheJob?.phase === 'ready' || cacheJob?.phase === 'exporting' || cacheJob?.phase === 'saving'
+  const recording = liveGif !== null || liveVideo !== null || cacheRecordingInProgress
+
+  useEffect(() => {
+    if (hidden && !recording && !cacheReadyOrExporting) {
+      menu.close()
+    }
+  }, [hidden, recording, cacheReadyOrExporting, menu.close])
+
   if (!enabled) return null
+  if (hidden && !recording && !cacheReadyOrExporting && !exportModalOpen) return null
 
   const setField = (key: keyof typeof form) => (event: React.ChangeEvent<HTMLInputElement>): void => {
     setForm((value) => ({ ...value, [key]: event.target.value }))
   }
-  const cacheRecordingInProgress = cacheJob?.phase === 'recording' || cacheJob?.phase === 'finalizing'
-  const cacheReadyOrExporting = cacheJob?.phase === 'ready' || cacheJob?.phase === 'exporting' || cacheJob?.phase === 'saving'
-  const recording = liveGif !== null || liveVideo !== null || cacheRecordingInProgress
   const liveBadge = cacheRecordingInProgress
     ? (cacheJob?.phase === 'finalizing' ? '正在整理素材…' : `录屏 ${formatDuration(liveClockMs)}`)
     : cacheReadyOrExporting

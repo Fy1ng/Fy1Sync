@@ -88,6 +88,9 @@ import { displayMediaInput } from '../core/mediaInput'
 import { isRtmpScheme } from '../core/rtmpUrl'
 import { useDouyuLottery } from './douyu/douyuLottery'
 import { usePlayerDockSlots } from './plugins/PlayerDockSlots'
+import { DockCustomizePopover } from './DockCustomizer'
+import { resolveDockItems } from './dockCustomization'
+import { Fragment } from 'react'
 import { usePlatformRoomActivities } from './PlatformRoomActivities'
 import { OnboardingTour } from './OnboardingTour'
 import { useOnboarding } from './useOnboarding'
@@ -363,6 +366,7 @@ function StudioView({ settingsAt, setSettingsAt, pluginDockGuardRef, windowMode 
   const searchOpen = searchTarget !== undefined
   const [browserImportOpen, setBrowserImportOpen] = useState(false)
   const [tuning, setTuning] = useState(false)
+  const [dockCustomizing, setDockCustomizing] = useState(false)
   // The gear reopens 设置 where it was left; links that name a section go there.
   const openSettings = useCallback((section?: SettingsSection, account?: SettingsTarget['account'], accountSubTab?: string) => {
     setSettingsAt({
@@ -371,6 +375,10 @@ function StudioView({ settingsAt, setSettingsAt, pluginDockGuardRef, windowMode 
       ...(accountSubTab ? { accountSubTab } : {}),
     })
   }, [setSettingsAt])
+  const hiddenDockIds = useMemo(
+    () => new Set(snapshot.settings.dockLayout.hidden),
+    [snapshot.settings.dockLayout.hidden],
+  )
   const playerPluginContext = useMemo(() => ({
     chatRoom: chatRoom ?? null,
     douyuRoom,
@@ -378,22 +386,40 @@ function StudioView({ settingsAt, setSettingsAt, pluginDockGuardRef, windowMode 
   }), [chatRoom, douyuRoom, snapshot.danmaku.connected])
   const pluginDockSlots = usePlayerDockSlots({
     player: playerPluginContext,
-    onBeforeOpenPanel: () => setTuning(false),
-    openSettings: (section, target) => openSettings(
-      section as SettingsSection | undefined,
-      target?.account as SettingsTarget['account'] | undefined,
-      target?.subTab,
-    ),
+    hiddenDockIds,
+    onBeforeOpenPanel: () => {
+      setTuning(false)
+      setDockCustomizing(false)
+    },
+    openSettings: (section, target) => {
+      const nextSection = (section as SettingsSection | undefined) ?? remembered<SettingsSection>('settings:section') ?? 'general'
+      setSettingsAt({
+        section: nextSection,
+        ...(target?.account ? { account: target.account as SettingsTarget['account'] } : {}),
+        ...(target?.subTab ? { accountSubTab: target.subTab } : {}),
+        ...(target?.pluginId ? { pluginId: target.pluginId } : {}),
+        ...(target?.pluginSubTab ? { pluginSubTab: target.pluginSubTab } : {}),
+        ...(target?.general ? { general: target.general as SettingsTarget['general'] } : {}),
+        ...(target?.focusGroup ? { focusGroup: target.focusGroup } : {}),
+      })
+    },
     notify: (kind, text) => { session.notice(kind, text) },
   })
+  const resolvedDockItems = useMemo(
+    () => resolveDockItems(snapshot.settings.dockLayout, pluginDockSlots.descriptors),
+    [snapshot.settings.dockLayout, pluginDockSlots.descriptors],
+  )
   pluginDockGuardRef.current = {
     isBusy: pluginDockSlots.isAnyBusy,
     closeOpenPanels: pluginDockSlots.closeOpenPanels,
   }
   const pluginDockOpen = pluginDockSlots.isAnyOpen()
   useLayoutEffect(() => {
-    if (settingsAt !== null && !pluginDockSlots.isAnyBusy() && pluginDockOpen) {
-      pluginDockSlots.closeOpenPanels()
+    if (settingsAt !== null) {
+      setDockCustomizing(false)
+      if (!pluginDockSlots.isAnyBusy() && pluginDockOpen) {
+        pluginDockSlots.closeOpenPanels()
+      }
     }
   }, [settingsAt, pluginDockOpen, pluginDockSlots])
   const [framing, setFraming] = useState(false)
@@ -602,8 +628,8 @@ function StudioView({ settingsAt, setSettingsAt, pluginDockGuardRef, windowMode 
     }
   }, [])
 
-  const overlayOpen = embeddedLogin !== null || browserImportOpen || intakeBlocking || favorites || searchOpen || scheduleOpen || settingsAt !== null || framing || tuning || pluginDockOpen || addingStream || onboarding.active
-  const busyChrome = empty || draggingDrawerExpand || favorites || searchOpen || browserImportOpen || intakeBlocking || tuning || pluginDockOpen || settingsAt !== null || addingStream || scheduleOpen || onChrome || topbarExpandFocused || switchingQuality || embeddedLogin !== null || onboarding.forceChromeVisible
+  const overlayOpen = embeddedLogin !== null || browserImportOpen || intakeBlocking || favorites || searchOpen || scheduleOpen || settingsAt !== null || framing || tuning || dockCustomizing || pluginDockOpen || addingStream || onboarding.active
+  const busyChrome = empty || draggingDrawerExpand || favorites || searchOpen || browserImportOpen || intakeBlocking || tuning || dockCustomizing || pluginDockOpen || settingsAt !== null || addingStream || scheduleOpen || onChrome || topbarExpandFocused || switchingQuality || embeddedLogin !== null || onboarding.forceChromeVisible
   const autoSyncRunning = snapshot.autoSync.phase !== 'idle' && snapshot.autoSync.phase !== 'done' && snapshot.autoSync.phase !== 'failed'
   const alignWorking = autoSyncRunning || session.offsetBusy || snapshot.manualNudging || snapshot.liveSyncingForAlign
   const chrome = useOverlayVisibility(3200, !snapshot.playing || busyChrome, alignWorking)
@@ -2004,81 +2030,139 @@ function StudioView({ settingsAt, setSettingsAt, pluginDockGuardRef, windowMode 
                 />
                 <PeerSyncControl />
               </div>
-              <div className="dock-right" data-tour="dock-right">
-                <QualityMenu />
-                <CameraButton
-                  camera={camera}
-                  onFrame={() => {
-                    onboarding.notifyCameraFramingOpened()
-                    setFraming(true)
-                  }}
-                  upscale={cameraUpscale}
-                  stageRef={primary}
-                  safeInsets={chromeInsets}
-                />
-                <CaptureControls
-                  source={() => session.engine.element(session.snapshot.mainRole)}
-                  cameraOverlayActive={showCameraOverlay && Boolean(camera.config?.enabled)}
-                  cameraConfig={camera.config}
-                  sampleAnchors={() => {
-                    const pair = session.engine.castAnchorPair(undefined, { allowMicroRateNudge: true })
-                    if (pair) return { official: pair.official, commentary: pair.commentary }
-                    const official = session.engine.castAnchor('official', { allowMicroRateNudge: true })
-                    const commentary = session.engine.castAnchor('commentary', { allowMicroRateNudge: true })
-                    if (!official && !commentary) return undefined
-                    return { ...(official ? { official } : {}), ...(commentary ? { commentary } : {}) }
-                  }}
-                  onOpenCaptureSettings={() => setSettingsAt({ section: 'general', general: 'capture' })}
-                  getFrameState={() => {
-                    const current = session.snapshot
-                    const cam = recordingCameraRef.current
-                    const stageNode = primary.current
-                    return {
-                      mainRole: current.mainRole,
-                      mainStatus: current.media[current.mainRole].status,
-                      mainVideo: session.engine.element(current.mainRole),
-                      commentaryStatus: current.media.commentary.status,
-                      commentaryVideo: session.engine.element('commentary'),
-                      videos: {
-                        official: session.engine.element('official'),
-                        commentary: session.engine.element('commentary'),
-                      },
-                      camera: {
-                        visible: cam.visible,
-                        config: cam.config,
-                        stageSize: {
-                          width: stageNode?.clientWidth ?? 0,
-                          height: stageNode?.clientHeight ?? 0,
-                        },
-                        safeInsets: cam.safeInsets,
-                      },
-                    }
-                  }}
-                />
-                <PipButton />
-                <CastButton />
-                {pluginDockSlots.buttons}
-                <DanmakuSwitch
-                  tuningOpen={tuning}
-                  onTune={() => {
-                    if (!tuning && pluginDockSlots.isAnyOpen()) {
-                      if (!pluginDockSlots.closeOpenPanels()) {
-                        session.notice('info', '插件操作正在进行，请等待结果返回后再切换面板')
-                        return
-                      }
-                    }
-                    setTuning((open) => !open)
-                  }}
-                />
-                <button type="button" className="icon-btn" onClick={fullscreen.toggle} aria-pressed={fullscreen.active}
-                  aria-label={fullscreen.active ? '退出全屏' : '全屏'} title={shortcutTitle(fullscreen.active ? '退出全屏' : '全屏', snapshot.settings.shortcuts.toggleFullscreen, snapshot.settings.shortcutsEnabled)}>
-                  <Icon name={fullscreen.active ? 'shrink' : 'expand'} />
-                </button>
+              <div
+                className="dock-right"
+                data-tour="dock-right"
+                onContextMenu={(event) => {
+                  event.preventDefault()
+                  if (pluginDockSlots.isAnyBusy()) {
+                    session.notice('info', '插件操作正在进行，请等待结果返回后再调整底栏')
+                    return
+                  }
+                  setTuning(false)
+                  pluginDockSlots.closeOpenPanels()
+                  setDockCustomizing(open => !open)
+                }}
+              >
+                {resolvedDockItems.map((dockItem) => {
+                  if (dockItem.kind === 'plugin' && dockItem.pluginKey) {
+                    if (dockItem.hidden) return null
+                    return <Fragment key={dockItem.id}>{pluginDockSlots.renderButton(dockItem.pluginKey)}</Fragment>
+                  }
+                  if (dockItem.id === 'builtin:capture') {
+                    return (
+                      <CaptureControls
+                        key={dockItem.id}
+                        hidden={dockItem.hidden}
+                        source={() => session.engine.element(session.snapshot.mainRole)}
+                        cameraOverlayActive={showCameraOverlay && Boolean(camera.config?.enabled)}
+                        cameraConfig={camera.config}
+                        sampleAnchors={() => {
+                          const pair = session.engine.castAnchorPair(undefined, { allowMicroRateNudge: true })
+                          if (pair) return { official: pair.official, commentary: pair.commentary }
+                          const official = session.engine.castAnchor('official', { allowMicroRateNudge: true })
+                          const commentary = session.engine.castAnchor('commentary', { allowMicroRateNudge: true })
+                          if (!official && !commentary) return undefined
+                          return { ...(official ? { official } : {}), ...(commentary ? { commentary } : {}) }
+                        }}
+                        onOpenCaptureSettings={() => setSettingsAt({ section: 'general', general: 'capture' })}
+                        getFrameState={() => {
+                          const current = session.snapshot
+                          const cam = recordingCameraRef.current
+                          const stageNode = primary.current
+                          return {
+                            mainRole: current.mainRole,
+                            mainStatus: current.media[current.mainRole].status,
+                            mainVideo: session.engine.element(current.mainRole),
+                            commentaryStatus: current.media.commentary.status,
+                            commentaryVideo: session.engine.element('commentary'),
+                            videos: {
+                              official: session.engine.element('official'),
+                              commentary: session.engine.element('commentary'),
+                            },
+                            camera: {
+                              visible: cam.visible,
+                              config: cam.config,
+                              stageSize: {
+                                width: stageNode?.clientWidth ?? 0,
+                                height: stageNode?.clientHeight ?? 0,
+                              },
+                              safeInsets: cam.safeInsets,
+                            },
+                          }
+                        }}
+                      />
+                    )
+                  }
+                  if (dockItem.id === 'builtin:cast') {
+                    return <CastButton key={dockItem.id} hidden={dockItem.hidden} />
+                  }
+                  if (dockItem.hidden) return null
+                  switch (dockItem.id) {
+                    case 'builtin:quality':
+                      return <QualityMenu key={dockItem.id} />
+                    case 'builtin:camera':
+                      return (
+                        <CameraButton
+                          key={dockItem.id}
+                          camera={camera}
+                          onFrame={() => {
+                            onboarding.notifyCameraFramingOpened()
+                            setFraming(true)
+                          }}
+                          upscale={cameraUpscale}
+                          stageRef={primary}
+                          safeInsets={chromeInsets}
+                        />
+                      )
+                    case 'builtin:pip':
+                      return <PipButton key={dockItem.id} />
+                    case 'builtin:danmaku':
+                      return (
+                        <DanmakuSwitch
+                          key={dockItem.id}
+                          tuningOpen={tuning}
+                          onTune={() => {
+                            setDockCustomizing(false)
+                            if (!tuning && pluginDockSlots.isAnyOpen()) {
+                              if (!pluginDockSlots.closeOpenPanels()) {
+                                session.notice('info', '插件操作正在进行，请等待结果返回后再切换面板')
+                                return
+                              }
+                            }
+                            setTuning((open) => !open)
+                          }}
+                        />
+                      )
+                    case 'builtin:fullscreen':
+                      return (
+                        <button
+                          key={dockItem.id}
+                          type="button"
+                          className="icon-btn"
+                          onClick={fullscreen.toggle}
+                          aria-pressed={fullscreen.active}
+                          aria-label={fullscreen.active ? '退出全屏' : '全屏'}
+                          title={shortcutTitle(fullscreen.active ? '退出全屏' : '全屏', snapshot.settings.shortcuts.toggleFullscreen, snapshot.settings.shortcutsEnabled)}
+                        >
+                          <Icon name={fullscreen.active ? 'shrink' : 'expand'} />
+                        </button>
+                      )
+                    default:
+                      return null
+                  }
+                })}
               </div>
             </div>
           </footer>
 
           {tuning && <DanmakuPanel stageRef={primary} onClose={() => setTuning(false)} />}
+          {dockCustomizing && (
+            <DockCustomizePopover
+              onClose={() => setDockCustomizing(false)}
+              onOpenSettings={() => setSettingsAt({ section: 'general', general: 'playback', focusGroup: '底部控制栏' })}
+            />
+          )}
           {pluginDockSlots.panels}
           {intake && (
             <Intake

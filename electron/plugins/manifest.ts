@@ -85,6 +85,23 @@ export function parsePluginManifest(raw: unknown): PluginManifest {
   }
   const description = readOptionalText(obj.description, 'description', 256)
   const author = readOptionalText(obj.author, 'author', 64)
+  const license = readOptionalText(obj.license, 'license', 64)
+  let homepage: string | undefined
+  if (obj.homepage !== undefined) {
+    const rawHomepage = readOptionalText(obj.homepage, 'homepage', 256)
+    if (rawHomepage) {
+      let parsedUrl: URL
+      try {
+        parsedUrl = new URL(rawHomepage)
+      } catch {
+        throw new PluginManifestError('invalid-manifest', '插件清单字段 homepage 必须是有效的 http/https 链接')
+      }
+      if (parsedUrl.protocol !== 'https:' && parsedUrl.protocol !== 'http:') {
+        throw new PluginManifestError('invalid-manifest', '插件清单字段 homepage 仅支持 http/https 协议')
+      }
+      homepage = parsedUrl.href
+    }
+  }
 
   let backend: string | undefined
   if (obj.backend !== undefined) {
@@ -133,6 +150,8 @@ export function parsePluginManifest(raw: unknown): PluginManifest {
     version: obj.version,
     ...(description ? { description } : {}),
     ...(author ? { author } : {}),
+    ...(homepage ? { homepage } : {}),
+    ...(license ? { license } : {}),
     ...(backend ? { backend } : {}),
     ...(frontend ? { frontend } : {}),
     ...(styles && styles.length > 0 ? { styles } : {}),

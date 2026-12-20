@@ -103,6 +103,7 @@ import { readCommentaryCameraCrop, subscribeCameraCropChanges } from './cameraSt
 import { apiClient } from './apiClient'
 import type { AppSettings, DanmakuSettings } from './settings'
 import { DEFAULT_SETTINGS, SETTINGS_KEY, loadSettings, readStoredSettings, saveSettings, youtubeResolveQuality } from './settings'
+import { normalizeDockLayout } from '../studio/dockCustomization'
 import type { ShortcutAction, ShortcutBindings } from './shortcuts'
 import type { HuyaMessageOutcome, HuyaSendState } from '../core/huyaMessage'
 import { subscribeLoginStateChanged } from '../core/loginEvents'
@@ -395,6 +396,7 @@ function applySettingsPatch(base: AppSettings, patch: AppSettingsPatch): AppSett
       ...patch.danmaku,
       filter: patch.danmaku.filter ? { ...base.danmaku.filter, ...patch.danmaku.filter } : base.danmaku.filter,
     } : base.danmaku,
+    dockLayout: patch.dockLayout ? normalizeDockLayout(patch.dockLayout) : base.dockLayout,
   }
 }
 import {

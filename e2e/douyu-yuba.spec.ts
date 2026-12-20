@@ -1,8 +1,9 @@
 import { test } from '@playwright/test'
 import { expect, launchApplication } from './electron'
-import { invoke, openDouyuTab, openPlayer, openTaskForm, setCheckedByLabel } from './helpers'
+import { installPilotPluginInUi, invoke, openDouyuExTab, openDouyuTab, openPlayer, openTaskForm, pilotPluginBuilt, setCheckedByLabel } from './helpers'
 
 test('本房间鱼吧签到与批量鱼吧签到入口区分, 房间任务通过受限 IPC 并在重启后保持暂停', async ({}, testInfo) => {
+  test.skip(!pilotPluginBuilt(), '需要先运行 npm run build:plugins')
   test.setTimeout(90_000)
   const running = await launchApplication('douyu-yuba')
   try {
@@ -15,6 +16,7 @@ test('本房间鱼吧签到与批量鱼吧签到入口区分, 房间任务通过
       main.__streamSyncerTest!.setDouyuRoomFixture({ '9999': '9999' })
     })
     await openPlayer(running.page)
+    await installPilotPluginInUi(running.page, running.application, 'package')
     const tools = await openDouyuTab(running.page, '账号')
     const account = tools.getByRole('group', { name: '斗鱼账号 默认账号', exact: true })
     await account.getByRole('button', { name: '登录鱼吧', exact: true }).click()
@@ -41,7 +43,7 @@ test('本房间鱼吧签到与批量鱼吧签到入口区分, 房间任务通过
     await task.scrollIntoViewIfNeeded()
     await running.page.screenshot({ path: testInfo.outputPath('douyu-yuba-tasks.png'), fullPage: true })
 
-    const batchTools = await openDouyuTab(running.page, '批量任务')
+    const batchTools = await openDouyuExTab(running.page, '批量任务')
     await batchTools.getByRole('button', { name: '新建批量任务', exact: true }).click()
     const batchForm = batchTools.getByRole('form', { name: '新建批量任务', exact: true })
     await batchForm.getByRole('combobox', { name: '批量任务类型', exact: true }).selectOption({ label: '批量鱼吧签到' })

@@ -26,6 +26,7 @@ import { DouyuGiftPurchaseGateway } from './giftPurchaseGateway'
 import { DouyuInventoryService } from './inventoryService'
 import { DouyuGiftPlanService } from './giftPlanService'
 import { DouyuRenewalService, readRenewalQuantities, readRenewalRooms } from './renewalService'
+import { QuickSignRunner, QUICK_SIGN_KINDS, isQuickSignKind, type QuickSignKind } from './quickSignRunner'
 import type { DouyuGiftBalanceRead, DouyuGiftCatalog, DouyuInventorySnapshot } from './inventoryTypes'
 
 const DOUYU_PROXY_HOSTS = [
@@ -89,6 +90,7 @@ export async function activate(ctx: PluginBackendContext): Promise<void> {
   }
 
   let automations: AutomationManager | null = null
+  let quickSign: QuickSignRunner | null = null
   let inventoryService: DouyuInventoryService | null = null
   let giftPlanService: DouyuGiftPlanService | null = null
   let renewalService: DouyuRenewalService | null = null
@@ -102,6 +104,7 @@ export async function activate(ctx: PluginBackendContext): Promise<void> {
     invalidateAllCaches()
     if (prevActive && prevActive !== accountsSnapshot.activeAccountId) {
       automations?.invalidateAccount(prevActive)
+      quickSign?.invalidateAccount(prevActive)
       inventoryService?.invalidate(prevActive)
       giftPlanService?.invalidate(prevActive)
       renewalService?.invalidate(prevActive)
@@ -119,6 +122,7 @@ export async function activate(ctx: PluginBackendContext): Promise<void> {
     if (ev?.accountId && (ev.type === 'invalidated' || ev.type === 'removed')) {
       if (ev.type === 'removed') automations?.removeAccount(ev.accountId)
       else automations?.invalidateAccount(ev.accountId)
+      quickSign?.invalidateAccount(ev.accountId)
       inventoryService?.invalidate(ev.accountId)
       giftPlanService?.invalidate(ev.accountId)
       renewalService?.invalidate(ev.accountId)
@@ -267,6 +271,17 @@ export async function activate(ctx: PluginBackendContext): Promise<void> {
 
   disposers.push(automations.subscribe((snapshot) => {
     ctx.emit('automations', snapshot)
+  }))
+
+  quickSign = new QuickSignRunner({
+    queue: taskBridge.port,
+    run: (request, signal) => (DOUYU_CHECK_IN_KINDS as readonly string[]).includes(request.kind)
+      ? checkIns.run(request, signal)
+      : rewards.run(request, signal),
+    forget: (id) => { checkIns.forget(id); rewards.forget(id) },
+  })
+  disposers.push(quickSign.subscribe((snapshot) => {
+    ctx.emit('quick-sign', snapshot)
   }))
 
   const backpack = new DouyuBackpackGateway({
@@ -499,6 +514,28 @@ export async function activate(ctx: PluginBackendContext): Promise<void> {
     return renewalService!.cancel(planId)
   }))
 
+  disposers.push(ctx.handle('getQuickSignState', () => quickSign!.snapshot()))
+
+  disposers.push(ctx.handle('startQuickSign', async (raw) => {
+    const args = (raw ?? {}) as { accountId?: unknown; liveOnly?: unknown; room?: unknown; kinds?: unknown }
+    if (!isDouyuAccountId(args.accountId)) fail('invalid-arguments', '账号参数无效')
+    await requireReadyAccount(args.accountId)
+    const rawKinds = Array.isArray(args.kinds) && args.kinds.length > 0 ? args.kinds : [...QUICK_SIGN_KINDS]
+    const kinds = rawKinds.filter(isQuickSignKind) as QuickSignKind[]
+    if (kinds.length === 0) fail('invalid-arguments', '请至少选择一项签到内容')
+    const room = typeof args.room === 'string' && validDouyuRoom(args.room)
+      ? args.room
+      : taskBridge.port.snapshot().currentRoom
+    return quickSign!.start({
+      accountId: args.accountId,
+      liveOnly: args.liveOnly !== false,
+      room: room && validDouyuRoom(room) ? room : null,
+      kinds,
+    })
+  }))
+
+  disposers.push(ctx.handle('cancelQuickSign', () => quickSign!.cancel()))
+
   disposers.push(ctx.handle('getBadgeAges', async (raw) => {
     const accountId = (raw as { accountId?: unknown } | null)?.accountId
     if (!isDouyuAccountId(accountId)) fail('invalid-arguments', '账号参数无效')
@@ -512,6 +549,7 @@ export async function activate(ctx: PluginBackendContext): Promise<void> {
       try { off() } catch { /* Ignore cleanup errors. */ }
     }
     automations?.dispose()
+    quickSign?.dispose()
     inventoryService?.dispose()
     giftPlanService?.dispose()
     renewalService?.dispose()

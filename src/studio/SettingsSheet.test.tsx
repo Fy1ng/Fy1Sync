@@ -1280,7 +1280,7 @@ describe('settings account navigation', () => {
     expect(sidebar).not.toBeNull()
     expect(subnav.closest('.side-nav')).toBe(sidebar)
     expect(document.querySelectorAll('.settings .side-nav')).toHaveLength(1)
-    expect(within(subnav).getAllByRole('tab').map(tab => tab.textContent)).toEqual(['账号', '关注', '房间任务'])
+    expect(within(subnav).getAllByRole('tab').map(tab => tab.textContent)).toEqual(['账号', '关注'])
     expect(await screen.findByRole('group', { name: '斗鱼账号 默认账号' })).toBeInTheDocument()
     platform('虎牙')
     expect(screen.queryByRole('tablist', { name: '斗鱼' })).toBeNull()
@@ -1291,20 +1291,20 @@ describe('settings account navigation', () => {
     const view = mount()
     section('账号')
     platform('斗鱼')
-    fireEvent.click(douyuTab('房间任务'))
+    fireEvent.click(douyuTab('关注'))
     platform('哔哩哔哩')
     platform('斗鱼')
-    expect(douyuTab('房间任务')).toHaveAttribute('aria-selected', 'true')
+    expect(douyuTab('关注')).toHaveAttribute('aria-selected', 'true')
     platform('虎牙')
     view.unmount()
     mount(null, view.session)
     section('账号')
     expect(within(screen.getByRole('tablist', { name: '账号平台' })).getByRole('tab', { name: '虎牙' })).toHaveAttribute('aria-selected', 'true')
     platform('斗鱼')
-    expect(douyuTab('房间任务')).toHaveAttribute('aria-selected', 'true')
+    expect(douyuTab('关注')).toHaveAttribute('aria-selected', 'true')
   })
 
-  it('keeps core Douyu pages without an experimental tab and falls back if a stale or uninstalled plugin tab was remembered', async () => {
+  it('keeps core Douyu pages minimal without plugin or room-task tabs and falls back if a stale tab was remembered', async () => {
     remember('douyu:tab', 'backpack')
     mount()
     section('账号')
@@ -1312,9 +1312,36 @@ describe('settings account navigation', () => {
     const subnav = screen.getByRole('tablist', { name: '斗鱼' })
     expect(within(subnav).queryByRole('tab', { name: '实验性' })).toBeNull()
     expect(within(subnav).queryByRole('tab', { name: '背包' })).toBeNull()
+    expect(within(subnav).queryByRole('tab', { name: '房间任务' })).toBeNull()
     expect(douyuTab('账号')).toHaveAttribute('aria-selected', 'true')
-    for (const name of ['账号', '关注', '房间任务']) expect(douyuTab(name)).toBeInTheDocument()
-    await waitFor(() => expect(douyuTab('房间任务').querySelector('.tab-count')).toHaveTextContent('2'))
+    for (const name of ['账号', '关注']) expect(douyuTab(name)).toBeInTheDocument()
+  })
+
+  it('searches across settings items and jumps directly to the matching section and sub-page', async () => {
+    mount()
+    const searchInput = screen.getByRole('searchbox', { name: '搜索设置项' })
+    fireEvent.change(searchInput, { target: { value: 'socks5' } })
+    const listbox = await screen.findByRole('listbox', { name: '设置搜索结果' })
+    const option = within(listbox).getByRole('option', { name: /网络与代理设置/ })
+    fireEvent.click(option)
+    expect(await screen.findByRole('region', { name: '网络' })).toBeInTheDocument()
+    expect(searchInput).toHaveValue('')
+  })
+
+  it('customizes player dock button visibility, order, and reset in 播放与对齐', async () => {
+    const { session } = mount()
+    const dockGroup = screen.getByRole('region', { name: '底部控制栏' })
+    const pipToggle = within(dockGroup).getByRole('switch', { name: '显示底栏按钮 画中画' })
+    expect(pipToggle).toBeChecked()
+    await act(async () => { fireEvent.click(pipToggle) })
+    expect(session.snapshot.settings.dockLayout.hidden).toContain('builtin:pip')
+
+    await act(async () => { fireEvent.click(within(dockGroup).getByRole('button', { name: '上移 全屏' })) })
+    expect(session.snapshot.settings.dockLayout.order.indexOf('builtin:fullscreen'))
+      .toBeLessThan(session.snapshot.settings.dockLayout.order.indexOf('builtin:danmaku'))
+
+    await act(async () => { fireEvent.click(within(dockGroup).getByRole('button', { name: '恢复默认' })) })
+    expect(session.snapshot.settings.dockLayout).toEqual({ order: [], hidden: [] })
   })
 
   it('keeps every login entry reachable while watching a Huya room', async () => {
@@ -1834,5 +1861,65 @@ describe('decoding hardware acceleration safe-mode status and recovery', () => {
     expect(session.settings.bufferRetentionSeconds).toBe(180)
     expect(loadSettings().bufferRetentionSeconds).toBe(180)
     expect(screen.queryByRole('status')).toBeNull()
+  })
+
+  it('re-jumps cleanly on repeated search for the same Douyu sub-tab without replaying after platform switch', async () => {
+    mount()
+    const searchInput = screen.getByRole('searchbox', { name: '搜索设置项' })
+
+    // 1. Search and jump to 斗鱼关注列表.
+    fireEvent.focus(searchInput)
+    fireEvent.change(searchInput, { target: { value: '斗鱼关注' } })
+    const list1 = screen.getByRole('listbox', { name: '设置搜索结果' })
+    fireEvent.click(within(list1).getByRole('option', { name: /斗鱼关注列表/ }))
+    expect(douyuTab('关注')).toHaveAttribute('aria-selected', 'true')
+
+    // 2. Manually switch back to 账号.
+    fireEvent.click(douyuTab('账号'))
+    expect(douyuTab('账号')).toHaveAttribute('aria-selected', 'true')
+
+    // 3. Repeat the exact same search for 斗鱼关注列表 -> MUST jump back to 关注.
+    fireEvent.focus(searchInput)
+    fireEvent.change(searchInput, { target: { value: '斗鱼关注' } })
+    const list2 = screen.getByRole('listbox', { name: '设置搜索结果' })
+    fireEvent.click(within(list2).getByRole('option', { name: /斗鱼关注列表/ }))
+    expect(douyuTab('关注')).toHaveAttribute('aria-selected', 'true')
+
+    // 4. Switch back to 账号, switch to 哔哩哔哩 and return to 斗鱼 -> consumed override must NOT hijack back to 关注.
+    fireEvent.click(douyuTab('账号'))
+    expect(douyuTab('账号')).toHaveAttribute('aria-selected', 'true')
+    platform('哔哩哔哩')
+    platform('斗鱼')
+    expect(douyuTab('账号')).toHaveAttribute('aria-selected', 'true')
+  })
+
+  it('consumes initial accountSubTab target once and never replays it after platform or top-section remount', () => {
+    const current = new Session({ createSampler: () => null })
+    sessions.push(current)
+    render(
+      <SessionProvider session={current}>
+        <SettingsSheet
+          target={{ section: 'accounts', account: 'douyu', accountSubTab: 'following' }}
+          room={null}
+          onClose={() => {}}
+          onWatch={() => {}}
+          onFill={() => {}}
+        />
+      </SessionProvider>,
+    )
+
+    expect(douyuTab('关注')).toHaveAttribute('aria-selected', 'true')
+
+    // User switches manually to 账号, then remounts DouyuDesk via platform switch AND top-section switch.
+    fireEvent.click(douyuTab('账号'))
+    expect(douyuTab('账号')).toHaveAttribute('aria-selected', 'true')
+
+    platform('哔哩哔哩')
+    platform('斗鱼')
+    expect(douyuTab('账号')).toHaveAttribute('aria-selected', 'true')
+
+    section('通用')
+    section('账号')
+    expect(douyuTab('账号')).toHaveAttribute('aria-selected', 'true')
   })
 })

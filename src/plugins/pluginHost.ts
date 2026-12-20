@@ -15,9 +15,13 @@ import {
   EASE_OUT,
   scheduleSlotGhost,
 } from '../studio/motion'
-import { accountName, useDouyu } from '../studio/douyu/useDouyu'
+import { accountName, roomTaskStartBlock, useDouyu } from '../studio/douyu/useDouyu'
 import { useTaskActions } from '../studio/douyu/taskActions'
 import { LaneLine, TaskFormButtons, startsOnSubmit } from '../studio/douyu/taskUi'
+import { colorForIndex } from '../../server/danmaku/douyuProtocol'
+import { isDouyuActivityKind } from '../../server/douyu/types'
+import { readMessageSchedule } from '../../server/douyu/taskConfig'
+import { composeMessage, LOCAL_MESSAGE_TEMPLATES, MessageCompositionError } from '../core/messageComposition'
 import { installSharedPluginModules } from './sharedModules'
 import type {
   PluginAccountSubTabContribution,
@@ -357,10 +361,28 @@ export class RendererPluginHost {
       remember,
       useDouyu,
       accountName,
+      roomTaskStartBlock,
       useTaskActions,
       displayError,
       errorDetails,
+      colorForIndex,
+      isDouyuActivityKind,
+      readMessageSchedule,
+      composeMessage,
+      LOCAL_MESSAGE_TEMPLATES,
+      isMessageTooLongError: (err: unknown) => err instanceof MessageCompositionError && err.code === 'too-long',
       resolveDouyuRoom: (input: string) => apiClient.resolveDouyuRoom(input),
+      douyuTasksApi: {
+        create: (input: Parameters<typeof apiClient.createDouyuTask>[0]) => apiClient.createDouyuTask(input),
+        start: (id: string) => apiClient.startDouyuTask(id),
+        pause: (id: string) => apiClient.pauseDouyuTask(id),
+        remove: (id: string) => apiClient.removeDouyuTask(id),
+        setPolicy: (id: string, policy: Parameters<typeof apiClient.setDouyuTaskPolicy>[1]) => apiClient.setDouyuTaskPolicy(id, policy),
+        retainRoom: (room: string, retain: boolean) => apiClient.retainDouyuTaskRoom(room, retain),
+        openRoom: (id: string) => apiClient.openDouyuTaskRoom(id),
+        getActivityOptions: () => apiClient.feature('getDouyuActivityOptions', undefined),
+        setActivityOptions: (next: unknown) => apiClient.feature('setDouyuActivityOptions', next as never),
+      },
       motion: {
         applyScrollOffsets,
         canAnimateElement,

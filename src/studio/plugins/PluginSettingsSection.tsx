@@ -1,12 +1,18 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { apiClient } from '../../app/apiClient'
+import { useSession, useSessionSnapshot } from '../../app/SessionContext'
+import { useRemembered } from '../../app/remembered'
 import { displayError } from '../../core/errorDetails'
 import { ErrorText, useErrorState } from '../../ui/ErrorDetails'
-import { Switch } from '../kit'
+import { SideTabs, Switch } from '../kit'
 import { InlineConfirmButtons } from '../InlineConfirm'
 import { usePluginHost } from '../../plugins/pluginHost'
+import { PluginErrorBoundary } from '../../plugins/PluginErrorBoundary'
+import { pluginDockItemId, setDockItemVisible } from '../dockCustomization'
 import type { PluginHostProcessState, PluginLogEntry, PluginSummary } from '../../../packages/plugin-sdk'
 import './plugins.css'
+
+const MANAGE_TAB_ID = '__manage__'
 
 const HOST_STATE_LABEL: Record<PluginHostProcessState, string> = {
   idle: '空闲（无运行中后端插件）',
@@ -22,8 +28,229 @@ function formatLogTime(timestamp: number): string {
   return d.toLocaleTimeString('zh-CN', { hour12: false })
 }
 
-export function PluginSettingsSection(): React.ReactNode {
-  const { runtime, frontendErrors } = usePluginHost()
+export function PluginSettingsSection({
+  room = null,
+  requestedPluginId,
+  requestedPluginSubTab,
+  requestedToken,
+  onConsumeOverride,
+  onWatch,
+  onClose,
+  onOpenDockSettings,
+}: {
+  room?: string | null
+  requestedPluginId?: string
+  requestedPluginSubTab?: string
+  requestedToken?: number
+  onConsumeOverride?: () => void
+  onWatch?: (room: string) => void
+  onClose?: () => void
+  onOpenDockSettings?: () => void
+} = {}): React.ReactNode {
+  const session = useSession()
+  const { settings } = useSessionSnapshot()
+  const { runtime, frontendErrors, reloadingIds, settingsSections, playerDockActions } = usePluginHost()
+  const [rememberedTab, setSelectedTab] = useRemembered<string>('settings:plugins-tab', MANAGE_TAB_ID)
+  const consumeRef = useRef(onConsumeOverride)
+  consumeRef.current = onConsumeOverride
+  const requestKey = requestedPluginId ? `${requestedToken ?? 0}:${requestedPluginId}:${requestedPluginSubTab ?? ''}` : ''
+  const [appliedRequestKey, setAppliedRequestKey] = useState<string>(requestKey)
+  const [pendingPluginId, setPendingPluginId] = useState<string | null>(requestedPluginId ?? null)
+  const [pendingSubTab, setPendingSubTab] = useState<{ pluginId: string; subTab: string; token: number } | null>(() => (
+    requestedPluginId && requestedPluginSubTab
+      ? { pluginId: requestedPluginId, subTab: requestedPluginSubTab, token: requestedToken ?? 1 }
+      : null
+  ))
+
+  if (requestKey && requestKey !== appliedRequestKey) {
+    setAppliedRequestKey(requestKey)
+    if (requestedPluginId) {
+      setPendingPluginId(requestedPluginId)
+      setPendingSubTab(
+        requestedPluginSubTab
+          ? { pluginId: requestedPluginId, subTab: requestedPluginSubTab, token: requestedToken ?? 1 }
+          : null,
+      )
+    }
+  }
+
+  const handleSelectTab = useCallback((nextTab: string) => {
+    setPendingPluginId(null)
+    setPendingSubTab(null)
+    setSelectedTab(nextTab)
+  }, [setSelectedTab])
+
+  const pluginEntries = useMemo(() => {
+    const byId = new Map<string, {
+      id: string
+      label: string
+      summary?: PluginSummary
+      sections: typeof settingsSections
+      dockActions: typeof playerDockActions
+      icon?: React.ReactNode
+      order: number
+    }>()
+
+    const summaries = new Map(runtime.plugins.map(p => [p.id, p]))
+    const addPlugin = (pluginId: string): NonNullable<ReturnType<typeof byId.get>> => {
+      let existing = byId.get(pluginId)
+      if (!existing) {
+        const summary = summaries.get(pluginId)
+        existing = {
+          id: pluginId,
+          label: summary?.name ?? pluginId,
+          summary,
+          sections: [],
+          dockActions: [],
+          order: 100,
+        }
+        byId.set(pluginId, existing)
+      }
+      return existing
+    }
+
+    for (const sec of settingsSections) {
+      const entry = addPlugin(sec.pluginId)
+      entry.sections = [...entry.sections, sec]
+      if (entry.sections.length === 1) {
+        entry.label = sec.contribution.label || entry.label
+        entry.order = sec.contribution.order ?? entry.order
+        if (sec.contribution.icon) {
+          try { entry.icon = sec.contribution.icon() as React.ReactNode } catch { /* isolate icon render errors */ }
+        }
+      }
+    }
+
+    for (const dock of playerDockActions) {
+      const entry = addPlugin(dock.pluginId)
+      entry.dockActions = [...entry.dockActions, dock]
+    }
+
+    return [...byId.values()].sort((a, b) => a.order - b.order || a.label.localeCompare(b.label, 'zh-CN'))
+  }, [runtime.plugins, settingsSections, playerDockActions])
+
+  const tabs = useMemo(() => [
+    { id: MANAGE_TAB_ID, label: '插件管理' },
+    ...pluginEntries.map(entry => ({
+      id: entry.id,
+      label: entry.label,
+      icon: entry.icon,
+    })),
+  ], [pluginEntries])
+
+  const desiredTab = pendingPluginId ?? rememberedTab
+  const hasExact = tabs.some(tab => tab.id === desiredTab)
+  const isReloadingSelected = !hasExact && desiredTab !== MANAGE_TAB_ID && reloadingIds.includes(desiredTab)
+  const activeTab = hasExact ? desiredTab : (isReloadingSelected ? desiredTab : MANAGE_TAB_ID)
+  const activeEntry = activeTab === MANAGE_TAB_ID ? null : (pluginEntries.find(entry => entry.id === activeTab) ?? null)
+
+  useEffect(() => {
+    if (!pendingPluginId) return
+    if (!tabs.some(tab => tab.id === pendingPluginId)) return
+    setSelectedTab(pendingPluginId)
+    setPendingPluginId(null)
+    consumeRef.current?.()
+  }, [pendingPluginId, tabs, setSelectedTab])
+  const hiddenSet = useMemo(() => new Set(settings.dockLayout.hidden), [settings.dockLayout.hidden])
+
+  const handleDockButtonToggle = (dockId: string, visible: boolean): void => {
+    session.updateSettings({
+      dockLayout: setDockItemVisible(settings.dockLayout, dockId, visible),
+    })
+  }
+
+  return (
+    <SideTabs
+      label="插件"
+      value={hasExact ? activeTab : MANAGE_TAB_ID}
+      onChange={handleSelectTab}
+      tabs={tabs}
+      aside={
+        <span className="plugin-aside-count">
+          已安装 <b>{runtime.plugins.length}</b> 个插件
+        </span>
+      }
+    >
+      {activeTab === MANAGE_TAB_ID && (
+        <PluginManagerPane
+          openablePluginIds={new Set(pluginEntries.map(e => e.id))}
+          onOpenPlugin={(id) => handleSelectTab(id)}
+          frontendErrors={frontendErrors}
+        />
+      )}
+
+      {activeEntry && (
+        <div className="settings-page plugin-workspace-page">
+          {activeEntry.dockActions.length > 0 && (
+            <section className="group plugin-dock-toggles" aria-label="播放器底栏按钮">
+              <div className="plugin-dock-toggles-head">
+                <h3>播放器底栏按钮</h3>
+                {onOpenDockSettings && (
+                  <button type="button" className="btn-quiet small" onClick={onOpenDockSettings}>
+                    自定义底栏顺序
+                  </button>
+                )}
+              </div>
+              <div className="plugin-dock-toggle-list">
+                {activeEntry.dockActions.map((action) => {
+                  const dockId = pluginDockItemId(action.pluginId, action.contribution.id)
+                  const visible = !hiddenSet.has(dockId)
+                  return (
+                    <Switch
+                      key={dockId}
+                      checked={visible}
+                      label={`在底栏显示「${action.contribution.label}」按钮`}
+                      detail={action.contribution.description}
+                      onChange={(checked) => handleDockButtonToggle(dockId, checked)}
+                    />
+                  )
+                })}
+              </div>
+            </section>
+          )}
+
+          {activeEntry.sections.map((sec) => (
+            <PluginErrorBoundary
+              key={sec.key}
+              pluginId={sec.pluginId}
+              generation={sec.generation}
+              label={sec.contribution.label}
+            >
+              {sec.contribution.render({
+                room,
+                requestedSubTab: pendingSubTab?.pluginId === sec.pluginId ? pendingSubTab.subTab : undefined,
+                requestedSubTabToken: pendingSubTab?.pluginId === sec.pluginId ? pendingSubTab.token : undefined,
+                onWatch: (nextRoom) => { onWatch?.(nextRoom) },
+                onClose: () => { onClose?.() },
+              }) as React.ReactNode}
+            </PluginErrorBoundary>
+          ))}
+
+          {activeEntry.sections.length === 0 && (
+            <p className="muted">该插件未提供额外设置页面，你可以在上方控制其底栏按钮的显示与隐藏。</p>
+          )}
+        </div>
+      )}
+
+      {!activeEntry && isReloadingSelected && (
+        <div className="settings-page">
+          <p className="muted" role="status">插件热重载中…</p>
+        </div>
+      )}
+    </SideTabs>
+  )
+}
+
+function PluginManagerPane({
+  openablePluginIds,
+  onOpenPlugin,
+  frontendErrors,
+}: {
+  openablePluginIds: ReadonlySet<string>
+  onOpenPlugin: (pluginId: string) => void
+  frontendErrors: Readonly<Record<string, string>>
+}): React.ReactNode {
+  const { runtime } = usePluginHost()
   const [busyAction, setBusyAction] = useState<string | null>(null)
   const [notice, setNotice] = useState('')
   const [error, setError, errorDetail] = useErrorState('')
@@ -194,6 +421,7 @@ export function PluginSettingsSection(): React.ReactNode {
               const uiError = frontendErrors[plugin.id]
               const combinedError = plugin.lastError || uiError
               const isRemoving = confirmUninstall === plugin.id
+              const canOpen = openablePluginIds.has(plugin.id)
               return (
                 <li key={plugin.id} className="plugin-card" data-status={plugin.status}>
                   <div className="plugin-card-head">
@@ -203,6 +431,9 @@ export function PluginSettingsSection(): React.ReactNode {
                       <span className="plugin-source-tag">
                         {plugin.source === 'dev' ? '开发目录' : '插件包'}
                       </span>
+                      {plugin.license && (
+                        <span className="plugin-source-tag">{plugin.license}</span>
+                      )}
                       <span className="muted num">#{plugin.generation}</span>
                     </div>
                     <Switch
@@ -219,11 +450,28 @@ export function PluginSettingsSection(): React.ReactNode {
                     {plugin.author ? ` · 作者: ${plugin.author}` : ''}
                     {plugin.hasBackend ? ' · 后端' : ''}
                     {plugin.hasFrontend ? ' · 前端' : ''}
+                    {plugin.homepage ? (
+                      <>
+                        {' · '}
+                        <a className="plugin-ext-link" href={plugin.homepage} target="_blank" rel="noreferrer">
+                          项目主页
+                        </a>
+                      </>
+                    ) : null}
                   </p>
                   {combinedError && (
                     <p className="form-error" role="alert">最近错误：{combinedError}</p>
                   )}
                   <div className="plugin-card-actions">
+                    {canOpen && (
+                      <button
+                        type="button"
+                        className="btn-solid small"
+                        onClick={() => onOpenPlugin(plugin.id)}
+                      >
+                        打开设置
+                      </button>
+                    )}
                     <button
                       type="button"
                       className="btn-quiet small"

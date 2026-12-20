@@ -112,7 +112,10 @@ export class DouyuCheckInActions {
     if (list.accountId !== task.accountId || list.coverage !== 'all-pages' || !Number.isSafeInteger(list.pageCount) || list.pageCount < 0 || list.pageCount > 100
       || !Number.isSafeInteger(list.checkedAt) || Math.abs(list.checkedAt - this.http.now()) > 60_000
       || !Array.isArray(list.rooms) || list.rooms.length > MAX_BATCH || list.pageCount === 0 && list.rooms.length > 0) throw new AutomationFault('invalid-response')
-    const targets = list.rooms.map(entry => room(entry.room))
+    const filteredRooms = task.kind === 'followed-room-sign' && task.options.liveOnly
+      ? list.rooms.filter(entry => entry.live === true)
+      : list.rooms
+    const targets = filteredRooms.map(entry => room(entry.room))
     if (targets.some(value => value === null) || new Set(targets).size !== targets.length) throw new AutomationFault('invalid-response')
     return targets as string[]
   }

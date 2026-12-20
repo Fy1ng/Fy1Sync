@@ -177,3 +177,149 @@
   flex-direction: column;
   gap: 8px;
 }
+
+.plugin-ext-link {
+  color: var(--lock);
+  text-decoration: none;
+}
+
+.plugin-ext-link:hover {
+  text-decoration: underline;
+}
+
+.plugin-workspace-page {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.plugin-dock-toggles-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.plugin-dock-toggles-head h3 {
+  margin: 0;
+}
+
+.plugin-dock-toggle-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.dock-customizer {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.dock-customizer-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.dock-customizer-head p {
+  margin: 0;
+  font-size: 12px;
+}
+
+.dock-customizer-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.dock-customizer-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--line);
+  background: var(--panel-2);
+  transition: border-color 120ms var(--ease), opacity 120ms var(--ease), background-color 120ms var(--ease);
+}
+
+.dock-customizer-row.is-hidden {
+  opacity: 0.62;
+}
+
+.dock-customizer-row.is-dragging {
+  opacity: 0.4;
+}
+
+.dock-customizer-row.is-drag-over {
+  border-color: var(--lock);
+  background: color-mix(in srgb, var(--lock) 12%, var(--panel-2));
+}
+
+.dock-customizer-grip {
+  cursor: grab;
+  color: var(--ash);
+  font-size: 13px;
+  letter-spacing: -1px;
+  user-select: none;
+}
+
+.dock-customizer-info {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.dock-customizer-title {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.dock-customizer-desc {
+  font-size: 11px;
+  line-height: 1.35;
+}
+
+.dock-customizer-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.dock-move-btn {
+  min-width: 26px;
+  padding: 3px 6px;
+}
+
+.dock-customize-panel {
+  width: 340px;
+}
+
+.float-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.studio .side-aside .plugin-aside-count {
+  color: var(--ash);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.studio .side-aside .plugin-aside-count b {
+  color: var(--chalk);
+  font-weight: 600;
+}

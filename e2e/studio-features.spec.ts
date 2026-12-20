@@ -4,7 +4,7 @@ import type { ChatMessage } from '../server/danmaku/types'
 import { expect, test, visibleE2eWindows } from './electron'
 import {
   connectDanmaku, fixturesReady, FIXTURES, installPilotPluginInUi, invoke, loadBothFixtures, mediaTimes,
-  openDanmakuSettings, openDouyuDesk, openPlayer, openSettings, pilotPluginBuilt, revealOverlay, setCheckedByLabel, setPlaying,
+  openDanmakuSettings, openDouyuExTab, openPlayer, openSettings, pilotPluginBuilt, revealOverlay, setCheckedByLabel, setPlaying,
 } from './helpers'
 
 test.skip(!fixturesReady(), '需要先运行 npm run fixtures')
@@ -528,8 +528,7 @@ test('赠礼编辑作废预览, 确认按有效 planId 执行且未知结果不�
     })
   })
   await page.setViewportSize({ width: 1024, height: 700 })
-  const desk = await openDouyuDesk(page)
-  await desk.getByRole('tab', { name: '背包', exact: true }).click()
+  const desk = await openDouyuExTab(page, '背包')
   const quantity = desk.getByRole('textbox', { name: '离线验收道具 赠送数量', exact: true })
   await expect(quantity).toBeVisible()
   await quantity.fill('1')

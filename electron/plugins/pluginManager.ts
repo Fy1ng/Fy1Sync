@@ -229,6 +229,8 @@ export class PluginManager {
         version: entry.manifest?.version ?? '0.0.0',
         ...(entry.manifest?.description ? { description: entry.manifest.description } : {}),
         ...(entry.manifest?.author ? { author: entry.manifest.author } : {}),
+        ...(entry.manifest?.homepage ? { homepage: entry.manifest.homepage } : {}),
+        ...(entry.manifest?.license ? { license: entry.manifest.license } : {}),
         source: entry.record.source,
         sourcePath: entry.rootDir,
         enabled: entry.record.enabled,

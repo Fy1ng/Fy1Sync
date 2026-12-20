@@ -1,0 +1,481 @@
+/* DouyuEx Pokeball dock button, DanmakuPanel-style floating panel, and unified settings workbench. */
+
+.studio .douyuex-pokeball {
+  display: block;
+  flex-shrink: 0;
+}
+
+.studio .douyuex-dock-btn.is-open {
+  background: rgb(255 255 255 / 14%);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--lock) 55%, transparent);
+}
+
+.studio .douyu-ex-panel {
+  width: 340px;
+}
+
+.studio .douyuex-panel-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.studio .douyuex-panel-title h2 {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 800;
+}
+
+.studio .douyuex-account-pill {
+  max-width: 112px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  background: rgb(255 255 255 / 8%);
+  border: 1px solid var(--line);
+  color: var(--chalk);
+}
+
+.studio .douyuex-account-pill.is-off {
+  color: var(--ash);
+}
+
+.studio .douyuex-pane-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.studio .douyuex-hint {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.studio .douyuex-chip-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.studio .douyuex-kind-chip {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 8px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--line);
+  background: rgb(255 255 255 / 3%);
+  font-size: 12px;
+  cursor: pointer;
+  user-select: none;
+  transition: border-color 120ms var(--ease), background-color 120ms var(--ease);
+}
+
+.studio .douyuex-kind-chip.is-checked {
+  border-color: color-mix(in srgb, var(--lock) 48%, transparent);
+  background: color-mix(in srgb, var(--lock) 10%, transparent);
+}
+
+.studio .douyuex-kind-chip.is-dim {
+  opacity: 0.6;
+}
+
+.studio .douyuex-kind-chip input {
+  margin: 0;
+  accent-color: var(--lock);
+}
+
+.studio .douyuex-action-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.studio .douyuex-primary-btn {
+  width: 100%;
+  justify-content: center;
+}
+
+.studio .douyuex-progress-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 180px;
+  overflow: auto;
+}
+
+.studio .douyuex-progress-row {
+  padding: 6px 8px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--line);
+  background: rgb(0 0 0 / 18%);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 12px;
+}
+
+.studio .douyuex-progress-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.studio .douyuex-progress-msg {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.35;
+}
+
+.studio .douyuex-status-pill {
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  color: var(--ash);
+  white-space: nowrap;
+}
+
+.studio .douyuex-status-pill[data-status='running'],
+.studio .douyuex-status-pill[data-status='queued'] {
+  color: var(--lock);
+  border-color: color-mix(in srgb, var(--lock) 45%, transparent);
+}
+
+.studio .douyuex-status-pill[data-status='succeeded'] {
+  color: var(--lock);
+  border-color: color-mix(in srgb, var(--lock) 45%, transparent);
+}
+
+.studio .douyuex-status-pill[data-status='waiting-user'] {
+  color: var(--drift);
+  border-color: color-mix(in srgb, var(--drift) 45%, transparent);
+}
+
+.studio .douyuex-status-pill[data-status='failed'] {
+  color: var(--tally);
+  border-color: color-mix(in srgb, var(--tally) 45%, transparent);
+}
+
+.studio .douyuex-plan-box {
+  padding: 10px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--line);
+  background: rgb(255 255 255 / 4%);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.studio .douyuex-plan-summary {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.studio .douyuex-room-banner {
+  padding: 7px 10px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--line);
+  background: rgb(255 255 255 / 4%);
+  font-size: 12px;
+}
+
+.studio .douyuex-ext-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.studio .douyuex-ext-card {
+  padding: 8px 10px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--line);
+  background: rgb(255 255 255 / 3%);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.studio .douyuex-ext-meta,
+.studio .douyuex-ext-loop-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.studio .douyuex-loop-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.studio .douyuex-loop-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+}
+
+.studio .douyuex-loop-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--chalk);
+}
+
+.studio .douyuex-panel-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 6px;
+  border-top: 1px solid var(--line);
+}
+
+.studio .douyuex-link-btn {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--ash);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.studio .douyuex-link-btn:hover {
+  color: var(--chalk);
+}
+
+/* Unified 设置 -> 插件 -> DouyuEx workbench */
+
+.studio .douyuex-settings-root {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.studio .douyuex-settings-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.studio .douyuex-settings-brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.studio .douyuex-settings-brand h3 {
+  margin: 0;
+  font-size: 15px;
+}
+
+.studio .douyuex-settings-brand p {
+  margin: 2px 0 0;
+  font-size: 12px;
+}
+
+.studio .douyuex-repo-btn {
+  text-decoration: none;
+}
+
+.studio .douyuex-subtabs {
+  position: relative;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  border-bottom: 1px solid var(--line);
+  padding-bottom: 2px;
+}
+
+.studio .douyuex-subtabs button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 12px;
+  border: 0;
+  background: none;
+  color: var(--ash);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: color 140ms var(--ease);
+}
+
+.studio .douyuex-subtabs button:hover,
+.studio .douyuex-subtabs button.is-on {
+  color: var(--chalk);
+}
+
+.studio .douyuex-subtab-indicator {
+  position: absolute;
+  left: 0;
+  bottom: -1px;
+  height: 2px;
+  background: var(--chalk);
+  border-radius: 1px;
+  pointer-events: none;
+}
+
+.studio .douyuex-subtab-indicator[data-animate='true'] {
+  transition: transform 180ms var(--ease), width 180ms var(--ease);
+}
+
+.studio .douyuex-subtab-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.studio .douyuex-quicksign-banner {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.studio .douyuex-quicksign-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.studio .douyuex-quicksign-head h4 {
+  margin: 0 0 2px;
+  font-size: 14px;
+}
+
+.studio .douyuex-quicksign-head p {
+  margin: 0;
+  font-size: 12px;
+}
+
+.studio .douyuex-quicksign-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.studio .douyuex-backpack-note {
+  margin: 0;
+  font-size: 12px;
+}
+
+.studio .douyuex-credits {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.studio .douyuex-credits-hero {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.studio .douyuex-credits-hero h3 {
+  margin: 0;
+  font-size: 16px;
+}
+
+.studio .douyuex-credits-hero p {
+  margin: 2px 0 0;
+  font-size: 12px;
+}
+
+.studio .douyuex-credits-text {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.65;
+}
+
+.studio .douyuex-credits-actions {
+  display: flex;
+  gap: 8px;
+}
+
+.studio .douyuex-credits-actions a {
+  text-decoration: none;
+}
+
+/* RoomTasks layout styles (migrated cleanly into DouyuEx plugin). */
+.studio .task-text-body {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.studio .task-counts {
+  font-size: 12px;
+}
+
+.studio .task-official {
+  font-size: 12px;
+  color: var(--drift);
+}
+
+.studio .task-template-preview {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 0;
+  padding: 8px 11px 8px 28px;
+  font-size: 13px;
+  color: var(--chalk);
+  background: rgb(0 0 0 / 25%);
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+}
+
+.studio .task-duration {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.studio .task-duration .field-stack {
+  max-width: 220px;
+}
+
+.studio .task-activity {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px 16px;
+  border: 1px solid var(--line);
+  border-radius: var(--r);
+}
+
+.studio .task-activity h4 {
+  margin: 0;
+  font-weight: 400;
+}
+
+.studio .task-activity-delay {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+}
+
+.studio .task-activity-delay .field-stack {
+  max-width: 220px;
+}

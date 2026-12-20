@@ -25,6 +25,7 @@ import {
   type AutoSwitchSensitivitySettings,
 } from '../sync/autoSwitchCommentary'
 import { DEFAULT_SHORTCUTS, normalizeShortcuts, type ShortcutBindings } from './shortcuts'
+import { DEFAULT_DOCK_LAYOUT, normalizeDockLayout, type DockLayoutSettings } from '../studio/dockCustomization'
 
 export const SETTINGS_KEY = 'stream-sync.settings.v1'
 
@@ -99,6 +100,8 @@ export interface AppSettings {
   /** Legacy synchronized YouTube preference retained for serialized settings compatibility. */
   youtubeDefaultQuality: YouTubeDefaultQuality
   cameraUpscale: CameraUpscaleTier
+  /** Custom ordering and visibility for buttons on the right side of the player dock. */
+  dockLayout: DockLayoutSettings
 }
 
 export const DEFAULT_SETTINGS: AppSettings = {
@@ -145,6 +148,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   preferAdaptive: true,
   youtubeDefaultQuality: 'highest',
   cameraUpscale: 'off',
+  dockLayout: { order: [...DEFAULT_DOCK_LAYOUT.order], hidden: [...DEFAULT_DOCK_LAYOUT.hidden] },
 }
 
 function clamp(value: unknown, min: number, max: number, fallback: number): number {
@@ -273,6 +277,7 @@ export function mergeSettings(raw: unknown): AppSettings {
     youtubeDefaultQuality,
     cameraUpscale: stored.cameraUpscale === 'off' || stored.cameraUpscale === 'performance' || stored.cameraUpscale === 'quality'
       ? stored.cameraUpscale : defaults.cameraUpscale,
+    dockLayout: normalizeDockLayout(stored.dockLayout),
   }
 }
 

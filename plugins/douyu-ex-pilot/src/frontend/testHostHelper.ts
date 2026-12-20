@@ -8,7 +8,11 @@ import { Icon, Segmented, Switch, useSlidingIndicator } from '../../../../src/st
 import { ReadError } from '../../../../src/studio/ReadError'
 import { useTaskActions } from '../../../../src/studio/douyu/taskActions'
 import { LaneLine, TaskFormButtons, startsOnSubmit } from '../../../../src/studio/douyu/taskUi'
-import { accountName, useDouyu } from '../../../../src/studio/douyu/useDouyu'
+import { accountName, roomTaskStartBlock, useDouyu } from '../../../../src/studio/douyu/useDouyu'
+import { colorForIndex } from '../../../../server/danmaku/douyuProtocol'
+import { isDouyuActivityKind } from '../../../../server/douyu/types'
+import { readMessageSchedule } from '../../../../server/douyu/taskConfig'
+import { composeMessage, LOCAL_MESSAGE_TEMPLATES, MessageCompositionError } from '../../../../src/core/messageComposition'
 import {
   applyScrollOffsets,
   canAnimateElement,
@@ -66,10 +70,28 @@ export function installTestPluginContext(): () => void {
       remember,
       useDouyu,
       accountName,
+      roomTaskStartBlock,
+      colorForIndex,
+      isDouyuActivityKind,
+      readMessageSchedule,
+      composeMessage,
+      LOCAL_MESSAGE_TEMPLATES,
+      isMessageTooLongError: (err: unknown) => err instanceof MessageCompositionError && err.code === 'too-long',
       useTaskActions,
       displayError,
       errorDetails,
       resolveDouyuRoom: (input: string) => apiClient.resolveDouyuRoom(input),
+      douyuTasksApi: {
+        create: (input: Parameters<typeof apiClient.createDouyuTask>[0]) => apiClient.createDouyuTask(input),
+        start: (id: string) => apiClient.startDouyuTask(id),
+        pause: (id: string) => apiClient.pauseDouyuTask(id),
+        remove: (id: string) => apiClient.removeDouyuTask(id),
+        setPolicy: (id: string, policy: Parameters<typeof apiClient.setDouyuTaskPolicy>[1]) => apiClient.setDouyuTaskPolicy(id, policy),
+        retainRoom: (room: string, retain: boolean) => apiClient.retainDouyuTaskRoom(room, retain),
+        openRoom: (id: string) => apiClient.openDouyuTaskRoom(id),
+        getActivityOptions: () => apiClient.feature('getDouyuActivityOptions', undefined),
+        setActivityOptions: (next: unknown) => apiClient.feature('setDouyuActivityOptions', next as never),
+      },
       motion: {
         applyScrollOffsets,
         canAnimateElement,

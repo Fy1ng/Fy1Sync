@@ -84,16 +84,17 @@ export function DanmakuPanel({ onClose, stageRef }: {
     }
   }, [])
 
-  // Keep the exit ghost inside `.theater` (ordinary z-index 45, never top-layer) so it never covers open modals.
+  // Keep the exit ghost inside `.theater` (ordinary z-index 45, never top-layer) so it never covers open modals,
+  // sharing the `'float-panel'` slot so switching to another bottom-right panel cancels this ghost immediately.
   useLayoutEffect(() => {
     const node = panelRef.current
     const host = node?.closest<HTMLElement>('.theater') ?? null
-    cancelSlotGhost(host, 'danmaku-panel')
+    cancelSlotGhost(host, 'float-panel')
     return () => {
       if (!node || !host || !host.isConnected || !canAnimateElement(node)) return
       const { clone, scrollPairs } = cloneVisualSubtree(node)
       clone.classList.add('is-exiting-ghost')
-      scheduleSlotGhost(host, 'danmaku-panel', () => {
+      scheduleSlotGhost(host, 'float-panel', () => {
         host.appendChild(clone)
         applyScrollOffsets(scrollPairs)
         const anim = clone.animate(

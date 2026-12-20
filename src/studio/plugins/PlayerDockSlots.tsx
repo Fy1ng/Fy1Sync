@@ -5,7 +5,12 @@ import {
   type RegisteredPlayerDockAction,
 } from '../../plugins/pluginHost'
 import { PluginErrorBoundary } from '../../plugins/PluginErrorBoundary'
-import type { PluginDockSlotState, PluginPlayerContext } from '../../../packages/plugin-sdk'
+import type {
+  PluginDockSlotState,
+  PluginPlayerContext,
+  PluginSettingsOpenTarget,
+} from '../../../packages/plugin-sdk'
+import { pluginDockItemId, type PluginDockItemDescriptor } from '../dockCustomization'
 
 interface DockEntryRuntime {
   open: boolean
@@ -35,6 +40,8 @@ function safeResolveState(
 export interface PlayerDockSlotsResult {
   readonly buttons: ReactNode
   readonly panels: ReactNode
+  readonly descriptors: readonly PluginDockItemDescriptor[]
+  readonly renderButton: (key: string) => ReactNode
   /** Synchronous read for keyboard shortcuts, Escape handling, and competing popovers. */
   readonly isAnyBusy: () => boolean
   readonly isAnyOpen: () => boolean
@@ -44,17 +51,36 @@ export interface PlayerDockSlotsResult {
 
 export function usePlayerDockSlots(options: {
   player: PluginPlayerContext
+  hiddenDockIds?: ReadonlySet<string>
   onBeforeOpenPanel?: () => void
-  openSettings: (section?: string, target?: { account?: string; subTab?: string }) => void
+  openSettings: (section?: string, target?: PluginSettingsOpenTarget) => void
   notify: (kind: 'info' | 'error', text: string) => void
 }): PlayerDockSlotsResult {
-  const { player, onBeforeOpenPanel, openSettings, notify } = options
+  const { player, hiddenDockIds, onBeforeOpenPanel, openSettings, notify } = options
   const playerRef = useRef(player)
   playerRef.current = player
-  const { playerDockActions } = usePluginHost()
+  const { runtime, playerDockActions } = usePluginHost()
   const [entries, setEntries] = useState<Record<string, DockEntryRuntime>>({})
   const entriesRef = useRef(entries)
   entriesRef.current = entries
+
+  const pluginNames = useMemo(() => {
+    const map = new Map<string, string>()
+    for (const plugin of runtime.plugins) map.set(plugin.id, plugin.name)
+    return map
+  }, [runtime.plugins])
+
+  const descriptors = useMemo<PluginDockItemDescriptor[]>(() => {
+    return playerDockActions.map((item, idx) => ({
+      dockId: pluginDockItemId(item.pluginId, item.contribution.id),
+      key: item.key,
+      pluginId: item.pluginId,
+      pluginName: pluginNames.get(item.pluginId) ?? item.pluginId,
+      label: item.contribution.label,
+      description: item.contribution.description,
+      defaultOrder: item.contribution.order ?? (100 + idx),
+    }))
+  }, [playerDockActions, pluginNames])
 
   const effectiveEntries = useMemo(() => {
     const next: Record<string, DockEntryRuntime> = {}
@@ -62,11 +88,13 @@ export function usePlayerDockSlots(options: {
       const existing = entries[item.key]
       const baseState = existing?.state ?? safeInitialState(item, player)
       const resolved = safeResolveState(item, player, baseState)
-      const keepOpen = Boolean(existing?.open && (resolved.visible || resolved.retain || resolved.busy))
+      const dockId = pluginDockItemId(item.pluginId, item.contribution.id)
+      const userHidden = Boolean(hiddenDockIds?.has(dockId))
+      const keepOpen = Boolean(existing?.open && ((resolved.visible && !userHidden) || resolved.retain || resolved.busy))
       next[item.key] = { open: keepOpen, state: resolved }
     }
     return next
-  }, [playerDockActions, entries, player])
+  }, [playerDockActions, entries, player, hiddenDockIds])
 
   const effectiveRef = useRef(effectiveEntries)
   effectiveRef.current = effectiveEntries
@@ -174,37 +202,43 @@ export function usePlayerDockSlots(options: {
     return true
   }, [])
 
+  const renderButton = useCallback((key: string): ReactNode => {
+    const item = playerDockActions.find(candidate => candidate.key === key)
+    if (!item) return null
+    const runtimeEntry = effectiveEntries[item.key]
+    const dockId = pluginDockItemId(item.pluginId, item.contribution.id)
+    if (hiddenDockIds?.has(dockId)) return null
+    if (!runtimeEntry || (!runtimeEntry.state.visible && !runtimeEntry.open)) return null
+    return (
+      <PluginErrorBoundary
+        key={item.key}
+        pluginId={item.pluginId}
+        generation={item.generation}
+        label={item.contribution.label}
+      >
+        {item.contribution.renderButton({
+          player,
+          open: runtimeEntry.open,
+          setOpen: next => setSlotOpen(item, next),
+          openSettings,
+          updateSlotState: patch => updateSlotState(item, patch),
+          notify,
+        }) as ReactNode}
+      </PluginErrorBoundary>
+    )
+  }, [playerDockActions, effectiveEntries, hiddenDockIds, player, setSlotOpen, openSettings, updateSlotState, notify])
+
   const buttons = (
     <>
-      {playerDockActions.map((item) => {
-        const runtime = effectiveEntries[item.key]
-        if (!runtime || (!runtime.state.visible && !runtime.open)) return null
-        return (
-          <PluginErrorBoundary
-            key={item.key}
-            pluginId={item.pluginId}
-            generation={item.generation}
-            label={item.contribution.label}
-          >
-            {item.contribution.renderButton({
-              player,
-              open: runtime.open,
-              setOpen: next => setSlotOpen(item, next),
-              openSettings,
-              updateSlotState: patch => updateSlotState(item, patch),
-              notify,
-            }) as ReactNode}
-          </PluginErrorBoundary>
-        )
-      })}
+      {playerDockActions.map((item) => renderButton(item.key))}
     </>
   )
 
   const panels = (
     <>
       {playerDockActions.map((item) => {
-        const runtime = effectiveEntries[item.key]
-        if (!runtime || !runtime.open) return null
+        const runtimeEntry = effectiveEntries[item.key]
+        if (!runtimeEntry || !runtimeEntry.open) return null
         return (
           <PluginErrorBoundary
             key={`panel:${item.key}`}
@@ -214,7 +248,7 @@ export function usePlayerDockSlots(options: {
           >
             {item.contribution.renderPanel({
               player,
-              open: runtime.open,
+              open: runtimeEntry.open,
               setOpen: next => setSlotOpen(item, next),
               openSettings,
               updateSlotState: patch => updateSlotState(item, patch),
@@ -226,5 +260,5 @@ export function usePlayerDockSlots(options: {
     </>
   )
 
-  return { buttons, panels, isAnyBusy, isAnyOpen, closeOpenPanels }
+  return { buttons, panels, descriptors, renderButton, isAnyBusy, isAnyOpen, closeOpenPanels }
 }

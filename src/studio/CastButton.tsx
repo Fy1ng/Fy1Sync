@@ -63,7 +63,7 @@ function isCastActive(state: CastState | null): boolean {
   return state !== null && (state.phase === 'active' || state.phase === 'rebuilding' || state.phase === 'starting')
 }
 
-export function CastButton(): React.ReactNode {
+export function CastButton({ hidden = false }: { hidden?: boolean } = {}): React.ReactNode {
   const session = useSession()
   const { media } = useSessionSnapshot()
   const menu = usePopover()
@@ -244,6 +244,10 @@ export function CastButton(): React.ReactNode {
   }, [menu.open, applyQueryCastState, applyScanCastState, refreshFirewallStatus])
 
   const castActive = isCastActive(cast)
+
+  useEffect(() => {
+    if (hidden && !castActive) menu.close()
+  }, [hidden, castActive, menu.close])
 
   // Continuously sample and report renderer fragment anchors while casting, immediately
   // re-reporting when playbackRate recovers back to 1.0x after a brief micro-nudge.
@@ -477,7 +481,7 @@ export function CastButton(): React.ReactNode {
     }
   }, [cast?.endpoints?.watchUrl])
 
-  if (!anyLoaded && !castActive) return null
+  if ((!anyLoaded && !castActive) || (hidden && !castActive)) return null
 
   const interfaces = cast?.interfaces ?? []
   const devices = cast?.devices ?? []

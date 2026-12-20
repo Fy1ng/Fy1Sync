@@ -1,11 +1,11 @@
 /**
- * Typed frontend bridge connecting DouyuEx pilot React components to the Fy1Sync
+ * Typed frontend bridge connecting DouyuEx React components to the Fy1Sync
  * plugin host context (shared native UI kit, hooks, RPC invoke, and event subscriptions).
  */
 
 import type { ComponentType, FormEvent, ReactNode, RefObject } from 'react'
 import type { PluginCallResult, PluginFrontendContext } from '../../../../packages/plugin-sdk'
-import type { DouyuAccountsSnapshot, DouyuRoomResult, DouyuTasksSnapshot } from '../backend/coreShim'
+import type { DouyuAccountsSnapshot, DouyuRoomResult, DouyuTaskPolicy, DouyuTasksSnapshot } from '../backend/coreShim'
 
 export interface DouyuBadgeAgeItem {
   room: string
@@ -21,16 +21,85 @@ export interface DouyuBadgeAges {
   badges: DouyuBadgeAgeItem[]
 }
 
+export type DouyuTaskKind = 'room-sign' | 'yuba-sign' | 'message-loop' | 'auto-fish' | 'gift-packet' | 'treasure-box'
+export type LocalMessageTemplate = 'cheer' | 'thanks' | 'good-game'
+
+export interface MessageSelection {
+  mode: 'sequential' | 'random' | 'automatic'
+  texts: string[]
+  template: LocalMessageTemplate
+}
+
+export interface DouyuMessageSchedule {
+  text: string
+  colors: number[]
+  intervalSeconds: number
+  initialDelaySeconds: number
+  maxRuns: number | null
+  maxDurationSeconds?: number | null
+  selection?: MessageSelection
+}
+
+export interface DouyuTaskView {
+  id: string
+  accountId: string
+  room: string
+  kind: DouyuTaskKind
+  policy: DouyuTaskPolicy
+  repeatMinutes: number | null
+  createdAt: number
+  status: 'paused' | 'queued' | 'running' | 'waiting-user' | 'succeeded' | 'failed' | 'stopped'
+  reason: string | null
+  lastRunAt: number | null
+  nextRunAt: number | null
+  lastResult: string | null
+  errorDetail?: unknown
+  message?: DouyuMessageSchedule
+  completedRuns?: number
+  deadlineAt?: number
+  officialRoom?: string
+}
+
+export interface DouyuActivityOptions {
+  version?: 1
+  fishing?: { mode?: 'all' | 'contest' }
+  treasure?: { crossRoom?: boolean; claimDelayMs?: number }
+}
+
+export interface DouyuTasksSnapshotTyped extends Omit<DouyuTasksSnapshot, 'tasks'> {
+  tasks: DouyuTaskView[]
+}
+
 export interface DouyuData {
   all: DouyuAccountsSnapshot['accounts']
   accounts: DouyuAccountsSnapshot | null
   active: DouyuAccountsSnapshot['accounts'][number] | null
-  tasks: DouyuTasksSnapshot | null
+  tasks: DouyuTasksSnapshotTyped | null
+  taskActions?: {
+    lane: Lane
+    busy: boolean
+    rows: Array<{ task: DouyuTaskView; removed: boolean }>
+    rowLane: (id: string) => Lane
+    dismiss: (id: string) => void
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    act: (pending: string, work: () => Promise<any>, done: string, rowId?: string) => Promise<boolean>
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    add: (work: () => Promise<any>, start?: (task: any) => Promise<any>) => Promise<boolean>
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    remove: (task: any, work: () => Promise<any>) => Promise<boolean>
+  }
   loading: boolean
+  tasksLoading?: boolean
   accountsBusy: boolean
   accountsReadError: string
   accountsReadDetail?: unknown
+  tasksReadError?: string
+  tasksReadDetail?: unknown
   reloadAccounts: () => Promise<void>
+  reloadTasks?: () => Promise<void>
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  startRoomTask?: (task: any) => Promise<any>
+  openTaskRoom?: (id: string) => Promise<unknown>
 }
 
 export interface Lane {
@@ -53,12 +122,20 @@ export interface HostUiKit {
     checked: boolean
     onChange: (checked: boolean) => void
     label?: string
+    detail?: string
     ariaLabel?: string
     disabled?: boolean
   }>
   ErrorText: ComponentType<{ error?: unknown; message?: string }>
   ErrorDetailsButton: ComponentType<{ error?: unknown }>
   useErrorState: (initial?: string) => [string, (value: unknown) => void, unknown]
+  InlineConfirm: ComponentType<{
+    label: string
+    confirmLabel: string
+    disabled?: boolean
+    danger?: boolean
+    onConfirm: () => void | Promise<unknown>
+  }>
   InlineConfirmButtons: ComponentType<{
     label: string
     disabled?: boolean
@@ -79,6 +156,13 @@ export interface HostUiKit {
   remember: (key: string, value: unknown) => void
   useDouyu: () => DouyuData
   accountName: (account: DouyuAccountsSnapshot['accounts'][number]) => string
+  roomTaskStartBlock: (account: DouyuAccountsSnapshot['accounts'][number] | undefined, activeId: string | null) => string
+  colorForIndex: (index: number) => string
+  isDouyuActivityKind: (kind: DouyuTaskKind) => boolean
+  readMessageSchedule: (raw: unknown) => DouyuMessageSchedule | null
+  composeMessage: (text: string) => string
+  LOCAL_MESSAGE_TEMPLATES: Record<LocalMessageTemplate, readonly string[]>
+  isMessageTooLongError: (err: unknown) => boolean
   useTaskActions: <Snapshot extends { tasks: Array<{ id: string }> }>(options: {
     snapshot: Snapshot | null
     valid: (value: unknown) => value is Snapshot
@@ -99,6 +183,24 @@ export interface HostUiKit {
   displayError: (error: unknown, fallback?: string) => { message: string; detail?: unknown }
   errorDetails: (error: unknown) => unknown
   resolveDouyuRoom: (input: string) => Promise<PluginCallResult<DouyuRoomResult>>
+  douyuTasksApi: {
+    create: (input: {
+      accountId: string
+      roomInput: string
+      kind: DouyuTaskKind
+      policy: DouyuTaskPolicy
+      repeatMinutes: number | null
+      message?: DouyuMessageSchedule
+    }) => Promise<PluginCallResult<DouyuTasksSnapshotTyped>>
+    start: (id: string) => Promise<PluginCallResult<DouyuTasksSnapshotTyped>>
+    pause: (id: string) => Promise<PluginCallResult<DouyuTasksSnapshotTyped>>
+    remove: (id: string) => Promise<PluginCallResult<DouyuTasksSnapshotTyped>>
+    setPolicy: (id: string, policy: DouyuTaskPolicy) => Promise<PluginCallResult<DouyuTasksSnapshotTyped>>
+    retainRoom: (room: string, retain: boolean) => Promise<PluginCallResult<DouyuTasksSnapshotTyped>>
+    openRoom: (id: string) => Promise<PluginCallResult<unknown>>
+    getActivityOptions: () => Promise<PluginCallResult<DouyuActivityOptions>>
+    setActivityOptions: (next: DouyuActivityOptions) => Promise<PluginCallResult<DouyuActivityOptions>>
+  }
   motion: {
     applyScrollOffsets: (pairs: unknown) => void
     canAnimateElement: (el: Element | null | undefined) => boolean

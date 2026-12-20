@@ -451,4 +451,39 @@ describe('CaptureSettings', () => {
     fireEvent.click(screen.getByRole('radio', { name: '1080p' }))
     await waitFor(() => expect(calls).toContainEqual({ method: 'setCapturePreferences', args: { resolution: '1080p' } }))
   })
+
+  it('hides CaptureControls when idle without unmounting and preserves an active GIF recording if hidden mid-capture', async () => {
+    hangAppend = true
+    const video = document.createElement('video')
+    Object.defineProperty(video, 'readyState', { value: 2 })
+    Object.defineProperty(video, 'videoWidth', { value: 1280 })
+    Object.defineProperty(video, 'videoHeight', { value: 720 })
+
+    const { rerender } = render(<CaptureControls source={() => video} hidden={false} />)
+    const trigger = await screen.findByRole('button', { name: '录制与截图' })
+
+    // Hiding while idle removes the button cleanly without cancelling anything.
+    rerender(<CaptureControls source={() => video} hidden={true} />)
+    expect(screen.queryByRole('button', { name: '录制与截图' })).toBeNull()
+
+    // Showing again, starting a GIF recording, then hiding mid-capture MUST NOT cancel or hide the active recording.
+    rerender(<CaptureControls source={() => video} hidden={false} />)
+    const shownTrigger = await screen.findByRole('button', { name: '录制与截图' })
+    fireEvent.click(shownTrigger)
+    fireEvent.click(screen.getByRole('radio', { name: 'GIF' }))
+    fireEvent.click(screen.getByRole('button', { name: '开始录制' }))
+    await waitFor(() => expect(calls.some(c => c.method === 'beginGifRecording')).toBe(true))
+    await screen.findByText(/GIF 1\/3/)
+
+    rerender(<CaptureControls source={() => video} hidden={true} />)
+    expect(calls.some(c => c.method === 'cancelGifRecording')).toBe(false)
+    expect(screen.getByRole('button', { name: '录制与截图' })).toBeInTheDocument()
+    expect(screen.getByText(/GIF 1\/3/)).toBeInTheDocument()
+
+    // Explicit user cancel ends the recording, and then hidden={true} takes effect cleanly.
+    fireEvent.click(screen.getByRole('button', { name: '取消' }))
+    await waitFor(() => expect(calls.some(c => c.method === 'cancelGifRecording')).toBe(true))
+    expect(screen.queryByRole('button', { name: '录制与截图' })).toBeNull()
+    expect(trigger).not.toBeNull()
+  })
 })

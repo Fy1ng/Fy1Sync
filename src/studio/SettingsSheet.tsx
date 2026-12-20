@@ -8,7 +8,7 @@ import { displayError } from '../core/errorDetails'
  * Frame matching regions are configured in place while both streams stay loaded.
  */
 
-import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { apiClient } from '../app/apiClient'
 import { useSession, useSessionSnapshot } from '../app/SessionContext'
 import type { DecoderPreferenceState, DecoderPreferenceUpdate } from '../../electron/decoderPreferences'
@@ -47,12 +47,13 @@ import {
   SOURCE_ROLES,
 } from '../core/types'
 import { ShortcutSettings } from './ShortcutSettings'
+import { DockCustomizer } from './DockCustomizer'
 import { PluginSettingsSection } from './plugins/PluginSettingsSection'
 import { usePluginHost } from '../plugins/pluginHost'
-import { PluginErrorBoundary } from '../plugins/PluginErrorBoundary'
+import { buildSettingsSearchCatalog, searchSettingsCatalog, type SettingsSearchEntry } from './settingsSearch'
 
 export type BuiltinSettingsSection = 'accounts' | 'plugins' | 'records' | 'insights' | 'frame-matching' | 'general'
-export type SettingsSection = BuiltinSettingsSection | `plugin:${string}`
+export type SettingsSection = BuiltinSettingsSection
 export type GeneralPage = 'playback' | 'capture' | 'network' | 'shortcuts' | 'about'
 
 /** Where 设置 opens, and for 弹幕记录 which page and user. */
@@ -61,6 +62,9 @@ export interface SettingsTarget {
   general?: GeneralPage
   account?: LoginPlatform
   accountSubTab?: string
+  pluginId?: string
+  pluginSubTab?: string
+  focusGroup?: string
   records?: { tab: RecordsTab; uid?: string }
   focusFeedback?: number
   feedbackTrigger?: FeedbackTrigger | null
@@ -85,37 +89,71 @@ export function SettingsSheet({ target, room, onClose, onWatch, onFill, onStartO
   onFill: (text: string) => void
   onStartOnboarding?: () => void
 }): React.ReactNode {
-  const { settingsSections, reloadingIds } = usePluginHost()
-  const sections: { id: SettingsSection; label: string }[] = [
-    ...BUILTIN_SECTIONS,
-    ...settingsSections.map(item => ({ id: `plugin:${item.key}` as SettingsSection, label: item.contribution.label })),
-  ]
-  const [section, setSection] = useState<SettingsSection>(target.section)
-  const activePluginSection = section.startsWith('plugin:')
-    ? settingsSections.find(item => `plugin:${item.key}` === section) ?? null
-    : null
-  const sectionValid = sections.some(item => item.id === section)
-  const sectionReloading = section.startsWith('plugin:') && reloadingIds.some(id => section.startsWith(`plugin:${id}:`))
-  const effectiveSection: SettingsSection = sectionValid || sectionReloading ? section : 'general'
-  useEffect(() => {
-    if (!sectionValid && !sectionReloading) setSection('general')
-  }, [sectionValid, sectionReloading])
+  const { runtime: pluginRuntime, settingsSections, playerDockActions } = usePluginHost()
+  const sections: { id: SettingsSection; label: string }[] = BUILTIN_SECTIONS
+  const normalizeSection = (raw: string): SettingsSection => (
+    BUILTIN_SECTIONS.some(item => item.id === raw) ? raw as SettingsSection : 'general'
+  )
+  const [section, setSection] = useState<SettingsSection>(() => normalizeSection(target.section))
+  const effectiveSection: SettingsSection = normalizeSection(section)
   const [feedbackScrollToken, setFeedbackScrollToken] = useState<number>(() => target.focusFeedback ?? 0)
   const [feedbackTrigger, setFeedbackTrigger] = useState<FeedbackTrigger | null>(() => target.feedbackTrigger ?? null)
   const [compatFocusToken, setCompatFocusToken] = useState<number>(() => target.focusCompat ?? 0)
+  const overrideSeqRef = useRef(1)
+  const nextOverrideToken = (): number => {
+    overrideSeqRef.current += 1
+    return overrideSeqRef.current
+  }
   const [generalOverride, setGeneralOverride] = useState<{ page: GeneralPage; token: number } | null>(() => (
     target.general ? { page: target.general, token: target.focusFeedback ?? target.focusCompat ?? 1 } : null
   ))
+  const [accountOverride, setAccountOverride] = useState<{ account?: LoginPlatform; subTab?: string; token: number } | null>(() => (
+    target.account || target.accountSubTab ? { account: target.account, subTab: target.accountSubTab, token: 1 } : null
+  ))
+  const [pluginOverride, setPluginOverride] = useState<{ pluginId?: string; subTab?: string; token: number } | null>(() => (
+    target.pluginId || target.pluginSubTab ? { pluginId: target.pluginId, subTab: target.pluginSubTab, token: 1 } : null
+  ))
+  const [groupFocus, setGroupFocus] = useState<{ label: string; token: number } | null>(() => (
+    target.focusGroup ? { label: target.focusGroup, token: 1 } : null
+  ))
+  const [searchQuery, setSearchQuery] = useState('')
+  const [searchOpen, setSearchOpen] = useState(false)
+  const [searchActiveIndex, setSearchActiveIndex] = useState(0)
+  const searchInputRef = useRef<HTMLInputElement | null>(null)
+  const searchBoxRef = useRef<HTMLDivElement | null>(null)
   const tabsRef = useRef<HTMLElement | null>(null)
   const bodyRef = useRef<HTMLDivElement | null>(null)
   const bodyAnimRef = useRef<Animation | null>(null)
   const prevSectionRef = useRef(effectiveSection)
   const { box: tabBox, animate: tabAnimate } = useSlidingIndicator(tabsRef, effectiveSection)
   const huya = isReadOnlyDanmakuRoom(room)
+
+  const searchCatalog = useMemo(
+    () => buildSettingsSearchCatalog({
+      plugins: pluginRuntime.plugins,
+      settingsSections,
+      playerDockActions,
+    }),
+    [pluginRuntime.plugins, settingsSections, playerDockActions],
+  )
+  const searchMatches = useMemo(
+    () => searchSettingsCatalog(searchCatalog, searchQuery),
+    [searchCatalog, searchQuery],
+  )
+
   useEffect(() => {
-    setSection(target.section)
+    setSection(normalizeSection(target.section))
     if (target.general) {
-      setGeneralOverride(current => ({ page: target.general!, token: (current?.token ?? 0) + 1 }))
+      setGeneralOverride({ page: target.general, token: nextOverrideToken() })
+    }
+    if (target.account || target.accountSubTab) {
+      setAccountOverride({ account: target.account, subTab: target.accountSubTab, token: nextOverrideToken() })
+    }
+    if (target.pluginId || target.pluginSubTab) {
+      setPluginOverride({ pluginId: target.pluginId, subTab: target.pluginSubTab, token: nextOverrideToken() })
+    }
+    if (target.focusGroup) {
+      setGroupFocus({ label: target.focusGroup, token: nextOverrideToken() })
     }
     if (target.focusCompat !== undefined) {
       setCompatFocusToken(current => Math.max(current + 1, target.focusCompat!))
@@ -130,9 +168,85 @@ export function SettingsSheet({ target, room, onClose, onWatch, onFill, onStartO
     }
   }, [target])
   useEffect(() => { remember('settings:section', effectiveSection) }, [effectiveSection])
+  useEffect(() => { setSearchActiveIndex(0) }, [searchQuery])
+
+  // Ctrl+K / Cmd+K inside the Settings sheet focuses the search bar.
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent): void => {
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
+        event.preventDefault()
+        searchInputRef.current?.focus()
+        searchInputRef.current?.select()
+        setSearchOpen(true)
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [])
+
+  // Close search dropdown when clicking outside the search box.
+  useEffect(() => {
+    if (!searchOpen) return
+    const onPointerDown = (event: PointerEvent): void => {
+      if (searchBoxRef.current && event.target instanceof Node && !searchBoxRef.current.contains(event.target)) {
+        setSearchOpen(false)
+      }
+    }
+    document.addEventListener('pointerdown', onPointerDown, true)
+    return () => document.removeEventListener('pointerdown', onPointerDown, true)
+  }, [searchOpen])
+
+  // Scroll & briefly highlight a targeted settings group after search jump or direct navigation.
+  useEffect(() => {
+    if (!groupFocus) return
+    const label = groupFocus.label
+    let timer: ReturnType<typeof setTimeout> | null = null
+    const frame = requestAnimationFrame(() => {
+      const body = bodyRef.current
+      if (!body) return
+      const candidates = body.querySelectorAll<HTMLElement>('section.group[aria-label], section[aria-label]')
+      const matched = [...candidates].find(node => node.getAttribute('aria-label') === label)
+      if (!matched) return
+      matched.scrollIntoView?.({ block: 'center', behavior: 'smooth' })
+      matched.classList.remove('is-search-hit')
+      void matched.offsetWidth
+      matched.classList.add('is-search-hit')
+      timer = setTimeout(() => { matched.classList.remove('is-search-hit') }, 1600)
+    })
+    return () => {
+      cancelAnimationFrame(frame)
+      if (timer) clearTimeout(timer)
+    }
+  }, [groupFocus, effectiveSection, generalOverride, accountOverride, pluginOverride])
+
+  const jumpToSearchEntry = (entry: SettingsSearchEntry): void => {
+    const dest = entry.target
+    setSection(normalizeSection(dest.section))
+    if (dest.general) {
+      setGeneralOverride({ page: dest.general, token: nextOverrideToken() })
+    }
+    if (dest.account || dest.accountSubTab) {
+      setAccountOverride({ account: dest.account, subTab: dest.accountSubTab, token: nextOverrideToken() })
+    }
+    if (dest.pluginId || dest.pluginSubTab) {
+      setPluginOverride({ pluginId: dest.pluginId, subTab: dest.pluginSubTab, token: nextOverrideToken() })
+    }
+    if (dest.focusGroup) {
+      setGroupFocus({ label: dest.focusGroup, token: nextOverrideToken() })
+    }
+    setSearchQuery('')
+    setSearchOpen(false)
+  }
+
+  const jumpToDockSettings = (): void => {
+    setSection('general')
+    setGeneralOverride({ page: 'playback', token: nextOverrideToken() })
+    setGroupFocus({ label: '底部控制栏', token: nextOverrideToken() })
+  }
+
   const jumpToFeedback = (): void => {
     setSection('general')
-    setGeneralOverride(current => ({ page: 'about', token: (current?.token ?? 0) + 1 }))
+    setGeneralOverride({ page: 'about', token: nextOverrideToken() })
     setFeedbackScrollToken(current => current + 1)
   }
   useLayoutEffect(() => {
@@ -182,13 +296,76 @@ export function SettingsSheet({ target, room, onClose, onWatch, onFill, onStartO
               />
             )}
           </nav>
-          <button
-            type="button"
-            className="settings-feedback-jump"
-            onClick={jumpToFeedback}
-          >
-            反馈问题
-          </button>
+          <div className="settings-header-tools">
+            <div ref={searchBoxRef} className="settings-search">
+              <input
+                ref={searchInputRef}
+                type="search"
+                className="text-input settings-search-input"
+                aria-label="搜索设置项"
+                placeholder="搜索设置项…"
+                value={searchQuery}
+                onFocus={() => setSearchOpen(true)}
+                onChange={(event) => {
+                  setSearchQuery(event.target.value)
+                  setSearchOpen(true)
+                }}
+                onKeyDown={(event) => {
+                  if (event.key === 'Escape') {
+                    if (searchQuery || searchOpen) {
+                      event.preventDefault()
+                      event.stopPropagation()
+                      setSearchQuery('')
+                      setSearchOpen(false)
+                    }
+                    return
+                  }
+                  if (!searchQuery.trim() || searchMatches.length === 0) return
+                  if (event.key === 'ArrowDown') {
+                    event.preventDefault()
+                    setSearchActiveIndex(current => (current + 1) % searchMatches.length)
+                  } else if (event.key === 'ArrowUp') {
+                    event.preventDefault()
+                    setSearchActiveIndex(current => (current - 1 + searchMatches.length) % searchMatches.length)
+                  } else if (event.key === 'Enter') {
+                    event.preventDefault()
+                    const chosen = searchMatches[searchActiveIndex] ?? searchMatches[0]
+                    if (chosen) jumpToSearchEntry(chosen.entry)
+                  }
+                }}
+              />
+              {searchOpen && searchQuery.trim() !== '' && (
+                <div className="settings-search-results" role="listbox" aria-label="设置搜索结果">
+                  {searchMatches.length === 0 ? (
+                    <p className="muted settings-search-empty">未找到与「{searchQuery.trim()}」相关的设置项</p>
+                  ) : (
+                    searchMatches.map((match, idx) => (
+                      <button
+                        key={match.entry.id}
+                        type="button"
+                        role="option"
+                        aria-selected={idx === searchActiveIndex}
+                        className={`settings-search-item${idx === searchActiveIndex ? ' is-active' : ''}`}
+                        onMouseEnter={() => setSearchActiveIndex(idx)}
+                        onClick={() => jumpToSearchEntry(match.entry)}
+                      >
+                        <span className="settings-search-item-title">{match.entry.title}</span>
+                        <span className="settings-search-item-path">{match.entry.path}</span>
+                        <span className="settings-search-item-desc muted">{match.entry.description}</span>
+                      </button>
+                    ))
+                  )}
+                </div>
+              )}
+            </div>
+            <button
+              type="button"
+              className="settings-feedback-jump"
+              onClick={jumpToFeedback}
+            >
+              反馈问题
+            </button>
+          </div>
         </div>
         <div ref={bodyRef} className="settings-body" role="tabpanel" aria-label={sections.find((item) => item.id === effectiveSection)?.label}>
           {effectiveSection === 'general' && (
@@ -204,8 +381,27 @@ export function SettingsSheet({ target, room, onClose, onWatch, onFill, onStartO
               onStartOnboarding={onStartOnboarding ? () => { onClose(); onStartOnboarding() } : undefined}
             />
           )}
-          {effectiveSection === 'accounts' && <AccountSettings target={target} onWatch={(next) => { onWatch(next); onClose() }} onCloseSettings={onClose} />}
-          {effectiveSection === 'plugins' && <PluginSettingsSection />}
+          {effectiveSection === 'accounts' && (
+            <AccountSettings
+              target={target}
+              accountOverride={accountOverride}
+              onConsumeAccountOverride={() => setAccountOverride(null)}
+              onWatch={(next) => { onWatch(next); onClose() }}
+              onCloseSettings={onClose}
+            />
+          )}
+          {effectiveSection === 'plugins' && (
+            <PluginSettingsSection
+              room={room}
+              requestedPluginId={pluginOverride?.pluginId}
+              requestedPluginSubTab={pluginOverride?.subTab}
+              requestedToken={pluginOverride?.token}
+              onConsumeOverride={() => setPluginOverride(null)}
+              onWatch={(next) => { onWatch(next); onClose() }}
+              onClose={onClose}
+              onOpenDockSettings={jumpToDockSettings}
+            />
+          )}
           {huya && effectiveSection === 'records' && <p className="settings-empty">弹幕记录仅支持斗鱼</p>}
           {effectiveSection === 'records' && !huya && (
             <DanmakuRecords initialTab={target.records?.tab ?? 'history'} initialUid={target.records?.uid} room={room}
@@ -218,19 +414,6 @@ export function SettingsSheet({ target, room, onClose, onWatch, onFill, onStartO
           {effectiveSection === 'frame-matching' && <div className="settings-page">
             <FrameHashSettings />
           </div>}
-          {activePluginSection && (
-            <PluginErrorBoundary
-              pluginId={activePluginSection.pluginId}
-              generation={activePluginSection.generation}
-              label={activePluginSection.contribution.label}
-            >
-              {activePluginSection.contribution.render({
-                room,
-                onClose,
-                onWatch: (next) => { onWatch(next); onClose() },
-              }) as React.ReactNode}
-            </PluginErrorBoundary>
-          )}
         </div>
       </div>
     </Sheet>
@@ -246,17 +429,72 @@ const ACCOUNT_PLATFORMS: { id: LoginPlatform; label: string }[] = [
   { id: 'twitch', label: 'Twitch' },
 ]
 
-function AccountSettings({ target, onWatch, onCloseSettings }: { target: SettingsTarget; onWatch: (room: string) => void; onCloseSettings: () => void }): React.ReactNode {
-  return <BrowserLoginImportProvider><AccountPages target={target} onWatch={onWatch} onCloseSettings={onCloseSettings} /></BrowserLoginImportProvider>
+function AccountSettings({ target, accountOverride, onConsumeAccountOverride, onWatch, onCloseSettings }: {
+  target: SettingsTarget
+  accountOverride: { account?: LoginPlatform; subTab?: string; token: number } | null
+  onConsumeAccountOverride: () => void
+  onWatch: (room: string) => void
+  onCloseSettings: () => void
+}): React.ReactNode {
+  return (
+    <BrowserLoginImportProvider>
+      <AccountPages
+        target={target}
+        accountOverride={accountOverride}
+        onConsumeAccountOverride={onConsumeAccountOverride}
+        onWatch={onWatch}
+        onCloseSettings={onCloseSettings}
+      />
+    </BrowserLoginImportProvider>
+  )
 }
-function AccountPages({ target, onWatch, onCloseSettings }: { target: SettingsTarget; onWatch: (room: string) => void; onCloseSettings: () => void }): React.ReactNode {
-  const [saved, setPlatform] = useRemembered<LoginPlatform>('settings:account-platform', target.account ?? 'douyu')
-  const platform = ACCOUNT_PLATFORMS.some(item => item.id === saved) ? saved : 'douyu'
-  useEffect(() => { if (target.account) setPlatform(target.account) }, [target, setPlatform])
-  const navigation = { label: '账号平台', tabs: ACCOUNT_PLATFORMS, value: platform, onChange: setPlatform }
+function AccountPages({ target, accountOverride, onConsumeAccountOverride, onWatch, onCloseSettings }: {
+  target: SettingsTarget
+  accountOverride: { account?: LoginPlatform; subTab?: string; token: number } | null
+  onConsumeAccountOverride: () => void
+  onWatch: (room: string) => void
+  onCloseSettings: () => void
+}): React.ReactNode {
+  const [saved, setPlatform] = useRemembered<LoginPlatform>('settings:account-platform', accountOverride?.account ?? target.account ?? 'douyu')
+  const [appliedAccountToken, setAppliedAccountToken] = useState<number | undefined>(accountOverride?.token)
+  const [pendingPlatform, setPendingPlatform] = useState<LoginPlatform | null>(accountOverride?.account ?? null)
+  const consumeRef = useRef(onConsumeAccountOverride)
+  consumeRef.current = onConsumeAccountOverride
+
+  if (accountOverride && accountOverride.token !== appliedAccountToken) {
+    setAppliedAccountToken(accountOverride.token)
+    if (accountOverride.account) setPendingPlatform(accountOverride.account)
+  }
+
+  useEffect(() => {
+    if (!accountOverride) return
+    if (accountOverride.account) setPlatform(accountOverride.account)
+    setPendingPlatform(null)
+    if (!accountOverride.subTab || (accountOverride.account ?? saved) !== 'douyu') {
+      consumeRef.current()
+    }
+  }, [accountOverride, saved, setPlatform])
+
+  const desiredPlatform = pendingPlatform ?? saved
+  const platform = ACCOUNT_PLATFORMS.some(item => item.id === desiredPlatform) ? desiredPlatform : 'douyu'
+  const handleSelectPlatform = (next: LoginPlatform): void => {
+    setPendingPlatform(null)
+    setPlatform(next)
+  }
+  const navigation = { label: '账号平台', tabs: ACCOUNT_PLATFORMS, value: platform, onChange: handleSelectPlatform }
   const aside = <BrowserImportButton batch />
   if (platform === 'douyu') {
-    return <DouyuDesk onWatch={onWatch} onCloseSettings={onCloseSettings} requestedSubTab={target.accountSubTab} platformNavigation={navigation} accountAside={aside} />
+    return (
+      <DouyuDesk
+        onWatch={onWatch}
+        onCloseSettings={onCloseSettings}
+        requestedSubTab={accountOverride?.subTab}
+        requestedSubTabToken={accountOverride?.token}
+        onConsumeOverride={accountOverride ? onConsumeAccountOverride : undefined}
+        platformNavigation={navigation}
+        accountAside={aside}
+      />
+    )
   }
   return <SideTabs {...navigation} aside={aside}>
     <div className="settings-page">
@@ -749,6 +987,9 @@ function PlaybackAndAlign({ compatFocusToken = 0 }: { compatFocusToken?: number 
           checked={settings.performanceMode}
           onChange={(performanceMode) => session.updateSettings({ performanceMode })}
         />
+      </Group>
+      <Group title="底部控制栏">
+        <DockCustomizer />
       </Group>
       <Group title="本地回看缓存">
         <div className="field-stack">

@@ -1,9 +1,10 @@
 import { test } from '@playwright/test'
 import { expect, launchApplication } from './electron'
-import { connectDanmaku, invoke, openDouyuDesk, openPlayer } from './helpers'
+import { connectDanmaku, installPilotPluginInUi, invoke, openDouyuDesk, openDouyuExTab, openPlayer, pilotPluginBuilt } from './helpers'
 import { SETTINGS_KEY } from '../src/app/settings'
 
 test('斗鱼发送与账号任务入口默认启用, 无实验性开关且忽略历史关闭记录', async ({}, testInfo) => {
+  test.skip(!pilotPluginBuilt(), '需要先运行 npm run build:plugins')
   test.setTimeout(90_000)
   const running = await launchApplication('douyu-writes-default')
   try {
@@ -52,12 +53,13 @@ test('斗鱼发送与账号任务入口默认启用, 无实验性开关且忽略
 
     const desk = await openDouyuDesk(running.page)
     const tabs = desk.getByRole('tablist', { name: '斗鱼' })
-    for (const name of ['账号', '关注', '房间任务', '批量任务', '背包', '粉丝牌']) {
+    for (const name of ['账号', '关注']) {
       await expect(tabs.getByRole('tab', { name: new RegExp('^' + name) })).toBeVisible()
     }
     await expect(tabs.getByRole('tab', { name: /^实验性/ })).toHaveCount(0)
-    await tabs.getByRole('tab', { name: /^背包/ }).click()
-    await expect(desk.getByRole('region', { name: '赠送', exact: true })).toBeVisible()
+    await installPilotPluginInUi(running.page, running.application, 'package')
+    const bagPane = await openDouyuExTab(running.page, '背包')
+    await expect(bagPane.getByRole('region', { name: '赠送', exact: true })).toBeVisible()
     await running.page.screenshot({ path: testInfo.outputPath('douyu-writes-default.png'), fullPage: true })
 
     // Opening the default-enabled UI never dispatches a send by itself.

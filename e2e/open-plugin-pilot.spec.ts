@@ -9,6 +9,7 @@ import {
   installPilotPluginInUi,
   loadBothFixtures,
   openDouyuDesk,
+  openDouyuExTab,
   openDouyuTab,
   openPlayer,
   openSettingsSection,
@@ -17,11 +18,11 @@ import {
   setPlaying,
 } from './helpers'
 
-test.describe('open plugin host & DouyuEx pilot plugin', () => {
+test.describe('open plugin host, unified Plugins tab, dock customization, settings search & DouyuEx', () => {
   test.skip(!pilotPluginBuilt(), '需要先运行 npm run build:plugins')
 
-  test('clean core omits detached DouyuEx modules; importing .fy1plugin restores UI/backend, persists across restart, hot-reloads, disables and uninstalls cleanly', async ({}, testInfo) => {
-    test.setTimeout(120_000)
+  test('clean core omits DouyuEx; importing .fy1plugin mounts unified 插件 -> DouyuEx, Pokeball popover, dock customizer & settings search', async ({}, testInfo) => {
+    test.setTimeout(150_000)
     const running = await launchApplication('open-plugin-pilot-pkg')
     try {
       await running.application.evaluate(() => {
@@ -37,17 +38,16 @@ test.describe('open plugin host & DouyuEx pilot plugin', () => {
 
       await openPlayer(running.page)
 
-      // 1. Clean core has ZERO detached DouyuEx tabs and NO player dock gift trigger.
+      // 1. Clean core 账号 -> 斗鱼 has ONLY 账号 and 关注; player dock has no DouyuEx Pokeball or gift button.
       const cleanDesk = await openDouyuDesk(running.page)
       const douyuTabs = cleanDesk.getByRole('tablist', { name: '斗鱼' })
       await expect(douyuTabs.getByRole('tab', { name: '账号', exact: true })).toBeVisible()
       await expect(douyuTabs.getByRole('tab', { name: '关注', exact: true })).toBeVisible()
-      await expect(douyuTabs.getByRole('tab', { name: '房间任务', exact: true })).toBeVisible()
+      await expect(douyuTabs.getByRole('tab', { name: '房间任务', exact: true })).toHaveCount(0)
       await expect(douyuTabs.getByRole('tab', { name: '批量任务', exact: true })).toHaveCount(0)
       await expect(douyuTabs.getByRole('tab', { name: '背包', exact: true })).toHaveCount(0)
       await expect(douyuTabs.getByRole('tab', { name: '粉丝牌', exact: true })).toHaveCount(0)
 
-      // Lazy worker check: host stays idle before any backend plugin is installed.
       const cleanPlugins = await openSettingsSection(running.page, '插件')
       await expect(cleanPlugins).toContainText('开放插件模式')
       await expect(cleanPlugins).toContainText('宿主状态：空闲')
@@ -58,96 +58,155 @@ test.describe('open plugin host & DouyuEx pilot plugin', () => {
         await setPlaying(running.page, false)
         await connectDanmaku(running.page, '288016')
         await revealOverlay(running.page)
+        await expect(running.page.locator('.dock').getByRole('button', { name: 'DouyuEx', exact: true })).toHaveCount(0)
         await expect(running.page.locator('.dock').getByRole('button', { name: '礼物', exact: true })).toHaveCount(0)
       }
 
-      // 2. Import `.fy1plugin` archive through real Settings -> Plugins UI.
+      // 2. Import `.fy1plugin` archive through real 设置 -> 插件 -> 插件管理 UI.
       const pluginsPane = await installPilotPluginInUi(running.page, running.application, 'package')
       await expect(pluginsPane.locator('.plugin-card')).toContainText('插件包')
+      await expect(pluginsPane.locator('.plugin-card')).toContainText('MIT')
       await expect(pluginsPane.locator('.plugin-card')).toContainText('#1')
       await running.page.screenshot({ path: testInfo.outputPath('plugins-installed.png') })
 
-      // 3. All 3 DouyuEx sub-tabs appear and communicate with the real UtilityProcess plugin backend.
+      // Login Douyu account so plugin tabs & quick panels are ready.
       const accountsDesk = await openDouyuTab(running.page, '账号')
       const accountCard = accountsDesk.getByRole('group', { name: '斗鱼账号 默认账号', exact: true })
       await accountCard.getByRole('button', { name: '登录', exact: true }).click()
       await expect(accountCard).toContainText('已登录')
 
-      await expect(douyuTabs.getByRole('tab', { name: '批量任务', exact: true })).toBeVisible()
-      await expect(douyuTabs.getByRole('tab', { name: '背包', exact: true })).toBeVisible()
-      await expect(douyuTabs.getByRole('tab', { name: '粉丝牌', exact: true })).toBeVisible()
+      // Verify 账号 -> 斗鱼 STILL stays pure (only 账号 & 关注) and top Settings tabs stay strictly 6 core tabs!
+      await expect(accountsDesk.getByRole('tablist', { name: '斗鱼' }).getByRole('tab')).toHaveCount(2)
+      await expect(accountsDesk.getByRole('tablist', { name: '设置分区' }).getByRole('tab')).toHaveCount(6)
 
-      // Create an automation task through the real plugin UI and verify UtilityProcess persistence across restart.
-      await openDouyuTab(running.page, '批量任务')
-      await accountsDesk.getByRole('button', { name: '新建批量任务', exact: true }).click()
-      const form = accountsDesk.getByRole('form', { name: '新建批量任务' })
+      // 3. Unified 设置 -> 插件 -> DouyuEx workbench & settings search!
+      const searchBox = accountsDesk.getByRole('searchbox', { name: '搜索设置项' })
+      await searchBox.fill('小淳')
+      const searchList = accountsDesk.getByRole('listbox', { name: '设置搜索结果' })
+      await expect(searchList).toBeVisible()
+      await running.page.screenshot({ path: testInfo.outputPath('settings-search.png') })
+      await searchList.getByRole('option', { name: /关于与致谢/ }).click()
+      await expect(accountsDesk).toContainText('致谢原版 DouyuEx')
+      await expect(accountsDesk.getByRole('link', { name: /前往原版 DouyuEx GitHub 仓库/ })).toHaveAttribute('href', 'https://github.com/qianjiachun/douyuEx')
+      await running.page.evaluate(async () => {
+        await Promise.all(document.getAnimations().map(anim => anim.finished.catch(() => {})))
+      })
+      // Verify sliding indicator lands directly under 关于与致谢 and aside plugin count stays single-line.
+      const subtabAligned = await running.page.evaluate(() => {
+        const activeBtn = document.querySelector<HTMLElement>('.douyuex-subtabs [role="tab"][aria-selected="true"]')
+        const indicator = document.querySelector<HTMLElement>('.douyuex-subtab-indicator')
+        const asideCount = document.querySelector<HTMLElement>('.plugin-aside-count')
+        if (!activeBtn || !indicator || !asideCount) return null
+        const btnRect = activeBtn.getBoundingClientRect()
+        const indRect = indicator.getBoundingClientRect()
+        const asideRect = asideCount.getBoundingClientRect()
+        return {
+          leftDiff: Math.abs((indRect.left - btnRect.left) - 10),
+          rightDiff: Math.abs((btnRect.right - indRect.right) - 10),
+          asideHeight: asideRect.height,
+        }
+      })
+      expect(subtabAligned).not.toBeNull()
+      expect(subtabAligned!.leftDiff).toBeLessThan(4)
+      expect(subtabAligned!.rightDiff).toBeLessThan(4)
+      expect(subtabAligned!.asideHeight).toBeLessThan(28)
+      await running.page.screenshot({ path: testInfo.outputPath('settings-plugins-douyuex.png') })
+
+      // Verify 批量任务 persistence across restart & 粉丝牌 read via UtilityProcess.
+      const batchSettings = await openDouyuExTab(running.page, '批量任务')
+      await batchSettings.getByRole('button', { name: '新建批量任务', exact: true }).click()
+      const form = batchSettings.getByRole('form', { name: '新建批量任务' })
       await form.getByLabel('批量任务类型').selectOption('points-sign')
       await form.getByRole('button', { name: '仅添加', exact: true }).click()
-      await expect(accountsDesk.getByRole('group', { name: /积分签到/ })).toBeVisible()
+      await expect(batchSettings.getByRole('group', { name: /积分签到/ })).toBeVisible()
 
-      // Verify fan-badge tab reads real targets from offline fixture via UtilityProcess -> Main DouyuPluginBridge.
-      await openDouyuTab(running.page, '粉丝牌')
-      await accountsDesk.getByRole('button', { name: '读取 默认账号 的粉丝牌', exact: true }).click()
-      await expect(accountsDesk.locator('.badges').getByRole('checkbox')).toHaveCount(2, { timeout: 10_000 })
+      await openDouyuExTab(running.page, '粉丝牌')
+      await batchSettings.getByRole('button', { name: '读取 默认账号 的粉丝牌', exact: true }).click()
+      await expect(batchSettings.locator('.badges').getByRole('checkbox')).toHaveCount(2, { timeout: 10_000 })
 
-      // Verify player dock gift trigger & floating panel mount when fixtures are present.
+      // 4. Verify Pokeball button & DanmakuPanel-style floating popover + right-click dock customizer!
       if (fixturesReady()) {
-        await accountsDesk.getByRole('button', { name: '关闭', exact: true }).click()
+        await batchSettings.getByRole('button', { name: '关闭', exact: true }).click()
         await expect(running.page.locator('.sheet-exit-backdrop')).toHaveCount(0)
         await revealOverlay(running.page)
-        const giftBtn = running.page.locator('.dock').getByRole('button', { name: '礼物', exact: true })
-        await expect(giftBtn).toBeVisible()
-        await giftBtn.click()
-        const giftPanel = running.page.getByRole('complementary', { name: '斗鱼礼物' })
-        await expect(giftPanel).toBeVisible()
-        await expect(giftPanel).toContainText('离线测试荧光棒', { timeout: 10_000 })
-        await running.page.screenshot({ path: testInfo.outputPath('player-gift-panel.png') })
-        await giftPanel.getByRole('button', { name: '关闭礼物面板', exact: true }).click()
-        await expect(giftPanel).toBeHidden()
+
+        const pokeballBtn = running.page.locator('.dock').getByRole('button', { name: 'DouyuEx', exact: true })
+        await expect(pokeballBtn).toBeVisible()
+        await pokeballBtn.click()
+        const exPanel = running.page.getByRole('complementary', { name: 'DouyuEx 快捷面板' })
+        await expect(exPanel).toBeVisible()
+        await expect(exPanel.getByRole('button', { name: /一键签到/ })).toBeEnabled()
+        await running.page.evaluate(async () => {
+          await Promise.all(document.getAnimations().map(anim => anim.finished.catch(() => {})))
+        })
+        await running.page.screenshot({ path: testInfo.outputPath('player-douyuex-panel.png') })
+
+        // Switch tabs inside DouyuEx floating panel to 一键续牌 & 扩展功能.
+        const panelTabs = exPanel.getByRole('tablist', { name: 'DouyuEx 功能分区' })
+        await panelTabs.getByRole('tab', { name: '一键续牌', exact: true }).click()
+        await expect(exPanel.getByRole('button', { name: '读取并预览一键续牌', exact: true })).toBeEnabled()
+        await panelTabs.getByRole('tab', { name: '扩展功能', exact: true }).click()
+        await expect(exPanel.getByRole('switch', { name: /自动钓鱼/ })).toBeVisible()
+
+        // Right-click bottom dock directly while DouyuEx panel is open:
+        // verifies shared float-panel ghost cancellation (zero ghost overlapping DockCustomizePopover!).
+        await running.page.locator('.dock-right').click({ button: 'right' })
+        await expect(exPanel).toBeHidden()
+        const dockPop = running.page.getByRole('complementary', { name: '自定义底栏按钮' })
+        await expect(dockPop).toBeVisible()
+        await expect(running.page.locator('.float-panel.is-exiting-ghost')).toHaveCount(0)
+        await running.page.evaluate(async () => {
+          await Promise.all(document.getAnimations().map(anim => anim.finished.catch(() => {})))
+        })
+        await running.page.screenshot({ path: testInfo.outputPath('player-dock-customizer.png') })
+        const exSwitch = dockPop.getByRole('switch', { name: '显示底栏按钮 DouyuEx', exact: true })
+        await exSwitch.locator('..').click()
+        await expect(pokeballBtn).toHaveCount(0)
+        await exSwitch.locator('..').click()
+        await expect(pokeballBtn).toBeVisible()
+        await dockPop.getByRole('button', { name: '关闭自定义底栏', exact: true }).click()
+        await expect(dockPop).toBeHidden()
       }
 
-      // 4. Hot reload bumps generation (#1 -> #2) and keeps plugin operational without restarting app.
+      // 5. Hot reload bumps generation (#1 -> #2) and keeps plugin operational.
       const reloadPane = await openSettingsSection(running.page, '插件')
+      await reloadPane.getByRole('tablist', { name: '插件' }).getByRole('tab', { name: '插件管理', exact: true }).click()
       await reloadPane.locator('.plugin-card').getByRole('button', { name: '热重载', exact: true }).click()
       await expect(reloadPane.locator('.plugin-card')).toContainText('#2', { timeout: 15_000 })
       await expect(reloadPane).toContainText('宿主状态：运行中')
 
-      // 5. Real Electron restart preserves installed plugin AND saved plugin automation data.
+      // 6. Real Electron restart preserves installed plugin AND saved automation data.
       await running.restart()
       await openPlayer(running.page)
-      const afterRestartDesk = await openDouyuTab(running.page, '批量任务')
-      await expect(afterRestartDesk.getByRole('group', { name: /积分签到/ })).toBeVisible({ timeout: 15_000 })
+      const afterRestart = await openDouyuExTab(running.page, '批量任务')
+      await expect(afterRestart.getByRole('group', { name: /积分签到/ })).toBeVisible({ timeout: 15_000 })
 
-      // 6. Launch with `--safe-mode` pauses plugins and shows recovery banner without deleting registration.
+      // 7. Launch with `--safe-mode` pauses plugins and shows recovery banner.
       await running.restart(['--safe-mode'])
       await openPlayer(running.page)
       const safePlugins = await openSettingsSection(running.page, '插件')
       await expect(safePlugins.getByRole('alert')).toContainText('当前处于插件安全模式')
       await expect(safePlugins.getByRole('button', { name: '退出安全模式并重启', exact: true })).toBeVisible()
       await expect(safePlugins).toContainText('宿主状态：空闲')
-      await running.page.screenshot({ path: testInfo.outputPath('plugins-safe-mode.png') })
-      const safeDesk = await openDouyuDesk(running.page)
-      await expect(safeDesk.getByRole('tablist', { name: '斗鱼' }).getByRole('tab', { name: '背包', exact: true })).toHaveCount(0)
+      await expect(safePlugins.getByRole('tablist', { name: '插件' }).getByRole('tab', { name: 'DouyuEx', exact: true })).toHaveCount(0)
 
-      // 7. Return to normal boot, disable plugin (UI vanishes), then uninstall (host returns to idle).
+      // 8. Return to normal boot, disable plugin (tab vanishes), then uninstall.
       await running.restart([])
       await openPlayer(running.page)
       const managePane = await openSettingsSection(running.page, '插件')
-      await expect(managePane.locator('.plugin-card')).toContainText('DouyuEx 增强试点', { timeout: 15_000 })
-      const toggle = managePane.getByRole('switch', { name: '启用插件 DouyuEx 增强试点' })
+      await managePane.getByRole('tablist', { name: '插件' }).getByRole('tab', { name: '插件管理', exact: true }).click()
+      await expect(managePane.locator('.plugin-card')).toContainText('DouyuEx', { timeout: 15_000 })
+      const toggle = managePane.getByRole('switch', { name: '启用插件 DouyuEx' })
       await expect(toggle).toBeChecked()
       await toggle.locator('..').click()
       await expect(toggle).not.toBeChecked({ timeout: 10_000 })
       await expect(managePane).toContainText('宿主状态：空闲')
+      await expect(managePane.getByRole('tablist', { name: '插件' }).getByRole('tab', { name: 'DouyuEx', exact: true })).toHaveCount(0)
 
-      const disabledDesk = await openDouyuDesk(running.page)
-      await expect(disabledDesk.getByRole('tablist', { name: '斗鱼' }).getByRole('tab', { name: '背包', exact: true })).toHaveCount(0)
-
-      const removePane = await openSettingsSection(running.page, '插件')
-      await removePane.locator('.plugin-card').getByRole('button', { name: '移除', exact: true }).click()
-      await removePane.locator('.plugin-card').getByRole('button', { name: '确认移除', exact: true }).click()
-      await expect(removePane.locator('.plugin-card')).toHaveCount(0)
-      await expect(removePane).toContainText('尚未安装任何插件')
+      await managePane.locator('.plugin-card').getByRole('button', { name: '移除', exact: true }).click()
+      await managePane.locator('.plugin-card').getByRole('button', { name: '确认移除', exact: true }).click()
+      await expect(managePane.locator('.plugin-card')).toHaveCount(0)
+      await expect(managePane).toContainText('尚未安装任何插件')
     } finally {
       await running.close()
     }
@@ -161,16 +220,12 @@ test.describe('open plugin host & DouyuEx pilot plugin', () => {
       await openPlayer(running.page)
       const pane = await installPilotPluginInUi(running.page, running.application, 'dev')
       await expect(pane.locator('.plugin-card')).toContainText('开发目录')
+      await expect(pane.getByRole('tablist', { name: '插件' }).getByRole('tab', { name: 'DouyuEx', exact: true })).toBeVisible()
 
-      const desk = await openDouyuDesk(running.page)
-      await expect(desk.getByRole('tablist', { name: '斗鱼' }).getByRole('tab', { name: '粉丝牌', exact: true })).toBeVisible()
+      await pane.locator('.plugin-card').getByRole('button', { name: '移除', exact: true }).click()
+      await pane.locator('.plugin-card').getByRole('button', { name: '确认移除', exact: true }).click()
+      await expect(pane.locator('.plugin-card')).toHaveCount(0)
 
-      const removePane = await openSettingsSection(running.page, '插件')
-      await removePane.locator('.plugin-card').getByRole('button', { name: '移除', exact: true }).click()
-      await removePane.locator('.plugin-card').getByRole('button', { name: '确认移除', exact: true }).click()
-      await expect(removePane.locator('.plugin-card')).toHaveCount(0)
-
-      // Developer's local directory MUST remain untouched on disk!
       expect(existsSync(path.join(dir, 'plugin.json'))).toBe(true)
       expect(existsSync(path.join(dir, 'backend.mjs'))).toBe(true)
       expect(existsSync(path.join(dir, 'frontend.mjs'))).toBe(true)

@@ -5,7 +5,7 @@ import type { PluginFrontendContext, PluginRuntimeSnapshot, PluginSummary } from
 import { forgetAll } from '../app/remembered'
 import { Session } from '../app/session'
 import { SessionProvider } from '../app/SessionContext'
-import { DouyuDesk } from '../studio/douyu/DouyuDesk'
+import { PluginSettingsSection } from '../studio/plugins/PluginSettingsSection'
 import { PluginErrorBoundary } from './PluginErrorBoundary'
 import { pluginHost, RendererPluginHost } from './pluginHost'
 
@@ -107,7 +107,7 @@ describe('RendererPluginHost', () => {
     expect(document.querySelectorAll('link[data-fy1-plugin="fy1.test-ui"]')).toHaveLength(0)
   })
 
-  it('preserves active DouyuDesk plugin sub-tab across transient hot reload and falls back on uninstall', async () => {
+  it('preserves active unified plugin tab across transient hot reload, toggles per-plugin dock button, and falls back on uninstall', async () => {
     const session = new Session({ createSampler: () => null })
     sessions.push(session)
 
@@ -116,11 +116,17 @@ describe('RendererPluginHost', () => {
       if (url.includes('/1/')) {
         return Promise.resolve({
           activate(ctx: PluginFrontendContext) {
-            ctx.slots.registerAccountSubTab({
-              platform: 'douyu',
-              id: 'pilot-bag',
-              label: '试点背包',
-              render: () => <div>背包 V1</div>,
+            ctx.slots.registerSettingsSection({
+              id: 'pilot-main',
+              label: '试点插件',
+              render: () => <div>插件页 V1</div>,
+            })
+            ctx.slots.registerPlayerDockAction({
+              id: 'pilot-btn',
+              label: '试点按钮',
+              description: '测试底栏按钮',
+              renderButton: () => <button type="button">btn</button>,
+              renderPanel: () => null,
             })
           },
         })
@@ -135,15 +141,21 @@ describe('RendererPluginHost', () => {
 
     render(
       <SessionProvider session={session}>
-        <DouyuDesk onWatch={() => {}} />
+        <PluginSettingsSection />
       </SessionProvider>,
     )
 
-    // Switch to plugin tab.
-    fireEvent.click(await screen.findByRole('tab', { name: '试点背包' }))
-    expect(await screen.findByText('背包 V1')).toBeInTheDocument()
+    // Switch to plugin tab inside unified 设置 -> 插件.
+    fireEvent.click(await screen.findByRole('tab', { name: '试点插件' }))
+    expect(await screen.findByText('插件页 V1')).toBeInTheDocument()
 
-    // Trigger hot reload (gen 1 -> gen 2 pending): DouyuDesk holds the tab placeholder instead of snapping back to 账号!
+    // Per-plugin dock button visibility switch updates global dockLayout.hidden.
+    const dockSwitch = screen.getByRole('switch', { name: /试点按钮/ })
+    expect(dockSwitch).toBeChecked()
+    await act(async () => { fireEvent.click(dockSwitch) })
+    expect(session.snapshot.settings.dockLayout.hidden).toContain('plugin:fy1.test-ui:pilot-btn')
+
+    // Trigger hot reload (gen 1 -> gen 2 pending): holds reload placeholder instead of snapping back to 插件管理!
     act(() => {
       pluginHost.applyRuntimeSnapshot(makeSnapshot([makeSummary({ generation: 2, styles: [] })]))
     })
@@ -153,24 +165,23 @@ describe('RendererPluginHost', () => {
     await act(async () => {
       releaseGen2({
         activate(ctx: PluginFrontendContext) {
-          ctx.slots.registerAccountSubTab({
-            platform: 'douyu',
-            id: 'pilot-bag',
-            label: '试点背包',
-            render: () => <div>背包 V2</div>,
+          ctx.slots.registerSettingsSection({
+            id: 'pilot-main',
+            label: '试点插件',
+            render: () => <div>插件页 V2</div>,
           })
         },
       })
       await Promise.resolve()
     })
-    expect(await screen.findByText('背包 V2')).toBeInTheDocument()
+    expect(await screen.findByText('插件页 V2')).toBeInTheDocument()
 
-    // Uninstall plugin -> gracefully falls back to 账号 tab.
+    // Uninstall plugin -> gracefully falls back to 插件管理 tab.
     act(() => {
       pluginHost.applyRuntimeSnapshot(makeSnapshot([], 'idle'))
     })
-    expect(screen.queryByRole('tab', { name: '试点背包' })).toBeNull()
-    expect(await screen.findByRole('tab', { name: '账号' })).toHaveAttribute('aria-selected', 'true')
+    expect(screen.queryByRole('tab', { name: '试点插件' })).toBeNull()
+    expect(await screen.findByRole('tab', { name: '插件管理' })).toHaveAttribute('aria-selected', 'true')
   })
 })
 

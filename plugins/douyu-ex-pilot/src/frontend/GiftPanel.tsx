@@ -165,16 +165,16 @@ export function GiftPanel({
     }
   }, [])
 
-  // Exit ghost inside `.theater` matching DanmakuPanel.
+  // Exit ghost inside `.theater` sharing the `'float-panel'` slot with DanmakuPanel / DouyuExPanel / DockCustomizePopover.
   useLayoutEffect(() => {
     const node = panelRef.current
     const host = node?.closest<HTMLElement>('.theater') ?? null
-    cancelSlotGhost(host, 'gift-panel')
+    cancelSlotGhost(host, 'float-panel')
     return () => {
       if (!node || !host || !host.isConnected || !canAnimateElement(node)) return
       const { clone, scrollPairs } = cloneVisualSubtree(node)
       clone.classList.add('is-exiting-ghost')
-      scheduleSlotGhost(host, 'gift-panel', () => {
+      scheduleSlotGhost(host, 'float-panel', () => {
         host.appendChild(clone)
         applyScrollOffsets(scrollPairs)
         const anim = clone.animate(

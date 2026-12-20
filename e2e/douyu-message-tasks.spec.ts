@@ -1,9 +1,10 @@
 import { test } from '@playwright/test'
 import { expect, launchApplication } from './electron'
-import { invoke, openDouyuDesk, openPlayer, openTaskForm, setCheckedByLabel } from './helpers'
+import { installPilotPluginInUi, invoke, openDouyuExTab, openPlayer, openTaskForm, pilotPluginBuilt, setCheckedByLabel } from './helpers'
 import type { DouyuMessageInput, DouyuTaskView } from '../server/douyu/types'
 
 test('延迟循环发送按次数和颜色执行, 未知结果停止, 重启保留配置并暂停', async ({}, testInfo) => {
+  test.skip(!pilotPluginBuilt(), '需要先运行 npm run build:plugins')
   test.setTimeout(90_000)
   const running = await launchApplication('douyu-message-tasks')
   const sent = () => running.application.evaluate(() => {
@@ -25,9 +26,10 @@ test('延迟循环发送按次数和颜色执行, 未知结果停止, 重启保�
       main.__streamSyncerTest!.setDouyuRoomFixture({ '6657': '6979222' })
     })
     await openPlayer(running.page)
+    await installPilotPluginInUi(running.page, running.application, 'package')
     expect(await invoke(running.page, 'loginDouyuAccount', { id: 'default' })).toMatchObject({ ok: true })
     const form = await openTaskForm(running.page, 'message-loop', '6657')
-    const tools = await openDouyuDesk(running.page)
+    const tools = await openDouyuExTab(running.page, '房间与扩展')
     await tools.getByLabel('发送内容', { exact: true }).fill('离线循环提醒 @/')
     await tools.getByLabel('发送间隔（秒）', { exact: true }).fill('1')
     await tools.getByLabel('启动延迟（秒）', { exact: true }).fill('1')

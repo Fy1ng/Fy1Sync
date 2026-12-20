@@ -20,6 +20,8 @@ export interface PluginManifest {
   readonly version: string
   readonly description?: string
   readonly author?: string
+  readonly homepage?: string
+  readonly license?: string
   readonly backend?: string
   readonly frontend?: string
   readonly styles?: readonly string[]
@@ -31,6 +33,8 @@ export interface PluginSummary {
   readonly version: string
   readonly description?: string
   readonly author?: string
+  readonly homepage?: string
+  readonly license?: string
   readonly source: PluginSourceKind
   readonly sourcePath: string
   readonly enabled: boolean
@@ -225,11 +229,20 @@ export interface PluginDockSlotState {
   readonly canClose: boolean
 }
 
+export interface PluginSettingsOpenTarget {
+  readonly account?: string
+  readonly subTab?: string
+  readonly pluginId?: string
+  readonly pluginSubTab?: string
+  readonly general?: string
+  readonly focusGroup?: string
+}
+
 export interface PluginDockRenderProps {
   readonly player: PluginPlayerContext
   readonly open: boolean
   readonly setOpen: (next: boolean) => void
-  readonly openSettings: (section?: string, target?: { account?: string; subTab?: string }) => void
+  readonly openSettings: (section?: string, target?: PluginSettingsOpenTarget) => void
   readonly updateSlotState: (patch: Partial<PluginDockSlotState>) => void
   readonly notify: (kind: 'info' | 'error', text: string) => void
 }
@@ -238,6 +251,7 @@ export interface PluginDockActionContribution {
   readonly id: string
   readonly order?: number
   readonly label: string
+  readonly description?: string
   getInitialState?(player: PluginPlayerContext): PluginDockSlotState
   /** Evaluated synchronously when player context changes while the panel is closed or open. */
   resolveState?(player: PluginPlayerContext, current: PluginDockSlotState): PluginDockSlotState
@@ -262,13 +276,26 @@ export interface PluginAccountSubTabContribution {
 
 export interface PluginSettingsSectionProps {
   readonly room: string | null
+  readonly requestedSubTab?: string
+  readonly requestedSubTabToken?: number
   readonly onClose: () => void
   readonly onWatch: (room: string) => void
+}
+
+export interface PluginSettingsSubPageMeta {
+  readonly id: string
+  readonly label: string
+  readonly description?: string
+  readonly keywords?: readonly string[]
 }
 
 export interface PluginSettingsSectionContribution {
   readonly id: string
   readonly label: string
+  readonly description?: string
+  readonly keywords?: readonly string[]
+  readonly subPages?: readonly PluginSettingsSubPageMeta[]
+  readonly icon?: () => unknown
   readonly order?: number
   render(props: PluginSettingsSectionProps): unknown
 }

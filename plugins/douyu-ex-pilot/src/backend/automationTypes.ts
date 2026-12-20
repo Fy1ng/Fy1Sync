@@ -22,6 +22,8 @@ export interface DouyuAutomationOptions {
   /** Room identities chosen by the user, never inferred from a third-party promotion. */
   followRooms?: string[]
   maxItems?: number
+  /** When true on followed-room-sign, restrict targets to currently live rooms. */
+  liveOnly?: boolean
 }
 
 export interface DouyuAutomationRequest {
@@ -74,7 +76,7 @@ export function readAutomationRequest(raw: unknown): DouyuAutomationRequest {
     } else return invalid()
     const options = raw.options
     const allowed: Record<DouyuAutomationKind, string[]> = {
-      'followed-room-sign': ['maxItems'], 'yuba-sign-all': ['yubaMode', 'maxSupplementCards', 'maxItems'],
+      'followed-room-sign': ['maxItems', 'liveOnly'], 'yuba-sign-all': ['yubaMode', 'maxSupplementCards', 'maxItems'],
       'client-sign': [], 'arena-sign': ['arena', 'maxItems'], 'fans-home-sign': ['maxItems'], 'diamond-fans-sign': ['maxItems'],
       'yuba-read': ['postIds', 'maxItems'], 'follow-task': ['followRooms', 'maxItems'], 'points-sign': [],
       'anchor-star-sign': ['maxItems'], 'anchor-star-follow': ['followRooms', 'maxItems'], 'level-reward': ['maxItems'], 'watch-points': ['maxItems'],
@@ -82,6 +84,7 @@ export function readAutomationRequest(raw: unknown): DouyuAutomationRequest {
     const kind = raw.kind as DouyuAutomationKind
     if (!keys(options, allowed[kind])) return invalid()
     if (options.maxItems !== undefined && (!Number.isInteger(options.maxItems) || Number(options.maxItems) < 1 || Number(options.maxItems) > 2_000)) return invalid()
+    if (options.liveOnly !== undefined && typeof options.liveOnly !== 'boolean') return invalid()
     if (options.yubaMode !== undefined && !['normal', 'fast', 'supplement'].includes(options.yubaMode as string)) return invalid()
     if (options.maxSupplementCards !== undefined && (!Number.isInteger(options.maxSupplementCards) || Number(options.maxSupplementCards) < 1 || Number(options.maxSupplementCards) > 100)) return invalid()
     if ((options.yubaMode === 'supplement') !== (options.maxSupplementCards !== undefined)) return invalid()

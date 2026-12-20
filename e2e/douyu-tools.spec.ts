@@ -1,7 +1,7 @@
 import { mkdir } from 'node:fs/promises'
 import { test } from '@playwright/test'
 import { expect, launchApplication } from './electron'
-import { connectDanmaku, disconnectDanmaku, invoke, openDouyuTab, openPlayer, openTaskForm, setCheckedByLabel } from './helpers'
+import { connectDanmaku, disconnectDanmaku, installPilotPluginInUi, invoke, openDouyuExTab, openDouyuTab, openPlayer, openTaskForm, pilotPluginBuilt, setCheckedByLabel } from './helpers'
 import type { DouyuTasksSnapshot } from '../server/douyu/types'
 import type { Page } from '@playwright/test'
 
@@ -12,6 +12,7 @@ async function tasks(page: Page): Promise<DouyuTasksSnapshot> {
 }
 
 test('斗鱼账号隔离, 任务控制和重启暂停经过实际 Electron 界面', async ({}, testInfo) => {
+  test.skip(!pilotPluginBuilt(), '需要先运行 npm run build:plugins')
   test.setTimeout(120_000)
   const running = await launchApplication('douyu-tools')
   try {
@@ -24,6 +25,7 @@ test('斗鱼账号隔离, 任务控制和重启暂停经过实际 Electron 界�
       main.__streamSyncerTest!.setDouyuRoomFixture({ '6657': '6979222', '6979222': '6979222', '288016': '288016' })
     })
     await openPlayer(running.page)
+    await installPilotPluginInUi(running.page, running.application, 'package')
     const tools = await openDouyuTab(running.page, '账号')
     await expect(tools.getByRole('group', { name: '斗鱼账号 默认账号', exact: true })).toContainText('未登录')
     await expect(tools.getByLabel('新账号名称', { exact: true })).toHaveCount(0)
@@ -59,13 +61,13 @@ test('斗鱼账号隔离, 任务控制和重启暂停经过实际 Electron 界�
     await tools.getByRole('button', { name: '关闭', exact: true }).click()
     await disconnectDanmaku(running.page)
     await expect.poll(async () => (await tasks(running.page)).currentRoom).toBeNull()
-    await openDouyuTab(running.page, '房间任务')
+    await openDouyuExTab(running.page, '房间与扩展')
     await expect(task).toContainText('已停止')
     expect((await tasks(running.page)).tasks[0]?.nextRunAt).toBeNull()
     await tools.getByRole('button', { name: '关闭', exact: true }).click()
     await connectDanmaku(running.page, '6657')
     await expect.poll(async () => (await tasks(running.page)).currentRoom).toBe('6979222')
-    await openDouyuTab(running.page, '房间任务')
+    await openDouyuExTab(running.page, '房间与扩展')
     await expect(task).toContainText('已停止')
     await task.getByRole('button', { name: '启动', exact: true }).click()
     await expect(task.getByText('已启动', { exact: true })).toBeVisible()
@@ -74,11 +76,11 @@ test('斗鱼账号隔离, 任务控制和重启暂停经过实际 Electron 界�
 
     await openDouyuTab(running.page, '账号')
     await tools.getByRole('group', { name: '斗鱼账号 默认账号', exact: true }).getByRole('button', { name: '设为当前', exact: true }).click()
-    await openDouyuTab(running.page, '房间任务')
+    await openDouyuExTab(running.page, '房间与扩展')
     await expect(task).toHaveAttribute('data-status', 'paused')
     await openDouyuTab(running.page, '账号')
     await added.getByRole('button', { name: '设为当前', exact: true }).click()
-    await openDouyuTab(running.page, '房间任务')
+    await openDouyuExTab(running.page, '房间与扩展')
     await expect(task).toHaveAttribute('data-status', 'paused')
     await task.getByRole('button', { name: '启动', exact: true }).click()
     await expect.poll(async () => (await tasks(running.page)).tasks[0]?.nextRunAt).not.toBeNull()
@@ -88,14 +90,14 @@ test('斗鱼账号隔离, 任务控制和重启暂停经过实际 Electron 界�
     await connectDanmaku(running.page, '288016')
     await expect.poll(async () => (await tasks(running.page)).currentRoom).toBe('288016')
     expect((await tasks(running.page)).tasks[0]?.nextRunAt).not.toBeNull()
-    await openDouyuTab(running.page, '房间任务')
+    await openDouyuExTab(running.page, '房间与扩展')
     await setCheckedByLabel(retainedRoom.getByRole('switch', { name: '离开该房间后继续', exact: true }), false)
     await expect(task).toContainText('已停止')
 
     await mkdir(testInfo.outputDir, { recursive: true })
     await openDouyuTab(running.page, '账号')
     await running.page.screenshot({ path: testInfo.outputPath('douyu-accounts.png'), fullPage: true })
-    await openDouyuTab(running.page, '房间任务')
+    await openDouyuExTab(running.page, '房间与扩展')
     await task.scrollIntoViewIfNeeded()
     await running.page.screenshot({ path: testInfo.outputPath('douyu-task.png'), fullPage: true })
 
@@ -114,7 +116,7 @@ test('斗鱼账号隔离, 任务控制和重启暂停经过实际 Electron 界�
       { id: 'default', active: false, login: { loggedIn: false } },
       { label: '账号 2', active: true, login: { loggedIn: true } },
     ] } })
-    const reopenedTasks = await openDouyuTab(running.page, '房间任务')
+    const reopenedTasks = await openDouyuExTab(running.page, '房间与扩展')
     const restoredTask = reopenedTasks.getByRole('group', { name: taskName, exact: true })
     const remove = restoredTask.getByRole('button', { name: '删除', exact: true })
     const confirm = restoredTask.getByRole('button', { name: '确认删除', exact: true })

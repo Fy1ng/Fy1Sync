@@ -237,6 +237,16 @@ export function pilotPluginBuilt(): boolean {
  * Installs or loads the built standalone DouyuEx pilot plugin through the real
  * `设置 → 插件` UI (stubbing only the native OS file/folder picker dialog).
  */
+export async function openDouyuExTab(
+  page: Page,
+  subTab: '房间与扩展' | '批量任务' | '粉丝牌' | '背包' | '关于与致谢',
+): Promise<Locator> {
+  const settings = await openSettingsSection(page, '插件')
+  await settings.getByRole('tablist', { name: '插件' }).getByRole('tab', { name: 'DouyuEx', exact: true }).click()
+  await settings.getByRole('tablist', { name: 'DouyuEx 功能页' }).getByRole('tab', { name: new RegExp('^' + subTab) }).click()
+  return settings
+}
+
 export async function installPilotPluginInUi(
   page: Page,
   application: ElectronApplication,
@@ -248,9 +258,10 @@ export async function installPilotPluginInUi(
     dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [targetPath] })
   }, chosenPath)
   const settings = await openSettingsSection(page, '插件')
+  await settings.getByRole('tablist', { name: '插件' }).getByRole('tab', { name: '插件管理', exact: true }).click()
   const buttonName = mode === 'package' ? '导入插件包 (.fy1plugin)' : '加载本地开发目录'
   await settings.getByRole('button', { name: buttonName, exact: true }).click()
-  await expect(settings.locator('.plugin-card')).toContainText('DouyuEx 增强试点', { timeout: 15_000 })
+  await expect(settings.locator('.plugin-card')).toContainText('DouyuEx', { timeout: 15_000 })
   await expect(settings).toContainText('宿主状态：运行中', { timeout: 15_000 })
   return settings
 }
@@ -262,9 +273,9 @@ export async function setCheckedByLabel(input: Locator, checked = true): Promise
   await expect(input).toBeChecked({ checked })
 }
 
-/** Open the ordinary task form; creating remains a separate explicit UI action. */
+/** Open the ordinary task form inside 设置 -> 插件 -> DouyuEx -> 房间与扩展. */
 export async function openTaskForm(page: Page, kind: DouyuTaskKind, room: string, daily = false): Promise<Locator> {
-  const desk = await openDouyuTab(page, '房间任务')
+  const desk = await openDouyuExTab(page, '房间与扩展')
   await desk.getByRole('button', { name: '新任务', exact: true }).click()
   const form = desk.locator('.new-form')
   const names: Record<DouyuTaskKind, string> = {

@@ -679,4 +679,59 @@ describe('CastButton', () => {
     expect(screen.getByRole('button', { name: '配置放行（管理员）' })).toBeEnabled()
     expect(screen.getByRole('button', { name: '清理规则（管理员）' })).toBeEnabled()
   })
+
+  it('hides CastButton when idle and preserves active cast state and local mute if hidden while casting', async () => {
+    const baseState = idleCastState()
+    const activeState = idleCastState({
+      phase: 'active',
+      endpoints: {
+        baseUrl: 'http://192.168.1.23:54321/cast/0123456789abcdef0123456789abcdef',
+        hlsUrl: 'http://192.168.1.23:54321/cast/0123456789abcdef0123456789abcdef/index.m3u8',
+        tsUrl: null,
+        mp4Url: 'http://192.168.1.23:54321/cast/0123456789abcdef0123456789abcdef/live.mp4',
+        watchUrl: 'http://192.168.1.23:54321/cast/0123456789abcdef0123456789abcdef/watch',
+        bindAddress: '192.168.1.23',
+        port: 54321,
+      },
+    })
+    let featureListener: ((event: { topic: string; data: unknown }) => void) | undefined
+    subscribeSpy.mockImplementation(cb => {
+      featureListener = cb as typeof featureListener
+      return () => {}
+    })
+    featureSpy.mockImplementation(async (method) => {
+      if (method === 'getCastState') return { ok: true, value: baseState } as never
+      if (method === 'getCastFirewallStatus') return { ok: true, value: { supported: false, ruleExists: false, programMatches: false } } as never
+      if (method === 'scanCastDevices') return { ok: true, value: baseState } as never
+      return { ok: true, value: { accepted: true } } as never
+    })
+
+    await session.loadSource('commentary', {
+      input: 'commentary', url: 'app://app/test-sources/commentary.mp4', kind: 'file', label: 'Commentary', viaProxy: false, loop: false,
+    })
+    primeMediaElement(session.engine.element('commentary'), { duration: 600, currentTime: 100 })
+    session.flush()
+
+    const setCastActiveSpy = vi.spyOn(session, 'setCastActive')
+    const { rerender } = render(<SessionProvider session={session}><CastButton hidden={false} /></SessionProvider>)
+    expect(screen.getByRole('button', { name: '局域网投屏' })).toBeInTheDocument()
+
+    // Hidden while idle: button hides without losing subscription.
+    rerender(<SessionProvider session={session}><CastButton hidden={true} /></SessionProvider>)
+    expect(screen.queryByRole('button', { name: '局域网投屏' })).toBeNull()
+
+    // Active cast starts while hidden: local mute stays applied, castActive stays true, and button reappears so user can stop it.
+    setCastActiveSpy.mockClear()
+    act(() => { featureListener?.({ topic: 'cast', data: activeState }) })
+    expect(session.engine.element('commentary').muted).toBe(true)
+    expect(setCastActiveSpy).toHaveBeenCalledWith(true)
+    expect(setCastActiveSpy).not.toHaveBeenCalledWith(false)
+    expect(screen.getByRole('button', { name: '局域网投屏' })).toBeInTheDocument()
+
+    // Cast returns to idle: local mute restores and button hides again cleanly.
+    act(() => { featureListener?.({ topic: 'cast', data: baseState }) })
+    expect(session.engine.element('commentary').muted).toBe(false)
+    expect(setCastActiveSpy).toHaveBeenLastCalledWith(false)
+    expect(screen.queryByRole('button', { name: '局域网投屏' })).toBeNull()
+  })
 })

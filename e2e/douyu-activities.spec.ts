@@ -1,8 +1,9 @@
 import { test } from '@playwright/test'
 import { expect, launchApplication } from './electron'
-import { invoke, openDouyuTab, openPlayer, openTaskForm, setCheckedByLabel } from './helpers'
+import { installPilotPluginInUi, invoke, openDouyuTab, openPlayer, openTaskForm, pilotPluginBuilt, setCheckedByLabel } from './helpers'
 
 test('钓鱼, 红包和宝箱共享任务调度, 人工验证入口及重启暂停', async ({}, testInfo) => {
+  test.skip(!pilotPluginBuilt(), '需要先运行 npm run build:plugins')
   test.setTimeout(90_000)
   const app = await launchApplication('douyu-activities')
   try {
@@ -15,6 +16,7 @@ test('钓鱼, 红包和宝箱共享任务调度, 人工验证入口及重启暂�
       fixture.setDouyuRoomFixture({ '9999': '9999' })
     })
     await openPlayer(app.page)
+    await installPilotPluginInUi(app.page, app.application, 'package')
     const tools = await openDouyuTab(app.page, '账号')
     await tools.getByRole('group', { name: '斗鱼账号 默认账号', exact: true }).getByRole('button', { name: '登录', exact: true }).click()
     await expect(tools).toContainText('斗鱼账号 已登录')

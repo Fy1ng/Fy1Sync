@@ -62,6 +62,7 @@ export interface DouyuTaskOutcome {
 
 export interface DouyuFollowedRoom {
   room: string
+  live?: boolean | null
 }
 
 export interface DouyuFollowedRooms {
