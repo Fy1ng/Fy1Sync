@@ -405,8 +405,8 @@ export function DockCustomizer({ compact = false }: { compact?: boolean }): Reac
       <div className="dock-customizer-head">
         <p className="muted">
           {compact
-            ? '左右拖动下方图标实时调整顺序；拖到下方隐藏区或点右上角 × 隐藏，点击已隐藏项恢复。'
-            : '直接在下方模拟播放器底栏中左右拖动图标调整顺序；向下拖入隐藏区或点击图标右上角 × 隐藏，在播放器底栏右键也可随时调出。'}
+            ? '左右拖动下方按钮实时调整顺序；拖到下方隐藏区或点右上角 × 隐藏，点击已隐藏项恢复。'
+            : '左右拖动下方右侧控制栏按钮调整顺序；向下拖入隐藏区或点击图标右上角 × 隐藏，在播放器底栏右键也可随时调出。'}
         </p>
         <button
           type="button"
@@ -418,108 +418,87 @@ export function DockCustomizer({ compact = false }: { compact?: boolean }): Reac
         </button>
       </div>
 
-      {/* WYSIWYG horizontal player dock preview */}
+      {/* Horizontal sortable right-dock buttons bar (no simulated left controls) */}
       <div
         className={`dock-stage-preview${drag?.active && drag.dropMode === 'bar' ? ' is-drop-target' : ''}`}
         aria-label="播放器底栏实时预览"
       >
-        <div className="dock-stage-timeline" aria-hidden="true">
-          <div className="dock-stage-track">
-            <span className="dock-stage-fill" />
-          </div>
-          {!compact && <span className="dock-stage-time num">00:20 / 00:26</span>}
-        </div>
-        <div className="dock-stage-row">
-          {!compact && (
-            <div className="dock-stage-ghost-left" aria-hidden="true">
-              <span className="dock-stage-play"><Icon name="play" /></span>
-              <span className="dock-stage-vol">
-                <Icon name="volume" />
-                <span className="dock-stage-vol-bar" />
-              </span>
-            </div>
-          )}
-          {!compact && (
-            <div className="dock-stage-ghost-center" aria-hidden="true">
-              <span className="dock-stage-align-pill">自动对齐</span>
-            </div>
-          )}
-          <div
-            ref={barRef}
-            className="dock-stage-bar"
-            role="list"
-            aria-label="底栏当前显示按钮"
-          >
-            {visibleItems.length === 0 ? (
-              <span className="dock-stage-empty muted">底栏右侧已隐藏全部按钮，可从下方拖入或点击恢复</span>
-            ) : (
-              visibleItems.map((item, visibleIndex) => {
-                const isDraggingThis = Boolean(drag?.active && drag.id === item.id)
-                const isSelected = selectedId === item.id
-                return (
-                  <div
-                    key={item.id}
-                    role="listitem"
-                    data-dock-slot-id={item.id}
-                    className={`dock-stage-slot${isDraggingThis ? ' is-dragging' : ''}${isSelected ? ' is-selected' : ''}${item.kind === 'plugin' ? ' is-plugin' : ''}`}
-                    onMouseEnter={() => { if (!drag?.active) setHoveredId(item.id) }}
-                    onMouseLeave={() => { if (!drag?.active) setHoveredId(prev => (prev === item.id ? null : prev)) }}
-                  >
-                    <button
-                      type="button"
-                      className="dock-stage-btn"
-                      aria-label={item.label}
-                      aria-pressed={isSelected}
-                      title={`${item.label}${item.kind === 'plugin' ? `（插件 · ${item.pluginName ?? item.pluginId}）` : ''} — 拖动排序`}
-                      onPointerDown={(event) => beginPointerDrag(event, item.id, 'bar')}
-                      onClick={() => {
-                        if (justDraggedRef.current) return
+        <div
+          ref={barRef}
+          className="dock-stage-bar"
+          role="list"
+          aria-label="底栏当前显示按钮"
+        >
+          {visibleItems.length === 0 ? (
+            <span className="dock-stage-empty muted">底栏右侧已隐藏全部按钮，可从下方拖入或点击恢复</span>
+          ) : (
+            visibleItems.map((item, visibleIndex) => {
+              const isDraggingThis = Boolean(drag?.active && drag.id === item.id)
+              const isSelected = selectedId === item.id
+              return (
+                <div
+                  key={item.id}
+                  role="listitem"
+                  data-dock-slot-id={item.id}
+                  className={`dock-stage-slot${isDraggingThis ? ' is-dragging' : ''}${isSelected ? ' is-selected' : ''}${item.kind === 'plugin' ? ' is-plugin' : ''}`}
+                  onMouseEnter={() => { if (!drag?.active) setHoveredId(item.id) }}
+                  onMouseLeave={() => { if (!drag?.active) setHoveredId(prev => (prev === item.id ? null : prev)) }}
+                >
+                  <button
+                    type="button"
+                    className="dock-stage-btn"
+                    aria-label={item.label}
+                    aria-pressed={isSelected}
+                    title={`${item.label}${item.kind === 'plugin' ? `（插件 · ${item.pluginName ?? item.pluginId}）` : ''} — 拖动排序`}
+                    onPointerDown={(event) => beginPointerDrag(event, item.id, 'bar')}
+                    onClick={() => {
+                      if (justDraggedRef.current) return
+                      setSelectedId(item.id)
+                    }}
+                    onKeyDown={(event) => {
+                      if (event.key === 'ArrowLeft' && visibleIndex > 0) {
+                        event.preventDefault()
+                        handleMoveVisible(item.id, visibleIndex - 1)
                         setSelectedId(item.id)
-                      }}
-                      onKeyDown={(event) => {
-                        if (event.key === 'ArrowLeft' && visibleIndex > 0) {
-                          event.preventDefault()
-                          handleMoveVisible(item.id, visibleIndex - 1)
-                          setSelectedId(item.id)
-                        } else if (event.key === 'ArrowRight' && visibleIndex < visibleItems.length - 1) {
-                          event.preventDefault()
-                          handleMoveVisible(item.id, visibleIndex + 1)
-                          setSelectedId(item.id)
-                        } else if (event.key === 'Delete' || event.key === 'Backspace') {
-                          event.preventDefault()
-                          handleToggle(item.id, false)
-                          setSelectedId(item.id)
-                        }
-                      }}
-                    >
-                      <DockItemGlyph item={item} pluginIconMeta={iconRenderers.get(item.id)} />
-                    </button>
-                    <button
-                      type="button"
-                      className="dock-stage-remove"
-                      aria-label={`隐藏底栏按钮 ${item.label}`}
-                      title={`隐藏 ${item.label}`}
-                      onPointerDown={(event) => event.stopPropagation()}
-                      onClick={(event) => {
-                        event.stopPropagation()
+                      } else if (event.key === 'ArrowRight' && visibleIndex < visibleItems.length - 1) {
+                        event.preventDefault()
+                        handleMoveVisible(item.id, visibleIndex + 1)
+                        setSelectedId(item.id)
+                      } else if (event.key === 'Delete' || event.key === 'Backspace') {
+                        event.preventDefault()
                         handleToggle(item.id, false)
                         setSelectedId(item.id)
-                      }}
-                    >
-                      ×
-                    </button>
-                  </div>
-                )
-              })
-            )}
-            {drag?.active && drag.dropMode === 'bar' && drag.caretX !== null && (
-              <span
-                className="dock-drop-caret"
-                aria-hidden="true"
-                style={{ transform: `translate3d(${drag.caretX}px, 0, 0)` }}
-              />
-            )}
-          </div>
+                      }
+                    }}
+                  >
+                    <DockItemGlyph item={item} pluginIconMeta={iconRenderers.get(item.id)} />
+                  </button>
+                  <button
+                    type="button"
+                    className="dock-stage-remove"
+                    aria-label={`隐藏底栏按钮 ${item.label}`}
+                    onPointerDown={(event) => event.stopPropagation()}
+                    onClick={(event) => {
+                      event.stopPropagation()
+                      handleToggle(item.id, false)
+                      setSelectedId(item.id)
+                    }}
+                  >
+                    <svg viewBox="0 0 12 12" width="10" height="10" fill="none" aria-hidden="true">
+                      <path d="M3 3l6 6M9 3l-6 6" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" />
+                    </svg>
+                  </button>
+                </div>
+              )
+            })
+          )}
+          {drag?.active && drag.dropMode === 'bar' && drag.caretX !== null && (
+            <span
+              className="dock-drop-caret"
+              aria-hidden="true"
+              style={{ transform: `translate3d(${drag.caretX}px, 0, 0)` }}
+            />
+          )}
         </div>
       </div>
 

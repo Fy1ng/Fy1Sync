@@ -759,6 +759,7 @@ function StartWindowContent({
           onWatch={(room) => void loader.loadInput('commentary', room, 'douyu')}
           onFill={(text) => void apiClient.feature('dispatchPlayerAction', { kind: 'fill-chat', text })}
           onStartOnboarding={onboarding.startManualTour}
+          onOpenFavorites={() => { setSettingsAt(null); setFavorites(true) }}
         />
       )}
       <OnboardingTour

@@ -48,6 +48,14 @@ const STATIC_ENTRIES: readonly SettingsSearchEntry[] = [
     target: { section: 'general', general: 'playback', focusGroup: '底部控制栏' },
   },
   {
+    id: 'general:playback:live-notify',
+    title: '开播提醒与系统通知',
+    path: '通用 › 播放与对齐 › 开播提醒',
+    description: '管理跨平台收藏直播间的开播提醒开关与桌面系统通知',
+    keywords: ['开播提醒', '开播', '提醒', '通知', '系统通知', '收藏夹', '关注', 'live', 'notify', 'notification'],
+    target: { section: 'general', general: 'playback', focusGroup: '开播提醒' },
+  },
+  {
     id: 'general:playback:buffer-retention',
     title: '本地回看缓存时长',
     path: '通用 › 播放与对齐 › 本地回看缓存',
@@ -156,18 +164,10 @@ const STATIC_ENTRIES: readonly SettingsSearchEntry[] = [
   {
     id: 'accounts:douyu:accounts',
     title: '斗鱼账号管理与消费统计',
-    path: '账号 › 斗鱼 › 账号',
+    path: '账号 › 斗鱼',
     description: '管理多斗鱼账号登录态、浏览器导入 Cookie 与月度消费统计',
     keywords: ['斗鱼', 'douyu', '账号', '登录', 'cookie', '消费', '月消费'],
-    target: { section: 'accounts', account: 'douyu', accountSubTab: 'accounts' },
-  },
-  {
-    id: 'accounts:douyu:following',
-    title: '斗鱼关注列表',
-    path: '账号 › 斗鱼 › 关注',
-    description: '查看当前斗鱼账号已关注直播间并一键载入观赛',
-    keywords: ['斗鱼', '关注', '主播', '直播间', 'following'],
-    target: { section: 'accounts', account: 'douyu', accountSubTab: 'following' },
+    target: { section: 'accounts', account: 'douyu' },
   },
   {
     id: 'accounts:bilibili',

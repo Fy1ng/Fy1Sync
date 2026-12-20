@@ -38,15 +38,11 @@ test.describe('open plugin host, unified Plugins tab, dock customization, settin
 
       await openPlayer(running.page)
 
-      // 1. Clean core 账号 -> 斗鱼 has ONLY 账号 and 关注; player dock has no DouyuEx Pokeball or gift button.
+      // 1. Clean core 账号 -> 斗鱼 is flat (no nested 关注/plugin tabs); player dock has no DouyuEx Pokeball or gift button.
       const cleanDesk = await openDouyuDesk(running.page)
-      const douyuTabs = cleanDesk.getByRole('tablist', { name: '斗鱼' })
-      await expect(douyuTabs.getByRole('tab', { name: '账号', exact: true })).toBeVisible()
-      await expect(douyuTabs.getByRole('tab', { name: '关注', exact: true })).toBeVisible()
-      await expect(douyuTabs.getByRole('tab', { name: '房间任务', exact: true })).toHaveCount(0)
-      await expect(douyuTabs.getByRole('tab', { name: '批量任务', exact: true })).toHaveCount(0)
-      await expect(douyuTabs.getByRole('tab', { name: '背包', exact: true })).toHaveCount(0)
-      await expect(douyuTabs.getByRole('tab', { name: '粉丝牌', exact: true })).toHaveCount(0)
+      await expect(cleanDesk.getByRole('tablist', { name: '斗鱼' })).toHaveCount(0)
+      await expect(cleanDesk.getByRole('tab', { name: '关注', exact: true })).toHaveCount(0)
+      await expect(cleanDesk.getByRole('group', { name: '斗鱼账号 默认账号', exact: true })).toBeVisible()
 
       const cleanPlugins = await openSettingsSection(running.page, '插件')
       await expect(cleanPlugins).toContainText('开放插件模式')
@@ -75,8 +71,8 @@ test.describe('open plugin host, unified Plugins tab, dock customization, settin
       await accountCard.getByRole('button', { name: '登录', exact: true }).click()
       await expect(accountCard).toContainText('已登录')
 
-      // Verify 账号 -> 斗鱼 STILL stays pure (only 账号 & 关注) and top Settings tabs stay strictly 6 core tabs!
-      await expect(accountsDesk.getByRole('tablist', { name: '斗鱼' }).getByRole('tab')).toHaveCount(2)
+      // Verify 账号 -> 斗鱼 STILL stays flat (zero nested tabs) and top Settings tabs stay strictly 6 core tabs!
+      await expect(accountsDesk.getByRole('tablist', { name: '斗鱼' })).toHaveCount(0)
       await expect(accountsDesk.getByRole('tablist', { name: '设置分区' }).getByRole('tab')).toHaveCount(6)
 
       // 3. Unified 设置 -> 插件 -> DouyuEx workbench & settings search!
@@ -154,6 +150,10 @@ test.describe('open plugin host, unified Plugins tab, dock customization, settin
         await expect(exPanel).toBeHidden()
         const dockPop = running.page.getByRole('complementary', { name: '自定义底栏按钮' })
         await expect(dockPop).toBeVisible()
+        await expect(dockPop.locator('.dock-stage-ghost-left')).toHaveCount(0)
+        await expect(dockPop.locator('.dock-stage-timeline')).toHaveCount(0)
+        await expect(dockPop.locator('.dock-stage-remove').first()).not.toHaveAttribute('title')
+        await expect(dockPop.locator('.dock-stage-remove svg').first()).toBeVisible()
         await expect(running.page.locator('.float-panel.is-exiting-ghost')).toHaveCount(0)
         await running.page.evaluate(async () => {
           await Promise.all(document.getAnimations().map(anim => anim.finished.catch(() => {})))
@@ -169,11 +169,21 @@ test.describe('open plugin host, unified Plugins tab, dock customization, settin
         await expect(pokeballBtn).toBeVisible()
 
         // Open full horizontal WYSIWYG dock customizer inside 设置 -> 通用 -> 播放与对齐 -> 底部控制栏
-        // and perform a real horizontal pointer drag of DouyuEx Pokeball to the leftmost slot!
+        // and verify cross-platform 开播提醒 sits right below it, with only right-dock buttons & centered SVG ×!
         await dockPop.getByRole('button', { name: '在设置中打开', exact: true }).click()
         const dockSection = running.page.getByRole('region', { name: '底部控制栏', exact: true })
         await expect(dockSection).toBeVisible()
+        await expect(dockSection.locator('.dock-stage-ghost-left')).toHaveCount(0)
+        await expect(dockSection.locator('.dock-stage-remove').first()).not.toHaveAttribute('title')
+        const liveNotifySection = running.page.getByRole('region', { name: '开播提醒', exact: true })
+        await expect(liveNotifySection).toBeVisible()
+        await expect(liveNotifySection.getByRole('switch', { name: /开播时发送系统通知/ })).toBeVisible()
         await dockSection.scrollIntoViewIfNeeded()
+        // Hover camera slot and its × badge so the red centered SVG × (with zero tooltip) is captured.
+        const camSlot = dockSection.locator('[data-dock-slot-id="builtin:camera"]')
+        await camSlot.hover()
+        await camSlot.locator('.dock-stage-remove').hover()
+        await expect(running.page.locator('.app-tooltip')).toHaveCount(0)
         await running.page.evaluate(async () => {
           await Promise.all(document.getAnimations().map(anim => anim.finished.catch(() => {})))
         })

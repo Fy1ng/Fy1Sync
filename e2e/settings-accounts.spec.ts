@@ -3,7 +3,7 @@ import { test } from '@playwright/test'
 import { expect, launchApplication } from './electron'
 import { openDouyuTab, openPlayer, openSettings, openSettingsSection } from './helpers'
 
-test('账号分区将五平台及斗鱼子页放在同一侧栏并记住选择', async ({}, testInfo) => {
+test('账号分区将六平台平级放在同一侧栏并记住选择', async ({}, testInfo) => {
   const running = await launchApplication('settings-accounts')
   try {
     await running.application.evaluate(() => {
@@ -20,26 +20,20 @@ test('账号分区将五平台及斗鱼子页放在同一侧栏并记住选择',
     const settings = await openDouyuTab(running.page, '账号')
     const platforms = settings.getByRole('tablist', { name: '账号平台', exact: true })
     for (const name of ['斗鱼', '哔哩哔哩', '虎牙', '抖音', 'YouTube', 'Twitch']) await expect(platforms.getByRole('tab', { name, exact: true })).toBeVisible()
-    const nested = settings.getByRole('tablist', { name: '斗鱼', exact: true })
-    await expect(nested.getByRole('tab')).toHaveText(['账号', '关注'])
-    expect(await platforms.evaluate(node => {
-      const sidebar = node.closest('.side-nav')
-      const subnav = node.closest('.settings')?.querySelector('[role="tablist"][aria-label="斗鱼"]')
-      return !!sidebar && subnav?.closest('.side-nav') === sidebar
-    })).toBe(true)
+    await expect(settings.getByRole('tablist', { name: '斗鱼', exact: true })).toHaveCount(0)
+    await expect(settings.getByRole('tab', { name: '关注', exact: true })).toHaveCount(0)
     await expect(settings.locator('.side-nav')).toHaveCount(1)
+    await expect(settings.getByRole('group', { name: '斗鱼账号 默认账号', exact: true })).toBeVisible()
     await mkdir(testInfo.outputDir, { recursive: true })
     await running.page.screenshot({ path: testInfo.outputPath('accounts-douyu-navigation.png'), fullPage: true, animations: 'disabled' })
-    await openDouyuTab(running.page, '关注')
     await openSettings(running.page, '哔哩哔哩')
-    await expect(nested).toHaveCount(0)
     await expect(settings.getByRole('region', { name: '哔哩哔哩账号', exact: true })).toBeVisible()
     await openSettings(running.page, '虎牙')
     await expect(settings.getByRole('region', { name: '虎牙账号', exact: true })).toBeVisible()
     await openSettings(running.page)
     await expect(platforms.getByRole('tab', { name: 'YouTube', exact: true })).toHaveAttribute('aria-selected', 'true')
     await openSettings(running.page, '斗鱼')
-    await expect(nested.getByRole('tab', { name: '关注', exact: true })).toHaveAttribute('aria-selected', 'true')
+    await expect(settings.getByRole('group', { name: '斗鱼账号 默认账号', exact: true })).toBeVisible()
     await openSettings(running.page, '虎牙')
     await running.page.screenshot({ path: testInfo.outputPath('accounts-huya-navigation.png'), fullPage: true, animations: 'disabled' })
     await settings.getByRole('button', { name: '关闭', exact: true }).click()

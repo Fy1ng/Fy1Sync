@@ -69,6 +69,12 @@ describe('settingsSearch', () => {
 
     const dockHits = searchSettingsCatalog(catalog, '底栏 排序')
     expect(dockHits[0]?.entry.target).toEqual({ section: 'general', general: 'playback', focusGroup: '底部控制栏' })
+
+    const liveHits = searchSettingsCatalog(catalog, '开播提醒')
+    expect(liveHits[0]?.entry.target).toEqual({ section: 'general', general: 'playback', focusGroup: '开播提醒' })
+
+    const legacyFollowHits = searchSettingsCatalog(catalog, '斗鱼关注列表')
+    expect(legacyFollowHits.some(m => m.entry.id === 'accounts:douyu:following')).toBe(false)
   })
 
   it('indexes installed plugin sub-pages and dock button toggles dynamically', () => {

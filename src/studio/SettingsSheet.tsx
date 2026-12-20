@@ -51,6 +51,10 @@ import { DockCustomizer } from './DockCustomizer'
 import { PluginSettingsSection } from './plugins/PluginSettingsSection'
 import { usePluginHost } from '../plugins/pluginHost'
 import { buildSettingsSearchCatalog, searchSettingsCatalog, type SettingsSearchEntry } from './settingsSearch'
+import { setSavedRoomNotify, useSavedRoomsState } from './savedRooms'
+import { PLATFORM_LABEL } from './sources'
+import { applyLiveNotices, syncLiveNotices, useLiveNotices } from './douyu/followingNotices'
+import type { PlatformId } from '../core/types'
 
 export type BuiltinSettingsSection = 'accounts' | 'plugins' | 'records' | 'insights' | 'frame-matching' | 'general'
 export type SettingsSection = BuiltinSettingsSection
@@ -80,7 +84,7 @@ const BUILTIN_SECTIONS: { id: BuiltinSettingsSection; label: string }[] = [
   { id: 'frame-matching', label: '画面匹配' },
 ]
 
-export function SettingsSheet({ target, room, onClose, onWatch, onFill, onStartOnboarding }: {
+export function SettingsSheet({ target, room, onClose, onWatch, onFill, onStartOnboarding, onOpenFavorites }: {
   target: SettingsTarget
   /** The connected danmaku room; 房间数据 and 弹幕记录 are about it. */
   room: string | null
@@ -88,6 +92,7 @@ export function SettingsSheet({ target, room, onClose, onWatch, onFill, onStartO
   onWatch: (room: string) => void
   onFill: (text: string) => void
   onStartOnboarding?: () => void
+  onOpenFavorites?: () => void
 }): React.ReactNode {
   const { runtime: pluginRuntime, settingsSections, playerDockActions } = usePluginHost()
   const sections: { id: SettingsSection; label: string }[] = BUILTIN_SECTIONS
@@ -379,6 +384,7 @@ export function SettingsSheet({ target, room, onClose, onWatch, onFill, onStartO
               feedbackTrigger={feedbackTrigger}
               onClearFeedbackTrigger={() => setFeedbackTrigger(null)}
               onStartOnboarding={onStartOnboarding ? () => { onClose(); onStartOnboarding() } : undefined}
+              onOpenFavorites={onOpenFavorites}
             />
           )}
           {effectiveSection === 'accounts' && (
@@ -386,8 +392,6 @@ export function SettingsSheet({ target, room, onClose, onWatch, onFill, onStartO
               target={target}
               accountOverride={accountOverride}
               onConsumeAccountOverride={() => setAccountOverride(null)}
-              onWatch={(next) => { onWatch(next); onClose() }}
-              onCloseSettings={onClose}
             />
           )}
           {effectiveSection === 'plugins' && (
@@ -429,12 +433,10 @@ const ACCOUNT_PLATFORMS: { id: LoginPlatform; label: string }[] = [
   { id: 'twitch', label: 'Twitch' },
 ]
 
-function AccountSettings({ target, accountOverride, onConsumeAccountOverride, onWatch, onCloseSettings }: {
+function AccountSettings({ target, accountOverride, onConsumeAccountOverride }: {
   target: SettingsTarget
   accountOverride: { account?: LoginPlatform; subTab?: string; token: number } | null
   onConsumeAccountOverride: () => void
-  onWatch: (room: string) => void
-  onCloseSettings: () => void
 }): React.ReactNode {
   return (
     <BrowserLoginImportProvider>
@@ -442,18 +444,14 @@ function AccountSettings({ target, accountOverride, onConsumeAccountOverride, on
         target={target}
         accountOverride={accountOverride}
         onConsumeAccountOverride={onConsumeAccountOverride}
-        onWatch={onWatch}
-        onCloseSettings={onCloseSettings}
       />
     </BrowserLoginImportProvider>
   )
 }
-function AccountPages({ target, accountOverride, onConsumeAccountOverride, onWatch, onCloseSettings }: {
+function AccountPages({ target, accountOverride, onConsumeAccountOverride }: {
   target: SettingsTarget
   accountOverride: { account?: LoginPlatform; subTab?: string; token: number } | null
   onConsumeAccountOverride: () => void
-  onWatch: (room: string) => void
-  onCloseSettings: () => void
 }): React.ReactNode {
   const [saved, setPlatform] = useRemembered<LoginPlatform>('settings:account-platform', accountOverride?.account ?? target.account ?? 'douyu')
   const [appliedAccountToken, setAppliedAccountToken] = useState<number | undefined>(accountOverride?.token)
@@ -470,10 +468,8 @@ function AccountPages({ target, accountOverride, onConsumeAccountOverride, onWat
     if (!accountOverride) return
     if (accountOverride.account) setPlatform(accountOverride.account)
     setPendingPlatform(null)
-    if (!accountOverride.subTab || (accountOverride.account ?? saved) !== 'douyu') {
-      consumeRef.current()
-    }
-  }, [accountOverride, saved, setPlatform])
+    consumeRef.current()
+  }, [accountOverride, setPlatform])
 
   const desiredPlatform = pendingPlatform ?? saved
   const platform = ACCOUNT_PLATFORMS.some(item => item.id === desiredPlatform) ? desiredPlatform : 'douyu'
@@ -483,24 +479,17 @@ function AccountPages({ target, accountOverride, onConsumeAccountOverride, onWat
   }
   const navigation = { label: '账号平台', tabs: ACCOUNT_PLATFORMS, value: platform, onChange: handleSelectPlatform }
   const aside = <BrowserImportButton batch />
-  if (platform === 'douyu') {
-    return (
-      <DouyuDesk
-        onWatch={onWatch}
-        onCloseSettings={onCloseSettings}
-        requestedSubTab={accountOverride?.subTab}
-        requestedSubTabToken={accountOverride?.token}
-        onConsumeOverride={accountOverride ? onConsumeAccountOverride : undefined}
-        platformNavigation={navigation}
-        accountAside={aside}
-      />
-    )
-  }
-  return <SideTabs {...navigation} aside={aside}>
-    <div className="settings-page">
-      {platform === 'youtube' ? <YouTubeAccount /> : platform === 'twitch' ? <TwitchAccount /> : platform === 'douyin' ? <DouyinAccount /> : <PlatformAccount key={platform} platform={platform} />}
-    </div>
-  </SideTabs>
+  return (
+    <SideTabs {...navigation} aside={aside}>
+      {platform === 'douyu' ? (
+        <DouyuDesk />
+      ) : (
+        <div className="settings-page">
+          {platform === 'youtube' ? <YouTubeAccount /> : platform === 'twitch' ? <TwitchAccount /> : platform === 'douyin' ? <DouyinAccount /> : <PlatformAccount key={platform} platform={platform} />}
+        </div>
+      )}
+    </SideTabs>
+  )
 }
 
 const GENERAL: { id: GeneralPage; label: string }[] = [
@@ -521,6 +510,7 @@ function General({
   feedbackTrigger,
   onClearFeedbackTrigger,
   onStartOnboarding,
+  onOpenFavorites,
 }: {
   target: SettingsTarget
   generalOverride: { page: GeneralPage; token: number } | null
@@ -531,6 +521,7 @@ function General({
   feedbackTrigger: FeedbackTrigger | null
   onClearFeedbackTrigger: () => void
   onStartOnboarding?: () => void
+  onOpenFavorites?: () => void
 }): React.ReactNode {
   const [saved, setPage] = useRemembered<GeneralPage>('settings:general', generalOverride?.page ?? target.general ?? 'playback')
   const page = GENERAL.some(item => item.id === saved) ? saved : 'playback'
@@ -548,7 +539,7 @@ function General({
   return (
     <SideTabs label="通用" value={page} onChange={setPage} tabs={GENERAL}>
       <div className="settings-page">
-        {page === 'playback' && <PlaybackAndAlign compatFocusToken={compatFocusToken} />}
+        {page === 'playback' && <PlaybackAndAlign compatFocusToken={compatFocusToken} onOpenFavorites={onOpenFavorites} />}
         {page === 'capture' && <CaptureSettings />}
         {page === 'network' && <Network />}
         {page === 'shortcuts' && <ShortcutSettings />}
@@ -924,7 +915,147 @@ function isBufferRetentionPreset(seconds: number): boolean {
   return (BUFFER_RETENTION_PRESETS as readonly number[]).includes(seconds)
 }
 
-function PlaybackAndAlign({ compatFocusToken = 0 }: { compatFocusToken?: number }): React.ReactNode {
+function LiveNotificationSettings({ onOpenFavorites }: { onOpenFavorites?: () => void }): React.ReactNode {
+  const mounted = useMounted()
+  const session = useSession()
+  const { settings } = useSessionSnapshot()
+  const { rooms, loading, error: loadError, retry } = useSavedRoomsState()
+  const legacyDouyu = useLiveNotices()
+  const [busyIds, setBusyIds] = useState<Set<string>>(() => new Set())
+  const [actionError, setActionError] = useState<string | null>(null)
+
+  useEffect(() => {
+    void syncLiveNotices()
+  }, [])
+
+  const watchableRooms = useMemo(
+    () => (rooms ?? []).filter(room => room.platform !== 'direct'),
+    [rooms],
+  )
+  const enabledCount = watchableRooms.filter(room => room.notify === true).length
+
+  const toggleRoomNotify = async (roomId: string, next: boolean): Promise<void> => {
+    setBusyIds(prev => new Set(prev).add(roomId))
+    setActionError(null)
+    try {
+      const problem = await setSavedRoomNotify(roomId, next)
+      if (mounted.current && problem) setActionError(problem)
+    } catch {
+      if (mounted.current) setActionError('开播提醒设置更新失败，请稍后重试')
+    } finally {
+      if (mounted.current) {
+        setBusyIds(prev => {
+          const copy = new Set(prev)
+          copy.delete(roomId)
+          return copy
+        })
+      }
+    }
+  }
+
+  return (
+    <>
+      <Switch
+        label="开播时发送系统通知"
+        detail="收藏夹中已开启提醒的任意平台直播间开播时推送桌面通知；应用内开播卡片不受此开关影响"
+        checked={settings.savedRoomSystemNotice}
+        onChange={(savedRoomSystemNotice) => session.updateSettings({ savedRoomSystemNotice })}
+      />
+      <div className="live-notify-summary">
+        <span className="muted">
+          {rooms === null && loading
+            ? '正在读取收藏夹直播间…'
+            : rooms === null && loadError
+              ? '暂时无法读取收藏夹直播间'
+              : watchableRooms.length === 0
+                ? '收藏夹中暂无可提醒的直播间，可在收藏夹添加任意平台直播间'
+                : `已收藏 ${watchableRooms.length} 个直播间，其中 ${enabledCount} 个已开启开播提醒`}
+        </span>
+        {onOpenFavorites && (
+          <button type="button" className="btn-quiet small" onClick={onOpenFavorites}>
+            打开收藏夹
+          </button>
+        )}
+      </div>
+      {loadError && <ReadError error={loadError} onRetry={retry} />}
+      {actionError && <p className="form-error" role="alert">{actionError}</p>}
+      {watchableRooms.length > 0 && (
+        <ul className="live-notify-list" aria-label="收藏直播间开播提醒">
+          {watchableRooms.map((room) => {
+            const roomName = room.metadata?.nickname || room.label
+            const platformLabel = PLATFORM_LABEL[room.platform as PlatformId] ?? room.platform
+            const status = room.metadata?.status ?? 'unknown'
+            const statusText = status === 'live' ? '直播中' : status === 'replay' ? '回放中' : status === 'offline' ? '未开播' : ''
+            return (
+              <li key={room.id} className="live-notify-row">
+                <div className="live-notify-info">
+                  <span className="live-notify-name" title={roomName}>{roomName}</span>
+                  <span className="plugin-source-tag">{platformLabel}</span>
+                  {statusText && (
+                    <span className={`live-notify-state${status === 'live' ? ' is-live' : ''}`}>{statusText}</span>
+                  )}
+                </div>
+                <Switch
+                  label=""
+                  ariaLabel={`开播提醒 ${roomName}`}
+                  checked={room.notify === true}
+                  disabled={busyIds.has(room.id)}
+                  onChange={(checked) => void toggleRoomNotify(room.id, checked)}
+                />
+              </li>
+            )
+          })}
+        </ul>
+      )}
+      {(legacyDouyu.enabled || legacyDouyu.monitorError || legacyDouyu.error) && (
+        <div className="live-notify-legacy" role={legacyDouyu.error && !legacyDouyu.enabled && !legacyDouyu.monitorError ? 'alert' : 'status'}>
+          <div className="live-notify-legacy-text">
+            {legacyDouyu.enabled || legacyDouyu.monitorError ? (
+              <>
+                <span className="muted">
+                  {legacyDouyu.monitorError
+                    ? `旧版斗鱼关注提醒异常：${legacyDouyu.monitorError}`
+                    : '检测到旧版斗鱼关注列表开播提醒仍在运行，建议改用上方跨平台收藏夹提醒。'}
+                </span>
+                {legacyDouyu.error && (
+                  <p className="form-error" role="alert">
+                    <ErrorText error={legacyDouyu.errorDetail ?? legacyDouyu.error} message={legacyDouyu.error} />
+                  </p>
+                )}
+              </>
+            ) : (
+              <p className="form-error">
+                旧版斗鱼关注提醒状态读取失败：<ErrorText error={legacyDouyu.errorDetail ?? legacyDouyu.error} message={legacyDouyu.error} />
+              </p>
+            )}
+          </div>
+          <div className="live-notify-legacy-actions">
+            {legacyDouyu.error && !legacyDouyu.enabled && !legacyDouyu.monitorError && (
+              <button
+                type="button"
+                className="btn-quiet small"
+                disabled={legacyDouyu.pending}
+                onClick={() => void syncLiveNotices()}
+              >
+                重试
+              </button>
+            )}
+            <button
+              type="button"
+              className="btn-quiet small"
+              disabled={legacyDouyu.pending}
+              onClick={() => void applyLiveNotices({ enabled: false, scope: legacyDouyu.scope, rooms: legacyDouyu.rooms, accountId: null })}
+            >
+              关闭旧版提醒
+            </button>
+          </div>
+        </div>
+      )}
+    </>
+  )
+}
+
+function PlaybackAndAlign({ compatFocusToken = 0, onOpenFavorites }: { compatFocusToken?: number; onOpenFavorites?: () => void }): React.ReactNode {
   const session = useSession()
   const { settings, media, offsetLimits } = useSessionSnapshot()
   const retentionSeconds = settings.bufferRetentionSeconds
@@ -990,6 +1121,9 @@ function PlaybackAndAlign({ compatFocusToken = 0 }: { compatFocusToken?: number 
       </Group>
       <Group title="底部控制栏">
         <DockCustomizer />
+      </Group>
+      <Group title="开播提醒">
+        <LiveNotificationSettings onOpenFavorites={onOpenFavorites} />
       </Group>
       <Group title="本地回看缓存">
         <div className="field-stack">

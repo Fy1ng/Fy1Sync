@@ -2247,6 +2247,7 @@ function StudioView({ settingsAt, setSettingsAt, pluginDockGuardRef, windowMode 
             onWatch={(room) => void loader.loadInput('commentary', room, 'douyu')}
             onFill={(text) => { composer.fill(text); if (chatPopout.open) chatPopout.focusPopout(); else setChat(true) }}
             onStartOnboarding={onboarding.startManualTour}
+            onOpenFavorites={() => { setSettingsAt(null); setFavorites(true) }}
           />
         )}
         <OnboardingTour

@@ -209,15 +209,15 @@ export async function openSettings(page: Page, pageName = 'YouTube'): Promise<Lo
   return settings
 }
 
-/** Douyu's existing pages are nested beneath its platform in the account sidebar. */
+/** Douyu sits directly as a flat platform tab under 账号. */
 export async function openDouyuDesk(page: Page): Promise<Locator> {
   return openSettingsSection(page, '斗鱼')
 }
 
 export async function openDouyuTab(page: Page, tab: string): Promise<Locator> {
   const desk = await openDouyuDesk(page)
-  await desk.getByRole('tablist', { name: '斗鱼' }).getByRole('tab', { name: new RegExp('^' + tab) }).click()
-  return desk
+  if (tab === '账号') return desk
+  throw new Error(`Unexpected Douyu account sub-tab "${tab}" — core 账号 -> 斗鱼 is now flat without nested sub-tabs`)
 }
 
 export function builtPilotPluginPaths(): { dir: string; archive: string } {

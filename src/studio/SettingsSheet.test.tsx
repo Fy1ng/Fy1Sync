@@ -10,6 +10,8 @@ import { apiClient } from '../app/apiClient'
 import { forgetAll, remember } from '../app/remembered'
 import { DEFAULT_SETTINGS, loadSettings } from '../app/settings'
 import { SettingsSheet } from './SettingsSheet'
+import { resetSavedRooms } from './savedRooms'
+import { resetLiveNotices } from './douyu/followingNotices'
 import { DEFAULT_MEDIA_NETWORK, MASKED_PROXY_PREFIX } from '../../server/mediaNetworkOptions'
 import type { NetworkPreferenceState } from '../../electron/networkPreferences'
 import type { HardwareAccelerationState } from '../../electron/startupGuard'
@@ -29,29 +31,41 @@ const invoke = vi.fn(async (method: string): Promise<unknown> => {
     })) } }
   if (method === 'login' || method === 'loginDouyuAccount') return { ok: false, code: 'login-cancelled', message: '已取消登录' }
   if (method === 'getCaptureState') return { ok: true, value: { settings: { enabled: false }, recordings: [], videoRecordings: [] } }
+  if (method === 'listSavedRooms') return { ok: true, value: [] }
+  if (method === 'getDouyuLiveNotifications') return { ok: true, value: { enabled: false, rooms: [], followedAccountId: null } }
   return { ok: true, value: {} }
 })
 
 beforeEach(() => {
   forgetAll()
+  resetSavedRooms()
+  resetLiveNotices()
   invoke.mockClear()
   vi.stubGlobal('streamSyncer', {
     invoke: invoke as StreamSyncerBridge['invoke'], subscribeDanmaku: () => () => {},
+    subscribeFeatures: () => () => {},
     subscribeDouyuAccounts: () => () => {}, subscribeDouyuTasks: () => () => {},
   } satisfies StreamSyncerBridge)
 })
 afterEach(() => {
   cleanup()
+  resetSavedRooms()
+  resetLiveNotices()
   for (const session of sessions.splice(0)) session.dispose()
   vi.unstubAllGlobals()
   vi.restoreAllMocks()
 })
 
-function mount(room: string | null = null, session?: Session, onClose: () => void = () => {}): ReturnType<typeof render> & { session: Session } {
+function mount(
+  room: string | null = null,
+  session?: Session,
+  onClose: () => void = () => {},
+  onOpenFavorites?: () => void,
+): ReturnType<typeof render> & { session: Session } {
   const current = session ?? new Session({ createSampler: () => null })
   if (!session) sessions.push(current)
   const view = render(<SessionProvider session={current}><SettingsSheet target={{ section: 'general' }} room={room}
-    onClose={onClose} onWatch={() => {}} onFill={() => {}} /></SessionProvider>)
+    onClose={onClose} onWatch={() => {}} onFill={() => {}} onOpenFavorites={onOpenFavorites} /></SessionProvider>)
   return { ...view, session: current }
 }
 function section(name: string): void {
@@ -59,9 +73,6 @@ function section(name: string): void {
 }
 function platform(name: string): void {
   fireEvent.click(within(screen.getByRole('tablist', { name: '账号平台' })).getByRole('tab', { name }))
-}
-function douyuTab(name: string): HTMLElement {
-  return within(screen.getByRole('tablist', { name: '斗鱼' })).getByRole('tab', { name: new RegExp('^' + name) })
 }
 
 function generalPage(name: string): void {
@@ -1275,46 +1286,40 @@ describe('settings account navigation', () => {
     const platforms = screen.getByRole('tablist', { name: '账号平台' })
     const directTabs = within(platforms).getAllByRole('tab').filter(tab => tab.closest('[role="tablist"]') === platforms)
     expect(directTabs.map(tab => tab.textContent)).toEqual(['斗鱼', '哔哩哔哩', '虎牙', '抖音', 'YouTube', 'Twitch'])
-    const subnav = screen.getByRole('tablist', { name: '斗鱼' })
-    const sidebar = platforms.closest('.side-nav')
-    expect(sidebar).not.toBeNull()
-    expect(subnav.closest('.side-nav')).toBe(sidebar)
     expect(document.querySelectorAll('.settings .side-nav')).toHaveLength(1)
-    expect(within(subnav).getAllByRole('tab').map(tab => tab.textContent)).toEqual(['账号', '关注'])
+    expect(screen.queryByRole('tablist', { name: '斗鱼' })).toBeNull()
+    expect(screen.queryByRole('tab', { name: '关注' })).toBeNull()
     expect(await screen.findByRole('group', { name: '斗鱼账号 默认账号' })).toBeInTheDocument()
     platform('虎牙')
     expect(screen.queryByRole('tablist', { name: '斗鱼' })).toBeNull()
     expect(screen.getByRole('tabpanel', { name: '虎牙' })).toBeInTheDocument()
   })
 
-  it('retains platform and Douyu subpage selections across switches and reopening', async () => {
+  it('retains account platform selection across switches and reopening', async () => {
     const view = mount()
     section('账号')
-    platform('斗鱼')
-    fireEvent.click(douyuTab('关注'))
     platform('哔哩哔哩')
-    platform('斗鱼')
-    expect(douyuTab('关注')).toHaveAttribute('aria-selected', 'true')
     platform('虎牙')
     view.unmount()
     mount(null, view.session)
     section('账号')
     expect(within(screen.getByRole('tablist', { name: '账号平台' })).getByRole('tab', { name: '虎牙' })).toHaveAttribute('aria-selected', 'true')
     platform('斗鱼')
-    expect(douyuTab('关注')).toHaveAttribute('aria-selected', 'true')
+    expect(screen.queryByRole('tablist', { name: '斗鱼' })).toBeNull()
+    expect(await screen.findByRole('group', { name: '斗鱼账号 默认账号' })).toBeInTheDocument()
   })
 
-  it('keeps core Douyu pages minimal without plugin or room-task tabs and falls back if a stale tab was remembered', async () => {
+  it('keeps core Douyu account page flat without Following, plugin, or room-task tabs even if a stale tab was remembered', async () => {
     remember('douyu:tab', 'backpack')
     mount()
     section('账号')
     platform('斗鱼')
-    const subnav = screen.getByRole('tablist', { name: '斗鱼' })
-    expect(within(subnav).queryByRole('tab', { name: '实验性' })).toBeNull()
-    expect(within(subnav).queryByRole('tab', { name: '背包' })).toBeNull()
-    expect(within(subnav).queryByRole('tab', { name: '房间任务' })).toBeNull()
-    expect(douyuTab('账号')).toHaveAttribute('aria-selected', 'true')
-    for (const name of ['账号', '关注']) expect(douyuTab(name)).toBeInTheDocument()
+    expect(screen.queryByRole('tablist', { name: '斗鱼' })).toBeNull()
+    expect(screen.queryByRole('tab', { name: '关注' })).toBeNull()
+    expect(screen.queryByRole('tab', { name: '实验性' })).toBeNull()
+    expect(screen.queryByRole('tab', { name: '背包' })).toBeNull()
+    expect(screen.queryByRole('tab', { name: '房间任务' })).toBeNull()
+    expect(await screen.findByRole('group', { name: '斗鱼账号 默认账号' })).toBeInTheDocument()
   })
 
   it('searches across settings items and jumps directly to the matching section and sub-page', async () => {
@@ -1332,11 +1337,17 @@ describe('settings account navigation', () => {
     const { session } = mount()
     const dockGroup = screen.getByRole('region', { name: '底部控制栏' })
     const previewBar = within(dockGroup).getByRole('list', { name: '底栏当前显示按钮' })
+    expect(dockGroup.querySelector('.dock-stage-ghost-left')).toBeNull()
+    expect(dockGroup.querySelector('.dock-stage-ghost-center')).toBeNull()
+    expect(dockGroup.querySelector('.dock-stage-timeline')).toBeNull()
     expect(within(previewBar).getByRole('button', { name: /^画中画$/ })).toBeInTheDocument()
+    const hidePipBtn = within(dockGroup).getByRole('button', { name: '隐藏底栏按钮 画中画' })
+    expect(hidePipBtn).not.toHaveAttribute('title')
+    expect(hidePipBtn.querySelector('svg')).not.toBeNull()
 
     // Hide 画中画 via its quick-hide button -> disappears from horizontal bar and appears in hidden tray.
     await act(async () => {
-      fireEvent.click(within(dockGroup).getByRole('button', { name: '隐藏底栏按钮 画中画' }))
+      fireEvent.click(hidePipBtn)
     })
     expect(session.snapshot.settings.dockLayout.hidden).toContain('builtin:pip')
     expect(within(previewBar).queryByRole('button', { name: /^画中画$/ })).toBeNull()
@@ -1932,43 +1943,175 @@ describe('decoding hardware acceleration safe-mode status and recovery', () => {
     expect(screen.queryByRole('status')).toBeNull()
   })
 
-  it('re-jumps cleanly on repeated search for the same Douyu sub-tab without replaying after platform switch', async () => {
+  it('manages cross-platform live notifications and legacy Douyu shutoff inside 通用 -> 播放与对齐 -> 开播提醒', async () => {
+    const savedFixtures = [
+      {
+        id: 'room-bili',
+        role: 'official',
+        platform: 'bilibili',
+        input: 'https://live.bilibili.com/777',
+        label: 'B站主播',
+        notify: false,
+        metadata: { nickname: 'B站主播', status: 'live' },
+      },
+      {
+        id: 'room-douyu',
+        role: 'commentary',
+        platform: 'douyu',
+        input: 'https://www.douyu.com/288016',
+        label: '斗鱼主播',
+        notify: true,
+        metadata: { nickname: '斗鱼主播', status: 'offline' },
+      },
+      {
+        id: 'room-direct',
+        role: 'official',
+        platform: 'direct',
+        input: 'https://example.com/live.m3u8',
+        label: '直链源',
+      },
+    ]
+    let legacyEnabled = true
+    const fallbackInvoke = invoke.getMockImplementation()
+    invoke.mockImplementation(async (method: string, args?: unknown) => {
+      if (method === 'listSavedRooms') return { ok: true, value: savedFixtures }
+      if (method === 'setSavedRoomNotify') {
+        const { id, notify } = args as { id: string; notify: boolean }
+        const found = savedFixtures.find(item => item.id === id)!
+        found.notify = notify
+        return { ok: true, value: { ...found } }
+      }
+      if (method === 'getDouyuLiveNotifications') {
+        return { ok: true, value: { enabled: legacyEnabled, rooms: legacyEnabled ? ['288016'] : [], followedAccountId: legacyEnabled ? 'default' : null } }
+      }
+      if (method === 'setDouyuLiveNotifications') {
+        const { enabled } = args as { enabled: boolean }
+        legacyEnabled = enabled
+        return { ok: true, value: { enabled, rooms: [], followedAccountId: null } }
+      }
+      return fallbackInvoke ? fallbackInvoke(method) : { ok: true, value: {} }
+    })
+
+    try {
+      const onOpenFavorites = vi.fn()
+      const { session } = mount(null, undefined, () => {}, onOpenFavorites)
+      const liveGroup = screen.getByRole('region', { name: '开播提醒' })
+
+      // System notification switch updates session setting.
+      const sysSwitch = within(liveGroup).getByRole('switch', { name: /开播时发送系统通知/ })
+      const initialSystemNotice = session.snapshot.settings.savedRoomSystemNotice
+      await act(async () => {
+        fireEvent.click(sysSwitch)
+      })
+      expect(session.snapshot.settings.savedRoomSystemNotice).toBe(!initialSystemNotice)
+      if (initialSystemNotice) expect(sysSwitch).not.toBeChecked()
+      else expect(sysSwitch).toBeChecked()
+
+      // Lists watchable cross-platform saved rooms (bilibili + douyu) and excludes direct streams.
+      const biliSwitch = await within(liveGroup).findByRole('switch', { name: '开播提醒 B站主播' })
+      const douyuSwitch = within(liveGroup).getByRole('switch', { name: '开播提醒 斗鱼主播' })
+      expect(biliSwitch).not.toBeChecked()
+      expect(douyuSwitch).toBeChecked()
+      expect(within(liveGroup).queryByText('直链源')).toBeNull()
+
+      fireEvent.click(biliSwitch)
+      await waitFor(() => expect(biliSwitch).toBeChecked())
+      expect(invoke).toHaveBeenCalledWith('setSavedRoomNotify', { id: 'room-bili', notify: true })
+
+      // Opens Favorites shortcut cleanly.
+      fireEvent.click(within(liveGroup).getByRole('button', { name: '打开收藏夹' }))
+      expect(onOpenFavorites).toHaveBeenCalledTimes(1)
+
+      // Legacy Douyu follow-list reminder notice offers safe one-click shutoff.
+      const stopLegacy = await within(liveGroup).findByRole('button', { name: '关闭旧版提醒' })
+      fireEvent.click(stopLegacy)
+      await waitFor(() => expect(within(liveGroup).queryByRole('button', { name: '关闭旧版提醒' })).toBeNull())
+      expect(invoke).toHaveBeenCalledWith('setDouyuLiveNotifications', { enabled: false })
+    } finally {
+      if (fallbackInvoke) invoke.mockImplementation(fallbackInvoke)
+    }
+  })
+
+  it('surfaces legacy Douyu notification read errors with retry and direct shutoff controls', async () => {
+    let attempts = 0
+    const fallbackInvoke = invoke.getMockImplementation()
+    invoke.mockImplementation(async (method: string, args?: unknown) => {
+      if (method === 'getDouyuLiveNotifications') {
+        attempts += 1
+        if (attempts === 1) return { ok: false, code: 'read-failed', message: 'IPC 超时' }
+        return { ok: true, value: { enabled: true, rooms: ['288016'], followedAccountId: 'default' } }
+      }
+      if (method === 'setDouyuLiveNotifications') {
+        const { enabled } = args as { enabled: boolean }
+        return { ok: true, value: { enabled, rooms: [], followedAccountId: null } }
+      }
+      return fallbackInvoke ? fallbackInvoke(method) : { ok: true, value: {} }
+    })
+
+    try {
+      mount()
+      const liveGroup = screen.getByRole('region', { name: '开播提醒' })
+      const alert = await within(liveGroup).findByRole('alert')
+      expect(alert).toHaveTextContent('旧版斗鱼关注提醒状态读取失败：IPC 超时')
+      expect(within(liveGroup).getByRole('button', { name: '关闭旧版提醒' })).toBeEnabled()
+
+      // Clicking 重试 re-reads state and surfaces the active legacy monitor banner cleanly.
+      fireEvent.click(within(liveGroup).getByRole('button', { name: '重试' }))
+      expect(await within(liveGroup).findByText(/检测到旧版斗鱼关注列表开播提醒仍在运行/)).toBeInTheDocument()
+
+      // Shutoff works cleanly afterwards.
+      fireEvent.click(within(liveGroup).getByRole('button', { name: '关闭旧版提醒' }))
+      await waitFor(() => expect(within(liveGroup).queryByRole('button', { name: '关闭旧版提醒' })).toBeNull())
+      expect(invoke).toHaveBeenCalledWith('setDouyuLiveNotifications', { enabled: false })
+    } finally {
+      if (fallbackInvoke) invoke.mockImplementation(fallbackInvoke)
+    }
+  })
+
+  it('re-jumps cleanly on repeated search for 开播提醒 and 哔哩哔哩 without replaying after manual switch', () => {
     mount()
     const searchInput = screen.getByRole('searchbox', { name: '搜索设置项' })
 
-    // 1. Search and jump to 斗鱼关注列表.
+    // 1. Switch to 网络, then search 开播提醒 -> returns to 播放与对齐.
+    generalPage('网络')
     fireEvent.focus(searchInput)
-    fireEvent.change(searchInput, { target: { value: '斗鱼关注' } })
+    fireEvent.change(searchInput, { target: { value: '开播提醒' } })
     const list1 = screen.getByRole('listbox', { name: '设置搜索结果' })
-    fireEvent.click(within(list1).getByRole('option', { name: /斗鱼关注列表/ }))
-    expect(douyuTab('关注')).toHaveAttribute('aria-selected', 'true')
+    fireEvent.click(within(list1).getByRole('option', { name: /开播提醒与系统通知/ }))
+    expect(within(screen.getByRole('tablist', { name: '通用' })).getByRole('tab', { name: '播放与对齐' })).toHaveAttribute('aria-selected', 'true')
+    expect(screen.getByRole('region', { name: '开播提醒' })).toBeInTheDocument()
 
-    // 2. Manually switch back to 账号.
-    fireEvent.click(douyuTab('账号'))
-    expect(douyuTab('账号')).toHaveAttribute('aria-selected', 'true')
-
-    // 3. Repeat the exact same search for 斗鱼关注列表 -> MUST jump back to 关注.
+    // 2. Search 哔哩哔哩 -> switches to 账号 -> 哔哩哔哩, manually switch to 斗鱼, repeat search -> jumps back to 哔哩哔哩.
     fireEvent.focus(searchInput)
-    fireEvent.change(searchInput, { target: { value: '斗鱼关注' } })
+    fireEvent.change(searchInput, { target: { value: '哔哩哔哩' } })
     const list2 = screen.getByRole('listbox', { name: '设置搜索结果' })
-    fireEvent.click(within(list2).getByRole('option', { name: /斗鱼关注列表/ }))
-    expect(douyuTab('关注')).toHaveAttribute('aria-selected', 'true')
+    fireEvent.click(within(list2).getByRole('option', { name: /哔哩哔哩账号登录/ }))
+    const platforms = screen.getByRole('tablist', { name: '账号平台' })
+    expect(within(platforms).getByRole('tab', { name: '哔哩哔哩' })).toHaveAttribute('aria-selected', 'true')
 
-    // 4. Switch back to 账号, switch to 哔哩哔哩 and return to 斗鱼 -> consumed override must NOT hijack back to 关注.
-    fireEvent.click(douyuTab('账号'))
-    expect(douyuTab('账号')).toHaveAttribute('aria-selected', 'true')
-    platform('哔哩哔哩')
     platform('斗鱼')
-    expect(douyuTab('账号')).toHaveAttribute('aria-selected', 'true')
+    expect(within(platforms).getByRole('tab', { name: '斗鱼' })).toHaveAttribute('aria-selected', 'true')
+
+    fireEvent.focus(searchInput)
+    fireEvent.change(searchInput, { target: { value: '哔哩哔哩' } })
+    const list3 = screen.getByRole('listbox', { name: '设置搜索结果' })
+    fireEvent.click(within(list3).getByRole('option', { name: /哔哩哔哩账号登录/ }))
+    expect(within(platforms).getByRole('tab', { name: '哔哩哔哩' })).toHaveAttribute('aria-selected', 'true')
+
+    // 3. Manually switch back to 斗鱼, leave 账号 and return -> consumed override must NOT hijack back to 哔哩哔哩.
+    platform('斗鱼')
+    section('通用')
+    section('账号')
+    expect(within(screen.getByRole('tablist', { name: '账号平台' })).getByRole('tab', { name: '斗鱼' })).toHaveAttribute('aria-selected', 'true')
   })
 
-  it('consumes initial accountSubTab target once and never replays it after platform or top-section remount', () => {
+  it('consumes initial account target once and never replays it after top-section remount', () => {
     const current = new Session({ createSampler: () => null })
     sessions.push(current)
     render(
       <SessionProvider session={current}>
         <SettingsSheet
-          target={{ section: 'accounts', account: 'douyu', accountSubTab: 'following' }}
+          target={{ section: 'accounts', account: 'bilibili' }}
           room={null}
           onClose={() => {}}
           onWatch={() => {}}
@@ -1977,18 +2120,13 @@ describe('decoding hardware acceleration safe-mode status and recovery', () => {
       </SessionProvider>,
     )
 
-    expect(douyuTab('关注')).toHaveAttribute('aria-selected', 'true')
+    expect(within(screen.getByRole('tablist', { name: '账号平台' })).getByRole('tab', { name: '哔哩哔哩' })).toHaveAttribute('aria-selected', 'true')
 
-    // User switches manually to 账号, then remounts DouyuDesk via platform switch AND top-section switch.
-    fireEvent.click(douyuTab('账号'))
-    expect(douyuTab('账号')).toHaveAttribute('aria-selected', 'true')
-
-    platform('哔哩哔哩')
     platform('斗鱼')
-    expect(douyuTab('账号')).toHaveAttribute('aria-selected', 'true')
+    expect(within(screen.getByRole('tablist', { name: '账号平台' })).getByRole('tab', { name: '斗鱼' })).toHaveAttribute('aria-selected', 'true')
 
     section('通用')
     section('账号')
-    expect(douyuTab('账号')).toHaveAttribute('aria-selected', 'true')
+    expect(within(screen.getByRole('tablist', { name: '账号平台' })).getByRole('tab', { name: '斗鱼' })).toHaveAttribute('aria-selected', 'true')
   })
 })

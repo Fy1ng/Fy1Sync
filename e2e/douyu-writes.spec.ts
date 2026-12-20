@@ -52,11 +52,10 @@ test('斗鱼发送与账号任务入口默认启用, 无实验性开关且忽略
     await running.page.keyboard.press('Escape')
 
     const desk = await openDouyuDesk(running.page)
-    const tabs = desk.getByRole('tablist', { name: '斗鱼' })
-    for (const name of ['账号', '关注']) {
-      await expect(tabs.getByRole('tab', { name: new RegExp('^' + name) })).toBeVisible()
-    }
-    await expect(tabs.getByRole('tab', { name: /^实验性/ })).toHaveCount(0)
+    await expect(desk.getByRole('tablist', { name: '斗鱼' })).toHaveCount(0)
+    await expect(desk.getByRole('tab', { name: /^关注/ })).toHaveCount(0)
+    await expect(desk.getByRole('tab', { name: /^实验性/ })).toHaveCount(0)
+    await expect(desk.getByRole('group', { name: '斗鱼账号 默认账号', exact: true })).toBeVisible()
     await installPilotPluginInUi(running.page, running.application, 'package')
     const bagPane = await openDouyuExTab(running.page, '背包')
     await expect(bagPane.getByRole('region', { name: '赠送', exact: true })).toBeVisible()
