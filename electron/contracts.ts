@@ -13,7 +13,6 @@ import type { DecoderPreferenceState, DecoderPreferenceUpdate } from './decoderP
 import type { ToolsStatus } from './toolsService'
 import type { AcquisitionDiagnosticReport } from './diagnosticContracts'
 import type { DouyuAccountsSnapshot, DouyuMessageInput, DouyuMessageOutcome, DouyuMessageSchedule, DouyuTasksSnapshot, DouyuTaskKind, DouyuTaskPolicy } from '../server/douyu/types'
-import type { DouyuRenewalTargetPage, DouyuRenewalPlan, DouyuRenewalResult, DouyuRenewalQuantity } from '../server/douyu/renewalTypes'
 import type { FeatureMethods, FeatureEvent } from './featureContracts'
 import type { EmbeddedLoginMethods, EmbeddedLoginState } from './embeddedLoginContracts'
 import type { BrowserImportMethods } from './browserImportContracts'
@@ -41,10 +40,6 @@ export interface DesktopMethods extends FeatureMethods, EmbeddedLoginMethods, Br
   loginDouyuYubaAccount: { args: { id: string }; result: DouyuAccountsSnapshot }
   openDouyuTaskRoom: { args: { id: string }; result: DouyuAccountsSnapshot }
   sendDouyuMessage: { args: DouyuMessageInput; result: DouyuMessageOutcome }
-  getDouyuRenewalTargets: { args: { accountId: string }; result: DouyuRenewalTargetPage }
-  previewDouyuRenewal: { args: { accountId: string; rooms: string[]; quantity: number; quantities?: DouyuRenewalQuantity[] }; result: DouyuRenewalPlan }
-  executeDouyuRenewal: { args: { planId: string }; result: DouyuRenewalResult }
-  cancelDouyuRenewal: { args: { planId: string }; result: { cancelled: boolean } }
   activateDouyuAccount: { args: { id: string }; result: DouyuAccountsSnapshot }
   logoutDouyuAccount: { args: { id: string }; result: DouyuAccountsSnapshot }
   removeDouyuAccount: { args: { id: string }; result: DouyuAccountsSnapshot }
@@ -90,7 +85,7 @@ export interface StreamSyncerBridge {
   subscribeDouyuTasks?(listener: (state: DouyuTasksSnapshot) => void): () => void
   subscribeFeatures?(listener: (event: FeatureEvent) => void): () => void
   subscribeEmbeddedLogin?(listener: (state: EmbeddedLoginState | null) => void): () => void
-  subscribeEmbeddedLogin?(listener: (state: EmbeddedLoginState | null) => void): () => void
+  getFilePath?(file: File): string | null
 }
 
 declare global {

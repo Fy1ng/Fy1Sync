@@ -12,25 +12,20 @@ test('backend feature settings and favorites persist through a real Electron res
       const favorite = await api.invoke('addDanmakuFavorite', { text: 'SYNTHETIC_BACKEND_FAVORITE', room: '100', uid: '42' })
       const update = await api.invoke('getAppUpdateState', undefined)
       const disabled = await api.invoke('getCaptureState', undefined)
-      const automation = await api.invoke('createDouyuAutomation', { accountId: 'default', kind: 'client-sign',
-        target: { type: 'account' }, options: {}, policy: 'foreground', repeatMinutes: null })
-      return { initial, changed, favorite, update, disabled, automation }
+      return { initial, changed, favorite, update, disabled }
     })
     expect(result.initial).toMatchObject({ ok: true, value: { preferences: { showUserDetails: false } } })
     expect(result.changed).toMatchObject({ ok: true, value: { preferences: { verticalGapPx: 18, duplicateMode: 'combo' } } })
     expect(result.favorite.ok).toBe(true)
     expect(result.update).toMatchObject({ ok: true, value: { phase: 'unconfigured' } })
     expect(result.disabled).toMatchObject({ ok: true, value: { settings: { enabled: false } } })
-    expect(result.automation).toMatchObject({ ok: true, value: { tasks: [{ kind: 'client-sign', status: 'paused' }] } })
     await running.restart()
     const restored = await running.page.evaluate(async () => ({
       settings: await window.streamSyncer!.invoke('getDanmakuFeatures', undefined),
       favorites: await window.streamSyncer!.invoke('queryDanmakuFavorites', { query: 'BACKEND_FAVORITE' }),
-      automations: await window.streamSyncer!.invoke('getDouyuAutomations', undefined),
     }))
     expect(restored.settings).toMatchObject({ ok: true, value: { preferences: { verticalGapPx: 18, showUserDetails: true }, favoriteCount: 1 } })
     expect(restored.favorites).toMatchObject({ ok: true, value: { total: 1 } })
-    expect(restored.automations).toMatchObject({ ok: true, value: { tasks: [{ kind: 'client-sign', status: 'paused' }] } })
   } finally { await running.close() }
 })
 

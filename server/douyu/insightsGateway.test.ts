@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { resolveConfig } from '../config'
 import { DouyuInsightsGateway } from './insightsGateway'
-import { parseRenewalTargets } from './renewalInventory'
+import { parseDouyuBadgeRows } from './badgeReader'
 
 const NOW = Date.UTC(2026, 9, 25, 12)
 const COOKIE = 'acf_uid=42; acf_auth=synthetic-account-secret'
@@ -199,12 +199,11 @@ describe('room metadata, badge age and platform watch time', () => {
     expect(await f.gateway.readRoom('100', idle())).toMatchObject({ live: false, startedAt: null, lastStartedAt: NOW - 40_000 })
     await expect(setup([envelope({ room_id: '200' })]).gateway.readRoom('100', idle())).rejects.toThrow()
   })
-  it('retains only explicitly requested badge acquisition metadata', () => {
+  it('parses bounded badge acquisition metadata and rejects invalid timestamps', () => {
     const html = (value: string) => `<table class="fans-badge-list"><tr data-fans-room="100" data-fans-gbdgts="${value}"><td>badge</td></tr></table>`
     const acquiredAt = NOW - 3 * 86_400_000 - 99
-    expect(parseRenewalTargets(html(String(Math.floor(acquiredAt / 1000))), { now: NOW })[0]).toMatchObject({ acquiredAt: Math.floor(acquiredAt / 1000) * 1000, heldDays: 3 })
-    expect(parseRenewalTargets(html('1700000000'))[0]).not.toHaveProperty('acquiredAt')
-    for (const value of ['0', 'NaN', '-1', String(NOW / 1000 + 1)]) expect(parseRenewalTargets(html(value), { now: NOW })[0]).toMatchObject({ acquiredAt: null, heldDays: null })
+    expect(parseDouyuBadgeRows(html(String(Math.floor(acquiredAt / 1000))), NOW)[0]).toMatchObject({ acquiredAt: Math.floor(acquiredAt / 1000) * 1000, heldDays: 3 })
+    for (const value of ['0', 'NaN', '-1', String(NOW / 1000 + 1)]) expect(parseDouyuBadgeRows(html(value), NOW)[0]).toMatchObject({ acquiredAt: null, heldDays: null })
   })
   it('checks the official per-account watch value and never replaces missing data with zero', async () => {
     expect(await setup([envelope({ todayWatch: '123', rid: '100' })]).gateway.readWatchTime('a', '100', idle())).toMatchObject({ seconds: 123 })

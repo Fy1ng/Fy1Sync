@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { resolveConfig } from '../config'
 import { DouyuLotteryReader, DouyuLotteryService } from './douyuLottery'
 import { addDouyuLotteryCost, parseDouyuLottery } from './douyuLotteryProtocol'
-import { parseDouyuGiftCatalog } from './giftPurchaseGateway'
+import { parseDouyuGiftCatalog } from './catalogReader'
 
 const NOW = Date.parse('2026-11-17T00:00:00Z')
 const payload = (patch: Record<string, unknown> = {}) => ({ error: 0, data: {

@@ -5,7 +5,7 @@ import { readRewardJson, rewardId } from './rewardProtocol'
 import { abortable, cancelBody } from './actionHttp'
 import { addDouyuLotteryCost, parseDouyuLottery } from './douyuLotteryProtocol'
 import { DOUYU_LOTTERY_POLL_MS, type DouyuLotterySnapshot } from './douyuLotteryTypes'
-import type { DouyuGiftPurchaseGateway } from './giftPurchaseGateway'
+import type { DouyuGiftCatalog } from './catalogReader'
 
 export { DOUYU_LOTTERY_POLL_MS } from './douyuLotteryTypes'
 
@@ -15,7 +15,7 @@ export class DouyuLotteryError extends Error {
 
 export class DouyuLotteryReader {
   constructor(private readonly deps: { proxy: ProxyConfig; fetchImpl?: typeof fetch; resolve?: Resolver;
-    readCatalog?: DouyuGiftPurchaseGateway['readCatalog'] }) {}
+    readCatalog?: (room: string, signal: AbortSignal) => Promise<DouyuGiftCatalog> }) {}
 
   private async request(url: string, signal: AbortSignal): Promise<{ payload: unknown; serverNow: number | null; sampledAt: number }> {
     const host = new URL(url).hostname

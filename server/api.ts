@@ -35,7 +35,6 @@ import { DouyuTaskError, type DouyuTaskManager } from '../electron/douyuTasks'
 import { DOUYU_TASK_KINDS, DOUYU_TASK_POLICIES, isDouyuActivityKind, type DouyuTaskKind, type DouyuTaskPolicy, type DouyuTasksSnapshot } from './douyu/types'
 import { readMessageSchedule } from './douyu/taskConfig'
 import { readPlatformBytes, readPlatformText } from './platformResponse'
-import { DouyuRenewalError, readRenewalRooms, readRenewalQuantities, type DouyuRenewalService } from './douyu/renewalService'
 import type { FeatureApi } from './featureApi'
 import type { FeatureCallContext, FeatureEvent } from '../electron/featureContracts'
 import type { DouyinMessageSender } from './douyin/messageSender'
@@ -74,7 +73,6 @@ export type DesktopServiceDeps = {
   diagnostics?: AcquisitionDiagnosticsService
   douyuAccounts?: DouyuAccountManager
   douyuTasks?: DouyuTaskManager
-  douyuRenewal?: DouyuRenewalService
   douyinMessages?: Pick<DouyinMessageSender, 'state' | 'send'>
   huyaMessages?: Pick<HuyaMessageSender, 'state' | 'send'> & Partial<Pick<HuyaMessageSender, 'getDanmakuColors'>>
   bilibiliMessages?: Pick<BilibiliMessageSender, 'state' | 'send'> & Partial<Pick<BilibiliMessageSender, 'getDanmakuColors' | 'setDanmakuColor'>>
@@ -471,31 +469,6 @@ export function createDesktopService(deps: DesktopServiceDeps): DesktopService {
             if (!deps.douyuTasks) return fail('not-available', '斗鱼任务配置不可用，原文件已保留')
             return { ok: true, value: deps.douyuTasks.snapshot() }
           }
-          case 'getDouyuRenewalTargets':
-          case 'previewDouyuRenewal': {
-            const preview = method === 'previewDouyuRenewal'
-            if (!fields(args, preview ? ['accountId', 'rooms', 'quantity'] : ['accountId'], preview ? ['quantities'] : []) || !isDouyuAccountId(args.accountId)) return fail('invalid-arguments', '续牌赠送参数无效')
-            const accountId = args.accountId
-            const rooms = preview ? readRenewalRooms(args.rooms) : null
-            const quantity = preview ? args.quantity : null
-            const quantities = preview ? readRenewalQuantities(args.quantities, rooms!) : undefined
-            if (preview && (typeof quantity !== 'number' || !Number.isSafeInteger(quantity) || quantity < 1 || quantity > 1000)) return fail('invalid-arguments', '赠送数量无效')
-            const accounts = deps.douyuAccounts
-            if (!deps.douyuRenewal || !accounts || !deps.douyuTasks) return fail('not-available', '续牌赠送服务不可用')
-            if (accounts.activeAccountId !== accountId || accounts.isBusy(accountId)) return fail('account-changed', '请先登录并激活所选账号')
-            const originRoom = deps.douyuTasks.snapshot().currentRoom
-            if (!(await accounts.activeLoginStatus()).loggedIn) return fail('login-required', '请先登录当前斗鱼账号')
-            if (disposed) return fail('service-closed', '本地服务已关闭')
-            if (accounts.activeAccountId !== accountId || accounts.isBusy(accountId) || deps.douyuTasks.snapshot().currentRoom !== originRoom) return fail('account-changed', '账号或房间已变化，请重新读取')
-            return { ok: true, value: preview ? await deps.douyuRenewal.preview(accountId, rooms!, quantity as number, quantities)
-              : await deps.douyuRenewal.targets(accountId) }
-          }
-          case 'executeDouyuRenewal':
-          case 'cancelDouyuRenewal': {
-            if (!fields(args, ['planId']) || typeof args.planId !== 'string' || !/^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i.test(args.planId)) return fail('invalid-arguments', '核对单无效，请重新生成')
-            if (!deps.douyuRenewal) return fail('not-available', '续牌赠送服务不可用')
-            return { ok: true, value: method === 'executeDouyuRenewal' ? await deps.douyuRenewal.execute(args.planId) : deps.douyuRenewal.cancel(args.planId) }
-          }
           case 'sendDouyuMessage': {
             if (!fields(args, ['accountId', 'room', 'text', 'color']) || !isDouyuAccountId(args.accountId)
               || typeof args.room !== 'string' || !/^[1-9]\d{0,11}$/.test(args.room)
@@ -807,7 +780,7 @@ export function createDesktopService(deps: DesktopServiceDeps): DesktopService {
       } catch (error) {
         const detail = diagnosticDetails(error)
         if (utilTypes.isProxy(error)) return fail('internal-error', '本地服务无法完成此操作', detail)
-        if (error instanceof DouyuAccountError || error instanceof DouyuTaskError || error instanceof DouyuRenewalError) return fail(error.code, error.message, detail)
+        if (error instanceof DouyuAccountError || error instanceof DouyuTaskError) return fail(error.code, error.message, detail)
         if (error instanceof ProxyError) return fail(error.reason, classifyNetworkFailure(error).message, detail)
         // Tool errors contain only stable codes, never executable paths or child output.
         if (error instanceof Error && 'tool' in error && 'code' in error

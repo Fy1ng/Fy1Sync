@@ -5,8 +5,7 @@ import { validDouyuRoom } from '../platforms/douyuRoom'
 import type { DouyuActionDependencies } from './actions'
 import { abortable, cancelBody, cancelled, record } from './actionHttp'
 import { parseRewardJson, readRewardJson, rewardCredentials, RewardProblem, type RewardCredentials } from './rewardProtocol'
-import { DouyuBackpackGateway } from './backpackGateway'
-import { parseRenewalTargets } from './renewalInventory'
+import { parseDouyuBadgeRows, readDouyuBadgePage } from './badgeReader'
 import { parseDouyuPcRoomStatus, parseDouyuRoomStatus, type DouyuRoomStatus } from './roomStatus'
 import { readPlatformText } from '../platformResponse'
 import type {
@@ -229,9 +228,9 @@ export class DouyuInsightsGateway {
 
   async readBadgeAges(accountId: string, signal: AbortSignal): Promise<DouyuBadgeAges> {
     return this.scope(accountId, signal, async context => {
-      const value = await new DouyuBackpackGateway(this.deps).readBadges(accountId, context.signal)
+      const value = await readDouyuBadgePage(accountId, this.deps, context.signal)
       const checkedAt = this.now()
-      const badges = parseRenewalTargets(value.html, { now: checkedAt }).map(target => ({
+      const badges = parseDouyuBadgeRows(value.html, checkedAt).map(target => ({
         room: target.room, badgeName: target.badgeName, acquiredAt: target.acquiredAt ?? null, heldDays: target.heldDays ?? null,
       }))
       return { accountId, checkedAt, coverage: 'returned-page', badges }

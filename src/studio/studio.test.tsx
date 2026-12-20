@@ -21,6 +21,8 @@ import { shouldKeepParkedVideoLive, Studio } from './Studio'
 import { balanceOf, volumesFor } from './transport'
 import { AutoAlign, startAutoAlign } from './sync'
 import { Intake } from './Intake'
+import { pluginHost } from '../plugins/pluginHost'
+import * as douyuPilotFrontend from '../../plugins/douyu-ex-pilot/src/frontend/index'
 
 const sessions: Session[] = []
 const embeddedLoginListeners = new Set<(state: EmbeddedLoginState | null) => void>()
@@ -1085,7 +1087,7 @@ describe('the studio', () => {
     expect(session.settings.muted.commentary).toBe(false)
   })
 
-  it('shows the dock gift button only for Douyu rooms, stays mutually exclusive with 弹幕设置, and suppresses shortcuts while open', async () => {
+  it('keeps the core player dock free of the gift button without the plugin, and restores full dock behavior once douyu-ex-pilot mounts', async () => {
     const session = makeSession()
     for (const role of ['official', 'commentary'] as const) {
       await session.loadSource(role, { kind: 'progressive', url: `https://example.test/${role}.mp4`,
@@ -1096,76 +1098,115 @@ describe('the studio', () => {
     renderStudio(session)
     await flush()
 
-    // Non-Douyu / empty room hides the dock gift button.
-    expect(screen.queryByRole('button', { name: '礼物' })).toBeNull()
-    act(() => { session.connectDanmaku('huya:660000'); session.flush() })
-    await flush()
-    expect(screen.queryByRole('button', { name: '礼物' })).toBeNull()
-
-    // Connecting a Douyu room reveals the dock gift button.
+    // Even when a Douyu room is connected, clean core without the plugin has no dock gift button.
     act(() => { session.connectDanmaku('6657'); session.flush() })
     await flush()
-    const giftTrigger = screen.getByRole('button', { name: '礼物' })
-
-    // Opening 弹幕设置 then clicking blank space outside closes 弹幕设置 cleanly.
-    fireEvent.click(screen.getByRole('button', { name: '弹幕设置' }))
-    await flush()
-    expect(screen.getByRole('complementary', { name: '弹幕设置' })).toBeInTheDocument()
-    fireEvent.pointerDown(document.body)
-    await flush()
-    expect(screen.queryByRole('complementary', { name: '弹幕设置' })).toBeNull()
-
-    // Opening 弹幕设置 then 礼物 closes 弹幕设置 cleanly; clicking blank space outside closes 礼物.
-    fireEvent.click(screen.getByRole('button', { name: '弹幕设置' }))
-    await flush()
-    expect(screen.getByRole('complementary', { name: '弹幕设置' })).toBeInTheDocument()
-
-    fireEvent.click(giftTrigger)
-    await flush()
-    expect(screen.queryByRole('complementary', { name: '弹幕设置' })).toBeNull()
-    expect(screen.getByRole('complementary', { name: '斗鱼礼物' })).toBeInTheDocument()
-
-    fireEvent.pointerDown(document.body)
-    await flush()
-    expect(screen.queryByRole('complementary', { name: '斗鱼礼物' })).toBeNull()
-
-    fireEvent.click(giftTrigger)
-    await flush()
-    expect(screen.getByRole('complementary', { name: '斗鱼礼物' })).toBeInTheDocument()
-
-    // Single-key shortcuts are suppressed while 斗鱼礼物 is open.
-    expect(session.settings.muted).toEqual({ official: true, commentary: false })
-    await act(async () => {
-      fireEvent.keyDown(document.body, { code: 'Digit1' })
-      fireEvent.keyDown(document.body, { code: 'Digit2' })
-    })
-    await flush()
-    expect(session.settings.muted).toEqual({ official: true, commentary: false })
-
-    // Pressing Escape immediately after opening (even from the dock trigger or body) closes 斗鱼礼物.
-    fireEvent.keyDown(giftTrigger, { key: 'Escape' })
-    await flush()
-    expect(screen.queryByRole('complementary', { name: '斗鱼礼物' })).toBeNull()
-
-    // Reopen, then switching away from Douyu while idle closes the floating panel, hides the button, and restores shortcuts.
-    fireEvent.click(giftTrigger)
-    await flush()
-    expect(screen.getByRole('complementary', { name: '斗鱼礼物' })).toBeInTheDocument()
-    act(() => { session.connectDanmaku('bilibili:21452505'); session.flush() })
-    await flush()
-    expect(screen.queryByRole('complementary', { name: '斗鱼礼物' })).toBeNull()
     expect(screen.queryByRole('button', { name: '礼物' })).toBeNull()
-    await act(async () => { fireEvent.keyDown(document.body, { code: 'Digit2' }) })
-    await flush()
-    expect(session.settings.muted.commentary).toBe(true)
+
+    // Mount the standalone DouyuEx pilot plugin via RendererPluginHost.
+    pluginHost.setImporter(async () => douyuPilotFrontend)
+    try {
+      await act(async () => {
+        pluginHost.applyRuntimeSnapshot({
+          safeMode: false,
+          hostState: 'running',
+          crashCount: 0,
+          plugins: [{
+            id: 'fy1.douyu-ex-pilot',
+            name: 'DouyuEx 增强试点',
+            version: '0.1.0',
+            source: 'dev',
+            sourcePath: '/fixture/douyu-ex-pilot',
+            enabled: true,
+            status: 'enabled',
+            generation: 1,
+            hasBackend: true,
+            hasFrontend: true,
+            frontendEntry: 'frontend.mjs',
+            styles: [],
+            installedAt: 1,
+            updatedAt: 1,
+          }],
+        })
+        await flush()
+      })
+
+      // Non-Douyu room hides the plugin dock gift button.
+      act(() => { session.connectDanmaku('huya:660000'); session.flush() })
+      await flush()
+      expect(screen.queryByRole('button', { name: '礼物' })).toBeNull()
+
+      // Connecting a Douyu room reveals the dock gift button.
+      act(() => { session.connectDanmaku('6657'); session.flush() })
+      await flush()
+      const giftTrigger = screen.getByRole('button', { name: '礼物' })
+
+      // Opening 弹幕设置 then clicking blank space outside closes 弹幕设置 cleanly.
+      fireEvent.click(screen.getByRole('button', { name: '弹幕设置' }))
+      await flush()
+      expect(screen.getByRole('complementary', { name: '弹幕设置' })).toBeInTheDocument()
+      fireEvent.pointerDown(document.body)
+      await flush()
+      expect(screen.queryByRole('complementary', { name: '弹幕设置' })).toBeNull()
+
+      // Opening 弹幕设置 then 礼物 closes 弹幕设置 cleanly; clicking blank space outside closes 礼物.
+      fireEvent.click(screen.getByRole('button', { name: '弹幕设置' }))
+      await flush()
+      expect(screen.getByRole('complementary', { name: '弹幕设置' })).toBeInTheDocument()
+
+      fireEvent.click(giftTrigger)
+      await flush()
+      expect(screen.queryByRole('complementary', { name: '弹幕设置' })).toBeNull()
+      expect(screen.getByRole('complementary', { name: '斗鱼礼物' })).toBeInTheDocument()
+
+      fireEvent.pointerDown(document.body)
+      await flush()
+      expect(screen.queryByRole('complementary', { name: '斗鱼礼物' })).toBeNull()
+
+      fireEvent.click(giftTrigger)
+      await flush()
+      expect(screen.getByRole('complementary', { name: '斗鱼礼物' })).toBeInTheDocument()
+
+      // Single-key shortcuts are suppressed while 斗鱼礼物 is open.
+      expect(session.settings.muted).toEqual({ official: true, commentary: false })
+      await act(async () => {
+        fireEvent.keyDown(document.body, { code: 'Digit1' })
+        fireEvent.keyDown(document.body, { code: 'Digit2' })
+      })
+      await flush()
+      expect(session.settings.muted).toEqual({ official: true, commentary: false })
+
+      // Pressing Escape immediately after opening (even from the dock trigger or body) closes 斗鱼礼物.
+      fireEvent.keyDown(giftTrigger, { key: 'Escape' })
+      await flush()
+      expect(screen.queryByRole('complementary', { name: '斗鱼礼物' })).toBeNull()
+
+      // Reopen, then switching away from Douyu while idle closes the floating panel, hides the button, and restores shortcuts.
+      fireEvent.click(giftTrigger)
+      await flush()
+      expect(screen.getByRole('complementary', { name: '斗鱼礼物' })).toBeInTheDocument()
+      act(() => { session.connectDanmaku('bilibili:21452505'); session.flush() })
+      await flush()
+      expect(screen.queryByRole('complementary', { name: '斗鱼礼物' })).toBeNull()
+      expect(screen.queryByRole('button', { name: '礼物' })).toBeNull()
+      await act(async () => { fireEvent.keyDown(document.body, { code: 'Digit2' }) })
+      await flush()
+      expect(session.settings.muted.commentary).toBe(true)
+    } finally {
+      act(() => {
+        pluginHost.applyRuntimeSnapshot({ safeMode: false, hostState: 'idle', crashCount: 0, plugins: [] })
+      })
+    }
   })
 
-  it('keeps GiftPanel mounted to display final receipt if danmaku room disconnects mid-execution and blocks Settings while busy', async () => {
+  it('keeps plugin GiftPanel mounted to display final receipt if danmaku room disconnects mid-execution and blocks Settings while busy', async () => {
     let resolveExecute!: (value: unknown) => void
     const invoke = vi.mocked(window.streamSyncer!.invoke)
     const original = invoke.getMockImplementation()!
     const now = Date.now()
-    invoke.mockImplementation((async (method: string, args: unknown) => {
+    invoke.mockImplementation((async (rawMethod: string, rawArgs: unknown) => {
+      const isPlugin = rawMethod === 'pluginInvoke'
+      const method = isPlugin ? (rawArgs as { method: string }).method : rawMethod
       if (method === 'getDanmakuFeatures') {
         return { ok: true, value: { preferences: {}, affixes: { enabled: false, prefix: '', suffix: '' }, favoriteCount: 0 } }
       }
@@ -1192,7 +1233,7 @@ describe('the studio', () => {
           value: { activeAccountId: 'acc-1', currentRoom: '6657', retainedRooms: [], runtime: { foreground: true, locked: false, suspended: false }, tasks: [] },
         }
       }
-      if (method === 'getDouyuInventory') {
+      if (method === 'getInventory') {
         return {
           ok: true,
           value: {
@@ -1210,7 +1251,7 @@ describe('the studio', () => {
           },
         }
       }
-      if (method === 'previewDouyuInventoryGift') {
+      if (method === 'previewInventoryGift') {
         return {
           ok: true,
           value: {
@@ -1222,64 +1263,96 @@ describe('the studio', () => {
           },
         }
       }
-      if (method === 'executeDouyuGiftPlan') {
+      if (method === 'executeGiftPlan') {
         return await new Promise<unknown>((resolve) => { resolveExecute = resolve })
       }
-      return original(method as never, args as never)
+      return original(rawMethod as never, rawArgs as never)
     }) as StreamSyncerBridge['invoke'])
 
-    const session = makeSession()
-    for (const role of ['official', 'commentary'] as const) {
-      await session.loadSource(role, { kind: 'progressive', url: `https://example.test/${role}.mp4`,
-        input: `${role}.mp4`, label: role, loop: false, viaProxy: false })
-      primeMediaElement(session.engine.element(role), { duration: 600, currentTime: 100 })
-    }
-    session.connectDanmaku('6657')
-    session.flush()
-    renderStudio(session)
-    await flush()
-
-    fireEvent.click(screen.getByRole('button', { name: '礼物' }))
-    await screen.findByText('荧光棒')
-    fireEvent.click(screen.getByRole('button', { name: '荧光棒 填入 1' }))
-    fireEvent.click(screen.getByRole('button', { name: '生成确认单' }))
-    await screen.findByRole('region', { name: '赠送确认单' })
-    fireEvent.click(screen.getByRole('button', { name: '确认赠送' }))
-    await waitFor(() => expect(screen.getByRole('button', { name: '关闭礼物面板' })).toBeDisabled())
-
-    // Attempting to open Settings while gifting is in flight is blocked without unmounting GiftPanel.
-    fireEvent.click(screen.getByRole('button', { name: '设置' }))
-    await flush()
-    expect(screen.queryByRole('dialog', { name: '设置' })).toBeNull()
-    expect(screen.getByRole('complementary', { name: '斗鱼礼物' })).toBeInTheDocument()
-
-    // Disconnecting the Douyu danmaku room mid-flight MUST NOT unmount GiftPanel or discard the pending receipt.
-    act(() => { session.disconnectDanmaku(); session.flush() })
-    await flush()
-    expect(screen.getByRole('complementary', { name: '斗鱼礼物' })).toBeInTheDocument()
-
-    await act(async () => {
-      resolveExecute({
-        ok: true,
-        value: {
-          planId: 'inv-disconnect',
-          status: 'waiting-user',
-          reason: 'account-changed',
-          submittedQuantity: 1,
-          confirmedQuantity: 0,
-          rows: [{ propId: 'p-glow', giftId: null, name: '荧光棒', quantity: 1, repetition: 1, status: 'unknown', message: '请核对' }],
-          message: '',
-        },
+    pluginHost.setImporter(async () => douyuPilotFrontend)
+    try {
+      await act(async () => {
+        pluginHost.applyRuntimeSnapshot({
+          safeMode: false,
+          hostState: 'running',
+          crashCount: 0,
+          plugins: [{
+            id: 'fy1.douyu-ex-pilot',
+            name: 'DouyuEx 增强试点',
+            version: '0.1.0',
+            source: 'dev',
+            sourcePath: '/fixture/douyu-ex-pilot',
+            enabled: true,
+            status: 'enabled',
+            generation: 1,
+            hasBackend: true,
+            hasFrontend: true,
+            frontendEntry: 'frontend.mjs',
+            styles: [],
+            installedAt: 1,
+            updatedAt: 1,
+          }],
+        })
+        await flush()
       })
-      await Promise.resolve()
-    })
 
-    // Receipt stays visible even though danmakuRoom is now null, until the viewer explicitly dismisses it.
-    expect(await screen.findByRole('region', { name: '赠送结果' })).toBeInTheDocument()
-    expect(screen.getByRole('complementary', { name: '斗鱼礼物' })).toBeInTheDocument()
-    fireEvent.click(screen.getByRole('button', { name: '关闭礼物面板' }))
-    await flush()
-    expect(screen.queryByRole('complementary', { name: '斗鱼礼物' })).toBeNull()
+      const session = makeSession()
+      for (const role of ['official', 'commentary'] as const) {
+        await session.loadSource(role, { kind: 'progressive', url: `https://example.test/${role}.mp4`,
+          input: `${role}.mp4`, label: role, loop: false, viaProxy: false })
+        primeMediaElement(session.engine.element(role), { duration: 600, currentTime: 100 })
+      }
+      session.connectDanmaku('6657')
+      session.flush()
+      renderStudio(session)
+      await flush()
+
+      fireEvent.click(screen.getByRole('button', { name: '礼物' }))
+      await screen.findByText('荧光棒')
+      fireEvent.click(screen.getByRole('button', { name: '荧光棒 填入 1' }))
+      fireEvent.click(screen.getByRole('button', { name: '生成确认单' }))
+      await screen.findByRole('region', { name: '赠送确认单' })
+      fireEvent.click(screen.getByRole('button', { name: '确认赠送' }))
+      await waitFor(() => expect(screen.getByRole('button', { name: '关闭礼物面板' })).toBeDisabled())
+
+      // Attempting to open Settings while gifting is in flight is blocked without unmounting GiftPanel.
+      fireEvent.click(screen.getByRole('button', { name: '设置' }))
+      await flush()
+      expect(screen.queryByRole('dialog', { name: '设置' })).toBeNull()
+      expect(screen.getByRole('complementary', { name: '斗鱼礼物' })).toBeInTheDocument()
+
+      // Disconnecting the Douyu danmaku room mid-flight MUST NOT unmount GiftPanel or discard the pending receipt.
+      act(() => { session.disconnectDanmaku(); session.flush() })
+      await flush()
+      expect(screen.getByRole('complementary', { name: '斗鱼礼物' })).toBeInTheDocument()
+
+      await act(async () => {
+        resolveExecute({
+          ok: true,
+          value: {
+            planId: 'inv-disconnect',
+            status: 'waiting-user',
+            reason: 'account-changed',
+            submittedQuantity: 1,
+            confirmedQuantity: 0,
+            rows: [{ propId: 'p-glow', giftId: null, name: '荧光棒', quantity: 1, repetition: 1, status: 'unknown', message: '请核对' }],
+            message: '',
+          },
+        })
+        await Promise.resolve()
+      })
+
+      // Receipt stays visible even though danmakuRoom is now null, until the viewer explicitly dismisses it.
+      expect(await screen.findByRole('region', { name: '赠送结果' })).toBeInTheDocument()
+      expect(screen.getByRole('complementary', { name: '斗鱼礼物' })).toBeInTheDocument()
+      fireEvent.click(screen.getByRole('button', { name: '关闭礼物面板' }))
+      await flush()
+      expect(screen.queryByRole('complementary', { name: '斗鱼礼物' })).toBeNull()
+    } finally {
+      act(() => {
+        pluginHost.applyRuntimeSnapshot({ safeMode: false, hostState: 'idle', crashCount: 0, plugins: [] })
+      })
+    }
   })
 
   it('defers audio shortcuts while initial getEnhancedPip ownership is still pending on boot', async () => {

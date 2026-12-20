@@ -188,7 +188,7 @@ export async function loadSource(
 }
 
 /** 设置 opens from its gear: in the top bar while the chat is closed, in the chat header otherwise. */
-export async function openSettingsSection(page: Page, section: '通用' | '账号' | '斗鱼' | '弹幕记录' | '房间数据' | '画面匹配'): Promise<Locator> {
+export async function openSettingsSection(page: Page, section: '通用' | '账号' | '斗鱼' | '插件' | '弹幕记录' | '房间数据' | '画面匹配'): Promise<Locator> {
   const settings = page.getByRole('dialog', { name: '设置', exact: true })
   if (!(await settings.isVisible())) {
     await closeSourceDialog(page)
@@ -218,6 +218,41 @@ export async function openDouyuTab(page: Page, tab: string): Promise<Locator> {
   const desk = await openDouyuDesk(page)
   await desk.getByRole('tablist', { name: '斗鱼' }).getByRole('tab', { name: new RegExp('^' + tab) }).click()
   return desk
+}
+
+export function builtPilotPluginPaths(): { dir: string; archive: string } {
+  const base = path.join(projectRoot, 'dist', 'plugins')
+  return {
+    dir: path.join(base, 'douyu-ex-pilot'),
+    archive: path.join(base, 'douyu-ex-pilot.fy1plugin'),
+  }
+}
+
+export function pilotPluginBuilt(): boolean {
+  const { dir, archive } = builtPilotPluginPaths()
+  return existsSync(path.join(dir, 'plugin.json')) && existsSync(archive)
+}
+
+/**
+ * Installs or loads the built standalone DouyuEx pilot plugin through the real
+ * `设置 → 插件` UI (stubbing only the native OS file/folder picker dialog).
+ */
+export async function installPilotPluginInUi(
+  page: Page,
+  application: ElectronApplication,
+  mode: 'package' | 'dev' = 'package',
+): Promise<Locator> {
+  const { dir, archive } = builtPilotPluginPaths()
+  const chosenPath = mode === 'package' ? archive : dir
+  await application.evaluate(({ dialog }, targetPath) => {
+    dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [targetPath] })
+  }, chosenPath)
+  const settings = await openSettingsSection(page, '插件')
+  const buttonName = mode === 'package' ? '导入插件包 (.fy1plugin)' : '加载本地开发目录'
+  await settings.getByRole('button', { name: buttonName, exact: true }).click()
+  await expect(settings.locator('.plugin-card')).toContainText('DouyuEx 增强试点', { timeout: 15_000 })
+  await expect(settings).toContainText('宿主状态：运行中', { timeout: 15_000 })
+  return settings
 }
 
 /** Studio switches and segmented radios are clicked through their visible labels. */

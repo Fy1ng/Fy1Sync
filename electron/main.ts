@@ -86,11 +86,11 @@ import { registerPlatformRoomFeatures } from './platformRoomFeatures'
 import { bilibiliEmoteResponse } from './bilibiliEmoteRoute'
 import { readBilibiliRoomIdentity } from '../server/platforms/bilibiliWeb'
 import { readHuyaOnTvPanel } from '../server/platforms/huyaOnTv'
-import type { DouyuGiftCatalog } from '../server/douyu/inventoryTypes'
-import { DouyuBackpackGateway } from '../server/douyu/backpackGateway'
-import { DouyuRenewalService } from '../server/douyu/renewalService'
-import type { DouyuBackpackDonation } from '../server/douyu/renewalTypes'
+import type { DouyuGiftCatalog } from '../server/douyu/catalogReader'
 import type { DouyuMessageInput, DouyuRuntimeState, DouyuTaskStorage } from '../server/douyu/types'
+import { DouyuPluginBridge } from './plugins/douyuBridge'
+import { PluginManager } from './plugins/pluginManager'
+import { createPluginHandlers } from './plugins/pluginHandlers'
 import { isDouyuActivityKind } from '../server/douyu/types'
 import { DanmakuFeatures, type DanmakuFeaturesStorage } from './danmakuFeatures'
 import { ActivityPreferencesStore, type ActivityPreferences } from './activityPreferences'
@@ -302,6 +302,8 @@ let quitting = false
 let shutdownComplete = false
 let relaunchAfterQuit = false
 let pendingWillQuitRelaunch = false
+let pendingWillQuitRelaunchArgs: string[] | undefined
+const initialPluginSafeMode = process.argv.includes('--safe-mode')
 let fatalSessionCrash = false
 let mainBootCompleted = false
 let sandboxInitCrashDetected = false
@@ -369,11 +371,17 @@ const showMenuOrMainWindow = () => {
   showMainWindow()
 }
 if (shouldBoot) {
-  app.on('second-instance', () => {
+  app.on('second-instance', (_event, argv) => {
     if (quitting) {
       relaunchAfterQuit = true
       crashLogger.info('second-instance-queued-relaunch')
       return
+    }
+    if (Array.isArray(argv) && argv.includes('--safe-mode') && !initialPluginSafeMode) {
+      if (exitCoordinator.commit({ kind: 'relaunch', reason: 'plugin-safe-mode' }, () => app.quit())) {
+        crashLogger.warn('second-instance-plugin-safe-mode-relaunch')
+        return
+      }
     }
     showMainWindow()
   })
@@ -573,7 +581,7 @@ async function start(): Promise<void> {
   const activityRunsFixture: Array<{ accountId: string; room: string; kind: string }> = []
   const officialRoomFixture: string[] = []
   let renewalFixture: { stock: number; outcome: 'receipt-received' | 'unknown' } | null = null
-  const renewalDonationsFixture: Array<Omit<DouyuBackpackDonation, 'expectedUid'>> = []
+  const renewalDonationsFixture: Array<{ accountId: string; room: string; propId: string; quantity: number }> = []
   const browserLogin = new ChromeLoginDriver({
     resolveProxy: platform => {
       if (platform !== 'youtube' && platform !== 'twitch') return undefined
@@ -742,7 +750,6 @@ async function start(): Promise<void> {
   let douyuTasks: DouyuTaskManager | undefined
   let douyuMessageSender: DouyuMessageSender | undefined
   const douyuGatewayCoordinator = new DouyuGatewayCoordinator()
-  let douyuRenewal: DouyuRenewalService | undefined
   let releaseAccountEvents: (() => void) | undefined
   let douyuAccountsStore: PrivateJsonStore<DouyuAccountStorage> | undefined
   try {
@@ -820,7 +827,6 @@ async function start(): Promise<void> {
       releaseAccountEvents = douyuAccounts.subscribe(event => {
         if (event.type === 'invalidated' || event.type === 'removed') {
           douyuTasks!.pauseAccount(event.accountId, '账号登录状态已变化，请重新启动任务')
-          douyuRenewal?.invalidate(event.accountId)
           douyuMessageSender?.invalidateAccount(event.accountId)
         }
         douyuTasks!.setActiveAccount(douyuAccounts!.activeAccountId)
@@ -1063,36 +1069,6 @@ async function start(): Promise<void> {
       createSocket: (url, headers) => douyinSendFixture?.enabled ? douyinSendFixture.socket() : createNetworkSocket(url, 'douyin', { headers, network: network.context('douyin') }),
     },
     ...(e2e ? { createSocket: () => ({ send() {}, close() {}, addEventListener() {} }) } : {}) })
-  if (douyuAccounts && douyuTasks) {
-    const gateway = new DouyuBackpackGateway({ proxy, cookieHeader: (id, url) => douyuAccounts!.cookieHeader(id, url) })
-    const fixtureEnabled = () => !app.isPackaged && offlineE2e && douyuToolsFixture && renewalFixture !== null
-    douyuRenewal = new DouyuRenewalService({
-      tasks: douyuTasks, resolveRoom: roomResolver.resolve,
-      accountReady: id => douyuAccounts!.activeAccountId === id && !douyuAccounts!.isBusy(id),
-      gateway: {
-        async readBadges(accountId, signal) {
-          if (!fixtureEnabled()) return gateway.readBadges(accountId, signal)
-          if (signal.aborted) throw new DOMException('Fixture read cancelled', 'AbortError')
-          return { uid: '1', html: '<table class="fans-badge-list"><tbody><tr data-fans-room="6979222"><td>测试粉丝牌</td></tr><tr data-fans-room="288016"><td>测试粉丝牌</td></tr></tbody></table>' }
-        },
-        async readBackpack(accountId, room, signal) {
-          if (!fixtureEnabled()) return gateway.readBackpack(accountId, room, signal)
-          if (signal.aborted) throw new DOMException('Fixture read cancelled', 'AbortError')
-          return { uid: '1', payload: { list: renewalFixture!.stock ? [{ id: 268, name: '离线测试荧光棒', count: renewalFixture!.stock,
-            met: -1, propType: 1, isClick: 1, isValuable: 0 }] : [] } }
-        },
-        async donate(input, signal) {
-          if (!fixtureEnabled()) return gateway.donate(input, signal)
-          if (signal.aborted || renewalFixture!.stock < input.quantity) return { status: 'not-submitted', message: '离线赠送未提交' }
-          if (renewalDonationsFixture.length >= 64) throw new Error('Fixture donation limit reached')
-          const { expectedUid: _uid, ...publicInput } = input
-          renewalDonationsFixture.push(publicInput)
-          renewalFixture!.stock -= input.quantity
-          return { status: renewalFixture!.outcome, message: renewalFixture!.outcome === 'receipt-received' ? '离线背包赠送回执' : '离线赠送结果待核对' }
-        },
-      },
-    })
-  }
   preferences.onChanged = () => backend?.streams.refreshLimits()
   let douyuLotteryFixture: { payload: unknown; catalog?: DouyuGiftCatalog } | undefined
   const douyuLotteryOpened: string[] = []
@@ -1120,7 +1096,7 @@ async function start(): Promise<void> {
   })
   backend = createBackendRuntime({
     userDataDir, bundledLogoDir, proxy, acquisition, relay, danmaku: danmakuFeatures, accounts: douyuAccounts, tasks: douyuTasks,
-    sender: douyuMessageSender, renewal: douyuRenewal, resolveRoom: roomResolver.resolve, activityPreferences, ...backendConfig,
+    sender: douyuMessageSender, resolveRoom: roomResolver.resolve, activityPreferences, ...backendConfig,
     maxExtraStreams: preferences.extraStreamLimit,
     gatewayCoordinator: douyuGatewayCoordinator, networkRuntimePath, watchEnabled: !offlineE2e,
     onboardingBootstrap,
@@ -1476,9 +1452,132 @@ async function start(): Promise<void> {
       crashLogger.info('user-application-restart-requested', { reason: 'decoder-preferences' })
     },
   }))
+  let pluginManager: PluginManager | undefined
+  const douyuPluginBridge = new DouyuPluginBridge({
+    userDataDir,
+    proxy,
+    accounts: douyuAccounts,
+    tasks: douyuTasks,
+    sender: douyuMessageSender,
+    insightsGateway: backend.insightsGateway,
+    insights: backend.insights,
+    resolveRoom: roomResolver.resolve,
+    emitHostEvent: (topic, data) => pluginManager?.emitHostEvent(topic, data),
+    ...(offlineE2e ? {
+      offlineNetHandler: async (input, signal) => {
+        if (signal.aborted) throw new DOMException('Fixture request cancelled', 'AbortError')
+        const fixtureEnabled = !app.isPackaged && douyuToolsFixture && renewalFixture !== null
+        if (!fixtureEnabled) {
+          // Fall through to Main's `safeFetch` / `globalThis.fetch` (which hosts offline HTTP fixtures
+          // or blocks real egress via the offline E2E fetch guard).
+          return null
+        }
+        const parsed = new URL(input.url)
+        if (parsed.pathname === '/member/cp/getFansBadgeList') {
+          return {
+            status: 200,
+            ok: true,
+            url: input.url,
+            headers: { 'content-type': 'text/html; charset=utf-8' },
+            bodyText: '<table class="fans-badge-list"><tbody><tr data-fans-room="6979222"><td>测试粉丝牌</td></tr><tr data-fans-room="288016"><td>测试粉丝牌</td></tr></tbody></table>',
+            dispatched: true,
+          }
+        }
+        if (parsed.pathname === '/japi/prop/backpack/web/v5') {
+          const list = renewalFixture!.stock
+            ? [{ id: 268, name: '离线测试荧光棒', count: renewalFixture!.stock, met: -1, propType: 1, isClick: 1, isValuable: 0 }]
+            : []
+          return {
+            status: 200,
+            ok: true,
+            url: input.url,
+            headers: { 'content-type': 'application/json; charset=utf-8' },
+            bodyText: JSON.stringify({ error: 0, data: { list } }),
+            dispatched: true,
+          }
+        }
+        if (parsed.pathname === '/japi/prop/donate/mainsite/v5' && input.method === 'POST') {
+          const params = new URLSearchParams(input.body ?? '')
+          const propId = params.get('propId') ?? ''
+          const quantity = Number(params.get('propCount') ?? '0')
+          const room = params.get('roomId') ?? ''
+          if (!Number.isSafeInteger(quantity) || quantity < 1 || renewalFixture!.stock < quantity) {
+            return {
+              status: 200,
+              ok: true,
+              url: input.url,
+              headers: { 'content-type': 'application/json; charset=utf-8' },
+              bodyText: JSON.stringify({ error: 1, msg: '离线库存不足' }),
+              dispatched: true,
+            }
+          }
+          if (renewalDonationsFixture.length >= 64) throw new Error('Fixture donation limit reached')
+          renewalDonationsFixture.push({ accountId: input.douyuAccountId ?? '', room, propId, quantity })
+          renewalFixture!.stock -= quantity
+          if (renewalFixture!.outcome === 'unknown') {
+            return {
+              status: 200,
+              ok: true,
+              url: input.url,
+              headers: { 'content-type': 'application/json; charset=utf-8' },
+              bodyText: JSON.stringify({ error: 0, data: {} }),
+              dispatched: true,
+            }
+          }
+          return {
+            status: 200,
+            ok: true,
+            url: input.url,
+            headers: { 'content-type': 'application/json; charset=utf-8' },
+            bodyText: JSON.stringify({ error: 0, data: { usedProp: { id: Number(propId), propType: 1 }, list: [], messages: [] } }),
+            dispatched: true,
+          }
+        }
+        throw new Error(`未覆盖的离线插件网络请求: ${parsed.pathname}`)
+      },
+    } : {}),
+  })
+  pluginManager = new PluginManager({
+    userDataDir,
+    workerEntryPath: join(__dirname, 'plugin-worker.cjs'),
+    safeMode: initialPluginSafeMode,
+    safeModeReason: initialPluginSafeMode ? '已通过 --safe-mode 参数启动插件安全模式' : undefined,
+    douyuBridge: douyuPluginBridge,
+    onStateChanged: snapshot => features.publish({ topic: 'plugins-state', data: snapshot }),
+    onPluginEvent: event => features.publish({ topic: 'plugin-event', data: event }),
+  })
+  features.register(createPluginHandlers({
+    manager: pluginManager,
+    choosePackageFile: async () => {
+      const owner = resolveOwnerWindow(senderContext.getStore())
+      const options = {
+        title: '选择插件包 (.fy1plugin / .zip)',
+        properties: ['openFile'] as Array<'openFile'>,
+        filters: [{ name: 'Fy1Sync 插件包', extensions: ['fy1plugin', 'zip'] }],
+      }
+      const result = owner ? await dialog.showOpenDialog(owner, options) : await dialog.showOpenDialog(options)
+      return result.canceled || !result.filePaths?.[0] ? null : result.filePaths[0]
+    },
+    chooseDevDirectory: async () => {
+      const owner = resolveOwnerWindow(senderContext.getStore())
+      const options = {
+        title: '选择本地插件开发目录（需包含 plugin.json）',
+        properties: ['openDirectory'] as Array<'openDirectory'>,
+      }
+      const result = owner ? await dialog.showOpenDialog(owner, options) : await dialog.showOpenDialog(options)
+      return result.canceled || !result.filePaths?.[0] ? null : result.filePaths[0]
+    },
+    exitSafeModeAndRestart: async () => {
+      if (quitting || !exitCoordinator.commit({ kind: 'relaunch', reason: 'plugin-safe-mode-exit' }, () => app.quit())) {
+        return { restarting: false }
+      }
+      return { restarting: true }
+    },
+  }))
+  void pluginManager.start()
   const service = createDesktopService({
     dataDir: process.env.STREAM_SYNC_DATA_DIR || userDataDir, proxy, relay, resolveDouyuRoom: roomResolver.resolve, resolveHuyaRoom,
-    registerMedia: (url, access, headers) => media.register(url, headers, undefined, access), acquisition, decoderPreferences: effectiveDecoderPreferences, hardwareAcceleration, networkPreferences: preferences, tools, diagnostics, douyuAccounts, douyuTasks, douyuRenewal,
+    registerMedia: (url, access, headers) => media.register(url, headers, undefined, access), acquisition, decoderPreferences: effectiveDecoderPreferences, hardwareAcceleration, networkPreferences: preferences, tools, diagnostics, douyuAccounts, douyuTasks,
     features, douyinMessages, huyaMessages, bilibiliMessages,
   })
   session.defaultSession.setPermissionRequestHandler((contents, permission, callback, details) => {
@@ -1506,6 +1605,7 @@ async function start(): Promise<void> {
       let response: Response | null
       if (url.pathname.startsWith('/media/')) response = await media.handle(request)
       else if (url.pathname.startsWith('/buffer/')) response = await buffer.handle(request)
+      else if (url.pathname.startsWith('/plugins/')) response = pluginManager?.handleAssetRequest(request) ?? new Response(null, { status: 404 })
       else if (url.pathname.startsWith('/team-logo/')) response = teamLogoResponse(request, userDataDir, bundledLogoDir)
       else if (url.pathname.startsWith('/room-image/')) response = backend?.roomImages.response(request) ?? new Response(null, { status: 404 })
       else if (url.pathname.startsWith('/search-image/')) response = offlineE2e ? new Response(null, { status: 404 }) : await (backend?.searchImages.response(request) ?? new Response(null, { status: 404 }))
@@ -2236,10 +2336,10 @@ async function start(): Promise<void> {
     platformRooms?.dispose()
     releasePipPresentation?.()
     desktopNotifications.dispose()
+    await pluginManager?.dispose()
     await backend?.dispose()
     if (!backend) features.dispose()
     danmakuFeatures?.dispose()
-    douyuRenewal?.dispose()
     douyuTasks?.dispose()
     douyuMessageSender?.dispose()
     douyinMessages.dispose()
@@ -2333,8 +2433,11 @@ if (shouldBoot) {
     }
     if (!pendingWillQuitRelaunch) return
     pendingWillQuitRelaunch = false
+    const relaunchArgs = pendingWillQuitRelaunchArgs
+    pendingWillQuitRelaunchArgs = undefined
     app.releaseSingleInstanceLock()
-    app.relaunch()
+    if (relaunchArgs) app.relaunch({ args: relaunchArgs })
+    else app.relaunch()
   })
   app.on('before-quit', (event) => {
     if (shutdownComplete) return
@@ -2350,7 +2453,7 @@ if (shouldBoot) {
       await lifecycle.quit()
       if (!fatalSessionCrash) startupGuard?.markCleanExit()
       if (!fatalSessionCrash && !bootCrashObserved && coreBoot?.phase === 'verifying') {
-        if (intent?.kind === 'relaunch' && (intent.reason === 'hardware-acceleration-recovery' || intent.reason === 'decoder-preferences')) {
+        if (intent?.kind === 'relaunch' && (intent.reason === 'hardware-acceleration-recovery' || intent.reason === 'decoder-preferences' || intent.reason === 'plugin-safe-mode' || intent.reason === 'plugin-safe-mode-exit')) {
           coreBoot.markSafeRestartHandoff(app.getPath('userData'))
         } else if (intent?.kind !== 'relaunch') {
           coreBoot.markCleanClose()
@@ -2376,6 +2479,12 @@ if (shouldBoot) {
       } else if (intent?.kind === 'relaunch' || relaunchAfterQuit) {
         relaunchAfterQuit = false
         pendingWillQuitRelaunch = true
+        if (intent?.kind === 'relaunch' && intent.reason === 'plugin-safe-mode') {
+          const base = process.argv.slice(1).filter(arg => arg !== '--safe-mode')
+          pendingWillQuitRelaunchArgs = [...base, '--safe-mode']
+        } else if (intent?.kind === 'relaunch' && intent.reason === 'plugin-safe-mode-exit') {
+          pendingWillQuitRelaunchArgs = process.argv.slice(1).filter(arg => arg !== '--safe-mode')
+        }
       }
     })().catch((error) => {
       crashLogger.error('before-quit-error', error)

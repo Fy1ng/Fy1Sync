@@ -100,7 +100,7 @@ if (applicationMetadata.name !== 'fy1sync' || applicationMetadata.version !== ve
   throw new Error('Unexpected Fy1Sync core application metadata')
 }
 for (const name of asar) {
-  if (!/^(?:package\.json|electron(?:\/(?:main|preload|login-card-preload)\.cjs)?|electron\/icon\.png|client(?:\/assets)?|client\/index\.html|client\/assets\/(?:[A-Za-z0-9_.-]+\.(?:js|css|wasm|woff2)|live-action-span-[A-Za-z0-9_-]+\.bin))$/.test(name)) throw new Error('Unexpected core ASAR entry: ' + name)
+  if (!/^(?:package\.json|electron(?:\/(?:main|preload|login-card-preload|plugin-worker)\.cjs)?|electron\/icon\.png|client(?:\/assets)?|client\/index\.html|client\/assets\/(?:[A-Za-z0-9_.-]+\.(?:js|css|wasm|woff2)|live-action-span-[A-Za-z0-9_-]+\.bin))$/.test(name)) throw new Error('Unexpected core ASAR entry: ' + name)
 }
 const spanAsarEntries = asar.filter(name => /^client\/assets\/live-action-span-[A-Za-z0-9_-]+\.bin$/.test(name))
 if (spanAsarEntries.length !== 1) throw new Error(`Expected exactly 1 packaged SPAN weights entry in core ASAR, found ${spanAsarEntries.length}`)

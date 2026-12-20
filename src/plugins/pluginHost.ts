@@ -1,0 +1,463 @@
+import { useSyncExternalStore } from 'react'
+import { apiClient } from '../app/apiClient'
+import { remember, useRemembered } from '../app/remembered'
+import { displayError, errorDetails } from '../core/errorDetails'
+import { ErrorDetailsButton, ErrorText, useErrorState } from '../ui/ErrorDetails'
+import { Icon, Segmented, Switch, useSlidingIndicator } from '../studio/kit'
+import { InlineConfirm, InlineConfirmButtons } from '../studio/InlineConfirm'
+import { ReadError } from '../studio/ReadError'
+import {
+  applyScrollOffsets,
+  canAnimateElement,
+  cancelSlotGhost,
+  cloneVisualSubtree,
+  EASE_EXIT,
+  EASE_OUT,
+  scheduleSlotGhost,
+} from '../studio/motion'
+import { accountName, useDouyu } from '../studio/douyu/useDouyu'
+import { useTaskActions } from '../studio/douyu/taskActions'
+import { LaneLine, TaskFormButtons, startsOnSubmit } from '../studio/douyu/taskUi'
+import { installSharedPluginModules } from './sharedModules'
+import type {
+  PluginAccountSubTabContribution,
+  PluginCallResult,
+  PluginDockActionContribution,
+  PluginDockSlotState,
+  PluginEventPayload,
+  PluginFrontendContext,
+  PluginFrontendModule,
+  PluginRuntimeSnapshot,
+  PluginSettingsSectionContribution,
+  PluginSimpleSlotContribution,
+  PluginSummary,
+} from '../../packages/plugin-sdk'
+
+export interface RegisteredSettingsSection {
+  readonly pluginId: string
+  readonly generation: number
+  readonly key: string
+  readonly contribution: PluginSettingsSectionContribution
+}
+
+export interface RegisteredAccountSubTab {
+  readonly pluginId: string
+  readonly generation: number
+  readonly key: string
+  readonly contribution: PluginAccountSubTabContribution
+}
+
+export interface RegisteredPlayerDockAction {
+  readonly pluginId: string
+  readonly generation: number
+  readonly key: string
+  readonly contribution: PluginDockActionContribution
+}
+
+export interface RegisteredSimpleSlot {
+  readonly pluginId: string
+  readonly generation: number
+  readonly key: string
+  readonly contribution: PluginSimpleSlotContribution
+}
+
+export interface PluginHostViewSnapshot {
+  readonly runtime: PluginRuntimeSnapshot
+  readonly frontendErrors: Readonly<Record<string, string>>
+  readonly reloadingIds: readonly string[]
+  readonly settingsSections: readonly RegisteredSettingsSection[]
+  readonly accountSubTabs: readonly RegisteredAccountSubTab[]
+  readonly playerDockActions: readonly RegisteredPlayerDockAction[]
+  readonly chatHeaderActions: readonly RegisteredSimpleSlot[]
+  readonly playerOverlays: readonly RegisteredSimpleSlot[]
+  readonly version: number
+}
+
+const EMPTY_RUNTIME: PluginRuntimeSnapshot = {
+  safeMode: false,
+  hostState: 'idle',
+  crashCount: 0,
+  plugins: [],
+}
+
+interface MountedFrontend {
+  readonly pluginId: string
+  readonly generation: number
+  readonly module: PluginFrontendModule
+  readonly disposers: Array<() => void>
+  readonly styleLinks: HTMLLinkElement[]
+}
+
+export type PluginModuleImporter = (url: string) => Promise<unknown>
+
+const defaultImporter: PluginModuleImporter = (url: string) => import(/* @vite-ignore */ url)
+
+export class RendererPluginHost {
+  private runtime: PluginRuntimeSnapshot = EMPTY_RUNTIME
+  private readonly mounted = new Map<string, MountedFrontend>()
+  private readonly loadingGen = new Map<string, number>()
+  private readonly reloading = new Set<string>()
+  private readonly frontendErrors = new Map<string, string>()
+  private readonly eventListeners = new Map<string, Map<string, Set<(data: unknown) => void>>>()
+  private readonly listeners = new Set<() => void>()
+
+  private settingsSections: RegisteredSettingsSection[] = []
+  private accountSubTabs: RegisteredAccountSubTab[] = []
+  private playerDockActions: RegisteredPlayerDockAction[] = []
+  private chatHeaderActions: RegisteredSimpleSlot[] = []
+  private playerOverlays: RegisteredSimpleSlot[] = []
+
+  private version = 0
+  private cachedSnapshot: PluginHostViewSnapshot | null = null
+  private started = false
+  private unsubscribeFeatures: (() => void) | null = null
+  private extraUiKit: Record<string, unknown> = {}
+  private importer: PluginModuleImporter = defaultImporter
+
+  /** Allows core UI modules (like DouyuDesk helpers) to register extra shared UI kit pieces cleanly. */
+  registerUiKit(kit: Record<string, unknown>): void {
+    this.extraUiKit = { ...this.extraUiKit, ...kit }
+  }
+
+  /** Test hook for deterministic module importing in Vitest/jsdom. */
+  setImporter(importer: PluginModuleImporter): void {
+    this.importer = importer
+  }
+
+  start(): void {
+    if (this.started) return
+    this.started = true
+    installSharedPluginModules()
+    this.unsubscribeFeatures = apiClient.subscribeFeatures((event) => {
+      if (event.topic === 'plugins-state' && event.data && typeof event.data === 'object') {
+        this.applyRuntimeSnapshot(event.data as PluginRuntimeSnapshot)
+      } else if (event.topic === 'plugin-event' && event.data && typeof event.data === 'object') {
+        this.dispatchPluginEvent(event.data as PluginEventPayload)
+      }
+    })
+    void this.refresh()
+  }
+
+  async refresh(): Promise<void> {
+    try {
+      const res = await apiClient.feature('getPluginsState', undefined)
+      if (res.ok && res.value) {
+        this.applyRuntimeSnapshot(res.value)
+      }
+    } catch {
+      // Ignore outside desktop environment (e.g. standalone unit test without bridge).
+    }
+  }
+
+  subscribe = (listener: () => void): (() => void) => {
+    this.listeners.add(listener)
+    return () => { this.listeners.delete(listener) }
+  }
+
+  getSnapshot = (): PluginHostViewSnapshot => {
+    if (!this.cachedSnapshot) {
+      this.cachedSnapshot = {
+        runtime: this.runtime,
+        frontendErrors: Object.fromEntries(this.frontendErrors.entries()),
+        reloadingIds: [...this.reloading],
+        settingsSections: [...this.settingsSections].sort((a, b) => (a.contribution.order ?? 100) - (b.contribution.order ?? 100)),
+        accountSubTabs: [...this.accountSubTabs].sort((a, b) => (a.contribution.order ?? 100) - (b.contribution.order ?? 100)),
+        playerDockActions: [...this.playerDockActions].sort((a, b) => (a.contribution.order ?? 100) - (b.contribution.order ?? 100)),
+        chatHeaderActions: [...this.chatHeaderActions].sort((a, b) => (a.contribution.order ?? 100) - (b.contribution.order ?? 100)),
+        playerOverlays: [...this.playerOverlays].sort((a, b) => (a.contribution.order ?? 100) - (b.contribution.order ?? 100)),
+        version: this.version,
+      }
+    }
+    return this.cachedSnapshot
+  }
+
+  applyRuntimeSnapshot(next: PluginRuntimeSnapshot): void {
+    this.runtime = next
+    const desired = new Map<string, PluginSummary>()
+    if (!next.safeMode) {
+      for (const plugin of next.plugins) {
+        if (plugin.enabled && plugin.status !== 'error' && (plugin.hasFrontend || plugin.styles.length > 0)) {
+          desired.set(plugin.id, plugin)
+        }
+      }
+    }
+
+    // Unmount removed or disabled plugins immediately; track transient reload transitions.
+    for (const [id, active] of [...this.mounted.entries()]) {
+      const target = desired.get(id)
+      if (!target) {
+        this.reloading.delete(id)
+        this.unmountFrontend(id)
+      } else if (target.generation !== active.generation) {
+        this.reloading.add(id)
+        this.unmountFrontend(id)
+      }
+    }
+
+    for (const [id, plugin] of desired.entries()) {
+      const active = this.mounted.get(id)
+      if (active && active.generation === plugin.generation) continue
+      if (this.loadingGen.get(id) === plugin.generation) continue
+      void this.mountFrontend(plugin)
+    }
+
+    // Clear stale frontend errors for disabled/uninstalled plugins.
+    for (const id of [...this.frontendErrors.keys()]) {
+      if (!desired.has(id)) this.frontendErrors.delete(id)
+    }
+
+    this.notify()
+  }
+
+  /** Reset all runtime state (used by unit tests). */
+  resetForTest(): void {
+    this.unsubscribeFeatures?.()
+    this.unsubscribeFeatures = null
+    this.started = false
+    for (const id of [...this.mounted.keys()]) this.unmountFrontend(id)
+    this.loadingGen.clear()
+    this.reloading.clear()
+    this.frontendErrors.clear()
+    this.eventListeners.clear()
+    this.runtime = EMPTY_RUNTIME
+    this.importer = defaultImporter
+    this.notify()
+  }
+
+  private async mountFrontend(plugin: PluginSummary): Promise<void> {
+    const { id, generation } = plugin
+    this.loadingGen.set(id, generation)
+    this.frontendErrors.delete(id)
+
+    const styleLinks: HTMLLinkElement[] = []
+    const disposers: Array<() => void> = []
+
+    const mountStyles = () => {
+      if (typeof document === 'undefined' || !document.head) return
+      for (const cssPath of plugin.styles) {
+        const link = document.createElement('link')
+        link.rel = 'stylesheet'
+        link.href = pluginAssetUrl(id, generation, cssPath)
+        link.dataset.fy1Plugin = id
+        link.dataset.fy1Gen = String(generation)
+        document.head.appendChild(link)
+        styleLinks.push(link)
+      }
+    }
+
+    const cleanupPartial = () => {
+      for (const dispose of disposers.splice(0)) {
+        try { dispose() } catch { /* Ignore cleanup errors. */ }
+      }
+      for (const link of styleLinks.splice(0)) {
+        try { link.remove() } catch { /* Ignore DOM removal errors. */ }
+      }
+    }
+
+    try {
+      let mod: PluginFrontendModule = { activate: () => {} }
+      if (plugin.hasFrontend && plugin.frontendEntry) {
+        const url = pluginAssetUrl(id, generation, plugin.frontendEntry)
+        const imported = await this.importer(url) as Partial<PluginFrontendModule> & { default?: Partial<PluginFrontendModule> }
+        // Guard against stale async imports finishing after a newer reload/disable.
+        if (this.loadingGen.get(id) !== generation || this.runtime.safeMode) {
+          cleanupPartial()
+          return
+        }
+        const candidate = typeof imported?.activate === 'function' ? imported : imported?.default
+        if (!candidate || typeof candidate.activate !== 'function') {
+          throw new Error('前端入口未导出 activate(ctx) 函数')
+        }
+        mod = candidate as PluginFrontendModule
+      }
+
+      if (this.loadingGen.get(id) !== generation || this.runtime.safeMode) {
+        cleanupPartial()
+        return
+      }
+
+      mountStyles()
+      const ctx = this.createFrontendContext(plugin, disposers)
+      await mod.activate(ctx)
+
+      if (this.loadingGen.get(id) !== generation || this.runtime.safeMode) {
+        try { await mod.deactivate?.() } catch { /* Ignore stale deactivate error. */ }
+        cleanupPartial()
+        return
+      }
+
+      this.mounted.set(id, { pluginId: id, generation, module: mod, disposers, styleLinks })
+      this.reloading.delete(id)
+      this.notify()
+    } catch (error) {
+      cleanupPartial()
+      if (this.loadingGen.get(id) === generation) {
+        this.frontendErrors.set(id, error instanceof Error ? error.message : String(error))
+        this.reloading.delete(id)
+        this.notify()
+      }
+    }
+  }
+
+  private unmountFrontend(pluginId: string): void {
+    this.loadingGen.delete(pluginId)
+    const entry = this.mounted.get(pluginId)
+    if (!entry) return
+    this.mounted.delete(pluginId)
+    try {
+      void Promise.resolve(entry.module.deactivate?.()).catch(() => {})
+    } catch { /* Isolate plugin deactivate errors. */ }
+    for (const dispose of entry.disposers) {
+      try { dispose() } catch { /* Isolate slot cleanup errors. */ }
+    }
+    for (const link of entry.styleLinks) {
+      try { link.remove() } catch { /* Ignore DOM removal errors. */ }
+    }
+    this.eventListeners.delete(pluginId)
+  }
+
+  private createFrontendContext(plugin: PluginSummary, disposers: Array<() => void>): PluginFrontendContext {
+    const { id: pluginId, version, generation } = plugin
+
+    const register = <T extends { pluginId: string; key: string }>(
+      getList: () => T[],
+      setList: (next: T[]) => void,
+      item: T,
+    ): (() => void) => {
+      const next = getList().filter(existing => existing.key !== item.key)
+      next.push(item)
+      setList(next)
+      this.notify()
+      let active = true
+      const release = () => {
+        if (!active) return
+        active = false
+        setList(getList().filter(existing => existing !== item))
+        this.notify()
+      }
+      disposers.push(release)
+      return release
+    }
+
+    const ui: Record<string, unknown> = {
+      Icon,
+      Segmented,
+      Switch,
+      ErrorText,
+      ErrorDetailsButton,
+      useErrorState,
+      InlineConfirm,
+      InlineConfirmButtons,
+      ReadError,
+      LaneLine,
+      TaskFormButtons,
+      startsOnSubmit,
+      useSlidingIndicator,
+      useRemembered,
+      remember,
+      useDouyu,
+      accountName,
+      useTaskActions,
+      displayError,
+      errorDetails,
+      resolveDouyuRoom: (input: string) => apiClient.resolveDouyuRoom(input),
+      motion: {
+        applyScrollOffsets,
+        canAnimateElement,
+        cancelSlotGhost,
+        cloneVisualSubtree,
+        EASE_EXIT,
+        EASE_OUT,
+        scheduleSlotGhost,
+      },
+      ...this.extraUiKit,
+    }
+
+    return {
+      pluginId,
+      version,
+      generation,
+      invoke: <TResult = unknown>(method: string, args?: unknown): Promise<PluginCallResult<TResult>> =>
+        apiClient.feature('pluginInvoke', { pluginId, method, args }) as Promise<PluginCallResult<TResult>>,
+      subscribe: (topic: string, listener: (data: unknown) => void): (() => void) => {
+        let byTopic = this.eventListeners.get(pluginId)
+        if (!byTopic) {
+          byTopic = new Map()
+          this.eventListeners.set(pluginId, byTopic)
+        }
+        let set = byTopic.get(topic)
+        if (!set) {
+          set = new Set()
+          byTopic.set(topic, set)
+        }
+        set.add(listener)
+        const off = () => { set?.delete(listener) }
+        disposers.push(off)
+        return off
+      },
+      slots: {
+        registerSettingsSection: (contribution) => register(
+          () => this.settingsSections,
+          (next) => { this.settingsSections = next },
+          { pluginId, generation, key: `${pluginId}:${contribution.id}`, contribution },
+        ),
+        registerAccountSubTab: (contribution) => register(
+          () => this.accountSubTabs,
+          (next) => { this.accountSubTabs = next },
+          { pluginId, generation, key: `${pluginId}:${contribution.platform}:${contribution.id}`, contribution },
+        ),
+        registerPlayerDockAction: (contribution) => register(
+          () => this.playerDockActions,
+          (next) => { this.playerDockActions = next },
+          { pluginId, generation, key: `${pluginId}:${contribution.id}`, contribution },
+        ),
+        registerChatHeaderAction: (contribution) => register(
+          () => this.chatHeaderActions,
+          (next) => { this.chatHeaderActions = next },
+          { pluginId, generation, key: `${pluginId}:${contribution.id}`, contribution },
+        ),
+        registerPlayerOverlay: (contribution) => register(
+          () => this.playerOverlays,
+          (next) => { this.playerOverlays = next },
+          { pluginId, generation, key: `${pluginId}:${contribution.id}`, contribution },
+        ),
+      },
+      ui,
+    }
+  }
+
+  private dispatchPluginEvent(payload: PluginEventPayload): void {
+    const byTopic = this.eventListeners.get(payload.pluginId)
+    const set = byTopic?.get(payload.topic)
+    if (!set) return
+    for (const listener of [...set]) {
+      try { listener(payload.data) } catch { /* Isolate subscriber failure. */ }
+    }
+  }
+
+  private notify(): void {
+    this.version += 1
+    this.cachedSnapshot = null
+    for (const listener of [...this.listeners]) {
+      try { listener() } catch { /* Isolate store listener errors. */ }
+    }
+  }
+}
+
+export function pluginAssetUrl(pluginId: string, generation: number, relativePath: string): string {
+  const encodedPath = relativePath.split('/').map(encodeURIComponent).join('/')
+  return `app://app/plugins/${encodeURIComponent(pluginId)}/${generation}/${encodedPath}`
+}
+
+export const DEFAULT_DOCK_SLOT_STATE: PluginDockSlotState = {
+  visible: true,
+  retain: false,
+  busy: false,
+  canClose: true,
+}
+
+export const pluginHost = new RendererPluginHost()
+
+export function usePluginHost(): PluginHostViewSnapshot {
+  return useSyncExternalStore(pluginHost.subscribe, pluginHost.getSnapshot, pluginHost.getSnapshot)
+}

@@ -87,7 +87,7 @@ import { StartupUpdatePrompt } from './about/AppUpdate'
 import { displayMediaInput } from '../core/mediaInput'
 import { isRtmpScheme } from '../core/rtmpUrl'
 import { useDouyuLottery } from './douyu/douyuLottery'
-import { GiftPanel } from './douyu/GiftPanel'
+import { usePlayerDockSlots } from './plugins/PlayerDockSlots'
 import { usePlatformRoomActivities } from './PlatformRoomActivities'
 import { OnboardingTour } from './OnboardingTour'
 import { useOnboarding } from './useOnboarding'
@@ -245,19 +245,21 @@ export function shouldKeepParkedVideoLive(input: {
 export function Studio({ windowMode = 'single' }: { windowMode?: WindowMode } = {}): React.ReactNode {
   const session = useSession()
   const [settingsAt, setSettingsAt] = useState<SettingsTarget | null>(null)
-  const [giftOpen, setGiftOpen] = useState(false)
-  const giftBusyRef = useRef(false)
+  const pluginDockGuardRef = useRef<{ isBusy: () => boolean; closeOpenPanels: () => boolean }>({
+    isBusy: () => false,
+    closeOpenPanels: () => true,
+  })
   const feedbackFocusRef = useRef(0)
   const splitWindow = windowMode === 'split'
   const handleSourceAttaching = useCallback(() => {
     if (splitWindow) void apiClient.feature('presentPlayerWindow', undefined)
   }, [splitWindow])
   const openSettingsTarget = useCallback((target: SettingsTarget) => {
-    if (giftBusyRef.current) {
-      session.notice('info', '正在赠送礼物，请等待结果返回后再打开设置')
+    if (pluginDockGuardRef.current.isBusy()) {
+      session.notice('info', '插件操作正在进行，请等待结果返回后再打开设置')
       return
     }
-    setGiftOpen(false)
+    pluginDockGuardRef.current.closeOpenPanels()
     setSettingsAt(target)
   }, [session])
   const openFeedback = useCallback((trigger?: FeedbackTrigger) => {
@@ -279,7 +281,7 @@ export function Studio({ windowMode = 'single' }: { windowMode?: WindowMode } = 
     }
     setSettingsAt((current) => {
       const resolved = next(current)
-      if (resolved !== null && giftBusyRef.current) return current
+      if (resolved !== null && pluginDockGuardRef.current.isBusy()) return current
       return resolved
     })
   }, [openSettingsTarget])
@@ -294,9 +296,7 @@ export function Studio({ windowMode = 'single' }: { windowMode?: WindowMode } = 
                   <StudioView
                     settingsAt={settingsAt}
                     setSettingsAt={guardedSetSettingsAt}
-                    giftOpen={giftOpen}
-                    setGiftOpen={setGiftOpen}
-                    giftBusyRef={giftBusyRef}
+                    pluginDockGuardRef={pluginDockGuardRef}
                     windowMode={windowMode}
                   />
                 </DouyinComposerProvider>
@@ -309,12 +309,10 @@ export function Studio({ windowMode = 'single' }: { windowMode?: WindowMode } = 
   )
 }
 
-function StudioView({ settingsAt, setSettingsAt, giftOpen, setGiftOpen, giftBusyRef, windowMode }: {
+function StudioView({ settingsAt, setSettingsAt, pluginDockGuardRef, windowMode }: {
   settingsAt: SettingsTarget | null
   setSettingsAt: React.Dispatch<React.SetStateAction<SettingsTarget | null>>
-  giftOpen: boolean
-  setGiftOpen: React.Dispatch<React.SetStateAction<boolean>>
-  giftBusyRef: React.MutableRefObject<boolean>
+  pluginDockGuardRef: React.MutableRefObject<{ isBusy: () => boolean; closeOpenPanels: () => boolean }>
   windowMode: WindowMode
 }): React.ReactNode {
   const splitWindow = windowMode === 'split'
@@ -365,28 +363,39 @@ function StudioView({ settingsAt, setSettingsAt, giftOpen, setGiftOpen, giftBusy
   const searchOpen = searchTarget !== undefined
   const [browserImportOpen, setBrowserImportOpen] = useState(false)
   const [tuning, setTuning] = useState(false)
-  const [giftBusy, setGiftBusy] = useState(false)
-  const [giftHasReceipt, setGiftHasReceipt] = useState(false)
-  const handleGiftBusyChange = useCallback((busy: boolean) => {
-    giftBusyRef.current = busy
-    setGiftBusy(busy)
-  }, [giftBusyRef])
   // The gear reopens 设置 where it was left; links that name a section go there.
-  const openSettings = useCallback((section?: SettingsSection, account?: SettingsTarget['account']) => {
-    setSettingsAt({ section: section ?? remembered<SettingsSection>('settings:section') ?? 'general', ...(account ? { account } : {}) })
+  const openSettings = useCallback((section?: SettingsSection, account?: SettingsTarget['account'], accountSubTab?: string) => {
+    setSettingsAt({
+      section: section ?? remembered<SettingsSection>('settings:section') ?? 'general',
+      ...(account ? { account } : {}),
+      ...(accountSubTab ? { accountSubTab } : {}),
+    })
   }, [setSettingsAt])
+  const playerPluginContext = useMemo(() => ({
+    chatRoom: chatRoom ?? null,
+    douyuRoom,
+    danmakuConnected: snapshot.danmaku.connected,
+  }), [chatRoom, douyuRoom, snapshot.danmaku.connected])
+  const pluginDockSlots = usePlayerDockSlots({
+    player: playerPluginContext,
+    onBeforeOpenPanel: () => setTuning(false),
+    openSettings: (section, target) => openSettings(
+      section as SettingsSection | undefined,
+      target?.account as SettingsTarget['account'] | undefined,
+      target?.subTab,
+    ),
+    notify: (kind, text) => { session.notice(kind, text) },
+  })
+  pluginDockGuardRef.current = {
+    isBusy: pluginDockSlots.isAnyBusy,
+    closeOpenPanels: pluginDockSlots.closeOpenPanels,
+  }
+  const pluginDockOpen = pluginDockSlots.isAnyOpen()
   useLayoutEffect(() => {
-    if (settingsAt !== null && !giftBusyRef.current && giftOpen) {
-      setGiftOpen(false)
+    if (settingsAt !== null && !pluginDockSlots.isAnyBusy() && pluginDockOpen) {
+      pluginDockSlots.closeOpenPanels()
     }
-  }, [settingsAt, giftOpen, setGiftOpen, giftBusyRef])
-  useEffect(() => {
-    // Keep GiftPanel mounted while a gift is in flight or displaying a receipt so disconnecting
-    // the danmaku room never drops the final submission/confirmation summary.
-    if (!douyuRoom && !giftBusy && !giftHasReceipt) {
-      setGiftOpen(false)
-    }
-  }, [douyuRoom, giftBusy, giftHasReceipt, setGiftOpen])
+  }, [settingsAt, pluginDockOpen, pluginDockSlots])
   const [framing, setFraming] = useState(false)
   const [previewHidden, setPreviewHidden] = useState(false)
   const [previewPlaced, setPreviewPlaced] = useState(() => loadPreviewWindow() !== null)
@@ -555,7 +564,7 @@ function StudioView({ settingsAt, setSettingsAt, giftOpen, setGiftOpen, giftBusy
     closeCameraFramingForTour,
     openStartWindow: openStartWindowAsync,
   })
-  const tourPaused = embeddedLogin !== null || browserImportOpen || favorites || searchOpen || settingsAt !== null || addingStream || giftOpen
+  const tourPaused = embeddedLogin !== null || browserImportOpen || favorites || searchOpen || settingsAt !== null || addingStream || pluginDockOpen
     || (scheduleOpen && onboarding.step?.dialogLabel !== '赛程')
     || (framing && onboarding.step?.dialogLabel !== '摄像头小窗')
 
@@ -593,8 +602,8 @@ function StudioView({ settingsAt, setSettingsAt, giftOpen, setGiftOpen, giftBusy
     }
   }, [])
 
-  const overlayOpen = embeddedLogin !== null || browserImportOpen || intakeBlocking || favorites || searchOpen || scheduleOpen || settingsAt !== null || framing || tuning || giftOpen || addingStream || onboarding.active
-  const busyChrome = empty || draggingDrawerExpand || favorites || searchOpen || browserImportOpen || intakeBlocking || tuning || giftOpen || settingsAt !== null || addingStream || scheduleOpen || onChrome || topbarExpandFocused || switchingQuality || embeddedLogin !== null || onboarding.forceChromeVisible
+  const overlayOpen = embeddedLogin !== null || browserImportOpen || intakeBlocking || favorites || searchOpen || scheduleOpen || settingsAt !== null || framing || tuning || pluginDockOpen || addingStream || onboarding.active
+  const busyChrome = empty || draggingDrawerExpand || favorites || searchOpen || browserImportOpen || intakeBlocking || tuning || pluginDockOpen || settingsAt !== null || addingStream || scheduleOpen || onChrome || topbarExpandFocused || switchingQuality || embeddedLogin !== null || onboarding.forceChromeVisible
   const autoSyncRunning = snapshot.autoSync.phase !== 'idle' && snapshot.autoSync.phase !== 'done' && snapshot.autoSync.phase !== 'failed'
   const alignWorking = autoSyncRunning || session.offsetBusy || snapshot.manualNudging || snapshot.liveSyncingForAlign
   const chrome = useOverlayVisibility(3200, !snapshot.playing || busyChrome, alignWorking)
@@ -2048,34 +2057,15 @@ function StudioView({ settingsAt, setSettingsAt, giftOpen, setGiftOpen, giftBusy
                 />
                 <PipButton />
                 <CastButton />
-                {douyuRoom && (
-                  <button
-                    type="button"
-                    className={`icon-btn dock-gift-btn${giftOpen ? ' is-open' : ''}`}
-                    aria-expanded={giftOpen}
-                    aria-label="礼物"
-                    title={giftOpen ? (giftBusy ? '正在赠送礼物' : '关闭礼物面板') : '赠送斗鱼礼物'}
-                    onClick={() => {
-                      if (giftOpen) {
-                        if (!giftBusyRef.current) setGiftOpen(false)
-                        return
-                      }
-                      setTuning(false)
-                      setGiftOpen(true)
-                    }}
-                  >
-                    <Icon name="gift" />
-                  </button>
-                )}
+                {pluginDockSlots.buttons}
                 <DanmakuSwitch
                   tuningOpen={tuning}
                   onTune={() => {
-                    if (!tuning && giftOpen) {
-                      if (giftBusyRef.current) {
-                        session.notice('info', '正在赠送礼物，请等待结果返回后再切换面板')
+                    if (!tuning && pluginDockSlots.isAnyOpen()) {
+                      if (!pluginDockSlots.closeOpenPanels()) {
+                        session.notice('info', '插件操作正在进行，请等待结果返回后再切换面板')
                         return
                       }
-                      setGiftOpen(false)
                     }
                     setTuning((open) => !open)
                   }}
@@ -2089,15 +2079,7 @@ function StudioView({ settingsAt, setSettingsAt, giftOpen, setGiftOpen, giftBusy
           </footer>
 
           {tuning && <DanmakuPanel stageRef={primary} onClose={() => setTuning(false)} />}
-          {giftOpen && (douyuRoom || giftBusy || giftHasReceipt) && (
-            <GiftPanel
-              room={douyuRoom ?? ''}
-              onClose={() => { if (!giftBusyRef.current) setGiftOpen(false) }}
-              onOpenSettings={openSettings}
-              onBusyChange={handleGiftBusyChange}
-              onReceiptChange={setGiftHasReceipt}
-            />
-          )}
+          {pluginDockSlots.panels}
           {intake && (
             <Intake
               onClose={closeIntake}

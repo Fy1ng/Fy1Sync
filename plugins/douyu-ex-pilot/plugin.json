@@ -1,0 +1,12 @@
+{
+  "schemaVersion": 1,
+  "apiVersion": 1,
+  "id": "fy1.douyu-ex-pilot",
+  "name": "DouyuEx 增强试点",
+  "version": "0.1.0",
+  "description": "将斗鱼批量任务、背包、粉丝牌与播放器送礼面板独立为外部开放插件",
+  "author": "Fy1Sync",
+  "backend": "backend.mjs",
+  "frontend": "frontend.mjs",
+  "styles": ["styles.css"]
+}

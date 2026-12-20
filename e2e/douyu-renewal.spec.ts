@@ -1,9 +1,10 @@
 import { test } from '@playwright/test'
 import { expect, launchApplication, visibleE2eWindows } from './electron'
-import { openDouyuTab, openPlayer, setCheckedByLabel } from './helpers'
+import { installPilotPluginInUi, openDouyuTab, openPlayer, pilotPluginBuilt, setCheckedByLabel } from './helpers'
 
 test('续牌赠送先预览再确认, 库存变化与未知回执停止余下操作', async ({}, testInfo) => {
   test.skip(!visibleE2eWindows, '续牌写操作需要真实窗口 foreground 所有权; 隐藏模式不抢占系统焦点, 设置 STREAM_SYNC_E2E_VISIBLE=1')
+  test.skip(!pilotPluginBuilt(), '需要先运行 npm run build:plugins')
   test.setTimeout(90_000)
   const running = await launchApplication('douyu-renewal')
   const donations = () => running.application.evaluate(() => {
@@ -28,6 +29,7 @@ test('续牌赠送先预览再确认, 库存变化与未知回执停止余下操
     })
     await setFixture(3, 'receipt-received')
     await openPlayer(running.page)
+    await installPilotPluginInUi(running.page, running.application, 'package')
     const tools = await openDouyuTab(running.page, '账号')
     const account = tools.getByRole('group', { name: '斗鱼账号 默认账号', exact: true })
     await account.getByRole('button', { name: '登录', exact: true }).click()

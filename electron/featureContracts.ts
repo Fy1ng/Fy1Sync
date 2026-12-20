@@ -18,6 +18,7 @@ import type { BilibiliEmoteCatalog } from '../server/platforms/bilibiliEmotes'
 import type { BilibiliRoomSnapshot, BilibiliWatchEvidenceStatus } from '../server/platforms/bilibiliRoomInsights'
 import type { DouyinLotterySnapshot, DouyinLotteryTarget } from '../src/core/douyinLottery'
 import { WORKSPACE_METHODS, type WorkspaceMethods } from './workspaceContracts'
+import { PLUGIN_METHODS, type PluginMethods } from './pluginContracts'
 import type { ClientToServerMessage } from '../sync-relay/protocol'
 import type { PeerSyncTransportStatus } from './peerSyncService'
 import type { ChatPopoutWindowState, WindowState } from './contracts'
@@ -84,7 +85,7 @@ export interface SavedRoomMetadata {
 }
 export type SaveRoomInput = Pick<SavedRoom, 'role' | 'input' | 'platform' | 'label' | 'headers'>
 
-export interface FeatureMethods extends BackendMethods, BilibiliLotteryMethods, WorkspaceMethods {
+export interface FeatureMethods extends BackendMethods, BilibiliLotteryMethods, WorkspaceMethods, PluginMethods {
   getCs2Schedule: { args: { refresh?: boolean } | undefined; result: Cs2Schedule }
   /** Open the fixed Liquipedia page in the user's browser for manual IP verification. */
   openLiquipediaVerification: { args: undefined; result: { opened: true } }
@@ -189,6 +190,7 @@ export const FEATURE_METHODS = [
   'getOnlineUpdateState', 'setOnlineUpdateSource', 'checkOnlineUpdate', 'downloadOnlineUpdate',
   'cancelOnlineUpdate', 'applyOnlineUpdate',
   ...WORKSPACE_METHODS,
+  ...PLUGIN_METHODS,
   'peerSyncConnect', 'peerSyncSend', 'peerSyncDisconnect', 'peerSyncStatus',
   'getSecondaryPopoutWindowState', 'controlSecondaryPopoutWindow',
   'getChatPopoutWindowState', 'controlChatPopoutWindow',

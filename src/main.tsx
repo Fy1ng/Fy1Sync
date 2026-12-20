@@ -12,6 +12,7 @@ import { TooltipLayer } from './studio/TooltipLayer'
 import { installKeyboardNavModality } from './ui/keyboardNav'
 import { MONITOR_CHANNEL } from './sync/audioMonitor'
 import { DEBUG_BUILD } from './core/buildMode'
+import { pluginHost } from './plugins/pluginHost'
 import './studio/titlebar.css'
 
 const PipPage = lazy(() => import('./studio/pip/PipPage'))
@@ -82,6 +83,7 @@ function App(): React.ReactNode {
     return <PopoutBootstrap readyEvent={CHAT_POPOUT_READY_EVENT} rootId={CHAT_POPOUT_ROOT_ID} />
   }
   if (pathname === '/start') {
+    pluginHost.start()
     return (
       <SessionProvider session={sharedSession('start')}>
         <TitleBar detail="开始菜单" />
@@ -91,6 +93,7 @@ function App(): React.ReactNode {
     )
   }
   if (pathname === '/player') {
+    pluginHost.start()
     return (
       <SessionProvider session={sharedSession()}>
         <TitleBar detail="播放画面" />
@@ -99,6 +102,7 @@ function App(): React.ReactNode {
       </SessionProvider>
     )
   }
+  pluginHost.start()
   return (
     <SessionProvider session={sharedSession()}>
       <TitleBar />

@@ -89,6 +89,15 @@ export async function buildElectron(write = true, mode = 'production') {
         output: { format: 'cjs', entryFileNames: 'login-card-preload.cjs', codeSplitting: false } },
     },
   })
+  const pluginWorker = await build({
+    configFile: false, root: fileURLToPath(root), mode, ssr: { noExternal },
+    build: {
+      ssr: fileURLToPath(new URL('electron/plugins/pluginWorker.ts', root)), outDir: 'dist/electron', emptyOutDir: false,
+      minify: false, sourcemap: true, target: 'node24', write,
+      rollupOptions: { external: ['electron', /^node:/],
+        output: { format: 'cjs', entryFileNames: 'plugin-worker.cjs', codeSplitting: false } },
+    },
+  })
   if (write) {
     await cp(new URL('packaging/icon.png', root), new URL('dist/electron/icon.png', root))
     await mkdir(new URL('dist', root), { recursive: true })
@@ -98,6 +107,6 @@ export async function buildElectron(write = true, mode = 'production') {
   }
   return [...(Array.isArray(result) ? result : [result]), ...(Array.isArray(preload) ? preload : [preload]),
     ...(Array.isArray(runtime) ? runtime : [runtime]), ...(Array.isArray(bootstrap) ? bootstrap : [bootstrap]),
-    ...(Array.isArray(loginCard) ? loginCard : [loginCard])]
+    ...(Array.isArray(loginCard) ? loginCard : [loginCard]), ...(Array.isArray(pluginWorker) ? pluginWorker : [pluginWorker])]
 }
 if (process.argv[1] === fileURLToPath(import.meta.url)) await buildElectron()

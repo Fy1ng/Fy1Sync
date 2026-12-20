@@ -1,4 +1,4 @@
-import { contextBridge, ipcRenderer } from 'electron'
+import { contextBridge, ipcRenderer, webUtils } from 'electron'
 import { DEBUG_BUILD } from '../src/core/buildMode'
 import type { StreamSyncerBridge, DesktopMethod, DesktopMethods, DanmakuEvent, WindowState } from './contracts'
 import type { ApiResult } from '../src/app/apiClient'
@@ -17,7 +17,6 @@ const methods = new Set<DesktopMethod>([
   'windowControl', 'getWindowState',
   'listDouyuAccounts', 'addDouyuAccount', 'loginDouyuAccount', 'loginDouyuYubaAccount', 'activateDouyuAccount', 'logoutDouyuAccount', 'removeDouyuAccount',
   'sendDouyuMessage', 'openDouyuTaskRoom', 'getDouyinSendState', 'sendDouyinMessage', 'getHuyaSendState', 'getHuyaDanmakuColors', 'sendHuyaMessage', 'getPlatformSendState', 'getBilibiliDanmakuColors', 'setBilibiliDanmakuColor', 'sendPlatformMessage',
-  'getDouyuRenewalTargets', 'previewDouyuRenewal', 'executeDouyuRenewal', 'cancelDouyuRenewal',
   'getDouyuTasks', 'createDouyuTask', 'setDouyuTaskPolicy', 'startDouyuTask', 'pauseDouyuTask', 'removeDouyuTask', 'retainDouyuTaskRoom', 'closeDouyuTaskRoom',
   'resolveDouyuRoom', 'health', 'resolve', 'switchQuality', 'stopBuffer', 'reconnectDanmaku', 'login', 'loginStatus', 'logout',
   'getNetworkPreferences', 'setNetworkPreferences',
@@ -133,6 +132,14 @@ const bridge: StreamSyncerBridge = {
     const receive = (_event: unknown, state: EmbeddedLoginState | null) => { if (active) listener(state) }
     ipcRenderer.on('stream-syncer:embedded-login', receive)
     return () => { active = false; ipcRenderer.removeListener('stream-syncer:embedded-login', receive) }
+  },
+  getFilePath(file) {
+    try {
+      const resolved = webUtils?.getPathForFile?.(file)
+      return typeof resolved === 'string' && resolved ? resolved : null
+    } catch {
+      return null
+    }
   },
 }
 contextBridge.exposeInMainWorld('streamSyncer', Object.freeze(bridge))

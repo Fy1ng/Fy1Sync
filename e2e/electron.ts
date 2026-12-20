@@ -15,7 +15,7 @@ export const visibleE2eWindows = process.env.STREAM_SYNC_E2E_VISIBLE === '1'
 export interface RunningApplication {
   application: ElectronApplication
   page: Page
-  restart(): Promise<void>
+  restart(nextExtraArgs?: string[]): Promise<void>
   close(): Promise<void>
   setOnlineUpdateResponses(responses: Record<string, string>, fail?: boolean, statuses?: Record<string, number>): Promise<void>
 }
@@ -25,6 +25,7 @@ export async function launchApplication(label: string, options: { softwareVideo?
   strictOffline?: boolean
   windowMode?: 'single' | 'split'
   extraEnv?: Record<string, string>
+  extraArgs?: string[]
   onlineUpdates?: {
     source: OnlineUpdateSource
     responses: Record<string, string>
@@ -103,6 +104,7 @@ export async function launchApplication(label: string, options: { softwareVideo?
 
   let application: ElectronApplication | undefined
   let page: Page
+  let extraArgs = options.extraArgs ?? []
   const launch = async () => {
     const useExecutable = !strict && Boolean(process.env.STREAM_SYNC_E2E_EXECUTABLE)
     const entryArg = strict
@@ -110,7 +112,7 @@ export async function launchApplication(label: string, options: { softwareVideo?
       : path.join(process.env.STREAM_SYNC_E2E_APP_DIR || path.join(projectRoot, 'dist'), 'electron', 'main.cjs')
     application = await _electron.launch({
       ...(useExecutable ? { executablePath: process.env.STREAM_SYNC_E2E_EXECUTABLE } : {}),
-      args: [...(useExecutable ? [] : [entryArg]), '--autoplay-policy=no-user-gesture-required', '--mute-audio',
+      args: [...(useExecutable ? [] : [entryArg]), ...extraArgs, '--autoplay-policy=no-user-gesture-required', '--mute-audio',
         ...((options.softwareVideo ?? process.env.STREAM_SYNC_E2E_SOFTWARE_VIDEO === '1') ? ['--disable-accelerated-video-decode'] : [])],
       cwd: projectRoot,
       env,
@@ -135,7 +137,8 @@ export async function launchApplication(label: string, options: { softwareVideo?
       get application() { return application! },
       get page() { return page },
       setOnlineUpdateResponses,
-      async restart() {
+      async restart(nextExtraArgs?: string[]) {
+        if (nextExtraArgs !== undefined) extraArgs = nextExtraArgs
         await application!.close()
         await launch()
       },

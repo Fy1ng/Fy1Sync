@@ -3,8 +3,8 @@ import type { ElectronApplication, Page } from '@playwright/test'
 import type { ChatMessage } from '../server/danmaku/types'
 import { expect, test, visibleE2eWindows } from './electron'
 import {
-  connectDanmaku, fixturesReady, FIXTURES, invoke, loadBothFixtures, mediaTimes,
-  openDanmakuSettings, openDouyuDesk, openPlayer, openSettings, revealOverlay, setCheckedByLabel, setPlaying,
+  connectDanmaku, fixturesReady, FIXTURES, installPilotPluginInUi, invoke, loadBothFixtures, mediaTimes,
+  openDanmakuSettings, openDouyuDesk, openPlayer, openSettings, pilotPluginBuilt, revealOverlay, setCheckedByLabel, setPlaying,
 } from './helpers'
 
 test.skip(!fixturesReady(), '需要先运行 npm run fixtures')
@@ -515,8 +515,10 @@ test('禁言先检查权限, 明确确认后仅向固定房间提交一次', asy
 
 test('赠礼编辑作废预览, 确认按有效 planId 执行且未知结果不重试', async ({ page, electronApp }, testInfo) => {
   test.skip(!visibleE2eWindows, '赠礼队列需要真实窗口 foreground 所有权; 隐藏模式不抢占系统焦点, 设置 STREAM_SYNC_E2E_VISIBLE=1')
+  test.skip(!pilotPluginBuilt(), '需要先运行 npm run build:plugins')
   await installHttpFixture(electronApp)
   await prepareChat(page, electronApp)
+  await installPilotPluginInUi(page, electronApp, 'package')
   await page.evaluate(() => {
     const diagnostic = window as typeof window & { __giftRuntime?: unknown[] }
     diagnostic.__giftRuntime = []

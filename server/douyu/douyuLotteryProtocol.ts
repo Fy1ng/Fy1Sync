@@ -1,6 +1,5 @@
 import { validDouyuRoom } from '../platforms/douyuRoom'
-import { multiplyGiftMoney } from './inventoryService'
-import type { DouyuGiftCatalog } from './inventoryTypes'
+import { multiplyGiftMoney, type DouyuGiftCatalog } from './catalogReader'
 import { rewardData, rewardEnvelope, rewardId, rewardInteger } from './rewardProtocol'
 import type { DouyuLotteryActivity } from './douyuLotteryTypes'
 

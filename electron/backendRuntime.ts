@@ -7,12 +7,10 @@ import { PipManager, type PipWindowPort } from './pipManager'
 import { MediaCapture, encodeGifWithFfmpeg, saveFileAtomically, type CaptureDestinationKind, type CaptureSettings } from './mediaCapture'
 import { RecordingManager, RecordingError, type RecordingBufferSource } from './recordingManager'
 import { AppUpdateService, type AppUpdateSource } from './appUpdateService'
-import { AutomationManager, type AutomationStorage } from './automationManager'
 import type { ActivityPreferencesStore } from './activityPreferences'
 import { PrivateJsonStore } from './privateJsonStore'
 import type { DanmakuFeatures } from './danmakuFeatures'
 import type { DouyuAccountManager } from './douyuAccounts'
-import { isDouyuAccountId } from './douyuAccounts'
 import type { DouyuTaskManager } from './douyuTasks'
 import type { DanmakuRelay } from '../server/danmaku/relay'
 import { isReadOnlyDanmakuPlatform, isReadOnlyDanmakuRoom } from '../server/danmaku/types'
@@ -21,15 +19,7 @@ import type { DouyuMessageSender } from '../server/douyu/messageSender'
 import { DouyuInsightsGateway } from '../server/douyu/insightsGateway'
 import { DouyuInsightsService } from '../server/douyu/insightsService'
 import type { DouyuLiveNotification } from '../server/douyu/insightsTypes'
-import type { DouyuGiftCatalog } from '../server/douyu/inventoryTypes'
-import { DouyuCheckInActions } from '../server/douyu/checkInActions'
-import { DouyuLevelRewardActions } from '../server/douyu/levelRewardActions'
-import { DOUYU_CHECK_IN_KINDS } from '../server/douyu/automationTypes'
-import type { DouyuRenewalService } from '../server/douyu/renewalService'
-import { DouyuBackpackGateway } from '../server/douyu/backpackGateway'
-import { DouyuInventoryService } from '../server/douyu/inventoryService'
-import { DouyuGiftPurchaseGateway } from '../server/douyu/giftPurchaseGateway'
-import { DouyuGiftPlanService } from '../server/douyu/giftPlanService'
+import { readDouyuGiftCatalog, type DouyuGiftCatalog } from '../server/douyu/catalogReader'
 import type { ResolveDouyuRoom } from '../server/platforms/douyuRoom'
 import appPackage from '../package.json'
 import { HuyaOfficialStreamMatcher } from '../server/esports/huyaOfficialMatch'
@@ -71,8 +61,8 @@ export interface BackendRuntimeOptions {
   watchEnabled?: boolean
   watchGateway?: Pick<DouyuWatchGateway, 'run'>
   douyuLotteryReader?: Pick<DouyuLotteryReader, 'read'>
+  readDouyuGiftCatalog?: (room: string, signal: AbortSignal) => Promise<DouyuGiftCatalog>
   openDouyuLotteryExternal?: (url: string) => Promise<void>
-  renewal?: DouyuRenewalService
   resolveRoom: ResolveDouyuRoom
   activityPreferences: ActivityPreferencesStore
   maxExtraStreams?: number | (() => number)
@@ -182,7 +172,6 @@ export function createBackendRuntime(options: BackendRuntimeOptions) {
   const accounts = () => required(options.accounts)
   const queue = () => required(options.tasks)
   const cookieHeader = (id: string, url: string) => accounts().cookieHeader(id, url)
-  const accountReady = (id: string) => options.accounts?.activeAccountId === id && !options.accounts.isBusy(id)
   const withAccount = options.accounts ? createFeatureAccountGuard(options.accounts, lifetime.signal)
     : async <T>(_id: string, _run: (signal: AbortSignal) => T | Promise<T>): Promise<T> => { throw new FeatureApiError('not-available') }
   const streams = new StreamSessions(options.acquisition, options.maxExtraStreams)
@@ -331,48 +320,11 @@ export function createBackendRuntime(options: BackendRuntimeOptions) {
   }))
   const moderation = options.tasks ? new DouyuModeration({ proxy: options.proxy, cookieHeader,
     runExclusive: (context, run, signal) => queue().runAccountOperation(context, run, signal) }) : undefined
-  const actionDeps = { proxy: options.proxy, cookieHeader,
-    readFollowedRooms: (id: string, signal: AbortSignal) => insightsGateway.readFollowedRooms(id, signal) }
-  const checkIns = new DouyuCheckInActions(actionDeps)
-  const rewards = new DouyuLevelRewardActions(actionDeps)
-  let automationStore: PrivateJsonStore<AutomationStorage> | undefined
-  let automations: AutomationManager | undefined
-  if (options.tasks) {
-    try {
-      automationStore = new PrivateJsonStore<AutomationStorage>(options.userDataDir, 'douyu/automations.json')
-      automations = new AutomationManager({ queue: options.tasks,
-        load: () => automationStore!.load(), save: value => automationStore!.save(value),
-        run: (request, signal) => (DOUYU_CHECK_IN_KINDS as readonly string[]).includes(request.kind)
-          ? checkIns.run(request, signal) : rewards.run(request, signal),
-        forget: id => { checkIns.forget(id); rewards.forget(id) },
-      })
-    } catch (error) {
-      const backup = automationStore?.quarantineCorrupt() ?? null
-      options.onDiagnostic?.('douyu-automations-recovered', error, { backup })
-      try {
-        automations = new AutomationManager({
-          queue: options.tasks,
-          load: () => undefined,
-          save: value => {
-            if (!automationStore) throw new Error('automation-store-unavailable')
-            automationStore.save(value)
-          },
-          run: (request, signal) => (DOUYU_CHECK_IN_KINDS as readonly string[]).includes(request.kind)
-            ? checkIns.run(request, signal) : rewards.run(request, signal),
-          forget: id => { checkIns.forget(id); rewards.forget(id) },
-        })
-      } catch {
-        automations = undefined
-      }
-    }
-  }
-  const backpack = new DouyuBackpackGateway({ proxy: options.proxy, cookieHeader })
-  const purchase = new DouyuGiftPurchaseGateway({ proxy: options.proxy, cookieHeader }, async (id, room, signal) => {
-    const state = await required(options.sender).inspect(id, room, signal, 'balance')
-    return { uid: state.uid, checkedAt: state.checkedAt, balances: { YUCHI: state.balance.gold, YUWAN: state.balance.silver } }
-  })
+  const loadGiftCatalog = options.readDouyuGiftCatalog
+    ?? ((target: string, signal: AbortSignal) => readDouyuGiftCatalog(target, { proxy: options.proxy }, signal))
   const lottery = new DouyuLotteryService(options.douyuLotteryReader ?? new DouyuLotteryReader({
-    proxy: options.proxy, readCatalog: (target, signal) => purchase.readCatalog(target, signal),
+    proxy: options.proxy,
+    readCatalog: loadGiftCatalog,
   }))
   const catalogFlights = new Map<string, Promise<DouyuGiftCatalog>>()
   const catalogAttempts = new Map<string, number>()
@@ -380,7 +332,7 @@ export function createBackendRuntime(options: BackendRuntimeOptions) {
     const existing = catalogFlights.get(room)
     if (existing) return existing
     if (catalogFlights.size >= 4) return Promise.reject(new FeatureApiError('busy'))
-    const work = purchase.readCatalog(room, lifetime.signal).then(catalog => {
+    const work = loadGiftCatalog(room, lifetime.signal).then(catalog => {
       if (!lifetime.signal.aborted) insights.setRoomGiftPrices(room, catalog.items.flatMap(item => item.unitPrice?.currency === 'YUCHI'
         ? [{ kind: 'gift' as const, id: item.giftId, amountMinor: item.unitPrice.amountMinor, currency: 'YUCHI' as const,
           checkedAt: catalog.checkedAt, source: 'https://gift.douyucdn.cn/api/gift/v5/web/list' }] : []))
@@ -389,8 +341,6 @@ export function createBackendRuntime(options: BackendRuntimeOptions) {
     catalogFlights.set(room, work)
     return work
   }
-  const inventory = options.tasks ? new DouyuInventoryService({ gateway: backpack, tasks: options.tasks, accountReady, resolveRoom: options.resolveRoom }) : undefined
-  const gifts = options.tasks ? new DouyuGiftPlanService({ gateway: backpack, purchase, tasks: options.tasks, accountReady, resolveRoom: options.resolveRoom }) : undefined
   api.register(createDanmakuHandlers({
     features: options.danmaku,
     moderation,
@@ -585,47 +535,8 @@ export function createBackendRuntime(options: BackendRuntimeOptions) {
       const value = fields(args, ['id'])
       return captureChanged(() => recording.discardJob(string(value.id, 128), context.senderId))
     },
-    getDouyuAutomations: args => { noArgs(args); return required(automations).snapshot() },
-    createDouyuAutomation: args => {
-      if (!args || !isDouyuAccountId(args.accountId) || !accounts().hasAccount(args.accountId)) throw new FeatureApiError('invalid-arguments')
-      return required(automations).create(args)
-    },
-    startDouyuAutomation: args => {
-      const id = string(fields(args, ['id']).id, 128)
-      const task = required(automations).snapshot().tasks.find(item => item.id === id)
-      if (!task) throw new FeatureApiError('not-found')
-      return withAccount(task.accountId, () => required(automations).start(id))
-    },
-    pauseDouyuAutomation: args => required(automations).pause(string(fields(args, ['id']).id, 128)),
-    removeDouyuAutomation: args => required(automations).remove(string(fields(args, ['id']).id, 128)),
     getDouyuActivityOptions: args => { noArgs(args); return options.activityPreferences.get() },
     setDouyuActivityOptions: args => options.activityPreferences.set(args),
-    previewDouyuRenewalEqual: args => {
-      fields(args, ['accountId', 'rooms']); const id = account(args.accountId)
-      return withAccount(id, () => required(options.renewal).previewEqual(id, args.rooms))
-    },
-    getDouyuInventory: args => {
-      fields(args, ['accountId'], ['room', 'refresh']); const id = account(args.accountId)
-      if (args.refresh !== undefined && typeof args.refresh !== 'boolean') throw new FeatureApiError('invalid-arguments')
-      const target = args.room === undefined ? queue().snapshot().currentRoom : room(args.room)
-      if (!target) throw new FeatureApiError('invalid-arguments')
-      return withAccount(id, () => readCache.read('inventory', id, target, args.refresh, () => required(inventory).read(id, target)))
-    },
-    getDouyuGiftCatalog: async args => {
-      const catalog = await readCatalog(room(fields(args, ['room']).room))
-      // YUCHI catalog units are nominal fish-fin units. Do not relabel them as cash cost.
-      return catalog
-    },
-    previewDouyuInventoryGift: args => {
-      fields(args, ['accountId', 'input']); const id = account(args.accountId)
-      return withAccount(id, () => required(gifts).previewInventory(id, args.input))
-    },
-    previewDouyuPurchaseGift: args => {
-      fields(args, ['accountId', 'input']); const id = account(args.accountId)
-      return withAccount(id, () => required(gifts).previewPurchase(id, args.input))
-    },
-    executeDouyuGiftPlan: args => required(gifts).execute(string(fields(args, ['planId']).planId, 128)),
-    cancelDouyuGiftPlan: args => required(gifts).cancel(string(fields(args, ['planId']).planId, 128)),
     getCastState: args => {
       noArgs(args)
       const manager = required(cast)
@@ -686,7 +597,6 @@ export function createBackendRuntime(options: BackendRuntimeOptions) {
     if (pipOwner !== null && pipOwner !== current) watch.releaseSender(pipOwner)
     pipOwner = current
   }))
-  if (automations) releases.push(automations.subscribe(data => api.publish({ topic: 'automations', data })))
   releases.push(options.relay.observe(event => {
     // Other platforms never enter Douyu delivery tracking, history, catalogs or statistics.
     if (isReadOnlyDanmakuPlatform(event.platform)) return
@@ -736,7 +646,6 @@ export function createBackendRuntime(options: BackendRuntimeOptions) {
     let previous = options.accounts.activeAccountId
     releases.push(options.accounts.subscribe(event => {
       if (event.type === 'invalidated' || event.type === 'removed') watch.invalidateAccount(event.accountId)
-      if (event.type === 'removed') automations?.removeAccount(event.accountId)
       refreshActiveLogin()
       readCache.invalidate()
       const next = options.accounts!.activeAccountId
@@ -744,14 +653,13 @@ export function createBackendRuntime(options: BackendRuntimeOptions) {
       if (invalidated) {
         options.danmaku.deliveries.cancelAccount(invalidated)
         options.sender?.invalidateAccount(invalidated)
-        insights.invalidateAccount(invalidated); automations?.invalidateAccount(invalidated)
-        gifts?.invalidate(invalidated); inventory?.invalidate(invalidated)
+        insights.invalidateAccount(invalidated)
       }
       previous = next
     }))
   }
   return {
-    api, streams, pip, capture, automations, insights, watch, roomImages, searchImages: liveSearch.images,
+    api, streams, pip, capture, insights, insightsGateway, watch, roomImages, searchImages: liveSearch.images,
     stopCasting: (): Promise<void> => cast ? cast.stop().then(() => undefined) : Promise.resolve(),
     observeFixtureLotteryConnection: (target: string, connected: boolean) => lottery.connection(target, connected),
     observeFixture: (message: Parameters<DanmakuFeatures['observe']>[0]) => {
@@ -769,7 +677,7 @@ export function createBackendRuntime(options: BackendRuntimeOptions) {
       if (!options.gatewayCoordinator) gatewayCoordinator.dispose()
       readCache.invalidate()
       for (const release of releases) release()
-      pip.dispose(); automations?.dispose(); gifts?.dispose(); inventory?.dispose(); insights.dispose(); update.dispose()
+      pip.dispose(); insights.dispose(); update.dispose()
       api.dispose()
       await Promise.all([capture.dispose(), streams.dispose(), esports.dispose(), huyaOfficial.dispose(), cast?.dispose() ?? Promise.resolve()])
     },
@@ -837,5 +745,4 @@ function string(value: unknown, limit: number): string {
   return value
 }
 function streamId(value: unknown): StreamId { if (!isStreamId(value)) throw new FeatureApiError('invalid-arguments'); return value }
-function account(value: unknown): string { if (!isDouyuAccountId(value)) throw new FeatureApiError('invalid-arguments'); return value }
 function room(value: unknown): string { if (typeof value !== 'string' || !/^[1-9][0-9]{0,11}$/.test(value)) throw new FeatureApiError('invalid-arguments'); return value }

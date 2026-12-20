@@ -4,8 +4,6 @@ import type { StreamSyncerBridge } from '../../../electron/contracts'
 import type { DouyuAccountsSnapshot, DouyuTasksSnapshot } from '../../../server/douyu/types'
 import { LaneLine } from './DouyuDesk'
 import { useDouyu } from './useDouyu'
-import { useGiftPlan } from './giftPlan'
-import { GiftPlanView } from './GiftPlanView'
 import { displayError } from '../../core/errorDetails'
 
 const accounts: DouyuAccountsSnapshot = { revision: 0, activeAccountId: null, accounts: [] }
@@ -82,16 +80,5 @@ describe('operation-owned error fields', () => {
     expect(complete).toBe(false)
     expect(result.current.accounts).toEqual(snapshot)
     expect(result.current.accountLane.errorDetail).toEqual({ code: 'login-incomplete', loggedIn: false })
-  })
-
-  it('retains every failed gift preview field in the shared gift state', async () => {
-    const { result } = renderHook(() => useGiftPlan('a1'))
-    await act(async () => {
-      await result.current.preview(async () => ({ ok: false, code: 'PREVIEW_503', message: '处理失败', detail: { status: 503, traceId: 'gift-preview', token: 'private-session' } }), (_value): _value is never => false)
-    })
-    expect(result.current.errorDetail).toEqual({ ok: false, code: 'PREVIEW_503', message: '处理失败', detail: { status: 503, traceId: 'gift-preview', token: '[redacted]' } })
-    render(<GiftPlanView gift={result.current} accountId="a1" accountLabel="主号" authorizedRoom="100" ready inventory={null} />)
-    fireEvent.click(screen.getByRole('button', { name: '查看原始错误' }))
-    expect(fields(screen.getByRole('region', { name: '原始错误信息' }))).toMatchObject({ code: 'PREVIEW_503', detail: { traceId: 'gift-preview' } })
   })
 })

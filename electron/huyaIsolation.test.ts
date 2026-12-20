@@ -8,7 +8,6 @@ import { ActivityPreferencesStore } from './activityPreferences'
 import { DanmakuRelay } from '../server/danmaku/relay'
 import type { ChatMessage, DanmakuClientEvents } from '../server/danmaku/types'
 import { DouyuInsightsService } from '../server/douyu/insightsService'
-import { DouyuGiftPurchaseGateway } from '../server/douyu/giftPurchaseGateway'
 import { resolveConfig } from '../server/config'
 
 const message: ChatMessage = {
@@ -29,9 +28,10 @@ describe('Huya cannot enter Douyu-only features', () => {
     const insightsObserve = vi.spyOn(DouyuInsightsService.prototype, 'observe')
     const signal = vi.spyOn(DouyuInsightsService.prototype, 'signal')
     const connection = vi.spyOn(DouyuInsightsService.prototype, 'connection')
-    const catalog = vi.spyOn(DouyuGiftPurchaseGateway.prototype, 'readCatalog').mockRejectedValue(new Error('offline fixture'))
+    const catalog = vi.fn().mockRejectedValue(new Error('offline fixture'))
     const options = {
       userDataDir: root, proxy: resolveConfig({}).proxy, relay, danmaku,
+      readDouyuGiftCatalog: catalog,
       acquisition: { subscribe: () => () => {}, describe: () => null },
       resolveRoom: async (room: string) => ({ ok: true, identity: { room, inputRoom: room } }),
       activityPreferences: new ActivityPreferencesStore({ load: () => undefined, save() {} }),

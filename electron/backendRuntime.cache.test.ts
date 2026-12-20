@@ -8,9 +8,7 @@ import { ActivityPreferencesStore } from './activityPreferences'
 import type { SavedRoom } from './featureContracts'
 import { DanmakuRelay } from '../server/danmaku/relay'
 import { DouyuInsightsGateway } from '../server/douyu/insightsGateway'
-import { DouyuInventoryService } from '../server/douyu/inventoryService'
 import type { DouyuFollowedRooms, DouyuWatchTime } from '../server/douyu/insightsTypes'
-import type { DouyuInventorySnapshot } from '../server/douyu/inventoryTypes'
 import type { DouyuTasksSnapshot } from '../server/douyu/types'
 import { resolveConfig } from '../server/config'
 import { LiquipediaRateLimit } from '../server/esports/liquipediaRateLimit'
@@ -47,16 +45,12 @@ function fixture() {
       return () => { taskListeners.delete(listener) }
     },
   }
-  let followedRevision = 0, inventoryRevision = 0, watchRevision = 0
+  let followedRevision = 0, watchRevision = 0
   const followed = vi.spyOn(DouyuInsightsGateway.prototype, 'readFollowedRooms').mockImplementation(async accountId => ({
     accountId, checkedAt: ++followedRevision, coverage: 'all-pages', pageCount: 1, rooms: [], reason: null,
   }))
   const watch = vi.spyOn(DouyuInsightsGateway.prototype, 'readWatchTime').mockImplementation(async (accountId, room) => ({
     accountId, room, checkedAt: ++watchRevision, seconds: watchRevision, source: 'douyu-today-watch',
-  }))
-  const inventory = vi.spyOn(DouyuInventoryService.prototype, 'read').mockImplementation(async (accountId, room) => ({
-    accountId, room: room ?? state.currentRoom!, checkedAt: ++inventoryRevision, items: [], message: '',
-    totals: { quantity: 0, knownValue: [], unvaluedItems: 0, knownIntimacy: 0, unknownIntimacyItems: 0 },
   }))
   const relay = new DanmakuRelay({ createClient: () => { throw new Error('No real relay connections in this fixture') } })
   const danmaku = new DanmakuFeatures({ load: () => undefined, save() {} })
@@ -79,7 +73,7 @@ function fixture() {
   }
   const emitAccount = (event: AccountEvent) => { for (const listener of [...accountListeners]) listener(event) }
   const emitTasks = () => { for (const listener of [...taskListeners]) listener(taskPort.snapshot()) }
-  return { root, runtime, invoke, followed, inventory, watch, state, accountPort, emitAccount, emitTasks, openExternal,
+  return { root, runtime, invoke, followed, watch, state, accountPort, emitAccount, emitTasks, openExternal,
     setLoggedIn: (value: boolean) => { loggedIn = value } }
 }
 
@@ -123,11 +117,10 @@ describe('Liquipedia verification browser handoff', () => {
 })
 
 describe('backend read-cache integration', () => {
-  it('wires all three read methods through short caches and honors explicit refresh', async () => {
+  it('wires core read methods through short caches and honors explicit refresh', async () => {
     const f = fixture()
     for (const [method, args, provider] of [
       ['getDouyuFollowedRooms', { accountId: 'default' }, f.followed],
-      ['getDouyuInventory', { accountId: 'default', room: '100' }, f.inventory],
       ['getDouyuWatchTime', { accountId: 'default', room: '100' }, f.watch],
     ] as const) {
       const first = await f.invoke(method, args)
@@ -138,26 +131,20 @@ describe('backend read-cache integration', () => {
     }
   })
 
-  it.each(['getDouyuFollowedRooms', 'getDouyuInventory', 'getDouyuWatchTime'])(
+  it.each(['getDouyuFollowedRooms', 'getDouyuWatchTime'])(
     'rejects invalid refresh on %s before loading', async method => {
       const f = fixture()
       expect(await f.runtime.api.invoke(method, { accountId: 'default', ...(method === 'getDouyuFollowedRooms' ? {} : { room: '100' }), refresh: 1 }))
         .toMatchObject({ ok: false, code: 'invalid-arguments' })
       expect(f.followed).not.toHaveBeenCalled()
-      expect(f.inventory).not.toHaveBeenCalled()
       expect(f.watch).not.toHaveBeenCalled()
     },
   )
 
-  it('keeps room-specific inventory/watch results separate, including the current-room default', async () => {
+  it('keeps room-specific watch results separate', async () => {
     const f = fixture()
-    const first = await f.invoke<DouyuInventorySnapshot>('getDouyuInventory', { accountId: 'default' })
-    expect(first.room).toBe('100')
-    expect(await f.invoke('getDouyuInventory', { accountId: 'default', room: '100' })).toEqual(first)
-    expect((await f.invoke<DouyuInventorySnapshot>('getDouyuInventory', { accountId: 'default', room: '200' })).room).toBe('200')
     await f.invoke('getDouyuWatchTime', { accountId: 'default', room: '100' })
     await f.invoke('getDouyuWatchTime', { accountId: 'default', room: '200' })
-    expect(f.inventory).toHaveBeenCalledTimes(2)
     expect(f.watch).toHaveBeenCalledTimes(2)
   })
 
@@ -165,14 +152,12 @@ describe('backend read-cache integration', () => {
     const f = fixture()
     const reads = [
       ['getDouyuFollowedRooms', { accountId: 'default' }],
-      ['getDouyuInventory', { accountId: 'default', room: '100' }],
       ['getDouyuWatchTime', { accountId: 'default', room: '100' }],
     ] as const
     for (const [method, args] of reads) await f.invoke(method, args)
     f.emitAccount(type === 'changed' ? { type } : { type, accountId: 'default' })
     for (const [method, args] of reads) await f.invoke(method, args)
     expect(f.followed).toHaveBeenCalledTimes(2)
-    expect(f.inventory).toHaveBeenCalledTimes(2)
     expect(f.watch).toHaveBeenCalledTimes(2)
   })
 
@@ -193,9 +178,8 @@ describe('backend read-cache integration', () => {
     const f = fixture()
     for (let revision = 1; revision <= 3; revision++) {
       const followed = await f.invoke<DouyuFollowedRooms>('getDouyuFollowedRooms', { accountId: 'default' })
-      const inventory = await f.invoke<DouyuInventorySnapshot>('getDouyuInventory', { accountId: 'default' })
       const watch = await f.invoke<DouyuWatchTime>('getDouyuWatchTime', { accountId: 'default', room: '100' })
-      expect([followed.checkedAt, inventory.checkedAt, watch.checkedAt]).toEqual([revision, revision, revision])
+      expect([followed.checkedAt, watch.checkedAt]).toEqual([revision, revision])
       f.emitTasks()
     }
   })
@@ -275,12 +259,10 @@ describe('saved-room runtime integration', () => {
     }
   })
 
-  it('recovers cleanly when capture/settings.json and douyu/automations.json are corrupted on disk', async () => {
+  it('recovers cleanly when capture/settings.json is corrupted on disk', async () => {
     const root = fs.mkdtempSync(path.join(runtimeRoot, 'backend-cache-test-'))
     fs.mkdirSync(path.join(root, 'capture'), { recursive: true })
-    fs.mkdirSync(path.join(root, 'douyu'), { recursive: true })
     fs.writeFileSync(path.join(root, 'capture', 'settings.json'), '\u0000\u0000{corrupt-capture')
-    fs.writeFileSync(path.join(root, 'douyu', 'automations.json'), '{corrupt-automations')
 
     const diagnostics: string[] = []
     const relay = new DanmakuRelay({ createClient: () => { throw new Error('No real relay connections in this fixture') } })
@@ -319,12 +301,10 @@ describe('saved-room runtime integration', () => {
     })
     fixtures.push({ root, dispose: async () => { relay.closeAll(); await runtime.dispose() } })
 
-    expect(diagnostics).toEqual(expect.arrayContaining(['capture-settings-recovered', 'douyu-automations-recovered']))
+    expect(diagnostics).toEqual(expect.arrayContaining(['capture-settings-recovered']))
     expect(fs.readdirSync(path.join(root, 'capture')).some(name => name.startsWith('settings.json.corrupt-'))).toBe(true)
-    expect(fs.readdirSync(path.join(root, 'douyu')).some(name => name.startsWith('automations.json.corrupt-'))).toBe(true)
 
     expect(await runtime.api.invoke('getCaptureState', undefined)).toMatchObject({ ok: true, value: { settings: { enabled: false } } })
     expect(await runtime.api.invoke('setCaptureEnabled', { enabled: true })).toMatchObject({ ok: true, value: { settings: { enabled: true } } })
-    expect(await runtime.api.invoke('getDouyuAutomations', undefined)).toMatchObject({ ok: true })
   })
 })

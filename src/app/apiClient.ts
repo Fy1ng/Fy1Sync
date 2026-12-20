@@ -189,10 +189,6 @@ export class ApiClient {
   loginDouyuYubaAccount(id: string) { return this.request('loginDouyuYubaAccount', { id }) }
   openDouyuTaskRoom(id: string) { return this.request('openDouyuTaskRoom', { id }) }
   sendDouyuMessage(input: DesktopMethods['sendDouyuMessage']['args']) { return this.request('sendDouyuMessage', input) }
-  getDouyuRenewalTargets(accountId: string) { return this.request('getDouyuRenewalTargets', { accountId }) }
-  previewDouyuRenewal(input: DesktopMethods['previewDouyuRenewal']['args']) { return this.request('previewDouyuRenewal', input) }
-  executeDouyuRenewal(planId: string) { return this.request('executeDouyuRenewal', { planId }) }
-  cancelDouyuRenewal(planId: string) { return this.request('cancelDouyuRenewal', { planId }) }
   async activateDouyuAccount(id: string) {
     const result = await this.request('activateDouyuAccount', { id })
     if (result.ok) notifyLoginStateChanged(['douyu'], 'account')

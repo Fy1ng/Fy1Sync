@@ -47,8 +47,12 @@ import {
   SOURCE_ROLES,
 } from '../core/types'
 import { ShortcutSettings } from './ShortcutSettings'
+import { PluginSettingsSection } from './plugins/PluginSettingsSection'
+import { usePluginHost } from '../plugins/pluginHost'
+import { PluginErrorBoundary } from '../plugins/PluginErrorBoundary'
 
-export type SettingsSection = 'accounts' | 'records' | 'insights' | 'frame-matching' | 'general'
+export type BuiltinSettingsSection = 'accounts' | 'plugins' | 'records' | 'insights' | 'frame-matching' | 'general'
+export type SettingsSection = BuiltinSettingsSection | `plugin:${string}`
 export type GeneralPage = 'playback' | 'capture' | 'network' | 'shortcuts' | 'about'
 
 /** Where 设置 opens, and for 弹幕记录 which page and user. */
@@ -56,15 +60,17 @@ export interface SettingsTarget {
   section: SettingsSection
   general?: GeneralPage
   account?: LoginPlatform
+  accountSubTab?: string
   records?: { tab: RecordsTab; uid?: string }
   focusFeedback?: number
   feedbackTrigger?: FeedbackTrigger | null
   focusCompat?: number
 }
 
-const SECTIONS: { id: SettingsSection; label: string }[] = [
+const BUILTIN_SECTIONS: { id: BuiltinSettingsSection; label: string }[] = [
   { id: 'general', label: '通用' },
   { id: 'accounts', label: '账号' },
+  { id: 'plugins', label: '插件' },
   { id: 'records', label: '弹幕记录' },
   { id: 'insights', label: '房间数据' },
   { id: 'frame-matching', label: '画面匹配' },
@@ -79,7 +85,21 @@ export function SettingsSheet({ target, room, onClose, onWatch, onFill, onStartO
   onFill: (text: string) => void
   onStartOnboarding?: () => void
 }): React.ReactNode {
+  const { settingsSections, reloadingIds } = usePluginHost()
+  const sections: { id: SettingsSection; label: string }[] = [
+    ...BUILTIN_SECTIONS,
+    ...settingsSections.map(item => ({ id: `plugin:${item.key}` as SettingsSection, label: item.contribution.label })),
+  ]
   const [section, setSection] = useState<SettingsSection>(target.section)
+  const activePluginSection = section.startsWith('plugin:')
+    ? settingsSections.find(item => `plugin:${item.key}` === section) ?? null
+    : null
+  const sectionValid = sections.some(item => item.id === section)
+  const sectionReloading = section.startsWith('plugin:') && reloadingIds.some(id => section.startsWith(`plugin:${id}:`))
+  const effectiveSection: SettingsSection = sectionValid || sectionReloading ? section : 'general'
+  useEffect(() => {
+    if (!sectionValid && !sectionReloading) setSection('general')
+  }, [sectionValid, sectionReloading])
   const [feedbackScrollToken, setFeedbackScrollToken] = useState<number>(() => target.focusFeedback ?? 0)
   const [feedbackTrigger, setFeedbackTrigger] = useState<FeedbackTrigger | null>(() => target.feedbackTrigger ?? null)
   const [compatFocusToken, setCompatFocusToken] = useState<number>(() => target.focusCompat ?? 0)
@@ -89,8 +109,8 @@ export function SettingsSheet({ target, room, onClose, onWatch, onFill, onStartO
   const tabsRef = useRef<HTMLElement | null>(null)
   const bodyRef = useRef<HTMLDivElement | null>(null)
   const bodyAnimRef = useRef<Animation | null>(null)
-  const prevSectionRef = useRef(section)
-  const { box: tabBox, animate: tabAnimate } = useSlidingIndicator(tabsRef, section)
+  const prevSectionRef = useRef(effectiveSection)
+  const { box: tabBox, animate: tabAnimate } = useSlidingIndicator(tabsRef, effectiveSection)
   const huya = isReadOnlyDanmakuRoom(room)
   useEffect(() => {
     setSection(target.section)
@@ -109,15 +129,15 @@ export function SettingsSheet({ target, room, onClose, onWatch, onFill, onStartO
       setFeedbackTrigger(null)
     }
   }, [target])
-  useEffect(() => { remember('settings:section', section) }, [section])
+  useEffect(() => { remember('settings:section', effectiveSection) }, [effectiveSection])
   const jumpToFeedback = (): void => {
     setSection('general')
     setGeneralOverride(current => ({ page: 'about', token: (current?.token ?? 0) + 1 }))
     setFeedbackScrollToken(current => current + 1)
   }
   useLayoutEffect(() => {
-    if (prevSectionRef.current === section) return
-    prevSectionRef.current = section
+    if (prevSectionRef.current === effectiveSection) return
+    prevSectionRef.current = effectiveSection
     const node = bodyRef.current
     if (!node || !canAnimateElement(node)) return
     bodyAnimRef.current?.cancel()
@@ -132,20 +152,20 @@ export function SettingsSheet({ target, room, onClose, onWatch, onFill, onStartO
     const clear = (): void => { if (bodyAnimRef.current === active) bodyAnimRef.current = null }
     active.onfinish = clear
     active.oncancel = clear
-  }, [section])
+  }, [effectiveSection])
   useEffect(() => () => { bodyAnimRef.current?.cancel() }, [])
   return (
     <Sheet title="设置" onClose={onClose} wide>
       <div className="settings">
         <div className="settings-header-bar">
           <nav ref={tabsRef} className="settings-tabs" role="tablist" aria-label="设置分区" data-sliding={tabBox ? 'true' : undefined}>
-            {SECTIONS.map((item) => {
-              const active = section === item.id
+            {sections.map((item) => {
+              const active = effectiveSection === item.id
               return (
                 <button key={item.id} type="button" role="tab" aria-selected={active}
                   className={active ? 'is-on' : undefined}
                   data-slide-active={active ? 'true' : undefined}
-                  onClick={() => { if (item.id !== section) setSection(item.id) }}>
+                  onClick={() => { if (item.id !== effectiveSection) setSection(item.id) }}>
                   {item.label}
                 </button>
               )
@@ -170,8 +190,8 @@ export function SettingsSheet({ target, room, onClose, onWatch, onFill, onStartO
             反馈问题
           </button>
         </div>
-        <div ref={bodyRef} className="settings-body" role="tabpanel" aria-label={SECTIONS.find((item) => item.id === section)?.label}>
-          {section === 'general' && (
+        <div ref={bodyRef} className="settings-body" role="tabpanel" aria-label={sections.find((item) => item.id === effectiveSection)?.label}>
+          {effectiveSection === 'general' && (
             <General
               target={target}
               generalOverride={generalOverride}
@@ -184,19 +204,33 @@ export function SettingsSheet({ target, room, onClose, onWatch, onFill, onStartO
               onStartOnboarding={onStartOnboarding ? () => { onClose(); onStartOnboarding() } : undefined}
             />
           )}
-          {section === 'accounts' && <AccountSettings target={target} onWatch={(next) => { onWatch(next); onClose() }} />}
-          {huya && section === 'records' && <p className="settings-empty">弹幕记录仅支持斗鱼</p>}
-          {section === 'records' && !huya && (
+          {effectiveSection === 'accounts' && <AccountSettings target={target} onWatch={(next) => { onWatch(next); onClose() }} onCloseSettings={onClose} />}
+          {effectiveSection === 'plugins' && <PluginSettingsSection />}
+          {huya && effectiveSection === 'records' && <p className="settings-empty">弹幕记录仅支持斗鱼</p>}
+          {effectiveSection === 'records' && !huya && (
             <DanmakuRecords initialTab={target.records?.tab ?? 'history'} initialUid={target.records?.uid} room={room}
               onFill={(text) => { onFill(text); onClose() }} />
           )}
-          {section === 'insights' && <>
+          {effectiveSection === 'insights' && <>
             {room && !huya && <RoomInsights room={room} />}
             <PlatformRoomInsights room={room} />
           </>}
-          {section === 'frame-matching' && <div className="settings-page">
+          {effectiveSection === 'frame-matching' && <div className="settings-page">
             <FrameHashSettings />
           </div>}
+          {activePluginSection && (
+            <PluginErrorBoundary
+              pluginId={activePluginSection.pluginId}
+              generation={activePluginSection.generation}
+              label={activePluginSection.contribution.label}
+            >
+              {activePluginSection.contribution.render({
+                room,
+                onClose,
+                onWatch: (next) => { onWatch(next); onClose() },
+              }) as React.ReactNode}
+            </PluginErrorBoundary>
+          )}
         </div>
       </div>
     </Sheet>
@@ -212,16 +246,18 @@ const ACCOUNT_PLATFORMS: { id: LoginPlatform; label: string }[] = [
   { id: 'twitch', label: 'Twitch' },
 ]
 
-function AccountSettings({ target, onWatch }: { target: SettingsTarget; onWatch: (room: string) => void }): React.ReactNode {
-  return <BrowserLoginImportProvider><AccountPages target={target} onWatch={onWatch} /></BrowserLoginImportProvider>
+function AccountSettings({ target, onWatch, onCloseSettings }: { target: SettingsTarget; onWatch: (room: string) => void; onCloseSettings: () => void }): React.ReactNode {
+  return <BrowserLoginImportProvider><AccountPages target={target} onWatch={onWatch} onCloseSettings={onCloseSettings} /></BrowserLoginImportProvider>
 }
-function AccountPages({ target, onWatch }: { target: SettingsTarget; onWatch: (room: string) => void }): React.ReactNode {
+function AccountPages({ target, onWatch, onCloseSettings }: { target: SettingsTarget; onWatch: (room: string) => void; onCloseSettings: () => void }): React.ReactNode {
   const [saved, setPlatform] = useRemembered<LoginPlatform>('settings:account-platform', target.account ?? 'douyu')
   const platform = ACCOUNT_PLATFORMS.some(item => item.id === saved) ? saved : 'douyu'
   useEffect(() => { if (target.account) setPlatform(target.account) }, [target, setPlatform])
   const navigation = { label: '账号平台', tabs: ACCOUNT_PLATFORMS, value: platform, onChange: setPlatform }
   const aside = <BrowserImportButton batch />
-  if (platform === 'douyu') return <DouyuDesk onWatch={onWatch} platformNavigation={navigation} accountAside={aside} />
+  if (platform === 'douyu') {
+    return <DouyuDesk onWatch={onWatch} onCloseSettings={onCloseSettings} requestedSubTab={target.accountSubTab} platformNavigation={navigation} accountAside={aside} />
+  }
   return <SideTabs {...navigation} aside={aside}>
     <div className="settings-page">
       {platform === 'youtube' ? <YouTubeAccount /> : platform === 'twitch' ? <TwitchAccount /> : platform === 'douyin' ? <DouyinAccount /> : <PlatformAccount key={platform} platform={platform} />}

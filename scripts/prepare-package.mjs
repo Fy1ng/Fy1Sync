@@ -49,7 +49,7 @@ await writeFile(path.join(destination, 'package.json'), JSON.stringify({
   homepage: 'https://github.com/Fy1ng/Fy1Sync',
   main: 'electron/main.cjs',
 }, null, 2) + '\n')
-for (const name of ['main.cjs', 'preload.cjs', 'login-card-preload.cjs', 'network-runtime.cjs', 'icon.png']) await cp(path.join(root, 'dist', 'electron', name), path.join(destination, 'electron', name))
+for (const name of ['main.cjs', 'preload.cjs', 'login-card-preload.cjs', 'network-runtime.cjs', 'plugin-worker.cjs', 'icon.png']) await cp(path.join(root, 'dist', 'electron', name), path.join(destination, 'electron', name))
 let nativeFiles = []
 if (target.platform === 'win32') {
   const nativeDestination = path.join(root, '.packaging', 'native')

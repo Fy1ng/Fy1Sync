@@ -205,6 +205,7 @@ jobs:
         run: |
           npm run fixtures
           npm run build
+          npm run build:plugins
       - name: Run offline Electron E2E smoke suite
         env:
           STREAM_SYNC_E2E_VISIBLE: '0'

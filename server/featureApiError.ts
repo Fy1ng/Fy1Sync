@@ -22,6 +22,13 @@ export const ERROR_TEXT = {
   'stream-cancelled': '直播会话已关闭', 'source-unavailable': '直播源尚未就绪',
   'inventory-changed': '可赠库存已变化，已停止后续赠送', 'price-changed': '礼物价格或可赠状态已变化，已停止后续赠送',
   'balance-changed': '余额不足、无法确认或已变化，已停止后续赠送', 'stale-plan': '当前内容已失效，请重新生成',
+  'plugin-not-found': '未找到该插件', 'plugin-disabled': '该插件当前未启用',
+  'plugin-safe-mode': '当前处于插件安全模式，请先退出安全模式再操作',
+  'plugin-host-unavailable': '插件宿主暂未就绪，请重试或重启插件宿主',
+  'plugin-write-busy': '当前有未完成的账号写入操作，请稍后再重载或停用插件',
+  'plugin-error': '插件执行失败，请查看插件日志',
+  'invalid-manifest': '插件清单 plugin.json 无效或版本不兼容',
+  'invalid-archive': '插件包格式无效或已损坏',
 } as const
 
 export type FeatureErrorCode = keyof typeof ERROR_TEXT

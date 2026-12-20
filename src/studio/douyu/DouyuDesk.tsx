@@ -1,54 +1,64 @@
 /**
- * Everything Douyu that is not watching: accounts, followed rooms, room tasks, batch
- * check-ins, the backpack and badges. It lives in 设置, off the player, on purpose: none of
- * it is touched mid-match.
+ * Core Douyu account desk: accounts, followed rooms, and room tasks.
+ * Additional DouyuEx capabilities (batch automations, backpack, fan badge renewal, etc.)
+ * are contributed dynamically via the open plugin `settings.accountSubTab` slot.
  */
 
+import { useEffect } from 'react'
 import { useSessionSnapshot } from '../../app/SessionContext'
-import { Icon, SideTabs, type SideTabNavigation } from '../kit'
+import { SideTabs, type SideTabNavigation } from '../kit'
 import type { LoginPlatform } from '../../../electron/login'
 import { Accounts } from './Accounts'
-import { Automations } from './Automations'
-import { Backpack } from './Backpack'
 import { Following } from './Following'
-import { Renewal } from './Renewal'
 import { Spending } from './Spending'
 import { Tasks } from './Tasks'
 import { accountName, useDouyu } from './useDouyu'
-import { useAutomations } from './automationState'
-import type { Lane } from './taskActions'
 import { useRemembered } from '../../app/remembered'
-import { ErrorText } from '../../ui/ErrorDetails'
 import { isReadOnlyDanmakuRoom } from '../../../server/danmaku/types'
+import { usePluginHost } from '../../plugins/pluginHost'
+import { PluginErrorBoundary } from '../../plugins/PluginErrorBoundary'
+export { LaneLine, TaskFormButtons, startsOnSubmit } from './taskUi'
 
-type Tab = 'accounts' | 'following' | 'tasks' | 'automations' | 'backpack' | 'renewal'
-const TABS: { id: Tab; label: string }[] = [
+type BuiltinTab = 'accounts' | 'following' | 'tasks'
+const BUILTIN_TABS: { id: BuiltinTab; label: string }[] = [
   { id: 'accounts', label: '账号' },
   { id: 'following', label: '关注' },
   { id: 'tasks', label: '房间任务' },
-  { id: 'automations', label: '批量任务' },
-  { id: 'backpack', label: '背包' },
-  { id: 'renewal', label: '粉丝牌' },
 ]
 
 /** The Douyu section of 设置. `onWatch` loads a followed room as the commentary. */
-export function DouyuDesk({ onWatch, platformNavigation, accountAside }: {
+export function DouyuDesk({ onWatch, onCloseSettings, requestedSubTab, platformNavigation, accountAside }: {
   onWatch: (room: string) => void
+  onCloseSettings?: () => void
+  requestedSubTab?: string
   platformNavigation?: SideTabNavigation<LoginPlatform>
   accountAside?: React.ReactNode
 }): React.ReactNode {
   const data = useDouyu()
   const { danmaku } = useSessionSnapshot()
-  // Back on the page last open; a first visit starts on 账号, as before.
-  const [remembered, setTab] = useRemembered<Tab>('douyu:tab', 'accounts')
-  const shown: Tab = TABS.some((item) => item.id === remembered) ? remembered : 'accounts'
-  const automations = useAutomations(shown === 'automations')
+  const { accountSubTabs, reloadingIds } = usePluginHost()
+  const douyuPluginTabs = accountSubTabs.filter(item => item.contribution.platform === 'douyu')
+  const tabs: { id: string; label: string }[] = [
+    ...BUILTIN_TABS,
+    ...douyuPluginTabs.map(item => ({ id: item.contribution.id, label: item.contribution.label })),
+  ]
+
+  const [remembered, setTab] = useRemembered<string>('douyu:tab', 'accounts')
+  useEffect(() => {
+    if (requestedSubTab) setTab(requestedSubTab)
+  }, [requestedSubTab, setTab])
+
+  const hasExact = tabs.some(item => item.id === remembered)
+  const isTransientReload = !hasExact && reloadingIds.length > 0
+  const shown = hasExact ? remembered : (isTransientReload ? remembered : 'accounts')
+  const activePluginTab = douyuPluginTabs.find(item => item.contribution.id === shown) ?? null
+
   const active = data.active
   const room = isReadOnlyDanmakuRoom(danmaku.room) ? null : danmaku.room
 
   return (
-    <SideTabs label="斗鱼" value={shown} onChange={setTab} parentNavigation={platformNavigation}
-      tabs={TABS.map((item) => ({
+    <SideTabs label="斗鱼" value={hasExact ? shown : 'accounts'} onChange={setTab} parentNavigation={platformNavigation}
+      tabs={tabs.map((item) => ({
         ...item,
         badge: item.id === 'tasks' && data.tasks && data.tasks.tasks.length > 0
           ? <span className="num tab-count">{data.tasks.tasks.length}</span> : undefined,
@@ -62,36 +72,24 @@ export function DouyuDesk({ onWatch, platformNavigation, accountAside }: {
           {shown === 'accounts' && <><Accounts data={data} /><Spending data={data} /></>}
           {shown === 'following' && <Following data={data} onWatch={onWatch} />}
           {shown === 'tasks' && <Tasks data={data} defaultRoom={room} />}
-          {shown === 'automations' && <Automations data={data} state={automations} />}
-          {shown === 'backpack' && <Backpack data={data} room={room} />}
-          {shown === 'renewal' && (
-            <Renewal accountId={active?.id ?? null} accountLabel={active?.label ?? ''}
-              ready={!!active?.login.loggedIn && !data.accountsBusy} />
+          {activePluginTab && (
+            <PluginErrorBoundary
+              pluginId={activePluginTab.pluginId}
+              generation={activePluginTab.generation}
+              label={activePluginTab.contribution.label}
+            >
+              {activePluginTab.contribution.render({
+                platform: 'douyu',
+                room,
+                onWatch,
+                onCloseSettings,
+              }) as React.ReactNode}
+            </PluginErrorBoundary>
+          )}
+          {!activePluginTab && isTransientReload && (
+            <div className="desk-pane"><p className="muted" role="status">插件热重载中…</p></div>
           )}
         </div>
     </SideTabs>
   )
-}
-
-/** Progress, outcome or failure for a pane or a task row. */
-export function LaneLine({ lane, onDismiss }: { lane: Lane; onDismiss?: () => void }): React.ReactNode {
-  if (lane.error) return <p className="form-error" role="alert">
-    <ErrorText error={lane.errorDetail ?? lane.error} message={lane.error} />
-    {onDismiss && <button type="button" className="btn-quiet small" aria-label="关闭提示" title="关闭提示" onClick={onDismiss}><Icon name="close" /></button>}
-  </p>
-  if (lane.pending || lane.notice) return <p className="lane" role="status">{lane.pending || lane.notice}</p>
-  return null
-}
-
-export function TaskFormButtons({ disabled, onCancel }: { disabled: boolean; onCancel: () => void }): React.ReactNode {
-  return <div className="row-end">
-    <button type="button" className="btn-quiet" onClick={onCancel}>取消</button>
-    <button type="submit" className="btn-solid" disabled={disabled}>添加并启动</button>
-    <button type="submit" className="btn-quiet" value="add-only" disabled={disabled}>仅添加</button>
-  </div>
-}
-
-export function startsOnSubmit(event: React.FormEvent<HTMLFormElement>): boolean {
-  event.preventDefault()
-  return (event.nativeEvent as SubmitEvent).submitter?.getAttribute('value') !== 'add-only'
 }

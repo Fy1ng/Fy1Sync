@@ -89,7 +89,7 @@ export class ApplicationLifecycle {
 }
 
 export type ProcessExitIntent =
-  | { kind: 'relaunch'; reason: 'hardware-acceleration-recovery' | 'core-update' | 'decoder-preferences' }
+  | { kind: 'relaunch'; reason: 'hardware-acceleration-recovery' | 'core-update' | 'decoder-preferences' | 'plugin-safe-mode' | 'plugin-safe-mode-exit' }
   | {
     kind: 'installer'
     userDataDir: string
