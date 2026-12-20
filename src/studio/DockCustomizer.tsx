@@ -484,8 +484,8 @@ export function DockCustomizer({ compact = false }: { compact?: boolean }): Reac
                       setSelectedId(item.id)
                     }}
                   >
-                    <svg viewBox="0 0 12 12" width="10" height="10" fill="none" aria-hidden="true">
-                      <path d="M3 3l6 6M9 3l-6 6" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" />
+                    <svg viewBox="0 0 8 8" width="8" height="8" fill="none" aria-hidden="true">
+                      <path d="M1.5 1.5L6.5 6.5M6.5 1.5L1.5 6.5" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
                     </svg>
                   </button>
                 </div>

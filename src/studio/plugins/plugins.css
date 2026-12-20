@@ -255,7 +255,7 @@
   gap: 6px;
   width: 100%;
   min-height: 48px;
-  padding: 6px 4px;
+  padding: 6px 8px;
   border-radius: var(--r-sm);
   overflow-x: auto;
   scrollbar-width: thin;
@@ -272,7 +272,7 @@
   display: inline-flex;
   align-items: center;
   flex-shrink: 0;
-  transition: opacity 120ms var(--ease), transform 120ms var(--ease);
+  transition: opacity 120ms var(--ease);
 }
 
 .dock-stage-slot.is-dragging {
@@ -280,79 +280,82 @@
   transform: scale(0.92);
 }
 
-.dock-stage-btn {
+.studio .dock-stage-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   min-width: 36px;
   height: 36px;
   padding: 0 6px;
+  border: 0;
   border-radius: var(--r-sm);
+  background: transparent;
   color: var(--chalk);
   cursor: grab;
   touch-action: none;
   transition: background-color 120ms var(--ease), box-shadow 120ms var(--ease);
 }
 
-.dock-stage-btn:hover {
+.studio .dock-stage-slot:hover .dock-stage-btn {
   background: rgb(255 255 255 / 11%);
 }
 
-.dock-stage-btn:active {
+.studio .dock-stage-btn:active {
   cursor: grabbing;
 }
 
-.dock-stage-slot.is-selected .dock-stage-btn {
+.studio .dock-stage-slot.is-selected .dock-stage-btn {
   background: rgb(255 255 255 / 13%);
   box-shadow: inset 0 0 0 1px rgb(255 255 255 / 24%);
 }
 
-.dock-stage-slot.is-plugin .dock-stage-btn {
+.studio .dock-stage-slot.is-plugin .dock-stage-btn {
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--lock) 28%, transparent);
 }
 
-.dock-stage-slot.is-plugin.is-selected .dock-stage-btn {
+.studio .dock-stage-slot.is-plugin.is-selected .dock-stage-btn {
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--lock) 65%, transparent);
 }
 
-.dock-stage-remove {
+.studio .dock-stage-remove {
   position: absolute;
   top: -4px;
   right: -3px;
   z-index: 2;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
+  display: grid;
+  place-items: center;
   width: 16px;
   height: 16px;
   padding: 0;
-  border-radius: 50%;
+  border: 0;
+  border-radius: 9999px;
+  line-height: 0;
   background: var(--panel);
-  border: 1px solid var(--line-2);
+  box-shadow: inset 0 0 0 1px var(--line-2);
   color: var(--ash);
   opacity: 0;
-  transform: scale(0.85);
-  transition: opacity 120ms var(--ease), transform 120ms var(--ease), color 120ms var(--ease), background-color 120ms var(--ease);
+  pointer-events: none;
+  transition: opacity 120ms var(--ease), color 120ms var(--ease), background-color 120ms var(--ease), box-shadow 120ms var(--ease);
 }
 
-.dock-stage-remove svg {
+.studio .dock-stage-remove svg {
   display: block;
-  width: 10px;
-  height: 10px;
+  width: 8px;
+  height: 8px;
   flex: none;
 }
 
-.dock-stage-slot:hover .dock-stage-remove,
-.dock-stage-slot.is-selected .dock-stage-remove,
-.dock-stage-remove:focus-visible {
+.studio .dock-stage-slot:hover .dock-stage-remove,
+.studio .dock-stage-slot.is-selected .dock-stage-remove,
+.studio .dock-stage-remove:focus-visible {
   opacity: 1;
-  transform: scale(1);
+  pointer-events: auto;
 }
 
-.dock-stage-remove:hover {
+.studio .dock-stage-remove:hover {
   color: var(--chalk);
-  background: color-mix(in srgb, var(--tally) 72%, var(--panel));
-  border-color: color-mix(in srgb, var(--tally) 80%, transparent);
+  background: color-mix(in srgb, var(--tally) 78%, var(--panel));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--tally) 85%, transparent);
 }
 
 .dock-drop-caret {
@@ -437,6 +440,7 @@
   align-items: center;
   justify-content: space-between;
   gap: 10px;
+  min-height: 44px;
   padding: 8px 10px;
   border-radius: var(--r-sm);
   border: 1px solid var(--line);
@@ -446,16 +450,18 @@
 .dock-inspector-info {
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   gap: 7px;
   min-width: 0;
   flex: 1;
+  overflow: hidden;
 }
 
 .dock-inspector-glyph {
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  flex-shrink: 0;
   color: var(--chalk);
 }
 
@@ -468,11 +474,22 @@
   font-size: 12px;
   font-weight: 600;
   color: var(--chalk);
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.dock-inspector-info .plugin-source-tag {
+  flex-shrink: 0;
+  white-space: nowrap;
 }
 
 .dock-inspector-desc {
   font-size: 11px;
   line-height: 1.35;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .dock-inspector-actions {
@@ -520,7 +537,7 @@
   gap: 6px;
 }
 
-.dock-hidden-chip {
+.studio .dock-hidden-chip {
   display: inline-flex;
   align-items: center;
   gap: 6px;
@@ -536,12 +553,12 @@
   transition: border-color 120ms var(--ease), background-color 120ms var(--ease), opacity 120ms var(--ease);
 }
 
-.dock-hidden-chip:hover {
+.studio .dock-hidden-chip:hover {
   border-color: color-mix(in srgb, var(--lock) 55%, transparent);
   background: color-mix(in srgb, var(--lock) 10%, var(--panel-2));
 }
 
-.dock-hidden-chip.is-dragging {
+.studio .dock-hidden-chip.is-dragging {
   opacity: 0.35;
   cursor: grabbing;
 }
