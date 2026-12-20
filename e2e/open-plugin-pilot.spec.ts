@@ -149,7 +149,7 @@ test.describe('open plugin host, unified Plugins tab, dock customization, settin
         await expect(exPanel.getByRole('switch', { name: /自动钓鱼/ })).toBeVisible()
 
         // Right-click bottom dock directly while DouyuEx panel is open:
-        // verifies shared float-panel ghost cancellation (zero ghost overlapping DockCustomizePopover!).
+        // verifies shared float-panel ghost cancellation + horizontal WYSIWYG customizer!
         await running.page.locator('.dock-right').click({ button: 'right' })
         await expect(exPanel).toBeHidden()
         const dockPop = running.page.getByRole('complementary', { name: '自定义底栏按钮' })
@@ -159,13 +159,44 @@ test.describe('open plugin host, unified Plugins tab, dock customization, settin
           await Promise.all(document.getAnimations().map(anim => anim.finished.catch(() => {})))
         })
         await running.page.screenshot({ path: testInfo.outputPath('player-dock-customizer.png') })
-        const exSwitch = dockPop.getByRole('switch', { name: '显示底栏按钮 DouyuEx', exact: true })
-        await exSwitch.locator('..').click()
+
+        // Hide DouyuEx from the horizontal bar, then restore it from the hidden tray.
+        await dockPop.getByRole('button', { name: '隐藏底栏按钮 DouyuEx', exact: true }).click({ force: true })
         await expect(pokeballBtn).toHaveCount(0)
-        await exSwitch.locator('..').click()
+        const restoreChip = dockPop.getByRole('listitem', { name: '恢复显示 DouyuEx', exact: true })
+        await expect(restoreChip).toBeVisible()
+        await restoreChip.click()
         await expect(pokeballBtn).toBeVisible()
-        await dockPop.getByRole('button', { name: '关闭自定义底栏', exact: true }).click()
-        await expect(dockPop).toBeHidden()
+
+        // Open full horizontal WYSIWYG dock customizer inside 设置 -> 通用 -> 播放与对齐 -> 底部控制栏
+        // and perform a real horizontal pointer drag of DouyuEx Pokeball to the leftmost slot!
+        await dockPop.getByRole('button', { name: '在设置中打开', exact: true }).click()
+        const dockSection = running.page.getByRole('region', { name: '底部控制栏', exact: true })
+        await expect(dockSection).toBeVisible()
+        await dockSection.scrollIntoViewIfNeeded()
+        await running.page.evaluate(async () => {
+          await Promise.all(document.getAnimations().map(anim => anim.finished.catch(() => {})))
+        })
+        await running.page.screenshot({ path: testInfo.outputPath('settings-dock-horizontal.png') })
+
+        const exSlotBtn = dockSection.locator('[data-dock-slot-id="plugin:fy1.douyu-ex-pilot:douyu-ex"] .dock-stage-btn')
+        const firstSlotBtn = dockSection.locator('[data-dock-slot-id="builtin:quality"] .dock-stage-btn')
+        const exBox = await exSlotBtn.boundingBox()
+        const firstBox = await firstSlotBtn.boundingBox()
+        expect(exBox).not.toBeNull()
+        expect(firstBox).not.toBeNull()
+        await running.page.mouse.move(exBox!.x + exBox!.width / 2, exBox!.y + exBox!.height / 2)
+        await running.page.mouse.down()
+        await running.page.mouse.move(firstBox!.x + 4, firstBox!.y + firstBox!.height / 2, { steps: 10 })
+        await running.page.mouse.up()
+
+        // Verify DouyuEx is now the leftmost slot on the horizontal bar, then reset defaults cleanly.
+        const firstAfterDrag = await dockSection.locator('[data-dock-slot-id]').first().getAttribute('data-dock-slot-id')
+        expect(firstAfterDrag).toBe('plugin:fy1.douyu-ex-pilot:douyu-ex')
+        await dockSection.getByRole('button', { name: '恢复默认', exact: true }).click()
+        const firstAfterReset = await dockSection.locator('[data-dock-slot-id]').first().getAttribute('data-dock-slot-id')
+        expect(firstAfterReset).toBe('builtin:quality')
+        await running.page.getByRole('dialog', { name: '设置' }).getByRole('button', { name: '关闭', exact: true }).click()
       }
 
       // 5. Hot reload bumps generation (#1 -> #2) and keeps plugin operational.

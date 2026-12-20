@@ -224,6 +224,83 @@ export function reorderDockItem(
   }
 }
 
+/**
+ * Reorder a currently visible dock button to `targetVisibleIndex` among visible buttons,
+ * keeping interleaved hidden buttons anchored in their slots and preserving inactive plugins.
+ */
+export function moveVisibleDockItem(
+  layout: DockLayoutSettings,
+  resolvedItems: readonly ResolvedDockItem[],
+  itemId: string,
+  targetVisibleIndex: number,
+): DockLayoutSettings {
+  const visibleIds = resolvedItems.filter(item => !item.hidden).map(item => item.id)
+  const fromVisible = visibleIds.indexOf(itemId)
+  if (fromVisible < 0) return layout
+  const clampedTarget = Math.max(0, Math.min(visibleIds.length - 1, targetVisibleIndex))
+  if (fromVisible === clampedTarget) return layout
+
+  const nextVisible = [...visibleIds]
+  const [moved] = nextVisible.splice(fromVisible, 1)
+  nextVisible.splice(clampedTarget, 0, moved!)
+
+  let visibleCursor = 0
+  const nextActive = resolvedItems.map(item => (item.hidden ? item.id : nextVisible[visibleCursor++]!))
+  const activeSet = new Set(nextActive)
+  const inactivePreserved = layout.order.filter(id => !activeSet.has(id))
+
+  return {
+    order: [...nextActive, ...inactivePreserved],
+    hidden: [...layout.hidden],
+  }
+}
+
+/**
+ * Make a hidden dock item visible AND insert it at `targetVisibleIndex` among currently visible items
+ * (0 = before first visible item, `visibleCount` = after last visible item).
+ */
+export function restoreDockItemAt(
+  layout: DockLayoutSettings,
+  resolvedItems: readonly ResolvedDockItem[],
+  itemId: string,
+  targetVisibleIndex: number,
+): DockLayoutSettings {
+  const targetItem = resolvedItems.find(item => item.id === itemId)
+  if (!targetItem) return layout
+  if (!targetItem.hidden) {
+    const visibleCount = resolvedItems.filter(item => !item.hidden).length
+    return moveVisibleDockItem(layout, resolvedItems, itemId, Math.min(targetVisibleIndex, Math.max(0, visibleCount - 1)))
+  }
+
+  const baseItems = resolvedItems.filter(item => item.id !== itemId)
+  const baseOrder = baseItems.map(item => item.id)
+  const visiblePositions: number[] = []
+  baseItems.forEach((item, idx) => {
+    if (!item.hidden) visiblePositions.push(idx)
+  })
+
+  const clamped = Math.max(0, Math.min(visiblePositions.length, targetVisibleIndex))
+  let insertAt: number
+  if (visiblePositions.length === 0) {
+    insertAt = 0
+  } else if (clamped < visiblePositions.length) {
+    insertAt = visiblePositions[clamped]!
+  } else {
+    insertAt = visiblePositions[visiblePositions.length - 1]! + 1
+  }
+
+  const nextActive = [...baseOrder]
+  nextActive.splice(insertAt, 0, itemId)
+  const activeSet = new Set(nextActive)
+  const inactivePreserved = layout.order.filter(id => !activeSet.has(id))
+  const nextHidden = layout.hidden.filter(id => id !== itemId)
+
+  return {
+    order: [...nextActive, ...inactivePreserved],
+    hidden: nextHidden,
+  }
+}
+
 export function isDockLayoutCustomized(layout: DockLayoutSettings): boolean {
   return layout.order.length > 0 || layout.hidden.length > 0
 }

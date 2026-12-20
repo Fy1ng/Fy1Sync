@@ -2188,6 +2188,8 @@ button {
   justify-self: end;
   justify-content: flex-end;
   gap: 4px;
+  min-width: 44px;
+  min-height: 36px;
 }
 
 .studio .dock-center {

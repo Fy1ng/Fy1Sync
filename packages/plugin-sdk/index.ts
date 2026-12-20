@@ -252,6 +252,8 @@ export interface PluginDockActionContribution {
   readonly order?: number
   readonly label: string
   readonly description?: string
+  /** Optional standalone icon preview rendered inside the horizontal dock customizer. */
+  renderIcon?(): unknown
   getInitialState?(player: PluginPlayerContext): PluginDockSlotState
   /** Evaluated synchronously when player context changes while the panel is closed or open. */
   resolveState?(player: PluginPlayerContext, current: PluginDockSlotState): PluginDockSlotState

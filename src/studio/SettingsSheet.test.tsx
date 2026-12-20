@@ -1328,20 +1328,89 @@ describe('settings account navigation', () => {
     expect(searchInput).toHaveValue('')
   })
 
-  it('customizes player dock button visibility, order, and reset in 播放与对齐', async () => {
+  it('customizes player dock button visibility, horizontal order, and reset in 播放与对齐', async () => {
     const { session } = mount()
     const dockGroup = screen.getByRole('region', { name: '底部控制栏' })
-    const pipToggle = within(dockGroup).getByRole('switch', { name: '显示底栏按钮 画中画' })
-    expect(pipToggle).toBeChecked()
-    await act(async () => { fireEvent.click(pipToggle) })
-    expect(session.snapshot.settings.dockLayout.hidden).toContain('builtin:pip')
+    const previewBar = within(dockGroup).getByRole('list', { name: '底栏当前显示按钮' })
+    expect(within(previewBar).getByRole('button', { name: /^画中画$/ })).toBeInTheDocument()
 
-    await act(async () => { fireEvent.click(within(dockGroup).getByRole('button', { name: '上移 全屏' })) })
+    // Hide 画中画 via its quick-hide button -> disappears from horizontal bar and appears in hidden tray.
+    await act(async () => {
+      fireEvent.click(within(dockGroup).getByRole('button', { name: '隐藏底栏按钮 画中画' }))
+    })
+    expect(session.snapshot.settings.dockLayout.hidden).toContain('builtin:pip')
+    expect(within(previewBar).queryByRole('button', { name: /^画中画$/ })).toBeNull()
+    const restorePip = within(dockGroup).getByRole('listitem', { name: '恢复显示 画中画' })
+    expect(restorePip).toBeInTheDocument()
+
+    // Select 全屏 on the horizontal bar and nudge left -> 全屏 moves left of 弹幕.
+    fireEvent.click(within(previewBar).getByRole('button', { name: /^全屏$/ }))
+    await act(async () => {
+      fireEvent.click(within(dockGroup).getByRole('button', { name: '左移 全屏' }))
+    })
     expect(session.snapshot.settings.dockLayout.order.indexOf('builtin:fullscreen'))
       .toBeLessThan(session.snapshot.settings.dockLayout.order.indexOf('builtin:danmaku'))
 
+    // Restore 画中画 from the hidden tray -> reappears on horizontal bar.
+    await act(async () => { fireEvent.click(restorePip) })
+    expect(session.snapshot.settings.dockLayout.hidden).not.toContain('builtin:pip')
+    expect(within(previewBar).getByRole('button', { name: /^画中画$/ })).toBeInTheDocument()
+
     await act(async () => { fireEvent.click(within(dockGroup).getByRole('button', { name: '恢复默认' })) })
     expect(session.snapshot.settings.dockLayout).toEqual({ order: [], hidden: [] })
+  })
+
+  it('keeps clicks responsive after pointer drag, isolates pointerId, and accounts for bar scrollLeft on drop caret', async () => {
+    const { session } = mount()
+    const dockGroup = screen.getByRole('region', { name: '底部控制栏' })
+    const previewBar = within(dockGroup).getByRole('list', { name: '底栏当前显示按钮' })
+    const tray = within(dockGroup).getByLabelText('已隐藏的底栏按钮')
+
+    // Stub geometry including an 80px horizontal scroll offset on previewBar.
+    Object.defineProperty(previewBar, 'scrollLeft', { configurable: true, value: 80 })
+    Object.defineProperty(previewBar, 'scrollWidth', { configurable: true, value: 500 })
+    vi.spyOn(previewBar, 'getBoundingClientRect').mockReturnValue({
+      left: 100, right: 400, top: 200, bottom: 248, width: 300, height: 48, x: 100, y: 200, toJSON: () => {},
+    })
+    vi.spyOn(tray, 'getBoundingClientRect').mockReturnValue({
+      left: 100, right: 400, top: 300, bottom: 350, width: 300, height: 50, x: 100, y: 300, toJSON: () => {},
+    })
+    const slots = [...previewBar.querySelectorAll<HTMLElement>('[data-dock-slot-id]')]
+    slots.forEach((slot, idx) => {
+      const left = 104 + idx * 40
+      vi.spyOn(slot, 'getBoundingClientRect').mockReturnValue({
+        left, right: left + 36, top: 206, bottom: 242, width: 36, height: 36, x: left, y: 206, toJSON: () => {},
+      })
+    })
+
+    const pipBtn = within(previewBar).getByRole('button', { name: /^画中画$/ })
+
+    // 1. Begin dragging 画中画 (pointerId=1) over the hidden tray, then fire an unrelated pointerId=2 pointerup -> MUST NOT hide!
+    fireEvent.pointerDown(pipBtn, { button: 0, pointerId: 1, clientX: 242, clientY: 224 })
+    fireEvent.pointerMove(window, { pointerId: 1, clientX: 242, clientY: 320 })
+    fireEvent.pointerUp(window, { pointerId: 2, clientX: 50, clientY: 50 })
+    expect(session.snapshot.settings.dockLayout.hidden).not.toContain('builtin:pip')
+
+    // 2. Move back over the scrolled bar between slot 0 (right=140) and slot 1 (left=144):
+    // viewport midpoint=142, barRect.left=100, scrollLeft=80 => content caretX MUST be (142 - 100 + 80) = 122px.
+    fireEvent.pointerMove(window, { pointerId: 1, clientX: 142, clientY: 224 })
+    const caret = previewBar.querySelector<HTMLElement>('.dock-drop-caret')
+    expect(caret).not.toBeNull()
+    expect(caret!.style.transform).toBe('translate3d(122px, 0, 0)')
+
+    // 3. Drop into hidden tray with matching pointerId=1 -> hides 画中画.
+    fireEvent.pointerMove(window, { pointerId: 1, clientX: 242, clientY: 320 })
+    await act(async () => {
+      fireEvent.pointerUp(window, { pointerId: 1, clientX: 242, clientY: 320 })
+    })
+    expect(session.snapshot.settings.dockLayout.hidden).toContain('builtin:pip')
+
+    // 4. Wait a tick so the post-drag click suppression resets (verifies cleanup did NOT cancel the reset timer!),
+    // then click the hidden chip -> MUST restore 画中画 cleanly!
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)) })
+    const restorePip = within(dockGroup).getByRole('listitem', { name: '恢复显示 画中画' })
+    await act(async () => { fireEvent.click(restorePip) })
+    expect(session.snapshot.settings.dockLayout.hidden).not.toContain('builtin:pip')
   })
 
   it('keeps every login entry reachable while watching a Huya room', async () => {

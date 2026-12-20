@@ -220,78 +220,360 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  gap: 12px;
 }
 
 .dock-customizer-head p {
   margin: 0;
   font-size: 12px;
+  line-height: 1.45;
 }
 
-.dock-customizer-list {
-  list-style: none;
-  margin: 0;
-  padding: 0;
+/* Realistic miniature player bottom dock preview */
+.dock-stage-preview {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 10px;
+  padding: 12px 14px 12px;
+  border-radius: var(--r);
+  border: 1px solid var(--line-2);
+  background: linear-gradient(180deg, rgb(12 13 17 / 86%) 0%, rgb(6 7 9 / 96%) 100%);
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / 5%);
+  transition: border-color 140ms var(--ease), box-shadow 140ms var(--ease);
 }
 
-.dock-customizer-row {
+.dock-stage-preview.is-drop-target {
+  border-color: color-mix(in srgb, var(--lock) 65%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--lock) 30%, transparent);
+}
+
+.dock-stage-timeline {
   display: flex;
   align-items: center;
+  gap: 10px;
+  opacity: 0.72;
+}
+
+.dock-stage-track {
+  flex: 1;
+  height: 3px;
+  border-radius: 999px;
+  background: rgb(255 255 255 / 14%);
+  overflow: hidden;
+}
+
+.dock-stage-fill {
+  display: block;
+  width: 68%;
+  height: 100%;
+  background: var(--chalk);
+  border-radius: 999px;
+}
+
+.dock-stage-time {
+  font-size: 10px;
+  color: var(--ash);
+  white-space: nowrap;
+}
+
+.dock-stage-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 40px;
+}
+
+.dock-customizer.is-compact .dock-stage-row {
+  justify-content: flex-end;
+}
+
+.dock-stage-ghost-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  opacity: 0.42;
+  flex-shrink: 0;
+  pointer-events: none;
+}
+
+.dock-stage-play {
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  border-radius: 50%;
+  background: var(--chalk);
+  color: var(--ink);
+}
+
+.dock-stage-play .icon {
+  width: 14px;
+  height: 14px;
+}
+
+.dock-stage-vol {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--chalk);
+}
+
+.dock-stage-vol .icon {
+  width: 16px;
+  height: 16px;
+}
+
+.dock-stage-vol-bar {
+  width: 36px;
+  height: 3px;
+  border-radius: 999px;
+  background: rgb(255 255 255 / 45%);
+}
+
+.dock-stage-ghost-center {
+  display: inline-flex;
+  align-items: center;
+  opacity: 0.36;
+  flex-shrink: 1;
+  pointer-events: none;
+}
+
+.dock-stage-align-pill {
+  padding: 4px 10px;
+  border-radius: var(--r-sm);
+  background: var(--chalk);
+  color: var(--ink);
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.dock-stage-bar {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: safe flex-end;
+  flex-wrap: nowrap;
+  gap: 4px;
+  min-height: 48px;
+  min-width: 120px;
+  padding: 6px 6px;
+  margin-left: auto;
+  border-radius: var(--r-sm);
+  background: rgb(255 255 255 / 3%);
+  overflow-x: auto;
+  scrollbar-width: thin;
+}
+
+.dock-stage-empty {
+  padding: 0 10px;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.dock-stage-slot {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  transition: opacity 120ms var(--ease), transform 120ms var(--ease);
+}
+
+.dock-stage-slot.is-dragging {
+  opacity: 0.28;
+  transform: scale(0.92);
+}
+
+.dock-stage-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 36px;
+  height: 36px;
+  padding: 0 6px;
+  border-radius: var(--r-sm);
+  color: var(--chalk);
+  cursor: grab;
+  touch-action: none;
+  transition: background-color 120ms var(--ease), box-shadow 120ms var(--ease);
+}
+
+.dock-stage-btn:hover {
+  background: rgb(255 255 255 / 11%);
+}
+
+.dock-stage-btn:active {
+  cursor: grabbing;
+}
+
+.dock-stage-slot.is-selected .dock-stage-btn {
+  background: rgb(255 255 255 / 13%);
+  box-shadow: inset 0 0 0 1px rgb(255 255 255 / 24%);
+}
+
+.dock-stage-slot.is-plugin .dock-stage-btn {
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--lock) 28%, transparent);
+}
+
+.dock-stage-slot.is-plugin.is-selected .dock-stage-btn {
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--lock) 65%, transparent);
+}
+
+.dock-stage-remove {
+  position: absolute;
+  top: -4px;
+  right: -3px;
+  z-index: 2;
+  display: grid;
+  place-items: center;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: var(--panel);
+  border: 1px solid var(--line-2);
+  color: var(--ash);
+  font-size: 11px;
+  line-height: 1;
+  opacity: 0;
+  transform: scale(0.85);
+  transition: opacity 120ms var(--ease), transform 120ms var(--ease), color 120ms var(--ease), background-color 120ms var(--ease);
+}
+
+.dock-stage-slot:hover .dock-stage-remove,
+.dock-stage-slot.is-selected .dock-stage-remove,
+.dock-stage-remove:focus-visible {
+  opacity: 1;
+  transform: scale(1);
+}
+
+.dock-stage-remove:hover {
+  color: var(--chalk);
+  background: color-mix(in srgb, var(--tally) 72%, var(--panel));
+  border-color: color-mix(in srgb, var(--tally) 80%, transparent);
+}
+
+.dock-drop-caret {
+  position: absolute;
+  top: 4px;
+  bottom: 4px;
+  left: 0;
+  width: 2.5px;
+  margin-left: -1.25px;
+  border-radius: 999px;
+  background: var(--lock);
+  box-shadow: 0 0 10px color-mix(in srgb, var(--lock) 85%, transparent);
+  pointer-events: none;
+  z-index: 5;
+}
+
+.dock-drop-caret::before,
+.dock-drop-caret::after {
+  content: '';
+  position: absolute;
+  left: -2.5px;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--lock);
+}
+
+.dock-drop-caret::before {
+  top: -3px;
+}
+
+.dock-drop-caret::after {
+  bottom: -3px;
+}
+
+.dock-glyph-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 22px;
+  padding: 0 7px;
+  border-radius: 5px;
+  background: rgb(255 255 255 / 10%);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  color: var(--chalk);
+  white-space: nowrap;
+}
+
+.dock-glyph-danmaku {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 0 2px;
+}
+
+.dock-glyph-dm-char {
+  display: inline-grid;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  font-size: 14px;
+  font-weight: 700;
+  line-height: 1;
+}
+
+.dock-glyph-plugin {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.dock-glyph-plugin.is-mini svg {
+  width: 15px;
+  height: 15px;
+}
+
+/* Precision inspector strip */
+.dock-stage-inspector {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
   gap: 10px;
   padding: 8px 10px;
   border-radius: var(--r-sm);
   border: 1px solid var(--line);
   background: var(--panel-2);
-  transition: border-color 120ms var(--ease), opacity 120ms var(--ease), background-color 120ms var(--ease);
 }
 
-.dock-customizer-row.is-hidden {
-  opacity: 0.62;
-}
-
-.dock-customizer-row.is-dragging {
-  opacity: 0.4;
-}
-
-.dock-customizer-row.is-drag-over {
-  border-color: var(--lock);
-  background: color-mix(in srgb, var(--lock) 12%, var(--panel-2));
-}
-
-.dock-customizer-grip {
-  cursor: grab;
-  color: var(--ash);
-  font-size: 13px;
-  letter-spacing: -1px;
-  user-select: none;
-}
-
-.dock-customizer-info {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-
-.dock-customizer-title {
+.dock-inspector-info {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 6px;
-  font-size: 13px;
-  font-weight: 600;
+  gap: 7px;
+  min-width: 0;
+  flex: 1;
 }
 
-.dock-customizer-desc {
+.dock-inspector-glyph {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--chalk);
+}
+
+.dock-inspector-glyph .icon {
+  width: 15px;
+  height: 15px;
+}
+
+.dock-inspector-name {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--chalk);
+}
+
+.dock-inspector-desc {
   font-size: 11px;
   line-height: 1.35;
 }
 
-.dock-customizer-actions {
+.dock-inspector-actions {
   display: inline-flex;
   align-items: center;
   gap: 4px;
@@ -299,12 +581,127 @@
 }
 
 .dock-move-btn {
-  min-width: 26px;
-  padding: 3px 6px;
+  min-width: 28px;
+  padding: 0 7px;
 }
 
-.dock-customize-panel {
-  width: 340px;
+/* Hidden tray + drag-down-to-hide zone */
+.dock-hidden-tray {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 9px 11px;
+  border-radius: var(--r-sm);
+  border: 1px dashed var(--line-2);
+  background: rgb(255 255 255 / 2%);
+  transition: border-color 140ms var(--ease), background-color 140ms var(--ease);
+}
+
+.dock-hidden-tray.is-hide-armed {
+  border-color: color-mix(in srgb, var(--drift) 55%, transparent);
+  background: color-mix(in srgb, var(--drift) 6%, transparent);
+}
+
+.dock-hidden-tray.is-drop-hide {
+  border-color: color-mix(in srgb, var(--tally) 80%, transparent);
+  background: color-mix(in srgb, var(--tally) 14%, transparent);
+}
+
+.dock-hidden-head {
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+.dock-hidden-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.dock-hidden-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 10px 0 8px;
+  border-radius: 999px;
+  border: 1px solid var(--line-2);
+  background: var(--panel-2);
+  color: var(--chalk);
+  font-size: 12px;
+  cursor: grab;
+  touch-action: none;
+  transition: border-color 120ms var(--ease), background-color 120ms var(--ease), opacity 120ms var(--ease);
+}
+
+.dock-hidden-chip:hover {
+  border-color: color-mix(in srgb, var(--lock) 55%, transparent);
+  background: color-mix(in srgb, var(--lock) 10%, var(--panel-2));
+}
+
+.dock-hidden-chip.is-dragging {
+  opacity: 0.35;
+  cursor: grabbing;
+}
+
+.dock-hidden-plus {
+  color: var(--lock);
+  font-weight: 700;
+}
+
+.dock-hidden-glyph {
+  display: inline-flex;
+  align-items: center;
+}
+
+.dock-hidden-glyph .icon {
+  width: 14px;
+  height: 14px;
+}
+
+.dock-hidden-plugin-tag {
+  font-size: 10px;
+  color: var(--ash);
+  padding-left: 4px;
+  border-left: 1px solid var(--line-2);
+}
+
+/* Pointer-following lifted drag ghost */
+.dock-drag-ghost {
+  position: fixed;
+  z-index: 9999;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 11px;
+  border-radius: var(--r-sm);
+  border: 1px solid color-mix(in srgb, var(--lock) 65%, transparent);
+  background: var(--smoke-deep);
+  backdrop-filter: blur(18px);
+  color: var(--chalk);
+  box-shadow: 0 14px 36px rgb(0 0 0 / 60%);
+  transform: translate(-50%, -50%) scale(1.04);
+  pointer-events: none;
+  white-space: nowrap;
+}
+
+.dock-drag-ghost.is-hiding {
+  border-color: color-mix(in srgb, var(--tally) 80%, transparent);
+  background: color-mix(in srgb, var(--tally) 18%, var(--smoke-deep));
+}
+
+.dock-drag-ghost-icon {
+  display: inline-flex;
+  align-items: center;
+}
+
+.dock-drag-ghost-label {
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.studio .float-panel.dock-customize-panel {
+  width: min(500px, calc(100% - 32px));
 }
 
 .float-head-actions {

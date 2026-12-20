@@ -2,10 +2,12 @@ import { describe, expect, it } from 'vitest'
 import {
   DEFAULT_DOCK_LAYOUT,
   isDockLayoutCustomized,
+  moveVisibleDockItem,
   normalizeDockLayout,
   pluginDockItemId,
   reorderDockItem,
   resolveDockItems,
+  restoreDockItemAt,
   setDockItemVisible,
   type PluginDockItemDescriptor,
 } from './dockCustomization'
@@ -88,5 +90,52 @@ describe('dockCustomization', () => {
       hidden: ['plugin:demo:btn-1'],
     })
     expect(normalizeDockLayout(null)).toEqual({ order: [], hidden: [] })
+  })
+
+  it('moves visible buttons past interleaved hidden slots without getting stuck and preserves hidden positions', () => {
+    // Hide camera & capture right after quality so hidden items sit between quality and pip.
+    let layout = setDockItemVisible(DEFAULT_DOCK_LAYOUT, 'builtin:camera', false)
+    layout = setDockItemVisible(layout, 'builtin:capture', false)
+    const before = resolveDockItems(layout, PLUGIN_ITEMS)
+    expect(before.filter(i => !i.hidden).map(i => i.id).slice(0, 3)).toEqual([
+      'builtin:quality',
+      'builtin:pip',
+      'builtin:cast',
+    ])
+
+    // Move quality right by 1 visible slot -> MUST land right after pip, not stuck behind hidden camera!
+    const moved = moveVisibleDockItem(layout, before, 'builtin:quality', 1)
+    const after = resolveDockItems(moved, PLUGIN_ITEMS)
+    expect(after.filter(i => !i.hidden).map(i => i.id).slice(0, 3)).toEqual([
+      'builtin:pip',
+      'builtin:quality',
+      'builtin:cast',
+    ])
+    expect(after.find(i => i.id === 'builtin:camera')?.hidden).toBe(true)
+    expect(after.find(i => i.id === 'builtin:capture')?.hidden).toBe(true)
+  })
+
+  it('restores a hidden item directly into a chosen horizontal visible slot', () => {
+    const layout = setDockItemVisible(DEFAULT_DOCK_LAYOUT, 'plugin:fy1.douyu-ex-pilot:douyu-ex', false)
+    const before = resolveDockItems(layout, PLUGIN_ITEMS)
+    expect(before.find(i => i.id === 'plugin:fy1.douyu-ex-pilot:douyu-ex')?.hidden).toBe(true)
+
+    // Drop hidden DouyuEx at visible index 1 (right between quality and camera).
+    const restored = restoreDockItemAt(layout, before, 'plugin:fy1.douyu-ex-pilot:douyu-ex', 1)
+    const after = resolveDockItems(restored, PLUGIN_ITEMS)
+    expect(after.find(i => i.id === 'plugin:fy1.douyu-ex-pilot:douyu-ex')?.hidden).toBe(false)
+    expect(after.filter(i => !i.hidden).map(i => i.id).slice(0, 3)).toEqual([
+      'builtin:quality',
+      'plugin:fy1.douyu-ex-pilot:douyu-ex',
+      'builtin:camera',
+    ])
+
+    // Restoring at the very end when all items are hidden works cleanly.
+    const allHidden = { order: [], hidden: before.map(i => i.id) }
+    const emptyResolved = resolveDockItems(allHidden, PLUGIN_ITEMS)
+    const singleRestored = restoreDockItemAt(allHidden, emptyResolved, 'builtin:fullscreen', 0)
+    expect(resolveDockItems(singleRestored, PLUGIN_ITEMS).filter(i => !i.hidden).map(i => i.id)).toEqual([
+      'builtin:fullscreen',
+    ])
   })
 })

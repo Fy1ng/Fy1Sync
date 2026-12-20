@@ -85,6 +85,7 @@ export function activate(ctx: PluginFrontendContext): void {
     label: 'DouyuEx',
     description: '精灵球快捷面板：一键签到、一键续牌与自动钓鱼/抢红包/开宝箱/定时弹幕开关',
     order: 10,
+    renderIcon: () => <PokeballIcon size={20} />,
     getInitialState: computeExDockState,
     resolveState: computeExDockState,
     renderButton: ({ open, setOpen }) => (
@@ -139,6 +140,10 @@ export function activate(ctx: PluginFrontendContext): void {
     label: '斗鱼礼物',
     description: '仅在斗鱼直播间显示；原生礼物面板整合与体验优化暂缓',
     order: 20,
+    renderIcon: () => {
+      const { Icon } = hostUi()
+      return <Icon name="gift" />
+    },
     getInitialState: computeGiftDockState,
     resolveState: (player) => computeGiftDockState(player),
     renderButton: ({ open, setOpen }) => {

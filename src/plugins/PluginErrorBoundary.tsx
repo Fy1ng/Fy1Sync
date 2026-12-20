@@ -4,6 +4,7 @@ interface Props {
   pluginId: string
   generation: number
   label?: string
+  fallback?: ReactNode
   children: ReactNode
 }
 
@@ -31,6 +32,7 @@ export class PluginErrorBoundary extends Component<Props, State> {
 
   override render(): ReactNode {
     if (!this.state.error) return this.props.children
+    if (this.props.fallback !== undefined) return this.props.fallback
     return (
       <div className="plugin-slot-error" role="alert">
         <p className="form-error">
