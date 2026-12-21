@@ -78,7 +78,7 @@ function pathApiFor(platform?: NodeJS.Platform): typeof path {
  */
 export function normalizePluginPackageInput(
   candidate: string,
-  options: { cwd?: string; platform?: NodeJS.Platform } = {},
+  options: { cwd?: string; platform?: NodeJS.Platform; allowZip?: boolean } = {},
 ): string | null {
   const cleaned = stripOuterQuotes(candidate)
   if (!cleaned || /[\x00-\x1f\x7f]/.test(cleaned)) return null
@@ -94,9 +94,13 @@ export function normalizePluginPackageInput(
     }
     if (!rawPath || /[\x00-\x1f\x7f]/.test(rawPath)) return null
   }
-  if (!rawPath.toLowerCase().endsWith(PLUGIN_PACKAGE_EXTENSION)) return null
+  const lower = rawPath.toLowerCase()
+  const matchedExt = lower.endsWith(PLUGIN_PACKAGE_EXTENSION)
+    ? PLUGIN_PACKAGE_EXTENSION
+    : (options.allowZip && lower.endsWith('.zip') ? '.zip' : null)
+  if (!matchedExt) return null
   const base = pathApi.basename(rawPath)
-  if (base.length <= PLUGIN_PACKAGE_EXTENSION.length) return null
+  if (base.length <= matchedExt.length) return null
   return options.cwd ? pathApi.resolve(options.cwd, rawPath) : pathApi.resolve(rawPath)
 }
 

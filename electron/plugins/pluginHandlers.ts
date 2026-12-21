@@ -6,13 +6,14 @@ import { PluginManifestError } from './manifest'
 import { ZipExtractError } from './zipExtract'
 
 import type { PluginPackagePreview } from '../../packages/plugin-sdk'
-import type { PluginInstallActionResult } from '../pluginContracts'
+import type { PluginInstallActionResult, PluginPromptOpenResult } from '../pluginContracts'
 
 export interface PluginHandlersDeps {
   manager: PluginManager
   choosePackageFile: (senderId?: number) => Promise<string | null>
   chooseDevDirectory: (senderId?: number) => Promise<string | null>
   exitSafeModeAndRestart: () => Promise<{ restarting: boolean }>
+  openPluginPackagePrompt?: (filePath: string, senderId?: number) => PluginPromptOpenResult
   getPendingPluginInstall?: (senderId?: number) => PluginPackagePreview | null
   confirmPendingPluginInstall?: (requestId: string, senderId?: number) => Promise<PluginInstallActionResult>
   dismissPendingPluginInstall?: (requestId: string, senderId?: number) => { cleared: boolean }
@@ -56,6 +57,20 @@ export function createPluginHandlers(deps: PluginHandlersDeps): FeatureHandlers 
       try {
         const plugin = await deps.manager.installPackageFromFile(filePath)
         return { status: 'installed' as const, plugin }
+      } catch (error) {
+        mapPluginError(error)
+      }
+    },
+    openPluginPackagePrompt: (args, context) => {
+      const obj = readOptionalObject(args)
+      if (typeof obj.filePath !== 'string' || !obj.filePath.trim()) {
+        throw new FeatureApiError('invalid-arguments')
+      }
+      if (!deps.openPluginPackagePrompt) {
+        throw new FeatureApiError('not-available')
+      }
+      try {
+        return deps.openPluginPackagePrompt(obj.filePath, context?.senderId)
       } catch (error) {
         mapPluginError(error)
       }

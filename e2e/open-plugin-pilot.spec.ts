@@ -300,4 +300,61 @@ test.describe('open plugin host, unified Plugins tab, dock customization, settin
       await running.close()
     }
   })
+
+  test('dragging a .fy file over the window shows top-layer drop guidance above Settings and dropping opens self-drawn confirmation modal', async ({}, testInfo) => {
+    test.setTimeout(90_000)
+    const { archive } = builtPilotPluginPaths()
+    const running = await launchApplication('open-plugin-pilot-fy-drop')
+    try {
+      await openPlayer(running.page)
+      // Open Settings -> 插件 first to verify the drop guide floats ABOVE an open modal <dialog>.
+      await openSettingsSection(running.page, '插件')
+
+      // Simulate dragging a file into the window -> guidance overlay becomes visible in Top Layer.
+      await running.page.evaluate(() => {
+        const dt = new DataTransfer()
+        dt.items.add(new File(['stub'], 'douyu-ex-pilot.fy', { type: 'application/octet-stream' }))
+        const enter = new DragEvent('dragenter', { bubbles: true, cancelable: true, dataTransfer: dt })
+        window.dispatchEvent(enter)
+        const over = new DragEvent('dragover', { bubbles: true, cancelable: true, dataTransfer: dt })
+        window.dispatchEvent(over)
+      })
+
+      const guide = running.page.locator('.plugin-drop-guide')
+      await expect(guide).toBeVisible()
+      await expect(guide).toContainText('松开即可导入插件包')
+      const isTopLayer = await guide.evaluate(node => node.matches(':popover-open'))
+      expect(isTopLayer).toBe(true)
+      await running.page.screenshot({ path: testInfo.outputPath('plugin-drop-guide-overlay.png') })
+
+      // Leaving window hides guidance cleanly.
+      await running.page.evaluate(() => {
+        const leave = new DragEvent('dragleave', { bubbles: true, cancelable: true, relatedTarget: null })
+        window.dispatchEvent(leave)
+      })
+      await expect(guide).toHaveCount(0)
+
+      // Dropping a `.fy` file triggers Fy1Sync's self-drawn confirmation dialog (above Settings), then installs cleanly.
+      await running.page.evaluate((archivePath) => {
+        const file = new File(['stub'], 'douyu-ex-pilot.fy', { type: 'application/octet-stream' })
+        Object.defineProperty(file, 'path', { value: archivePath, configurable: true })
+        const dt = new DataTransfer()
+        dt.items.add(file)
+        const drop = new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: dt })
+        window.dispatchEvent(drop)
+      }, archive)
+
+      const prompt = running.page.getByRole('dialog', { name: '安装插件', exact: true })
+      await expect(prompt).toBeVisible({ timeout: 15_000 })
+      await expect(prompt).toContainText('DouyuEx')
+      await expect(prompt).toContainText('douyu-ex-pilot.fy')
+      await prompt.getByRole('button', { name: '确认安装', exact: true }).click()
+      await expect(prompt).toBeHidden({ timeout: 15_000 })
+
+      const settings = running.page.getByRole('dialog', { name: '设置', exact: true })
+      await expect(settings.getByRole('tablist', { name: '插件' }).getByRole('tab', { name: 'DouyuEx', exact: true })).toBeVisible({ timeout: 15_000 })
+    } finally {
+      await running.close()
+    }
+  })
 })

@@ -10,9 +10,14 @@ export interface PluginInstallActionResult {
   readonly plugin?: PluginSummary
 }
 
+export interface PluginPromptOpenResult {
+  readonly status: 'opened' | 'queued' | 'duplicate'
+}
+
 export interface PluginMethods {
   getPluginsState: { args: undefined; result: PluginRuntimeSnapshot }
   installPluginPackage: { args: { filePath?: string } | undefined; result: PluginInstallActionResult }
+  openPluginPackagePrompt: { args: { filePath: string }; result: PluginPromptOpenResult }
   getPendingPluginInstall: { args: undefined; result: PluginPackagePreview | null }
   confirmPendingPluginInstall: { args: { requestId: string }; result: PluginInstallActionResult }
   dismissPendingPluginInstall: { args: { requestId: string }; result: { cleared: boolean } }
@@ -29,6 +34,7 @@ export interface PluginMethods {
 export const PLUGIN_METHODS = [
   'getPluginsState',
   'installPluginPackage',
+  'openPluginPackagePrompt',
   'getPendingPluginInstall',
   'confirmPendingPluginInstall',
   'dismissPendingPluginInstall',

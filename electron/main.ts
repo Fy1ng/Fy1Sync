@@ -314,17 +314,28 @@ const initialPluginSafeMode = process.argv.includes('--safe-mode')
 const MAX_QUEUED_EXTERNAL_PLUGIN_FILES = 16
 const sameFsPath = (a: string, b: string): boolean =>
   process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b
-const queuedExternalPluginFiles: string[] = extractPluginPackagePathsFromArgv(process.argv, { packaged: app.isPackaged })
+const queuedExternalPluginFiles: Array<{ filePath: string; ownerWindowId: number | null }> =
+  extractPluginPackagePathsFromArgv(process.argv, { packaged: app.isPackaged })
+    .map(filePath => ({ filePath, ownerWindowId: null }))
 const relaunchWithPluginFilePaths: string[] = []
-const enqueuePathBounded = (queue: string[], rawPath: string): void => {
+const enqueueRelaunchPluginFilePath = (rawPath: string): void => {
   const normalized = normalizePluginPackageInput(rawPath)
   if (!normalized) return
-  if (queue.some(existing => sameFsPath(existing, normalized))) return
-  if (queue.length >= MAX_QUEUED_EXTERNAL_PLUGIN_FILES) return
-  queue.push(normalized)
+  if (relaunchWithPluginFilePaths.some(existing => sameFsPath(existing, normalized))) return
+  if (relaunchWithPluginFilePaths.length >= MAX_QUEUED_EXTERNAL_PLUGIN_FILES) return
+  relaunchWithPluginFilePaths.push(normalized)
 }
-const enqueueExternalPluginFilePath = (rawPath: string): void => enqueuePathBounded(queuedExternalPluginFiles, rawPath)
-const enqueueRelaunchPluginFilePath = (rawPath: string): void => enqueuePathBounded(relaunchWithPluginFilePaths, rawPath)
+const enqueueExternalPluginFilePath = (
+  rawPath: string,
+  options: { allowZip?: boolean; ownerWindowId?: number | null } = {},
+): 'queued' | 'duplicate' | 'full' | 'invalid' => {
+  const normalized = normalizePluginPackageInput(rawPath, { allowZip: options.allowZip })
+  if (!normalized) return 'invalid'
+  if (queuedExternalPluginFiles.some(existing => sameFsPath(existing.filePath, normalized))) return 'duplicate'
+  if (queuedExternalPluginFiles.length >= MAX_QUEUED_EXTERNAL_PLUGIN_FILES) return 'full'
+  queuedExternalPluginFiles.push({ filePath: normalized, ownerWindowId: options.ownerWindowId ?? null })
+  return 'queued'
+}
 let handleExternalPluginFile: ((filePath: string) => void) | null = null
 let fatalSessionCrash = false
 let mainBootCompleted = false
@@ -1632,10 +1643,13 @@ async function start(): Promise<void> {
   }
   const promoteNextQueuedPluginFile = (): void => {
     if (!pluginManager || pendingPluginInstall || confirmingPluginInstallId) return
-    const nextPath = queuedExternalPluginFiles.shift()
-    if (!nextPath) return
-    pendingPluginInstall = pluginManager.inspectPackageFile(nextPath)
-    pendingInstallOwnerWindowId = activePrimaryWindow()?.webContents.id ?? null
+    const next = queuedExternalPluginFiles.shift()
+    if (!next) return
+    pendingPluginInstall = pluginManager.inspectPackageFile(next.filePath)
+    const preferredOwner = next.ownerWindowId !== null ? primaryWindowById(next.ownerWindowId) : null
+    pendingInstallOwnerWindowId = preferredOwner && !preferredOwner.isDestroyed()
+      ? preferredOwner.webContents.id
+      : (activePrimaryWindow()?.webContents.id ?? null)
     publishPendingPluginInstall()
   }
   handleExternalPluginFile = (filePath: string): void => {
@@ -1673,6 +1687,29 @@ async function start(): Promise<void> {
       }
       const result = owner ? await dialog.showOpenDialog(owner, options) : await dialog.showOpenDialog(options)
       return result.canceled || !result.filePaths?.[0] ? null : result.filePaths[0]
+    },
+    openPluginPackagePrompt: (filePath, senderId) => {
+      if (senderId !== undefined && !primaryWindowById(senderId)) {
+        throw new PluginManagerError('invalid-arguments', '仅主窗口支持拖入安装插件包')
+      }
+      const normalized = normalizePluginPackageInput(filePath, { allowZip: true })
+      if (!normalized) {
+        throw new PluginManagerError('invalid-archive', '仅支持拖入 .fy 或 .zip 格式的插件包')
+      }
+      if (pendingPluginInstall || confirmingPluginInstallId) {
+        if (pendingPluginInstall && sameFsPath(pendingPluginInstall.preview.filePath, normalized)) {
+          return { status: 'duplicate' as const }
+        }
+        const queued = enqueueExternalPluginFilePath(normalized, { allowZip: true, ownerWindowId: senderId ?? null })
+        if (queued === 'full') {
+          throw new PluginManagerError('busy', '待确认的插件包数量已达上限，请先处理当前安装弹窗')
+        }
+        return { status: queued === 'duplicate' ? 'duplicate' as const : 'queued' as const }
+      }
+      pendingPluginInstall = pluginManager!.inspectPackageFile(normalized)
+      pendingInstallOwnerWindowId = senderId ?? activePrimaryWindow()?.webContents.id ?? null
+      publishPendingPluginInstall()
+      return { status: 'opened' as const }
     },
     getPendingPluginInstall: (senderId) => {
       if (!pendingPluginInstall) return null

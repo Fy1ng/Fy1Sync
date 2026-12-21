@@ -56,6 +56,10 @@ describe('extractPluginPackagePathsFromArgv, normalizePluginPackageInput & strip
     expect(extractPluginPackagePathFromArgv(['Fy1Sync.exe', '--safe-mode'], { packaged: true })).toBeNull()
     expect(extractPluginPackagePathFromArgv(['Fy1Sync.exe', 'C:\\Users\\demo\\archive.zip'], { packaged: true })).toBeNull()
     expect(extractPluginPackagePathFromArgv(['Fy1Sync.exe', '.fy'], { packaged: true })).toBeNull()
+    expect(normalizePluginPackageInput('C:\\Users\\demo\\archive.zip', { platform: 'win32' })).toBeNull()
+    expect(normalizePluginPackageInput('C:\\Users\\demo\\archive.zip', { platform: 'win32', allowZip: true }))
+      .toBe('C:\\Users\\demo\\archive.zip')
+    expect(normalizePluginPackageInput('.zip', { platform: 'win32', allowZip: true })).toBeNull()
   })
 
   it('strips positional .fy paths/URIs without disturbing switch values or --flag=value.fy args', () => {

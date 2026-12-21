@@ -280,7 +280,6 @@ function PluginManagerPane({
   const [removeData, setRemoveData] = useState(false)
   const [logsOpenId, setLogsOpenId] = useState<string | null>(null)
   const [logs, setLogs] = useState<PluginLogEntry[]>([])
-  const [dragOver, setDragOver] = useState(false)
 
   const runAction = useCallback(async (key: string, work: () => Promise<void>) => {
     if (busyAction) return
@@ -352,37 +351,8 @@ function PluginManagerPane({
     setNotice(`已移除插件「${plugin.name}」${plugin.source === 'dev' ? '（开发源码目录未删除）' : ''}`)
   })
 
-  const handleDrop = (event: React.DragEvent<HTMLDivElement>) => {
-    event.preventDefault()
-    setDragOver(false)
-    const file = event.dataTransfer.files?.[0] as (File & { path?: string }) | undefined
-    if (!file) return
-    if (!/\.(?:fy|zip)$/i.test(file.name)) {
-      setError('仅支持拖入 .fy 或 .zip 格式的插件包')
-      return
-    }
-    const filePath = window.streamSyncer?.getFilePath?.(file)
-      ?? (typeof file.path === 'string' ? file.path : '')
-    if (!filePath) {
-      setError('无法获取本地文件路径，请点击「导入插件包」选择文件')
-      return
-    }
-    void runAction('drop-install', async () => {
-      const res = await apiClient.feature('installPluginPackage', { filePath })
-      if (!res.ok) { setError(res); return }
-      if (res.value.status === 'installed') {
-        setNotice(`已导入插件「${res.value.plugin?.name ?? ''}」`)
-      }
-    })
-  }
-
   return (
-    <div
-      className={`settings-page plugin-settings${dragOver ? ' is-drag-over' : ''}`}
-      onDragOver={(event) => { event.preventDefault(); setDragOver(true) }}
-      onDragLeave={() => setDragOver(false)}
-      onDrop={handleDrop}
-    >
+    <div className="settings-page plugin-settings">
       {runtime.safeMode && (
         <div className="plugin-banner is-warn" role="alert">
           <div>
@@ -427,7 +397,7 @@ function PluginManagerPane({
             </span>
           </div>
         </div>
-        <p className="muted plugin-drop-hint">也可以直接把 .fy 或 .zip 插件包拖入此区域安装，或在资源管理器中双击 .fy 文件直接安装。</p>
+        <p className="muted plugin-drop-hint">也可以把 .fy 或 .zip 插件包直接拖入窗口任意位置，或在资源管理器中双击 .fy 文件安装。</p>
         {runtime.hostError && <p className="form-error" role="alert">{runtime.hostError}</p>}
         {notice && <p className="lane" role="status">{notice}</p>}
         {error && <p className="form-error" role="alert"><ErrorText error={errorDetail ?? error} message={error} /></p>}

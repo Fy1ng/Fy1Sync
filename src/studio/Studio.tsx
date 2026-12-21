@@ -2207,6 +2207,8 @@ function StudioView({ settingsAt, setSettingsAt, pluginDockGuardRef, windowMode 
             session.notice('info', `已安装插件「${plugin.name}」`)
             setSettingsAt({ section: 'plugins', pluginId: safeMode ? '__manage__' : plugin.id })
           }}
+          onDropNotice={(message) => session.notice('info', message)}
+          onDropError={(message) => session.notice('warn', message)}
         />
         {favorites && <Favorites onClose={() => setFavorites(false)} />}
         {searchTarget !== undefined && (
