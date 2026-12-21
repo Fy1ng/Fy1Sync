@@ -149,6 +149,7 @@ if (target.platform === 'win32') {
     nativeFiles,
     extraRelativePaths: [
       ...clientAssetPaths,
+      'resources/icons/fy-plugin.ico',
       'resources/core/state.json',
       'resources/core/failed-versions.json',
       'resources/core/catalog-watermark.json',

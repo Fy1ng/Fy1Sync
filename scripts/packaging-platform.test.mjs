@@ -184,6 +184,45 @@ test('macOS builder config defaults to valid ad-hoc signing and preserves DMG dr
   const m1 = parsePngMetrics(bg1x), m2 = parsePngMetrics(bg2x)
   assert.deepEqual(m1, { width: 540, height: 436, ppmX: 2835, ppmY: 2835, unit: 1 })
   assert.deepEqual(m2, { width: 1080, height: 872, ppmX: 5670, ppmY: 5670, unit: 1 })
+
+  // Verify dedicated .fy plugin file icon assets across Windows (.ico) and macOS (.icns) plus clean 1024px source PNG.
+  assert.equal(adhoc.mac.fileAssociations[0].icon, 'packaging/fy.icns')
+  if (process.platform === 'win32') {
+    assert.ok(adhoc.extraResources.some(entry => entry.from === 'packaging/fy-plugin.ico' && entry.to === 'icons/fy-plugin.ico'))
+  }
+  const fySource = await readFile(fileURLPath('../packaging/fy-plugin-source.png'))
+  const fySourceMetrics = parsePngMetrics(fySource)
+  assert.equal(fySourceMetrics.width, 1024)
+  assert.equal(fySourceMetrics.height, 1024)
+  const fyIco = await readFile(fileURLPath('../packaging/fy-plugin.ico'))
+  assert.equal(fyIco.readUInt16LE(0), 0)
+  assert.equal(fyIco.readUInt16LE(2), 1)
+  const icoCount = fyIco.readUInt16LE(4)
+  assert.ok(icoCount >= 7, 'fy-plugin.ico must include multi-resolution frames')
+  const icoWidths = []
+  for (let i = 0; i < icoCount; i++) {
+    const off = 6 + i * 16
+    icoWidths.push(fyIco[off] === 0 ? 256 : fyIco[off])
+    const dataOff = fyIco.readUInt32LE(off + 12)
+    assert.equal(fyIco.subarray(dataOff, dataOff + 4).toString('hex'), '89504e47')
+  }
+  for (const required of [16, 24, 32, 48, 64, 128, 256]) {
+    assert.ok(icoWidths.includes(required), `fy-plugin.ico missing ${required}px frame`)
+  }
+  const fyIcns = await readFile(fileURLPath('../packaging/fy.icns'))
+  assert.equal(fyIcns.subarray(0, 4).toString('ascii'), 'icns')
+  assert.equal(fyIcns.readUInt32BE(4), fyIcns.length)
+  const icnsTypes = new Set()
+  for (let cursor = 8; cursor < fyIcns.length;) {
+    const type = fyIcns.subarray(cursor, cursor + 4).toString('ascii')
+    const len = fyIcns.readUInt32BE(cursor + 4)
+    assert.ok(len >= 16 && cursor + len <= fyIcns.length)
+    icnsTypes.add(type)
+    cursor += len
+  }
+  for (const requiredType of ['icp4', 'icp5', 'ic07', 'ic08', 'ic09', 'ic10']) {
+    assert.ok(icnsTypes.has(requiredType), `fy.icns missing ${requiredType}`)
+  }
 })
 
 test('macOS packaging environment strips blank CI secrets and enables identity auto-discovery for CSC_LINK', async () => {
@@ -267,6 +306,8 @@ test('NSIS installer.nsh normalizes trailing Fy1Sync segment, guards uninstaller
   assert.match(installerNsh, /!macro customInstall[\s\S]*?!insertmacro fy1GrantSandboxReadAccess "\$INSTDIR"[\s\S]*?!insertmacro fy1RegisterFyFileAssociation[\s\S]*?RMDir "\$LOCALAPPDATA\\fy1sync-updater"/)
   const registerFyMacro = macroBody('fy1RegisterFyFileAssociation')
   assert.ok(registerFyMacro, 'fy1RegisterFyFileAssociation macro must exist')
+  assert.match(registerFyMacro, /\$R6\\resources\\icons\\fy-plugin\.ico/)
+  assert.match(registerFyMacro, /WriteRegStr HKCU "Software\\Classes\\Fy1Sync\.fy\\DefaultIcon" "" '\$R7'/)
   assert.match(registerFyMacro, /WriteRegStr HKCU "Software\\Classes\\Fy1Sync\.fy\\shell\\open\\command" "" '"\$appExe" "%1"'/)
   assert.match(registerFyMacro, /ReadRegStr \$R6 HKCU "Software\\Classes\\\.fy" ""/)
   assert.match(registerFyMacro, /ReadRegStr \$R7 HKLM "Software\\Classes\\\.fy" ""/)

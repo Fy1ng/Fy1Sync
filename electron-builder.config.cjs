@@ -22,7 +22,10 @@ module.exports = {
     '!node_modules', '!node_modules/**/*',
   ],
   extraResources: [
-    ...(process.platform === 'win32' ? [{ from: '.packaging/native', to: 'native', filter: ['browser-credentials.exe', 'browser-credentials.json', 'licenses/**/*.txt', 'licenses/index.json'] }] : []),
+    ...(process.platform === 'win32' ? [
+      { from: '.packaging/native', to: 'native', filter: ['browser-credentials.exe', 'browser-credentials.json', 'licenses/**/*.txt', 'licenses/index.json'] },
+      { from: 'packaging/fy-plugin.ico', to: 'icons/fy-plugin.ico' },
+    ] : []),
     { from: '.packaging/team-logos', to: 'team-logos', filter: ['manifest.json', 'events/logos/*.png', 'events/logos/*.jpg', 'events/logos/*.webp'] },
     { from: '.packaging/tools', to: 'tools', filter: ['**/*', '!**/*.map', '!**/test/**', '!**/tests/**', '!**/.cache/**', '!**/*.tsbuildinfo'] },
   ],
@@ -41,6 +44,7 @@ module.exports = {
         ext: 'fy',
         name: 'Fy1Sync 插件包',
         description: 'Fy1Sync 插件包',
+        icon: 'packaging/fy.icns',
         mimeType: 'application/x-fy1sync-plugin',
         role: 'Editor',
       },

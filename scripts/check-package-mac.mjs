@@ -151,6 +151,15 @@ export async function checkMacPackage() {
   const plist = JSON.parse(await macRun('/usr/bin/plutil', ['-convert', 'json', '-o', '-', path.join(directory, 'Contents', 'Info.plist')]))
   assert(plist.CFBundleIdentifier === 'cn.fy1ng.fy1sync' && plist.CFBundleShortVersionString === version, 'macOS bundle metadata differs')
   assert(plist.LSMinimumSystemVersion === macMinimumSystemVersion, 'macOS bundle minimum system version differs')
+  const fyDocType = Array.isArray(plist.CFBundleDocumentTypes)
+    ? plist.CFBundleDocumentTypes.find(entry => Array.isArray(entry?.CFBundleTypeExtensions) && entry.CFBundleTypeExtensions.includes('fy'))
+    : null
+  assert(fyDocType?.CFBundleTypeIconFile === 'fy.icns', 'macOS .fy document type icon is missing from Info.plist')
+  const macFyIcon = path.join(resources, 'fy.icns')
+  const macFyIconStat = await lstat(macFyIcon)
+  assert(macFyIconStat.isFile() && !macFyIconStat.isSymbolicLink()
+    && (await readFile(macFyIcon)).equals(await readFile(path.join(root, 'packaging', 'fy.icns'))),
+    'macOS .fy file icon differs from release artwork')
   const bundleSignature = await assertMacBundleSignature(directory)
   await assertRequiredPackageLicenses({ toolsDir: path.join(resources, 'tools'), electronLicenseDir: resources })
   const lock = JSON.parse(await readFile(path.join(resources, 'tools', 'tools-lock.json'), 'utf8'))

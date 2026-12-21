@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url'
 export const PLUGIN_PACKAGE_EXTENSION = '.fy'
 export const WINDOWS_FY_PROG_ID = 'Fy1Sync.fy'
 export const WINDOWS_FY_LEGACY_PROG_ID = 'cn.fy1ng.fy1sync.fy'
+export const WINDOWS_FY_ICON_RELATIVE_PATH = path.win32.join('resources', 'icons', 'fy-plugin.ico')
 export const WINDOWS_FY_EXT_KEY = 'HKCU\\Software\\Classes\\.fy'
 export const WINDOWS_FY_HKLM_EXT_KEY = 'HKLM\\Software\\Classes\\.fy'
 export const WINDOWS_FY_OPEN_WITH_KEY = 'HKCU\\Software\\Classes\\.fy\\OpenWithProgids'
@@ -42,6 +43,7 @@ export const WINDOWS_QUERY_FY_ASSOC_PS_COMMAND = [
   '@{',
   '  hkcu = Read-FyDefault ([Microsoft.Win32.Registry]::CurrentUser) "Software\\Classes\\.fy";',
   '  hkcuCmd = Read-FyDefault ([Microsoft.Win32.Registry]::CurrentUser) "Software\\Classes\\Fy1Sync.fy\\shell\\open\\command";',
+  '  hkcuIcon = Read-FyDefault ([Microsoft.Win32.Registry]::CurrentUser) "Software\\Classes\\Fy1Sync.fy\\DefaultIcon";',
   '  hklm = Read-FyDefault ([Microsoft.Win32.Registry]::LocalMachine) "Software\\Classes\\.fy"',
   '} | ConvertTo-Json -Compress',
 ].join(' ')
@@ -252,6 +254,7 @@ export type RegQueryEntry =
 export interface FyAssociationRegistryProbe {
   readonly hkcu: RegQueryEntry
   readonly hkcuCmd: RegQueryEntry
+  readonly hkcuIcon: RegQueryEntry
   readonly hklm: RegQueryEntry
 }
 
@@ -288,8 +291,21 @@ export async function probeWindowsFyRegistryState(
   return {
     hkcu: parseRegQueryEntry(parsed.hkcu),
     hkcuCmd: parseRegQueryEntry(parsed.hkcuCmd),
+    hkcuIcon: parseRegQueryEntry(parsed.hkcuIcon),
     hklm: parseRegQueryEntry(parsed.hklm),
   }
+}
+
+export function resolveWindowsFyIconLocation(
+  execPath: string,
+  exists: (target: string) => boolean = nodeExistsSync,
+): string {
+  const resolvedExec = path.win32.resolve(execPath)
+  const dedicatedIcon = path.win32.join(path.win32.dirname(resolvedExec), WINDOWS_FY_ICON_RELATIVE_PATH)
+  if (!/[\r\n\0"]/.test(dedicatedIcon) && exists(dedicatedIcon)) {
+    return `"${dedicatedIcon}",0`
+  }
+  return `"${resolvedExec}",0`
 }
 
 function isOwnedFyProgId(progId: string): boolean {
@@ -341,7 +357,7 @@ export async function ensureWindowsFyFileAssociation(
   const exec = options.exec ?? defaultExecFileAsync
   const regExe = windowsRegExePath(options.env)
   const expectedCommand = `"${execPath}" "%1"`
-  const expectedIcon = `"${execPath}",0`
+  const expectedIcon = resolveWindowsFyIconLocation(execPath, exists)
 
   try {
     const probe = options.probeRegistry
@@ -359,10 +375,16 @@ export async function ensureWindowsFyFileAssociation(
         if (probe.hkcuCmd.status === 'error') {
           return { status: 'failed', error: probe.hkcuCmd.error }
         }
-        if (probe.hkcuCmd.status === 'found') {
+        if (probe.hkcuIcon.status === 'error') {
+          return { status: 'failed', error: probe.hkcuIcon.error }
+        }
+        if (probe.hkcuCmd.status === 'found' && probe.hkcuIcon.status === 'found') {
           const normalizedExisting = probe.hkcuCmd.value.trim().toLowerCase()
+          const normalizedIcon = probe.hkcuIcon.value.trim().toLowerCase()
           const expectedWithSeparator = `"${execPath}" -- "%1"`.toLowerCase()
-          if (normalizedExisting === expectedCommand.toLowerCase() || normalizedExisting === expectedWithSeparator) {
+          const commandMatches = normalizedExisting === expectedCommand.toLowerCase()
+            || normalizedExisting === expectedWithSeparator
+          if (commandMatches && normalizedIcon === expectedIcon.toLowerCase()) {
             return { status: 'already-registered', progId: probe.hkcu.value }
           }
         }

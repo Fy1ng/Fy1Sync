@@ -382,8 +382,16 @@ FunctionEnd
 !macro fy1RegisterFyFileAssociation
   Push $R6
   Push $R7
+  Push $R8
+  Push $R9
+  !insertmacro fy1StripTrailingSlashes "$INSTDIR" $R6
+  ${If} ${FileExists} "$R6\resources\icons\fy-plugin.ico"
+    StrCpy $R7 '"$R6\resources\icons\fy-plugin.ico",0'
+  ${Else}
+    StrCpy $R7 '"$appExe",0'
+  ${EndIf}
   WriteRegStr HKCU "Software\Classes\Fy1Sync.fy" "" "Fy1Sync 插件包"
-  WriteRegStr HKCU "Software\Classes\Fy1Sync.fy\DefaultIcon" "" '"$appExe",0'
+  WriteRegStr HKCU "Software\Classes\Fy1Sync.fy\DefaultIcon" "" '$R7'
   WriteRegStr HKCU "Software\Classes\Fy1Sync.fy\shell" "" "open"
   WriteRegStr HKCU "Software\Classes\Fy1Sync.fy\shell\open" "" "使用 Fy1Sync 打开"
   WriteRegStr HKCU "Software\Classes\Fy1Sync.fy\shell\open\command" "" '"$appExe" "%1"'
@@ -407,6 +415,8 @@ FunctionEnd
     ${EndIf}
   ${EndIf}
   System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0x1000, p 0, p 0)'
+  Pop $R9
+  Pop $R8
   Pop $R7
   Pop $R6
 !macroend

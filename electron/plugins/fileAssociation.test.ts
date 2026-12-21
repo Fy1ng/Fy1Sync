@@ -7,10 +7,12 @@ import {
   extractPluginPackagePathsFromArgv,
   normalizePluginPackageInput,
   probeWindowsFyRegistryState,
+  resolveWindowsFyIconLocation,
   stripPluginPackageArgs,
   WINDOWS_FY_CMD_KEY,
   WINDOWS_FY_EXT_KEY,
   WINDOWS_FY_ICON_KEY,
+  WINDOWS_FY_ICON_RELATIVE_PATH,
   WINDOWS_FY_OPEN_KEY,
   WINDOWS_FY_OPEN_WITH_KEY,
   WINDOWS_FY_PROG_ID,
@@ -26,6 +28,7 @@ import { buildSafeRestartArgs } from '../startupGuard'
 const emptyProbe = (): FyAssociationRegistryProbe => ({
   hkcu: { status: 'missing' },
   hkcuCmd: { status: 'missing' },
+  hkcuIcon: { status: 'missing' },
   hklm: { status: 'missing' },
 })
 
@@ -148,8 +151,12 @@ describe('ensureWindowsFyFileAssociation', () => {
     expect(execNeverWrite).not.toHaveBeenCalled()
   })
 
-  it('returns already-registered with zero writes when Fy1Sync.fy command already matches current executable', async () => {
+  it('returns already-registered with zero writes when Fy1Sync.fy command and dedicated icon already match', async () => {
     const execPath = path.win32.resolve('C:\\Program Files\\Fy1Sync\\Fy1Sync.exe')
+    const dedicatedIcon = path.win32.join(path.win32.dirname(execPath), WINDOWS_FY_ICON_RELATIVE_PATH)
+    expect(resolveWindowsFyIconLocation(execPath, target => target === dedicatedIcon)).toBe(`"${dedicatedIcon}",0`)
+    expect(resolveWindowsFyIconLocation(execPath, () => false)).toBe(`"${execPath}",0`)
+
     const exec = vi.fn<ExecFileAsync>(async () => { throw new Error('unexpected write') })
     const notifyShell = vi.fn(async () => {})
     const res = await ensureWindowsFyFileAssociation({
@@ -158,6 +165,7 @@ describe('ensureWindowsFyFileAssociation', () => {
       probeRegistry: async () => ({
         hkcu: { status: 'found', value: WINDOWS_FY_PROG_ID },
         hkcuCmd: { status: 'found', value: `"${execPath}" "%1"` },
+        hkcuIcon: { status: 'found', value: `"${dedicatedIcon}",0` },
         hklm: { status: 'missing' },
       }),
     })
@@ -166,8 +174,47 @@ describe('ensureWindowsFyFileAssociation', () => {
     expect(exec).not.toHaveBeenCalled()
   })
 
-  it('writes HKCU current-user .fy keys and notifies shell when neither HKCU nor HKLM owns .fy', async () => {
+  it('updates DefaultIcon and notifies shell when upgrading from legacy Fy1Sync.exe icon to dedicated fy-plugin.ico', async () => {
+    const execPath = path.win32.resolve('C:\\Apps\\Fy1Sync\\Fy1Sync.exe')
+    const dedicatedIcon = path.win32.join(path.win32.dirname(execPath), WINDOWS_FY_ICON_RELATIVE_PATH)
+    const writes: Array<readonly string[]> = []
+    const exec = vi.fn<ExecFileAsync>(async (_file, args) => {
+      writes.push(args)
+      return { stdout: '', stderr: '' }
+    })
+    const notifyShell = vi.fn(async () => {})
+
+    const res = await ensureWindowsFyFileAssociation({
+      platform: 'win32', isPackaged: true, isTestMode: false, isIsolatedUserData: false,
+      execPath, existsSync: () => true, exec, notifyShell,
+      probeRegistry: async () => ({
+        hkcu: { status: 'found', value: WINDOWS_FY_PROG_ID },
+        hkcuCmd: { status: 'found', value: `"${execPath}" "%1"` },
+        hkcuIcon: { status: 'found', value: `"${execPath}",0` },
+        hklm: { status: 'missing' },
+      }),
+    })
+    expect(res).toEqual({ status: 'registered', progId: WINDOWS_FY_PROG_ID })
+    expect(notifyShell).toHaveBeenCalledTimes(1)
+    expect(writes[4]).toContain(`"${dedicatedIcon}",0`)
+
+    // Fails closed when probing DefaultIcon errors
+    const errRes = await ensureWindowsFyFileAssociation({
+      platform: 'win32', isPackaged: true, isTestMode: false, isIsolatedUserData: false,
+      execPath, existsSync: () => true, exec: vi.fn<ExecFileAsync>(async () => { throw new Error('unexpected write') }),
+      probeRegistry: async () => ({
+        hkcu: { status: 'found', value: WINDOWS_FY_PROG_ID },
+        hkcuCmd: { status: 'found', value: `"${execPath}" "%1"` },
+        hkcuIcon: { status: 'error', error: 'Icon key denied' },
+        hklm: { status: 'missing' },
+      }),
+    })
+    expect(errRes).toEqual({ status: 'failed', error: 'Icon key denied' })
+  })
+
+  it('writes HKCU current-user .fy keys with dedicated icon (or exe fallback) and notifies shell when unowned', async () => {
     const execPath = path.win32.resolve('D:\\Portable Apps\\Fy1Sync\\Fy1Sync.exe')
+    const dedicatedIcon = path.win32.join(path.win32.dirname(execPath), WINDOWS_FY_ICON_RELATIVE_PATH)
     const writes: Array<readonly string[]> = []
     const exec = vi.fn<ExecFileAsync>(async (_file, args) => {
       writes.push(args)
@@ -191,8 +238,23 @@ describe('ensureWindowsFyFileAssociation', () => {
       WINDOWS_FY_OPEN_KEY,
       WINDOWS_FY_CMD_KEY,
     ])
-    expect(writes[4]).toContain(`"${execPath}",0`)
+    expect(writes[4]).toContain(`"${dedicatedIcon}",0`)
     expect(writes[7]).toContain(`"${execPath}" "%1"`)
+
+    // Falls back to executable icon when fy-plugin.ico is absent
+    const fallbackWrites: Array<readonly string[]> = []
+    const fallbackRes = await ensureWindowsFyFileAssociation({
+      platform: 'win32', isPackaged: true, isTestMode: false, isIsolatedUserData: false,
+      execPath, existsSync: target => target === execPath,
+      exec: vi.fn<ExecFileAsync>(async (_file, args) => {
+        fallbackWrites.push(args)
+        return { stdout: '', stderr: '' }
+      }),
+      notifyShell: vi.fn(async () => {}),
+      probeRegistry: async () => emptyProbe(),
+    })
+    expect(fallbackRes).toEqual({ status: 'registered', progId: WINDOWS_FY_PROG_ID })
+    expect(fallbackWrites[4]).toContain(`"${execPath}",0`)
   })
 
   it('executes real read-only structured .NET registry probe and validates PowerShell syntax on Windows', async () => {
@@ -216,6 +278,7 @@ describe('ensureWindowsFyFileAssociation', () => {
     const liveProbe = await probeWindowsFyRegistryState()
     expect(['missing', 'found']).toContain(liveProbe.hkcu.status)
     expect(['missing', 'found']).toContain(liveProbe.hkcuCmd.status)
+    expect(['missing', 'found']).toContain(liveProbe.hkcuIcon.status)
     expect(['missing', 'found']).toContain(liveProbe.hklm.status)
   })
 })

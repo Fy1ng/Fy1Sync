@@ -112,6 +112,12 @@ if (spanAsarBytes.length !== spanManifest.bytes || createHash('sha256').update(s
 const loginCardEntry = extractFile(coreAsarPath, path.normalize('electron/login-card-preload.cjs'))
 if (!loginCardEntry.length || !loginCardEntry.equals(await readFile(path.join(root, 'dist', 'electron', 'login-card-preload.cjs')))) throw new Error('The isolated login preload is missing or differs from the verified build')
 if (!extractFile(coreAsarPath, path.normalize('electron/icon.png')).equals(await readFile(path.join(root, 'packaging', 'icon.png')))) throw new Error('The runtime application icon differs from the release artwork')
+const fyPluginIconPath = path.join(resources, 'icons', 'fy-plugin.ico')
+const fyPluginIconStat = await lstat(fyPluginIconPath)
+if (!fyPluginIconStat.isFile() || fyPluginIconStat.isSymbolicLink()
+  || !(await readFile(fyPluginIconPath)).equals(await readFile(path.join(root, 'packaging', 'fy-plugin.ico')))) {
+  throw new Error('The packaged .fy plugin file icon is missing or differs from the release artwork')
+}
 const browserHelper = path.join(resources, 'native', 'browser-credentials.exe')
 const browserHelperManifest = JSON.parse(await readFile(path.join(resources, 'native', 'browser-credentials.json'), 'utf8'))
 if (browserHelperManifest.protocolVersion !== 1 || browserHelperManifest.file !== 'browser-credentials.exe'
