@@ -196,6 +196,11 @@ export async function activate(ctx: PluginBackendContext): Promise<void> {
     cookieHeader,
     request: pluginFetch,
     readFollowedRooms: (id: string) => ctx.douyu.readFollowedRooms(id) as Promise<DouyuFollowedRooms>,
+    log: (level: 'info' | 'warn' | 'error', message: string, detail?: unknown) => {
+      if (level === 'error') ctx.log.error(message, detail)
+      else if (level === 'warn') ctx.log.warn(message, detail)
+      else ctx.log.info(message, detail)
+    },
   }
   const checkIns = new DouyuCheckInActions(actionDeps)
   const rewards = new DouyuLevelRewardActions(actionDeps)

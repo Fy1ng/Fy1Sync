@@ -198,7 +198,7 @@ function QuickSignBanner({
   ready: boolean
   room: string | null
 }): React.ReactNode {
-  const { Segmented, ErrorText } = hostUi()
+  const { ErrorText } = hostUi()
   const qs = useQuickSign()
   const completedCount = qs.snapshot.items.filter(i => i.status === 'succeeded').length
 
@@ -208,20 +208,10 @@ function QuickSignBanner({
         <div>
           <h4>一键签到</h4>
           <p className="muted">
-            一键串联关注房间、鱼吧极速、客户端、活动、粉丝家园、钻粉联赛、积分与观看奖励（共 {QUICK_SIGN_KINDS.length} 项可选）。
+            一键串联鱼吧极速、客户端、右侧活动、粉丝家园、积分、观看奖励与星推签到（共 {QUICK_SIGN_KINDS.length} 项可选，后台切窗不中断）。
           </p>
         </div>
         <div className="douyuex-quicksign-controls">
-          <Segmented
-            label="一键签到范围"
-            value={qs.liveOnly ? 'live' : 'all'}
-            disabled={qs.snapshot.running}
-            onChange={(val) => qs.setLiveOnly(val === 'live')}
-            options={[
-              { value: 'live', label: '仅开播房间' },
-              { value: 'all', label: '全部关注' },
-            ]}
-          />
           {qs.snapshot.running ? (
             <button type="button" className="btn-quiet small" disabled={qs.busy} onClick={() => void qs.cancel()}>
               停止签到

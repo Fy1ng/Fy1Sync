@@ -26,7 +26,7 @@ export const GROUP_LABEL: Record<KindGroup, string> = { sign: '签到', claim: '
 export const KIND_SPEC: Record<DouyuAutomationKind, KindSpec> = {
   'followed-room-sign': {
     label: '关注房间签到', group: 'sign', targets: ['followed-rooms'], fields: ['maxItems'],
-    note: '关注列表未读全时暂停，请刷新关注列表后重试',
+    note: '斗鱼官方已下线该接口（仅保留历史任务兼容）',
   },
   'yuba-sign-all': {
     label: '批量鱼吧签到', group: 'sign', targets: ['followed-yuba', 'group'], fields: ['yuba', 'maxItems'],
@@ -46,7 +46,7 @@ export const KIND_SPEC: Record<DouyuAutomationKind, KindSpec> = {
   },
   'diamond-fans-sign': {
     label: '钻粉联赛签到', group: 'sign', targets: ['room', 'selected-rooms', 'followed-rooms'], fields: ['maxItems'],
-    note: '',
+    note: '斗鱼官方已下线该接口（仅保留历史任务兼容）',
   },
   'points-sign': {
     label: '积分签到', group: 'sign', targets: ['account'], fields: [],

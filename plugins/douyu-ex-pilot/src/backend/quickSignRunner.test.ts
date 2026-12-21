@@ -22,15 +22,22 @@ function createFakeQueue(): PluginDouyuTaskPort {
 }
 
 describe('QuickSignRunner', () => {
-  it('runs selected kinds sequentially, passes liveOnly on followed-room-sign, and skips room-scoped kinds without a room', async () => {
+  it('runs selected kinds sequentially with background-unlocked policy and skips room-scoped kinds without a room', async () => {
     const requests: DouyuAutomationRequest[] = []
+    const policies: Array<string | undefined> = []
     let stepCalls = 0
+    const queue = createFakeQueue()
+    const origRun = queue.runAccountOperation
+    queue.runAccountOperation = async (ctx, run, signal) => {
+      policies.push(ctx.policy)
+      return origRun(ctx, run, signal)
+    }
     const runner = new QuickSignRunner({
-      queue: createFakeQueue(),
+      queue,
       sleep: async () => true,
       run: async (req) => {
         requests.push(req)
-        if (req.kind === 'followed-room-sign' && stepCalls++ === 0) {
+        if (req.kind === 'yuba-sign-all' && stepCalls++ === 0) {
           return {
             status: 'scheduled',
             message: '已处理 1/2',
@@ -48,20 +55,20 @@ describe('QuickSignRunner', () => {
 
     runner.start({
       accountId: 'acc-1',
-      liveOnly: true,
       room: null,
-      kinds: ['followed-room-sign', 'client-sign', 'level-reward'],
+      kinds: ['yuba-sign-all', 'client-sign', 'level-reward'],
     })
 
     await vi.waitFor(() => expect(runner.snapshot().running).toBe(false))
     const snap = runner.snapshot()
     expect(snap.items.map(i => [i.kind, i.status])).toEqual([
-      ['followed-room-sign', 'succeeded'],
+      ['yuba-sign-all', 'succeeded'],
       ['client-sign', 'succeeded'],
       ['level-reward', 'skipped'],
     ])
-    expect(requests[0]?.kind).toBe('followed-room-sign')
-    expect(requests[0]?.options).toEqual({ liveOnly: true })
+    expect(requests[0]?.kind).toBe('yuba-sign-all')
+    expect(requests[0]?.options).toEqual({ yubaMode: 'fast' })
+    expect(policies.every(p => p === 'background-unlocked')).toBe(true)
   })
 
   it('cancels an active run cleanly and marks unfinished items cancelled', async () => {
@@ -207,9 +214,8 @@ describe('QuickSignRunner', () => {
 
     runner.start({
       accountId: 'acc-1',
-      liveOnly: false,
       room: '288016',
-      kinds: ['followed-room-sign'],
+      kinds: ['fans-home-sign'],
     })
 
     await vi.waitFor(() => expect(runner.snapshot().running).toBe(false))
@@ -234,9 +240,8 @@ describe('QuickSignRunner', () => {
 
     runner.start({
       accountId: 'acc-1',
-      liveOnly: true,
       room: '288016',
-      kinds: ['arena-sign', 'fans-home-sign', 'diamond-fans-sign'],
+      kinds: ['arena-sign', 'fans-home-sign'],
     })
 
     await vi.waitFor(() => expect(runner.snapshot().running).toBe(false))
@@ -244,12 +249,40 @@ describe('QuickSignRunner', () => {
     expect(snap.items.map(i => [i.kind, i.status])).toEqual([
       ['arena-sign', 'skipped'],
       ['fans-home-sign', 'succeeded'],
-      ['diamond-fans-sign', 'succeeded'],
     ])
     expect(snap.items[0]?.message).toBe('当前暂无进行中的右侧月度活动')
     expect(requests.filter(r => r.kind === 'arena-sign').map(r => r.options.arena)).toEqual(['actqzs', 'cardArena'])
     expect(readFanBadgeRooms).toHaveBeenCalledTimes(1)
     expect(requests.find(r => r.kind === 'fans-home-sign')?.target).toEqual({ type: 'batch', source: 'selected-rooms', rooms: ['1001', '1002'] })
-    expect(requests.find(r => r.kind === 'diamond-fans-sign')?.target).toEqual({ type: 'batch', source: 'selected-rooms', rooms: ['1001', '1002'] })
+  })
+
+  it('halts the entire run and cancels remaining pending items when write lane becomes unavailable (e.g. lock/suspend)', async () => {
+    let calls = 0
+    const queue = createFakeQueue()
+    queue.runAccountOperation = async (_ctx, run, signal) => {
+      calls += 1
+      if (calls === 1) return { status: 'unavailable' }
+      return { status: 'completed', value: await run(signal) }
+    }
+    const runner = new QuickSignRunner({
+      queue,
+      sleep: async () => true,
+      run: async () => ({ status: 'succeeded', message: '完成' }),
+    })
+
+    runner.start({
+      accountId: 'acc-1',
+      room: '288016',
+      kinds: ['client-sign', 'points-sign', 'anchor-star-sign'],
+    })
+
+    await vi.waitFor(() => expect(runner.snapshot().running).toBe(false))
+    const snap = runner.snapshot()
+    expect(calls).toBe(1)
+    expect(snap.items.map(i => [i.kind, i.status])).toEqual([
+      ['client-sign', 'waiting-user'],
+      ['points-sign', 'cancelled'],
+      ['anchor-star-sign', 'cancelled'],
+    ])
   })
 })

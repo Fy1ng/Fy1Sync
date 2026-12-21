@@ -48,6 +48,8 @@ export interface DouyuAutomationDependencies extends DouyuActionDependencies {
   now?: () => number
   /** Shared account gateway. A partial directory must never start an all-followed run. */
   readFollowedRooms?: (accountId: string, signal: AbortSignal) => Promise<DouyuFollowedRooms>
+  /** Optional sanitized diagnostic logger (must never receive cookies, tokens, or raw HTML). */
+  log?: (level: 'info' | 'warn' | 'error', message: string, detail?: unknown) => void
 }
 
 const id = (value: unknown, max = 20): value is string => typeof value === 'string' && new RegExp(`^[1-9][0-9]{0,${max - 1}}$`).test(value)

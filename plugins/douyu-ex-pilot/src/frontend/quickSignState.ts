@@ -23,7 +23,8 @@ export function useQuickSign() {
   const { useRemembered, useErrorState, displayError } = hostUi()
   const [snapshot, setSnapshot] = useState<QuickSignSnapshot>(EMPTY_QUICK_SIGN)
   const [liveOnly, setLiveOnly] = useRemembered<boolean>('douyuex:quicksign:liveOnly', true)
-  const [selectedKinds, setSelectedKinds] = useRemembered<QuickSignKind[]>('douyuex:quicksign:kinds', DEFAULT_QUICK_SIGN_KINDS)
+  const [rawSelectedKinds, setSelectedKinds] = useRemembered<QuickSignKind[]>('douyuex:quicksign:kinds', DEFAULT_QUICK_SIGN_KINDS)
+  const selectedKinds = QUICK_SIGN_KINDS.filter(k => Array.isArray(rawSelectedKinds) && rawSelectedKinds.includes(k))
   const [busy, setBusy] = useState(false)
   const [error, setError, errorDetail] = useErrorState('')
 

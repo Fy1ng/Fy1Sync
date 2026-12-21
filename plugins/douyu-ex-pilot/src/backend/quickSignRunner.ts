@@ -33,7 +33,7 @@ export {
 
 export interface StartQuickSignInput {
   accountId: string
-  liveOnly: boolean
+  liveOnly?: boolean
   room: string | null
   kinds: QuickSignKind[]
   policy?: DouyuTaskPolicy
@@ -72,18 +72,9 @@ function buildQuickSignRequest(
   accountId: string,
   kind: QuickSignKind,
   room: string | null,
-  liveOnly: boolean,
   options: { arena?: 'actqzs' | 'cardArena'; badgeRooms?: readonly string[] } = {},
 ): DouyuAutomationRequest | null {
   switch (kind) {
-    case 'followed-room-sign':
-      return {
-        taskId,
-        accountId,
-        kind,
-        target: { type: 'batch', source: 'followed-rooms' },
-        options: liveOnly ? { liveOnly: true } : {},
-      }
     case 'yuba-sign-all':
       return {
         taskId,
@@ -110,8 +101,7 @@ function buildQuickSignRequest(
         target: { type: 'batch', source: 'followed-rooms' },
         options: { arena: options.arena ?? 'actqzs' },
       }
-    case 'fans-home-sign':
-    case 'diamond-fans-sign': {
+    case 'fans-home-sign': {
       const badgeRooms = options.badgeRooms
       if (badgeRooms && badgeRooms.length >= 1 && badgeRooms.length <= 100) {
         return {
@@ -229,7 +219,9 @@ export class QuickSignRunner {
       items,
     }
     this.publish()
-    void this.executeRun(runId, input.accountId, room, Boolean(input.liveOnly), input.policy ?? 'foreground', controller)
+    // Allow one-click check-in to keep running when the user switches to another desktop window,
+    // while still halting automatically on screen lock, system suspend, or account change.
+    void this.executeRun(runId, input.accountId, room, input.policy ?? 'background-unlocked', controller)
     return this.snapshot()
   }
 
@@ -269,7 +261,6 @@ export class QuickSignRunner {
     runId: string,
     accountId: string,
     room: string | null,
-    liveOnly: boolean,
     policy: DouyuTaskPolicy,
     controller: AbortController,
   ): Promise<void> {
@@ -277,13 +268,14 @@ export class QuickSignRunner {
 
     let badgeRoomsLoaded = false
     let badgeRooms: string[] | null = null
+    let haltedByUnavailable = false
 
     try {
       for (const item of this.state.items) {
-        if (!isCurrent()) break
+        if (!isCurrent() || haltedByUnavailable) break
 
         let itemBadgeRooms: string[] | undefined
-        if ((item.kind === 'fans-home-sign' || item.kind === 'diamond-fans-sign') && this.deps.readFanBadgeRooms) {
+        if (item.kind === 'fans-home-sign' && this.deps.readFanBadgeRooms) {
           if (!badgeRoomsLoaded) {
             badgeRoomsLoaded = true
             try {
@@ -315,7 +307,7 @@ export class QuickSignRunner {
           const arenaVariant = arenaVariants[variantIdx]!
           const taskId = variantIdx === 0 ? baseTaskId : `${baseTaskId}_${arenaVariant}`
           this.activeRun?.taskIds.push(taskId)
-          const request = buildQuickSignRequest(taskId, accountId, item.kind, room, liveOnly, {
+          const request = buildQuickSignRequest(taskId, accountId, item.kind, room, {
             arena: arenaVariant,
             badgeRooms: itemBadgeRooms,
           })
@@ -367,7 +359,8 @@ export class QuickSignRunner {
 
             if (opOutcome.status === 'unavailable') {
               item.status = 'waiting-user'
-              item.message = '账号或运行条件不可用，请确认斗鱼已登录'
+              item.message = '账号未登录或系统处于锁屏/休眠状态，已停止本轮签到'
+              haltedByUnavailable = true
               break
             }
             if (opOutcome.status === 'cancelled') {
@@ -435,6 +428,11 @@ export class QuickSignRunner {
                 item.message = '当前积分活动已结束或暂未开放'
                 break
               }
+              if (outcome.message.includes('官方已下线')) {
+                item.status = 'skipped'
+                item.message = outcome.message
+                break
+              }
               item.status = 'waiting-user'
               item.message = outcome.message
               break
@@ -453,6 +451,16 @@ export class QuickSignRunner {
         if (isCurrent() && completedArenaFallback && item.status === 'running') {
           item.status = 'waiting-user'
           item.message = '达到单次步数上限，请到批量任务中继续'
+        }
+        if (haltedByUnavailable && isCurrent()) {
+          for (const remaining of this.state.items) {
+            if (remaining.status === 'pending') {
+              remaining.status = 'cancelled'
+              remaining.message = '因账号不可用或锁屏/休眠，已停止后续签到'
+            }
+          }
+          this.publish()
+          break
         }
         this.publish()
       }

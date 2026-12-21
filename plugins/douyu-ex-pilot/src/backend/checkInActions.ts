@@ -106,7 +106,7 @@ export class DouyuCheckInActions {
       else if (result === 'done') batch.signed++
       // Supplementation can consume multiple existing cards, always one per step.
       if (result !== 'more') batch.index++
-      return batch.index >= batch.targets.length ? this.complete(batch) : this.next(batch, result === 'more' ? '已确认一张补签卡的使用结果，等待下一步' : '本项处理完成，等待下一项签到')
+      return batch.index >= batch.targets.length ? this.complete(batch, task.kind) : this.next(batch, result === 'more' ? '已确认一张补签卡的使用结果，等待下一步' : '本项处理完成，等待下一项签到')
     } catch (error) {
       if (signal.aborted) throw cancelled()
       if (batch && context.submitted && !context.writeRefused) batch.evidence = 'unconfirmed'
@@ -118,10 +118,13 @@ export class DouyuCheckInActions {
     return { completed: batch.index, total: batch.targets?.length ?? null, skipped: batch.skipped,
       current: batch.targets?.[batch.index] ?? null, evidence: batch.evidence }
   }
-  private complete(batch: Batch): DouyuAutomationOutcome {
+  private complete(batch: Batch, kind?: DouyuAutomationRequest['kind']): DouyuAutomationOutcome {
     const total = batch.targets?.length ?? 0
     if (total === 0) {
       return { status: 'succeeded', message: '当前无可签到的目标', progress: this.progress(batch) }
+    }
+    if (kind === 'client-sign' && batch.signed === 0 && batch.skipped > 0) {
+      return { status: 'succeeded', message: '客户端今日已签到', progress: this.progress(batch) }
     }
     if (batch.signed > 0 && batch.skipped > 0) {
       return { status: 'succeeded', message: `已完成 ${batch.signed} 项，跳过 ${batch.skipped} 项（已签到或暂不满足条件）`, progress: this.progress(batch) }

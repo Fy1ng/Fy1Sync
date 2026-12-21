@@ -269,4 +269,98 @@ describe('bounded check-in batches', () => {
     expect(await actions.run(task(), signal())).toMatchObject({ status: 'waiting-user' })
     expect(request).toHaveBeenCalledTimes(1)
   })
+
+  it('classifies HTML login failure, retired 404/error=8, fanshome 1006, and business error codes cleanly without false unknown-result', async () => {
+    const logs: Array<{ level: string; message: string; detail?: unknown }> = []
+    const log = (level: 'info' | 'warn' | 'error', message: string, detail?: unknown) => {
+      logs.push({ level, message, detail })
+    }
+
+    // 1. client-sign returning HTML 登录信息获取失败 -> login refusal (never unknown-result), includes browser UA
+    const htmlLogin = setup([
+      new Response('<html><body><div class="txt">登录信息获取失败</div></body></html>', {
+        status: 200,
+        headers: { 'content-type': 'text/html; charset=utf-8' },
+      }),
+    ], { log })
+    expect(await htmlLogin.actions.run(task(), signal())).toMatchObject({
+      status: 'waiting-user',
+      message: expect.stringContaining('登录'),
+      progress: { evidence: 'none' },
+    })
+    const clientHeaders = new Headers(posts(htmlLogin.request)[0]![1]?.headers)
+    expect(clientHeaders.get('user-agent')).toContain('Mozilla/5.0')
+    expect(clientHeaders.has('origin')).toBe(false)
+
+    // 2. retired HTTP 404 on diamond-fans-sign -> retired refusal (never unknown-result)
+    const retired404 = setup([
+      new Response(JSON.stringify({ status: 404, error: 'Not Found' }), { status: 404 }),
+    ], { log })
+    expect(await retired404.actions.run(task({ kind: 'diamond-fans-sign', target: { type: 'room', room: '123' } }), signal())).toMatchObject({
+      status: 'waiting-user',
+      message: expect.stringContaining('官方已下线'),
+      progress: { evidence: 'none' },
+    })
+
+    // 3. retired error=8 on followed-room-sign -> retired refusal (never unknown-result)
+    const readFollowedRooms = async (accountId: string) => ({
+      accountId, checkedAt: NOW, coverage: 'all-pages' as const, pageCount: 1, reason: null,
+      rooms: [{ room: '123', roomName: '', nickname: '', live: true, replay: null, startedAt: null, popularity: null, url: 'https://www.douyu.com/123' }],
+    })
+    const retiredErr8 = setup([{ error: 8, msg: '功能已下线', data: null }], { readFollowedRooms, log })
+    expect(await retiredErr8.actions.run(task({ kind: 'followed-room-sign', target: { type: 'batch', source: 'followed-rooms' } }), signal())).toMatchObject({
+      status: 'waiting-user',
+      message: expect.stringContaining('官方已下线'),
+      progress: { evidence: 'none' },
+    })
+
+    // 4. fanshome 1006 (非房间粉丝用户) -> skipped cleanly in batch
+    const fans1006 = setup([{ error: 1006, msg: '签到失败', data: null }, ok({})], { log })
+    const fansTask = task({ kind: 'fans-home-sign', target: { type: 'batch', source: 'selected-rooms', rooms: ['123', '456'] } })
+    expect(await fans1006.actions.run(fansTask, signal())).toMatchObject({ status: 'scheduled', progress: { completed: 1, skipped: 1, total: 2 } })
+    expect(await fans1006.actions.run(fansTask, signal())).toMatchObject({ status: 'succeeded', progress: { completed: 2, skipped: 1, total: 2 } })
+
+    // 5. unclassified non-zero business error code (including negative) shows numeric error code
+    //    WITHOUT clearing replay ledger (preserves anti-replay safety for supplement cards, etc.),
+    //    and diagnostic logs never record raw upstream message text.
+    const rejectedBiz = setup([{ error: -1, msg: 'SENSITIVE_TOKEN_ECHO_NEVER_LOG', data: null }], { log })
+    expect(await rejectedBiz.actions.run(task(), signal())).toMatchObject({
+      status: 'waiting-user',
+      message: expect.stringContaining('错误码 -1'),
+      progress: { evidence: 'unconfirmed' },
+    })
+    // Subsequent replay attempt must stay blocked by the replay ledger!
+    expect(await rejectedBiz.actions.run(task(), signal())).toMatchObject({
+      status: 'waiting-user',
+      message: expect.stringContaining('不会自动重发'),
+    })
+    expect(posts(rejectedBiz.request)).toHaveLength(1)
+    expect(logs.length).toBeGreaterThanOrEqual(4)
+    expect(JSON.stringify(logs)).not.toContain('SENSITIVE_TOKEN_ECHO_NEVER_LOG')
+
+    // 6. Truncated/non-JSON response or unenumerated error code carrying login text on yuba.douyu.com
+    //    must NOT clear the replay ledger and must NOT replay via cookie fallback.
+    const yubaNonJson = setup([
+      head('99'),
+      new Response('{"truncated":"请先登录', { status: 200, headers: { 'content-type': 'application/json' } }),
+      ok({ group_id: '99' }),
+    ], { log })
+    expect(await yubaNonJson.actions.run(yuba(), signal())).toMatchObject({
+      status: 'waiting-user',
+      progress: { evidence: 'unconfirmed' },
+    })
+    expect(posts(yubaNonJson.request)).toHaveLength(1)
+
+    for (const conflictPayload of [
+      { error: -1, msg: '登录信息获取失败', data: null },
+      { error: 9999, msg: '登录信息获取失败', data: null },
+    ]) {
+      const yubaConflict = setup([head('99'), conflictPayload, ok({ group_id: '99' })], { log })
+      expect(await yubaConflict.actions.run(yuba(), signal())).toMatchObject({
+        status: 'waiting-user',
+        progress: { evidence: 'unconfirmed' },
+      })
+      expect(posts(yubaConflict.request)).toHaveLength(1)
+    }
+  })
 })

@@ -4,12 +4,10 @@
  */
 
 export const QUICK_SIGN_KINDS = [
-  'followed-room-sign',
   'yuba-sign-all',
   'client-sign',
   'arena-sign',
   'fans-home-sign',
-  'diamond-fans-sign',
   'points-sign',
   'watch-points',
   'level-reward',
@@ -19,12 +17,10 @@ export const QUICK_SIGN_KINDS = [
 export type QuickSignKind = (typeof QUICK_SIGN_KINDS)[number]
 
 export const QUICK_SIGN_LABEL: Record<QuickSignKind, string> = {
-  'followed-room-sign': '关注房间签到',
   'yuba-sign-all': '批量鱼吧签到',
   'client-sign': '客户端签到',
   'arena-sign': '右侧活动签到',
   'fans-home-sign': '粉丝家园签到',
-  'diamond-fans-sign': '钻粉联赛签到',
   'points-sign': '积分签到',
   'watch-points': '观看积分',
   'level-reward': '等级任务奖励',

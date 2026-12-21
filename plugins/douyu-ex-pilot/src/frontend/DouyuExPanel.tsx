@@ -297,7 +297,7 @@ function QuickSignPane({
   room: string | null
   onOpenSettings: () => void
 }): React.ReactNode {
-  const { Segmented, ErrorText, loginDouyuYuba } = hostUi()
+  const { ErrorText, loginDouyuYuba } = hostUi()
   const qs = useQuickSign()
   const [yubaBusy, setYubaBusy] = useState(false)
   const [yubaNotice, setYubaNotice] = useState('')
@@ -340,20 +340,6 @@ function QuickSignPane({
       {!ready && (
         <p className="muted douyuex-hint">请先在「设置 › 账号 › 斗鱼」登录并激活斗鱼账号。</p>
       )}
-      <div className="field-stack">
-        <span className="field-label">关注房间签到范围</span>
-        <Segmented
-          label="签到范围"
-          value={qs.liveOnly ? 'live' : 'all'}
-          disabled={qs.snapshot.running}
-          onChange={(val) => qs.setLiveOnly(val === 'live')}
-          options={[
-            { value: 'live', label: '仅开播房间' },
-            { value: 'all', label: '全部关注房间' },
-          ]}
-        />
-      </div>
-
       <div className="douyuex-chip-grid" role="group" aria-label="一键签到项目">
         {QUICK_SIGN_KINDS.map((kind) => {
           const checked = qs.selectedKinds.includes(kind)

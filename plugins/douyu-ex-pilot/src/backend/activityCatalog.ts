@@ -7,12 +7,39 @@ import { parseRewardJson, rewardCredentials, rewardInteger } from './rewardProto
 import type { DouyuAutomationDependencies, DouyuAutomationOutcome, DouyuAutomationRequest } from './automationTypes'
 
 export const DOUYU_AUTOMATION_ORIGIN = 'https://www.douyu.com'
-export type AutomationFaultCode = 'login' | 'verification' | 'rate-limit' | 'eligibility' | 'unavailable' | 'invalid-response' | 'already-signed' | 'unknown-result' | 'capacity'
+const BROWSER_USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36'
+export type AutomationFaultCode =
+  | 'login'
+  | 'verification'
+  | 'rate-limit'
+  | 'eligibility'
+  | 'retired'
+  | 'rejected'
+  | 'unavailable'
+  | 'invalid-response'
+  | 'already-signed'
+  | 'unknown-result'
+  | 'capacity'
 export class AutomationFault extends Error {
-  constructor(readonly code: AutomationFaultCode, readonly definiteRefusal = false) { super('Douyu automation unavailable.'); this.name = 'AutomationFault' }
+  constructor(
+    readonly code: AutomationFaultCode,
+    readonly definiteRefusal = false,
+    readonly errorCode?: number | null,
+  ) {
+    super('Douyu automation unavailable.')
+    this.name = 'AutomationFault'
+  }
 }
 export const automationActive = (signal: AbortSignal): void => { if (signal.aborted) throw cancelled() }
 export const automationNumber = rewardInteger
+function signedAutomationNumber(value: unknown): number | null {
+  if (typeof value === 'number') return Number.isSafeInteger(value) ? value : null
+  if (typeof value === 'string' && /^-?(?:0|[1-9][0-9]{0,15})$/.test(value)) {
+    const parsed = Number(value)
+    return Number.isSafeInteger(parsed) ? parsed : null
+  }
+  return null
+}
 export const automationId = (value: unknown): string | null => typeof value === 'string' && /^[1-9][0-9]{0,19}$/.test(value)
   ? value : typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? String(value) : null
 export const automationData = (raw: unknown): Record<string, unknown> => {
@@ -52,6 +79,8 @@ const MESSAGES: Record<AutomationFaultCode, string> = {
   verification: '官方要求人工验证，请打开该账号的官方页面处理后手动恢复',
   'rate-limit': '官方限制了请求频率，任务已暂停，请稍后核对状态',
   eligibility: '官方参与条件未满足或当前活动未开放，本次已停止',
+  retired: '斗鱼官方已下线该签到接口，无需再执行',
+  rejected: '斗鱼官方拒绝了本次签到请求，请在官方页面核对状态',
   unavailable: '无法安全读取官方任务信息，本次已停止',
   'invalid-response': '无法确认当前任务信息，已暂停。请到斗鱼核对。',
   'already-signed': '官方提示已经签到，请核对状态后再继续',
@@ -61,30 +90,79 @@ const MESSAGES: Record<AutomationFaultCode, string> = {
 
 export function automationFailure(error: unknown, submitted: boolean): DouyuAutomationOutcome {
   const fault = error instanceof AutomationFault ? error : new AutomationFault('unavailable')
+  if (submitted && fault.code === 'rejected' && typeof fault.errorCode === 'number') {
+    return {
+      status: 'waiting-user',
+      message: `官方返回错误码 ${fault.errorCode}，结果尚无法确认。本次不会自动重发，请在官方页面核对。`,
+    }
+  }
   const code = submitted ? 'unknown-result' : fault.code
-  return { status: code === 'unavailable' && !submitted ? 'failed' : 'waiting-user', message: MESSAGES[code] }
+  const message = code === 'rejected' && typeof fault.errorCode === 'number'
+    ? `斗鱼官方拒绝了本次签到请求（错误码 ${fault.errorCode}），请核对状态`
+    : MESSAGES[code]
+  return { status: code === 'unavailable' && !submitted ? 'failed' : 'waiting-user', message }
 }
 
 function attention(status: number, raw: unknown): void {
   if (status === 401) throw new AutomationFault('login', true)
   if (status === 429) throw new AutomationFault('rate-limit', true)
+  if (status === 404 || status === 405) throw new AutomationFault('retired', true, status)
+  if (status === 400 || status === 403) throw new AutomationFault('rejected', false, status)
   if (status < 200 || status >= 300) throw new AutomationFault('unavailable')
   const result = record(raw)
   if (!result) return
-  const error = automationNumber(result.error)
-  const code = automationNumber(result.status_code)
+  const error = signedAutomationNumber(result.error)
+  const code = signedAutomationNumber(result.status_code)
   const isOk = error === 0 || (error === null && code === 200)
-  if ([300, 901, 902, 1002, 1022].includes(error ?? -1) || [4250, 4206].includes(code ?? -1)) throw new AutomationFault('login', true)
-  if ([3004, 1020440010, 1020440030].includes(error ?? -1) || code === 3004 || result.result === 170001) throw new AutomationFault('verification', true)
-  if (!isOk && [31200, 635].includes(error ?? -1)) throw new AutomationFault('already-signed', true)
-  if (!isOk && code === 3002) throw new AutomationFault('eligibility', true)
+  // 1. Verified semantic numeric codes (definite refusals only).
+  if ([300, 901, 902, 1002, 1022, 1006900016].includes(error ?? Number.NaN) || [4250, 4206].includes(code ?? Number.NaN)) {
+    throw new AutomationFault('login', true, error ?? code)
+  }
+  if ([3004, 1020440010, 1020440030].includes(error ?? Number.NaN) || code === 3004 || result.result === 170001) {
+    throw new AutomationFault('verification', true, error ?? code)
+  }
+  if (!isOk && error === 8) {
+    throw new AutomationFault('retired', true, error)
+  }
+  if (!isOk && [31200, 635, 31000, 31202, 31203, 31204].includes(error ?? Number.NaN)) {
+    throw new AutomationFault('already-signed', true, error)
+  }
+  if (!isOk && code === 3002) {
+    throw new AutomationFault('eligibility', true, code)
+  }
+  // 2. Negative error codes (e.g. error=-1) are generic/ambiguous server faults: never let
+  //    free-form response text clear the replay ledger or trigger fallback POST retries.
+  if ((error !== null && error < 0) || (code !== null && code < 0)) {
+    throw new AutomationFault('rejected', false, error ?? code)
+  }
   const text = [result.msg, result.message].filter((value): value is string => typeof value === 'string' && value.length < 512).join(' ')
-  if (/验证码|人机验证|安全验证|滑块|captcha|geetest|绑定手机/i.test(text)) throw new AutomationFault('verification', true)
-  if (/未登[录陆]|请.{0,8}登[录陆]|登[录陆].{0,8}(过期|失效)|token.{0,12}(expired|invalid)|login\s*required/i.test(text)) throw new AutomationFault('login', true)
-  if (/太频繁|频率|过于频繁|too.many|rate.limit/i.test(text)) throw new AutomationFault('rate-limit', true)
-  if (!isOk && /不满足|未满足|无资格|没有资格|权限不足|活动.{0,8}(结束|关闭|未开始|不存在|下线)|未开启|未加入|未开通|非钻粉|不是钻粉|无粉丝牌|没有粉丝牌|未拥有粉丝牌|未关注|未开播|被关闭|已解散|已封禁|not.eligible/i.test(text)) throw new AutomationFault('eligibility', true)
-  // A message classifies a refusal, never proves a successful write.
-  if (!isOk && /已签到|今日已签|已签过|已经签到|重复签到|请勿重复|already.{0,12}(check.?in|signed)/i.test(text)) throw new AutomationFault('already-signed', true)
+  if (!isOk && error === 1006 && !/csrf/i.test(text)) {
+    throw new AutomationFault('eligibility', true, error)
+  }
+  // 3. Free-form text hints: login/verification/rate-limit on an unenumerated code keep
+  //    definiteRefusal = false so ambiguous server text can never clear the replay ledger.
+  if (/验证码|人机验证|安全验证|滑块|captcha|geetest|绑定手机/i.test(text)) {
+    throw new AutomationFault('verification', false, error ?? code)
+  }
+  if (/未登[录陆]|请.{0,8}登[录陆]|登[录陆].{0,8}(过期|失效|失败)|登录信息获取失败|token.{0,12}(expired|invalid)|login\s*required/i.test(text)) {
+    throw new AutomationFault('login', false, error ?? code)
+  }
+  if (/太频繁|频率|过于频繁|too.many|rate.limit/i.test(text)) {
+    throw new AutomationFault('rate-limit', false, error ?? code)
+  }
+  if (!isOk && /功能已下线|接口已下线|服务已下线|活动已下线/i.test(text)) {
+    throw new AutomationFault('retired', true, error ?? code)
+  }
+  if (!isOk && /已签到|今日已签|今天已签|已签过|已经签过|已经签到|重复签到|请勿重复|今日已领|已经领取|already.{0,12}(check.?in|signed)/i.test(text)) {
+    throw new AutomationFault('already-signed', true, error ?? code)
+  }
+  if (!isOk && /不满足|未满足|无资格|没有资格|权限不足|活动.{0,8}(结束|关闭|未开始|不存在|下线)|未开启|未加入|未开通|非钻粉|不是.{0,8}钻粉|仅.{0,4}钻粉|非房间粉丝|非粉丝|无粉丝牌|没有粉丝牌|未拥有粉丝牌|未关注|未开播|被关闭|已解散|已封禁|not.eligible/i.test(text)) {
+    throw new AutomationFault('eligibility', true, error ?? code)
+  }
+  if ((error !== null && error !== 0) || (error === null && code !== null && code !== 200)) {
+    // Unclassified non-zero error codes MUST NOT clear the replay ledger (definiteRefusal = false).
+    throw new AutomationFault('rejected', false, error ?? code)
+  }
 }
 
 interface Auth {
@@ -226,7 +304,12 @@ export class DouyuAutomationHttp {
       },
       fetchImpl: async (checked, init) => {
         const auth = publicRequest ? null : await this.identity(context)
-        const headers: Record<string, string> = { Accept: 'application/json, text/plain, */*', 'Cache-Control': 'no-cache', Pragma: 'no-cache' }
+        const headers: Record<string, string> = {
+          Accept: 'application/json, text/plain, */*',
+          'Cache-Control': 'no-cache',
+          Pragma: 'no-cache',
+          'User-Agent': BROWSER_USER_AGENT,
+        }
         let fields = { ...options.fields }
         if (auth) {
           if (mode.startsWith('token') || mode === 'dy-token') {
@@ -279,7 +362,9 @@ export class DouyuAutomationHttp {
         }
         let body: BodyInit | undefined
         if (method === 'POST') {
-          headers.Origin = url.origin
+          if (mode === 'main' || mode === 'yuba') {
+            headers.Origin = url.origin
+          }
           if (options.encoding === 'json') {
             headers['Content-Type'] = 'application/json'
             body = JSON.stringify(fields)
@@ -308,19 +393,51 @@ export class DouyuAutomationHttp {
     })
     if (response.status < 200 || response.status >= 300) {
       await response.body?.cancel().catch(() => {})
+      this.logDiagnostic(context, url, response.status, null, 'http-error')
       this.inspect(context, isWrite, response.status, null)
     }
     const text = await this.readText(response, context.signal, options.limit ?? 262_144)
     if (!publicRequest) await this.identity(context)
     if (options.text) return { response, payload: text }
     let payload: unknown
-    try { payload = parseRewardJson(text) } catch { throw new AutomationFault('invalid-response') }
-    this.inspect(context, isWrite, response.status, payload)
+    try {
+      payload = parseRewardJson(text)
+    } catch {
+      const contentType = (response.headers.get('content-type') ?? '').toLowerCase()
+      const isVerifiedH5LoginPage = url.hostname === 'apiv2.douyucdn.cn'
+        && (contentType.includes('text/html') || /^\s*<html\b/i.test(text))
+        && /<div\s+class=["']txt["']>\s*登录信息获取失败\s*<\/div>/.test(text)
+      if (isVerifiedH5LoginPage) {
+        this.logDiagnostic(context, url, response.status, null, 'html-login-required')
+        if (isWrite) {
+          context.writeRefused = true
+          context.onDefiniteRefusal?.()
+        }
+        throw new AutomationFault('login', true)
+      }
+      this.logDiagnostic(context, url, response.status, null, 'non-json-response')
+      throw new AutomationFault('invalid-response')
+    }
+    this.inspect(context, isWrite, response.status, payload, url)
     return { response, payload }
   }
 
-  private inspect(context: AutomationContext, isWrite: boolean, status: number, payload: unknown): void {
+  private logDiagnostic(context: AutomationContext, url: URL, status: number, errorCode: number | null, category: string): void {
+    // Log ONLY fixed internal categories and numeric codes, never upstream response text/headers.
+    this.deps.log?.('warn', `斗鱼接口异常 (${context.task.kind})`, {
+      host: url.hostname,
+      path: url.pathname,
+      status,
+      ...(errorCode !== null ? { errorCode } : {}),
+      category,
+    })
+  }
+
+  private inspect(context: AutomationContext, isWrite: boolean, status: number, payload: unknown, url?: URL): void {
     try { attention(status, payload) } catch (error) {
+      if (url && error instanceof AutomationFault) {
+        this.logDiagnostic(context, url, status, error.errorCode ?? null, error.code)
+      }
       // A later read refusal does not prove that an earlier write was refused.
       if (isWrite && error instanceof AutomationFault && error.definiteRefusal) {
         context.writeRefused = true
