@@ -26,6 +26,7 @@ import { DouyuGiftPurchaseGateway } from './giftPurchaseGateway'
 import { DouyuInventoryService } from './inventoryService'
 import { DouyuGiftPlanService } from './giftPlanService'
 import { DouyuRenewalService, readRenewalQuantities, readRenewalRooms } from './renewalService'
+import { parseRenewalTargets } from './renewalInventory'
 import { QuickSignRunner, QUICK_SIGN_KINDS, isQuickSignKind, type QuickSignKind } from './quickSignRunner'
 import type { DouyuGiftBalanceRead, DouyuGiftCatalog, DouyuInventorySnapshot } from './inventoryTypes'
 
@@ -279,6 +280,10 @@ export async function activate(ctx: PluginBackendContext): Promise<void> {
       ? checkIns.run(request, signal)
       : rewards.run(request, signal),
     forget: (id) => { checkIns.forget(id); rewards.forget(id) },
+    readFanBadgeRooms: async (accountId, signal) => {
+      const response = await ambientLeaseScope.run({ accountId }, () => backpack.readBadges(accountId, signal))
+      return parseRenewalTargets(response.html).map(item => item.room)
+    },
   })
   disposers.push(quickSign.subscribe((snapshot) => {
     ctx.emit('quick-sign', snapshot)

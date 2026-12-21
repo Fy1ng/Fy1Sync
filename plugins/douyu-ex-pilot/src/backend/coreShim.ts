@@ -5,6 +5,7 @@
  */
 
 import { AsyncLocalStorage } from 'node:async_hooks'
+import { randomBytes } from 'node:crypto'
 import type {
   DouyuWriteLeaseContext,
   PluginBackendContext,
@@ -200,6 +201,19 @@ export function createPluginNetFetch(
       body = init.body
     } else if (init?.body instanceof URLSearchParams) {
       body = init.body.toString()
+    } else if (typeof FormData !== 'undefined' && init?.body instanceof FormData) {
+      const boundary = `----Fy1SyncFormBoundary${randomBytes(12).toString('hex')}`
+      const parts: string[] = []
+      for (const [key, value] of init.body.entries()) {
+        if (typeof value !== 'string') throw new Error('插件网络桥接仅支持文本表单字段')
+        const safeName = key.replace(/[\r\n"]/g, '')
+        parts.push(`--${boundary}\r\nContent-Disposition: form-data; name="${safeName}"\r\n\r\n${value}\r\n`)
+      }
+      body = `${parts.join('')}--${boundary}--\r\n`
+      for (const existing of Object.keys(headers)) {
+        if (existing.toLowerCase() === 'content-type') delete headers[existing]
+      }
+      headers['content-type'] = `multipart/form-data; boundary=${boundary}`
     } else if (init?.body !== undefined && init?.body !== null) {
       body = String(init.body)
     }
@@ -221,9 +235,19 @@ export function createPluginNetFetch(
       init?.signal ?? undefined,
     )
 
+    const resHeaders = new Headers()
+    for (const [name, value] of Object.entries(res.headers)) {
+      if (name.toLowerCase() === 'set-cookie') {
+        for (const line of value.split('\n')) {
+          if (line) resHeaders.append('set-cookie', line)
+        }
+      } else {
+        resHeaders.set(name, value)
+      }
+    }
     const response = new Response(res.bodyText, {
       status: res.status,
-      headers: res.headers,
+      headers: resHeaders,
     })
     if (res.url) {
       try {

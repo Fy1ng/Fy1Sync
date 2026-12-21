@@ -39,7 +39,7 @@ export function DouyuExSettingsPage({
   requestedSubTab?: string
   requestedSubTabToken?: number
 }): React.ReactNode {
-  const { useRemembered, useSlidingIndicator, useDouyu, accountName } = hostUi()
+  const { useRemembered, useSlidingIndicator, useDouyu, accountName, loginDouyuYuba, LaneLine } = hostUi()
   const [savedTab, setTab] = useRemembered<string>('douyuex:settings-tab', 'tasks')
   const tabsRef = useRef<HTMLElement | null>(null)
   const requestKey = isValidSubTab(requestedSubTab) ? `${requestedSubTabToken ?? 0}:${requestedSubTab}` : ''
@@ -74,6 +74,16 @@ export function DouyuExSettingsPage({
   const automationState = useAutomations(activeTab === 'automations')
   const active = data.active
   const ready = Boolean(active?.login.loggedIn && !data.accountsBusy)
+  const yubaWho = active ? (accountName(active) || '斗鱼账号') : '斗鱼账号'
+
+  const handleLoginYuba = (): void => {
+    if (!active || !data.accountAction) return
+    void data.accountAction(
+      `请在卡片中打开 ${yubaWho} 的鱼吧，完成后关闭页面`,
+      () => loginDouyuYuba(active.id),
+      '鱼吧页面已关闭',
+    )
+  }
 
   return (
     <div className="douyuex-settings-root">
@@ -89,15 +99,28 @@ export function DouyuExSettingsPage({
             </p>
           </div>
         </div>
-        <a
-          className="btn-quiet small douyuex-repo-btn"
-          href={DOUYU_EX_UPSTREAM_REPO}
-          target="_blank"
-          rel="noreferrer"
-        >
-          原版仓库 (GitHub) ↗
-        </a>
+        <div className="douyuex-settings-actions">
+          {active && (
+            <button
+              type="button"
+              className="btn-quiet small"
+              disabled={data.accountsBusy}
+              onClick={handleLoginYuba}
+            >
+              登录鱼吧
+            </button>
+          )}
+          <a
+            className="btn-quiet small douyuex-repo-btn"
+            href={DOUYU_EX_UPSTREAM_REPO}
+            target="_blank"
+            rel="noreferrer"
+          >
+            原版仓库 (GitHub) ↗
+          </a>
+        </div>
       </header>
+      {data.accountLane && <LaneLine lane={data.accountLane} />}
 
       <nav
         ref={tabsRef}

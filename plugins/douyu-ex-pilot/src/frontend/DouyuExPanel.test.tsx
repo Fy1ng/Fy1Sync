@@ -16,14 +16,18 @@ const loggedInAccount = {
 
 let disposeCtx: (() => void) | null = null
 let featureListener: ((event: { topic: string; data: unknown }) => void) | null = null
+let accountListener: ((snapshot: unknown) => void) | null = null
 let taskListener: ((snapshot: unknown) => void) | null = null
+let pendingYubaLogin: ((result: { ok: boolean; value?: unknown; message?: string }) => void) | null = null
 const calls: Array<{ method: string; args: unknown }> = []
 
 beforeEach(() => {
   forgetAll()
   calls.length = 0
   featureListener = null
+  accountListener = null
   taskListener = null
+  pendingYubaLogin = null
 
   let tasksSnapshot = {
     activeAccountId: 'default',
@@ -37,6 +41,16 @@ beforeEach(() => {
     calls.push({ method, args })
     if (method === 'listDouyuAccounts') {
       return { ok: true, value: { revision: 1, activeAccountId: 'default', accounts: [loggedInAccount] } }
+    }
+    if (method === 'loginDouyuYubaAccount') {
+      if (pendingYubaLogin) {
+        const current = pendingYubaLogin
+        pendingYubaLogin = null
+        return new Promise((resolve) => {
+          current(resolve as unknown as { ok: boolean; value?: unknown; message?: string })
+        })
+      }
+      return { ok: true, value: { revision: 2, activeAccountId: 'default', accounts: [loggedInAccount] } }
     }
     if (method === 'getDouyuTasks') {
       return { ok: true, value: tasksSnapshot }
@@ -154,7 +168,7 @@ beforeEach(() => {
   vi.stubGlobal('streamSyncer', {
     invoke: invoke as StreamSyncerBridge['invoke'],
     subscribeDanmaku: () => () => {},
-    subscribeDouyuAccounts: () => () => {},
+    subscribeDouyuAccounts: (listener) => { accountListener = listener as (snapshot: unknown) => void; return () => {} },
     subscribeDouyuTasks: (listener) => { taskListener = listener as (snapshot: unknown) => void; return () => {} },
     subscribeFeatures: (listener) => { featureListener = listener as (ev: { topic: string; data: unknown }) => void; return () => {} },
   } satisfies StreamSyncerBridge)
@@ -217,5 +231,119 @@ describe('DouyuExSettingsPage', () => {
     for (const link of links) {
       expect(link).toHaveAttribute('href', DOUYU_EX_UPSTREAM_REPO)
     }
+  })
+
+  it('hosts the 登录鱼吧 action inside DouyuEx settings header and invokes loginDouyuYubaAccount', async () => {
+    render(<DouyuExSettingsPage room="288016" requestedSubTab="tasks" />)
+    const yubaBtn = await screen.findByRole('button', { name: '登录鱼吧' })
+    fireEvent.click(yubaBtn)
+    await waitFor(() => {
+      expect(calls.some(c => c.method === 'loginDouyuYubaAccount' && (c.args as { id?: string })?.id === 'default')).toBe(true)
+    })
+    expect(await screen.findByText('鱼吧页面已关闭')).toBeInTheDocument()
+  })
+
+  it('shows an inline 登录鱼吧 button in DouyuExPanel when yuba-sign-all requires login', async () => {
+    render(
+      <DouyuExPanel
+        room="288016"
+        onClose={() => {}}
+        onOpenSettings={() => {}}
+      />,
+    )
+    await screen.findByRole('button', { name: /一键签到/ })
+    featureListener?.({
+      topic: 'plugin-event',
+      data: {
+        pluginId: PILOT_PLUGIN_ID,
+        topic: 'quick-sign',
+        data: {
+          runId: 'qs_yuba',
+          accountId: 'default',
+          room: '288016',
+          liveOnly: true,
+          running: false,
+          startedAt: 1,
+          finishedAt: 2,
+          items: [{ kind: 'yuba-sign-all', label: '批量鱼吧签到', status: 'waiting-user', message: '账号登录已失效或发生变化，请重新登录' }],
+        },
+      },
+    })
+    const inlineYuba = await screen.findByRole('button', { name: '登录鱼吧' })
+    fireEvent.click(inlineYuba)
+    await waitFor(() => {
+      expect(calls.some(c => c.method === 'loginDouyuYubaAccount' && (c.args as { id?: string })?.id === 'default')).toBe(true)
+    })
+
+    // Switching snapshot ownership to another account must hide the inline button so it never acts on the wrong account.
+    featureListener?.({
+      topic: 'plugin-event',
+      data: {
+        pluginId: PILOT_PLUGIN_ID,
+        topic: 'quick-sign',
+        data: {
+          runId: 'qs_other',
+          accountId: 'account-other',
+          room: '288016',
+          liveOnly: true,
+          running: false,
+          startedAt: 1,
+          finishedAt: 2,
+          items: [{ kind: 'yuba-sign-all', label: '批量鱼吧签到', status: 'waiting-user', message: '账号登录已失效或发生变化，请重新登录' }],
+        },
+      },
+    })
+    await waitFor(() => {
+      expect(screen.queryByRole('button', { name: '登录鱼吧' })).toBeNull()
+    })
+  })
+
+  it('ignores stale inline 登录鱼吧 completion notice after switching to another account', async () => {
+    let finishYubaLogin!: (res: { ok: boolean; value?: unknown }) => void
+    pendingYubaLogin = (resolver) => {
+      finishYubaLogin = resolver as unknown as (res: { ok: boolean; value?: unknown }) => void
+    }
+    render(
+      <DouyuExPanel
+        room="288016"
+        onClose={() => {}}
+        onOpenSettings={() => {}}
+      />,
+    )
+    await screen.findByRole('button', { name: /一键签到/ })
+    featureListener?.({
+      topic: 'plugin-event',
+      data: {
+        pluginId: PILOT_PLUGIN_ID,
+        topic: 'quick-sign',
+        data: {
+          runId: 'qs_race',
+          accountId: 'default',
+          room: '288016',
+          liveOnly: true,
+          running: false,
+          startedAt: 1,
+          finishedAt: 2,
+          items: [{ kind: 'yuba-sign-all', label: '批量鱼吧签到', status: 'waiting-user', message: '账号登录已失效，请重新登录' }],
+        },
+      },
+    })
+    fireEvent.click(await screen.findByRole('button', { name: '登录鱼吧' }))
+
+    // Switch active account to account-b while account default's Yuba login is still in flight.
+    accountListener?.({
+      revision: 3,
+      activeAccountId: 'account-b',
+      accounts: [
+        { ...loggedInAccount, active: false },
+        { ...loggedInAccount, id: 'account-b', label: '账号 2', active: true, login: { ...loggedInAccount.login, nickname: '小号' } },
+      ],
+    })
+    await waitFor(() => expect(screen.getByText('小号')).toBeInTheDocument())
+
+    // Resolving account default's stale Yuba login must NOT show a notice on account-b.
+    finishYubaLogin({ ok: true, value: { revision: 4, activeAccountId: 'account-b', accounts: [] } })
+    await new Promise(resolve => setTimeout(resolve, 20))
+    expect(screen.queryByText(/鱼吧页面已关闭/)).toBeNull()
   })
 })

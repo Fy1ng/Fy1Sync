@@ -45,6 +45,15 @@ beforeEach(() => {
       }
       return { ok: true, value: state }
     }
+    if (method === 'logoutDouyuAccount') {
+      const id = (args as { id: string }).id
+      state = {
+        revision: state.revision + 1,
+        activeAccountId: state.activeAccountId,
+        accounts: state.accounts.map((item) => (item.id === id ? { ...item, login: { ...anonymous } } : item)),
+      }
+      return { ok: true, value: state }
+    }
     return { ok: false, code: 'unexpected', message: 'unexpected' }
   })
   vi.stubGlobal('streamSyncer', {
@@ -61,10 +70,13 @@ afterEach(() => {
 })
 
 describe('Douyu Accounts view without custom naming', () => {
-  it('exposes only the add-account button, hides rename controls, and adds an unnamed account directly', async () => {
+  it('exposes only the add-account button, hides rename and Yuba controls, and adds an unnamed account directly', async () => {
     render(<Harness />)
     const first = await screen.findByRole('group', { name: '斗鱼账号 默认账号' })
     expect(within(first).queryByRole('button', { name: '重命名' })).toBeNull()
+    expect(within(first).queryByRole('button', { name: '登录鱼吧' })).toBeNull()
+    expect(within(first).queryByRole('button', { name: '退出' })).toBeNull()
+    expect(within(first).getByRole('button', { name: '登录' })).toHaveClass('btn-solid')
     expect(screen.queryByRole('textbox', { name: '新账号名称' })).toBeNull()
     expect(screen.queryByRole('textbox', { name: '账号名称' })).toBeNull()
     expect(first.querySelector('.account-name')).toBeNull()
@@ -98,6 +110,14 @@ describe('Douyu Accounts view without custom naming', () => {
     expect(within(row).getByText('解说甲')).toHaveClass('account-name')
     expect(within(row).getByRole('img', { name: '解说甲的头像' })).toBeInTheDocument()
     expect(within(row).queryByRole('button', { name: '重命名' })).toBeNull()
+    expect(within(row).queryByRole('button', { name: '登录鱼吧' })).toBeNull()
+    expect(within(row).getByRole('button', { name: '重新登录' })).toHaveClass('btn-solid')
+
+    // Logout uses InlineConfirm matching all other platforms.
+    fireEvent.click(within(row).getByRole('button', { name: '退出' }))
+    fireEvent.click(within(row).getByRole('button', { name: '确认退出' }))
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith('logoutDouyuAccount', { id: 'default' }))
+    expect(within(row).queryByRole('button', { name: '退出' })).toBeNull()
 
     fireEvent.click(within(row).getByRole('button', { name: '删除' }))
     expect(within(row).getByText('删除该账号及其任务？')).toBeInTheDocument()

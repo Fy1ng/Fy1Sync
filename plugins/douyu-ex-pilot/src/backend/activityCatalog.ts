@@ -1,5 +1,5 @@
 /** Fixed official destinations and bounded requests shared by automation adapters. */
-import { createHash } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import { isIP } from 'node:net'
 import { hostAllowed, dnsResolver, safeFetch } from './coreShim'
 import { abortable, cancelled, MAX_TIMEOUT_MS, record } from './actionHttp'
@@ -36,6 +36,17 @@ export function automationEnvelope(raw: unknown, yuba = false): Record<string, u
   return automationData(envelope.data)
 }
 
+/** Accepts official error=0 / status_code=200 responses whose `data` may be empty (`[]`, `null`, `""`). */
+export function automationEnvelopeAny(raw: unknown, yuba = false): Record<string, unknown> {
+  const envelope = automationData(raw)
+  attention(200, envelope)
+  const accepted = yuba ? automationNumber(envelope.status_code) === 200 || automationNumber(envelope.error) === 0
+    : automationNumber(envelope.error) === 0
+  if (!accepted || ['error', 'code', 'result'].some(key => Object.hasOwn(envelope, key) && automationNumber(envelope[key]) !== 0)
+    || Object.hasOwn(envelope, 'status_code') && automationNumber(envelope.status_code) !== 200) throw new AutomationFault('invalid-response')
+  return record(envelope.data) ?? {}
+}
+
 const MESSAGES: Record<AutomationFaultCode, string> = {
   login: '账号登录已失效或发生变化，请在该账号的官方页面重新登录',
   verification: '官方要求人工验证，请打开该账号的官方页面处理后手动恢复',
@@ -62,15 +73,18 @@ function attention(status: number, raw: unknown): void {
   if (!result) return
   const error = automationNumber(result.error)
   const code = automationNumber(result.status_code)
-  if ([901, 902, 1002, 1022].includes(error ?? -1) || [4250, 4206].includes(code ?? -1)) throw new AutomationFault('login', true)
+  const isOk = error === 0 || (error === null && code === 200)
+  if ([300, 901, 902, 1002, 1022].includes(error ?? -1) || [4250, 4206].includes(code ?? -1)) throw new AutomationFault('login', true)
   if ([3004, 1020440010, 1020440030].includes(error ?? -1) || code === 3004 || result.result === 170001) throw new AutomationFault('verification', true)
+  if (!isOk && [31200, 635].includes(error ?? -1)) throw new AutomationFault('already-signed', true)
+  if (!isOk && code === 3002) throw new AutomationFault('eligibility', true)
   const text = [result.msg, result.message].filter((value): value is string => typeof value === 'string' && value.length < 512).join(' ')
   if (/验证码|人机验证|安全验证|滑块|captcha|geetest|绑定手机/i.test(text)) throw new AutomationFault('verification', true)
   if (/未登[录陆]|请.{0,8}登[录陆]|登[录陆].{0,8}(过期|失效)|token.{0,12}(expired|invalid)|login\s*required/i.test(text)) throw new AutomationFault('login', true)
   if (/太频繁|频率|过于频繁|too.many|rate.limit/i.test(text)) throw new AutomationFault('rate-limit', true)
-  if (/不满足|未满足|无资格|没有资格|权限不足|活动.{0,6}(结束|关闭)|not.eligible/i.test(text)) throw new AutomationFault('eligibility', true)
+  if (!isOk && /不满足|未满足|无资格|没有资格|权限不足|活动.{0,8}(结束|关闭|未开始|不存在|下线)|未开启|未加入|未开通|非钻粉|不是钻粉|无粉丝牌|没有粉丝牌|未拥有粉丝牌|未关注|未开播|被关闭|已解散|已封禁|not.eligible/i.test(text)) throw new AutomationFault('eligibility', true)
   // A message classifies a refusal, never proves a successful write.
-  if (/已签到|已经签到|重复签到|already.{0,12}(check.?in|signed)/i.test(text) && error !== 0) throw new AutomationFault('already-signed', true)
+  if (!isOk && /已签到|今日已签|已签过|已经签到|重复签到|请勿重复|already.{0,12}(check.?in|signed)/i.test(text)) throw new AutomationFault('already-signed', true)
 }
 
 interface Auth {
@@ -95,14 +109,18 @@ export interface AutomationHttpOptions {
   auth?: 'main' | 'yuba' | 'token-header' | 'token-form' | 'dy-token' | 'public'
   /** Fields are constructed by an adapter from validated IDs, never passed through IPC. */
   fields?: Record<string, string>
-  encoding?: 'form' | 'multipart'
+  encoding?: 'form' | 'multipart' | 'json'
   referer?: string
   limit?: number
   text?: boolean
   /** Some official read-only methods use POST. They do not consume a write slot attempt. */
   readOnlyPost?: boolean
-  /** Carnival uses its own existing official CSRF cookie instead of ctn. */
+  /** Carnival uses its own official CSRF cookie (`cvl_csrf_token`) instead of `ctn`. */
   carnivalCsrf?: boolean
+  /** Dynamically fetched official `cvl_csrf_token` from `/japi/carnival/nc/common/generateCsrf`. */
+  csrfTokenOverride?: string
+  /** Skip attaching `ctn`/`csrfToken` (used when calling `generateCsrf` itself). */
+  skipCsrf?: boolean
 }
 
 export function automationRecipient(context: AutomationContext, receipt: Record<string, unknown>): void {
@@ -159,7 +177,35 @@ export class DouyuAutomationHttp {
     return { uid: credentials.uid, fingerprint, cookie: header, csrf: credentials.csrf, yubaCsrf: fields.get('acf_yb_t') ?? null, token }
   }
 
+  async ensureCarnivalCsrf(context: AutomationContext): Promise<string> {
+    await this.identity(context)
+    const existingHeader = await abortable(this.deps.cookieHeader(context.task.accountId, `${DOUYU_AUTOMATION_ORIGIN}/`), context.signal)
+    const existingToken = cookieFields(existingHeader).get('cvl_csrf_token')
+    if (existingToken && /^[A-Za-z0-9._~+/=:-]{1,512}$/.test(existingToken)) return existingToken
+    const { response } = await this.fetchChecked(context, `${DOUYU_AUTOMATION_ORIGIN}/japi/carnival/nc/common/generateCsrf`, {
+      method: 'POST',
+      auth: 'main',
+      encoding: 'json',
+      readOnlyPost: true,
+      skipCsrf: true,
+      fields: {},
+    })
+    const setCookies = typeof response.headers.getSetCookie === 'function'
+      ? response.headers.getSetCookie()
+      : (response.headers.get('set-cookie') ? [response.headers.get('set-cookie')!] : [])
+    for (const entry of setCookies) {
+      const match = /(?:^|[,\s])cvl_csrf_token=([A-Za-z0-9._~+/=:-]{1,512})(?:;|$)/.exec(entry.trim())
+      if (match?.[1]) return match[1]
+    }
+    throw new AutomationFault('login')
+  }
+
   async request(context: AutomationContext, address: string, options: AutomationHttpOptions = {}): Promise<unknown> {
+    const { payload } = await this.fetchChecked(context, address, options)
+    return payload
+  }
+
+  private async fetchChecked(context: AutomationContext, address: string, options: AutomationHttpOptions = {}): Promise<{ response: Response; payload: unknown }> {
     const url = new URL(address)
     const mode = options.auth ?? 'main'
     const publicRequest = mode === 'public'
@@ -197,19 +243,33 @@ export class DouyuAutomationHttp {
               .some(name => scopedFields.has(name) && scopedFields.get(name) !== mainFields.get(name))) throw new AutomationFault('login')
             if (mode === 'main' && scopedFields.get('acf_uid') !== auth.uid) throw new AutomationFault('login')
             await this.identity(context)
-            headers.Cookie = scoped
+            let effectiveCookie = scoped
             headers['X-Requested-With'] = 'XMLHttpRequest'
-            if (method === 'POST') {
+            if (method === 'POST' && !options.skipCsrf) {
               if (mode === 'yuba') {
                 const csrf = scopedFields.get('acf_yb_t')
                 if (!csrf || !/^[A-Za-z0-9._~+/-]{1,2048}={0,2}$/.test(csrf)) throw new AutomationFault('login')
                 headers['X-CSRF-TOKEN'] = csrf
-              } else {
-                const csrf = scopedFields.get(options.carnivalCsrf ? 'cvl_csrf_token' : 'acf_ccn')
+              } else if (options.carnivalCsrf) {
+                const existing = scopedFields.get('cvl_csrf_token')
+                const csrf = existing && /^[A-Za-z0-9._~+/=:-]{1,2048}$/.test(existing) ? existing : options.csrfTokenOverride
                 if (!csrf || !/^[A-Za-z0-9._~+/=:-]{1,2048}$/.test(csrf)) throw new AutomationFault('login')
-                fields = { ...fields, [options.carnivalCsrf ? 'csrfToken' : 'ctn']: csrf }
+                if (!existing && options.csrfTokenOverride) {
+                  headers['x-fy1-csrf-cookie'] = `cvl_csrf_token=${csrf}`
+                  effectiveCookie = `${effectiveCookie}; cvl_csrf_token=${csrf}`
+                }
+                fields = { ...fields, csrfToken: csrf }
+              } else {
+                const existing = scopedFields.get('acf_ccn')
+                const csrf = existing && /^[A-Za-z0-9._~+/=:-]{1,2048}$/.test(existing) ? existing : '1'
+                if (!existing) {
+                  headers['x-fy1-csrf-cookie'] = 'acf_ccn=1'
+                  effectiveCookie = `${effectiveCookie}; acf_ccn=1`
+                }
+                fields = { ...fields, ctn: csrf }
               }
             }
+            headers.Cookie = effectiveCookie
           }
         }
         if (options.referer) {
@@ -220,10 +280,17 @@ export class DouyuAutomationHttp {
         let body: BodyInit | undefined
         if (method === 'POST') {
           headers.Origin = url.origin
-          if (options.encoding === 'multipart') {
-            const form = new FormData()
-            for (const [key, value] of Object.entries(fields)) form.set(key, value)
-            body = form
+          if (options.encoding === 'json') {
+            headers['Content-Type'] = 'application/json'
+            body = JSON.stringify(fields)
+          } else if (options.encoding === 'multipart') {
+            const boundary = `----Fy1SyncFormBoundary${randomBytes(12).toString('hex')}`
+            const parts = Object.entries(fields).map(([key, value]) => {
+              const safeName = key.replace(/[\r\n"]/g, '')
+              return `--${boundary}\r\nContent-Disposition: form-data; name="${safeName}"\r\n\r\n${value}\r\n`
+            })
+            headers['Content-Type'] = `multipart/form-data; boundary=${boundary}`
+            body = `${parts.join('')}--${boundary}--\r\n`
           } else { headers['Content-Type'] = 'application/x-www-form-urlencoded'; body = new URLSearchParams(fields).toString() }
         }
         automationActive(context.signal)
@@ -245,11 +312,11 @@ export class DouyuAutomationHttp {
     }
     const text = await this.readText(response, context.signal, options.limit ?? 262_144)
     if (!publicRequest) await this.identity(context)
-    if (options.text) return text
+    if (options.text) return { response, payload: text }
     let payload: unknown
     try { payload = parseRewardJson(text) } catch { throw new AutomationFault('invalid-response') }
     this.inspect(context, isWrite, response.status, payload)
-    return payload
+    return { response, payload }
   }
 
   private inspect(context: AutomationContext, isWrite: boolean, status: number, payload: unknown): void {
@@ -334,15 +401,38 @@ export class DouyuActivityCatalog {
     throw new AutomationFault('eligibility')
   }
 
-  /** Discover current points links; an obsolete dated alias is never a fallback. */
+  /**
+   * Discover current points links from the official homepage when SSR links exist;
+   * fall back to the pinned official OPFOY carnival alias when the homepage is an SPA
+   * shell with zero `/topic/` links (letting Douyu's backend enforce live eligibility).
+   * Explicitly discovered expired/mismatched configs and untrusted third-party links are rejected.
+   */
   async points(context: AutomationContext): Promise<DouyuPointsActivity> {
     const page = await this.http.request(context, `${DOUYU_AUTOMATION_ORIGIN}/`, { auth: 'public', text: true, limit: 1_048_576 })
     if (typeof page !== 'string') throw new AutomationFault('invalid-response')
     const candidates = new Set<string>()
-    for (const match of page.matchAll(/<a\b[^>]{0,4096}\bhref\s*=\s*["']((?:https:\/\/www\.douyu\.com)?\/topic\/([A-Za-z0-9_]{1,64}))["'][^>]{0,4096}>([\s\S]{0,2048}?)<\/a>/gi)) {
+    let sawExternalPointsLink = false
+    for (const match of page.matchAll(/<a\b[^>]{0,4096}\bhref\s*=\s*["']([^"']{1,1024})["'][^>]{0,4096}>([\s\S]{0,2048}?)<\/a>/gi)) {
       if (!/积分|OPFOY/i.test(match[0])) continue
-      candidates.add(match[2]!)
+      const href = match[1]!
+      const official = /^(?:https:\/\/www\.douyu\.com)?\/topic\/([A-Za-z0-9_]{1,64})$/i.exec(href)
+      if (!official) {
+        if (/\/topic\//i.test(href)) sawExternalPointsLink = true
+        continue
+      }
+      candidates.add(official[1]!)
       if (candidates.size > 8) throw new AutomationFault('capacity')
+    }
+    if (candidates.size === 0) {
+      if (sawExternalPointsLink) throw new AutomationFault('unavailable')
+      const now = this.http.now()
+      return {
+        alias: '20250521OPFOY',
+        signAlias: '20250521OPFOY_qd2',
+        startsAt: 0,
+        endsAt: now + 86_400_000,
+        source: `${DOUYU_AUTOMATION_ORIGIN}/topic/20250521OPFOY`,
+      }
     }
     for (const candidate of candidates) {
       const source = `https://webconf.douyucdn.cn/resource/common/activity/${candidate}_w.json`

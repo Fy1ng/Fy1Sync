@@ -215,4 +215,41 @@ describe('QuickSignRunner', () => {
     await vi.waitFor(() => expect(runner.snapshot().running).toBe(false))
     expect(sleepCalls).toEqual([25_000])
   })
+
+  it('falls back from actqzs to cardArena, skips when neither monthly arena is open, and scopes fan signs to badge rooms', async () => {
+    const requests: DouyuAutomationRequest[] = []
+    const readFanBadgeRooms = vi.fn(async () => ['1001', '1002'])
+    const runner = new QuickSignRunner({
+      queue: createFakeQueue(),
+      sleep: async () => true,
+      readFanBadgeRooms,
+      run: async (req) => {
+        requests.push(req)
+        if (req.kind === 'arena-sign') {
+          return { status: 'waiting-user', message: '官方参与条件未满足或当前活动未开放，本次已停止', progress: { completed: 0, total: 1, skipped: 0, current: null, evidence: 'none' } }
+        }
+        return { status: 'succeeded', message: '已完成', progress: { completed: 2, total: 2, skipped: 0, current: null, evidence: 'receipt-received' } }
+      },
+    })
+
+    runner.start({
+      accountId: 'acc-1',
+      liveOnly: true,
+      room: '288016',
+      kinds: ['arena-sign', 'fans-home-sign', 'diamond-fans-sign'],
+    })
+
+    await vi.waitFor(() => expect(runner.snapshot().running).toBe(false))
+    const snap = runner.snapshot()
+    expect(snap.items.map(i => [i.kind, i.status])).toEqual([
+      ['arena-sign', 'skipped'],
+      ['fans-home-sign', 'succeeded'],
+      ['diamond-fans-sign', 'succeeded'],
+    ])
+    expect(snap.items[0]?.message).toBe('当前暂无进行中的右侧月度活动')
+    expect(requests.filter(r => r.kind === 'arena-sign').map(r => r.options.arena)).toEqual(['actqzs', 'cardArena'])
+    expect(readFanBadgeRooms).toHaveBeenCalledTimes(1)
+    expect(requests.find(r => r.kind === 'fans-home-sign')?.target).toEqual({ type: 'batch', source: 'selected-rooms', rooms: ['1001', '1002'] })
+    expect(requests.find(r => r.kind === 'diamond-fans-sign')?.target).toEqual({ type: 'batch', source: 'selected-rooms', rooms: ['1001', '1002'] })
+  })
 })

@@ -258,6 +258,7 @@ export function DouyuExPanel({
         {tab === 'sign' && (
           <QuickSignPane
             accountId={active?.id ?? null}
+            accountsBusy={data.accountsBusy}
             ready={ready}
             room={room}
             onOpenSettings={() => onOpenSettings('automations')}
@@ -285,17 +286,54 @@ export function DouyuExPanel({
 
 function QuickSignPane({
   accountId,
+  accountsBusy,
   ready,
   room,
   onOpenSettings,
 }: {
   accountId: string | null
+  accountsBusy: boolean
   ready: boolean
   room: string | null
   onOpenSettings: () => void
 }): React.ReactNode {
-  const { Segmented, ErrorText } = hostUi()
+  const { Segmented, ErrorText, loginDouyuYuba } = hostUi()
   const qs = useQuickSign()
+  const [yubaBusy, setYubaBusy] = useState(false)
+  const [yubaNotice, setYubaNotice] = useState('')
+  const mountedRef = useRef(true)
+  const yubaReqRef = useRef(0)
+  const activeAccountRef = useRef(accountId)
+  activeAccountRef.current = accountId
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => { mountedRef.current = false }
+  }, [])
+
+  useEffect(() => {
+    yubaReqRef.current += 1
+    setYubaBusy(false)
+    setYubaNotice('')
+  }, [accountId])
+
+  const handleLoginYuba = async (targetAccountId: string) => {
+    if (!accountId || targetAccountId !== accountId || yubaBusy || accountsBusy) return
+    const seq = ++yubaReqRef.current
+    setYubaBusy(true)
+    setYubaNotice('')
+    try {
+      const res = await loginDouyuYuba(targetAccountId)
+      if (!mountedRef.current || yubaReqRef.current !== seq || activeAccountRef.current !== targetAccountId) return
+      setYubaNotice(res.ok ? '鱼吧页面已关闭，请重新点击一键签到' : (res.message || '打开鱼吧失败，请重试'))
+    } catch {
+      if (mountedRef.current && yubaReqRef.current === seq && activeAccountRef.current === targetAccountId) {
+        setYubaNotice('打开鱼吧失败，请重试')
+      }
+    } finally {
+      if (mountedRef.current && yubaReqRef.current === seq) setYubaBusy(false)
+    }
+  }
 
   return (
     <div className="douyuex-pane-stack">
@@ -368,20 +406,40 @@ function QuickSignPane({
 
       {qs.snapshot.items.length > 0 && (
         <ul className="douyuex-progress-list" aria-label="一键签到进度">
-          {qs.snapshot.items.map((item) => (
-            <li key={item.kind} className="douyuex-progress-row" data-status={item.status}>
-              <div className="douyuex-progress-head">
-                <span>{item.label}</span>
-                <span className="douyuex-status-pill" data-status={item.status}>
-                  {SIGN_STATE_LABEL[item.status]}
-                  {item.total ? ` ${item.completed ?? 0}/${item.total}` : ''}
-                </span>
-              </div>
-              {item.message && <p className="muted douyuex-progress-msg">{item.message}</p>}
-            </li>
-          ))}
+          {qs.snapshot.items.map((item) => {
+            const snapshotAccountId = qs.snapshot.accountId
+            const needYubaLogin = item.kind === 'yuba-sign-all'
+              && item.status === 'waiting-user'
+              && Boolean(accountId && snapshotAccountId && snapshotAccountId === accountId)
+              && Boolean(item.message && /登录|鱼吧/.test(item.message))
+            return (
+              <li key={item.kind} className="douyuex-progress-row" data-status={item.status}>
+                <div className="douyuex-progress-head">
+                  <span>{item.label}</span>
+                  <span className="douyuex-status-pill" data-status={item.status}>
+                    {SIGN_STATE_LABEL[item.status]}
+                    {item.total ? ` ${item.completed ?? 0}/${item.total}` : ''}
+                  </span>
+                </div>
+                {item.message && <p className="muted douyuex-progress-msg">{item.message}</p>}
+                {needYubaLogin && snapshotAccountId && (
+                  <div className="douyuex-progress-actions">
+                    <button
+                      type="button"
+                      className="btn-quiet small"
+                      disabled={yubaBusy || accountsBusy}
+                      onClick={() => void handleLoginYuba(snapshotAccountId)}
+                    >
+                      {yubaBusy ? '正在打开鱼吧…' : '登录鱼吧'}
+                    </button>
+                  </div>
+                )}
+              </li>
+            )
+          })}
         </ul>
       )}
+      {yubaNotice && <p className="muted douyuex-hint" role="status">{yubaNotice}</p>}
 
       <div className="douyuex-panel-foot">
         <button type="button" className="douyuex-link-btn" onClick={onOpenSettings}>

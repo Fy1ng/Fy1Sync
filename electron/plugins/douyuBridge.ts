@@ -21,6 +21,36 @@ import type {
 } from '../../packages/plugin-sdk'
 
 const MAX_LEGACY_AUTOMATIONS_BYTES = 1024 * 1024
+const ALLOWED_CSRF_COOKIE_NAMES = new Set(['cvl_csrf_token', 'acf_ccn'])
+const SAFE_CSRF_COOKIE_VALUE = /^[A-Za-z0-9._~+/=:-]{1,512}$/
+
+/**
+ * Appends strictly allowlisted, non-session CSRF cookies (e.g. `cvl_csrf_token` from
+ * `/japi/carnival/nc/common/generateCsrf` or fallback `acf_ccn=1`) onto `www.douyu.com`
+ * requests only when absent from the account cookie jar. Never overrides existing jar
+ * cookies and never accepts auth/session cookie names.
+ */
+function mergeSupplementalCsrfCookies(baseCookie: string, rawHeader: string | undefined, hostname: string): string {
+  if (!rawHeader || hostname !== 'www.douyu.com') return baseCookie
+  const existing = new Set<string>()
+  for (const part of baseCookie.split(';')) {
+    const idx = part.indexOf('=')
+    if (idx > 0) existing.add(part.slice(0, idx).trim())
+  }
+  const additions: string[] = []
+  for (const part of rawHeader.split(';')) {
+    const trimmed = part.trim()
+    if (!trimmed) continue
+    const idx = trimmed.indexOf('=')
+    if (idx <= 0) continue
+    const name = trimmed.slice(0, idx).trim()
+    const value = trimmed.slice(idx + 1).trim()
+    if (!ALLOWED_CSRF_COOKIE_NAMES.has(name) || existing.has(name) || !SAFE_CSRF_COOKIE_VALUE.test(value)) continue
+    existing.add(name)
+    additions.push(`${name}=${value}`)
+  }
+  return additions.length > 0 ? `${baseCookie}; ${additions.join('; ')}` : baseCookie
+}
 
 export interface DouyuPluginBridgeDeps {
   userDataDir: string
@@ -266,6 +296,13 @@ export class DouyuPluginBridge {
       }
 
       const headers: Record<string, string> = { ...(input.headers ?? {}) }
+      let supplementalCsrf: string | undefined
+      for (const existing of Object.keys(headers)) {
+        if (existing.toLowerCase() === 'x-fy1-csrf-cookie') {
+          supplementalCsrf = headers[existing]
+          delete headers[existing]
+        }
+      }
       if (input.douyuAccountId) {
         const accounts = this.deps.accounts
         if (!accounts || !this.isAccountReadySync(input.douyuAccountId)) {
@@ -279,7 +316,7 @@ export class DouyuPluginBridge {
         for (const existing of Object.keys(headers)) {
           if (existing.toLowerCase() === 'cookie') delete headers[existing]
         }
-        headers.cookie = cookie
+        headers.cookie = mergeSupplementalCsrfCookies(cookie, supplementalCsrf, parsedUrl.hostname.toLowerCase())
       }
 
       const timeoutMs = typeof input.timeoutMs === 'number' && Number.isFinite(input.timeoutMs) && input.timeoutMs > 0
@@ -309,8 +346,14 @@ export class DouyuPluginBridge {
       const bodyText = await readPlatformText(response, signal)
       const outHeaders: Record<string, string> = {}
       response.headers.forEach((value, name) => {
-        outHeaders[name.toLowerCase()] = value
+        if (name.toLowerCase() !== 'set-cookie') outHeaders[name.toLowerCase()] = value
       })
+      const setCookies = typeof response.headers.getSetCookie === 'function'
+        ? response.headers.getSetCookie()
+        : (response.headers.get('set-cookie') ? [response.headers.get('set-cookie')!] : [])
+      if (setCookies.length > 0) {
+        outHeaders['set-cookie'] = setCookies.join('\n')
+      }
       return {
         status: response.status,
         ok: response.ok,

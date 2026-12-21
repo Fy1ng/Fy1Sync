@@ -2,8 +2,11 @@ import { cancelled, record } from './actionHttp'
 import { DOUYU_LEVEL_REWARD_KINDS, readAutomationRequest, type DouyuAutomationDependencies,
   type DouyuAutomationOutcome, type DouyuAutomationProgress, type DouyuAutomationRequest } from './automationTypes'
 import { AutomationFault, DouyuActivityCatalog, DouyuAutomationHttp, DOUYU_AUTOMATION_ORIGIN as ORIGIN,
-  automationActive, automationArray, automationData, automationEnvelope, automationFailure, automationId,
+  automationActive, automationArray, automationData, automationEnvelope, automationEnvelopeAny, automationFailure, automationId,
   automationNumber, automationRecipient, automationTimeout, type AutomationContext, type DouyuPointsActivity } from './activityCatalog'
+
+const hasExplicitZeroFlag = (data: Record<string, unknown>, keys: readonly string[]): boolean =>
+  keys.some(key => Object.hasOwn(data, key) && (data[key] === 0 || data[key] === '0' || data[key] === false))
 
 interface RunState {
   definition: string
@@ -99,6 +102,7 @@ export class DouyuLevelRewardActions {
   private async levelTasks(context: AutomationContext, room: string): Promise<LevelTask[]> {
     const detail = automationEnvelope(await this.http.request(context, `${ORIGIN}/japi/interactnc/web/userLevel/userLevelDetail?rid=${room}`))
     if (['rid', 'room_id', 'roomId'].some(name => Object.hasOwn(detail, name) && automationId(detail[name]) !== room)) throw new AutomationFault('invalid-response')
+    if (detail.taskIds === undefined || detail.taskIds === null) return []
     const ids = automationArray(detail.taskIds, 128).map(value => automationId(value))
     if (ids.some(value => value === null) || new Set(ids).size !== ids.length) throw new AutomationFault('invalid-response')
     if (!ids.length) return []
@@ -122,14 +126,16 @@ export class DouyuLevelRewardActions {
     if (!task) { state.current = null; return this.result(state, 'scheduled', '暂无已完成且未领取的等级任务，稍后重新检查', POLL_MS) }
     state.current = task.id
     const key = this.guard(context, `${room}:${task.id}`)
-    const result = automationEnvelope(await this.http.request(context, `${ORIGIN}/japi/tasksys/userLevelTask/getPrize`, {
+    const result = automationEnvelopeAny(await this.http.request(context, `${ORIGIN}/japi/tasksys/userLevelTask/getPrize`, {
       method: 'POST', fields: { taskIds: task.id, roomId: room },
     }))
     automationRecipient(context, result)
     if (['rid', 'room_id', 'roomId'].some(name => Object.hasOwn(result, name) && automationId(result[name]) !== room)) throw new AutomationFault('invalid-response')
-    for (const value of automationArray(result.list, 128)) {
-      const award = automationData(value)
-      if (typeof award.name !== 'string' || award.name.length > 128 || automationNumber(award.num) === null) throw new AutomationFault('invalid-response')
+    if (result.list !== undefined && result.list !== null) {
+      for (const value of automationArray(result.list, 128)) {
+        const award = automationData(value)
+        if (typeof award.name !== 'string' || award.name.length > 128 || automationNumber(award.num) === null) throw new AutomationFault('invalid-response')
+      }
     }
     const after = await this.levelTasks(context, room)
     if (!after.some(item => item.id === task.id && item.claimed)) throw new AutomationFault('unknown-result')
@@ -143,6 +149,7 @@ export class DouyuLevelRewardActions {
       method: 'POST', readOnlyPost: true, fields: { actAlias: activity.alias },
     }))
     if (Object.hasOwn(data, 'actAlias') && data.actAlias !== activity.alias) throw new AutomationFault('invalid-response')
+    if (data.taskList === undefined || data.taskList === null || (Array.isArray(data.taskList) && data.taskList.length === 0)) return []
     const start = automationNumber(data.startTime)
     const list = automationData(data.taskList)
     if (start === null || Object.keys(list).length > 128) throw new AutomationFault('invalid-response')
@@ -159,7 +166,7 @@ export class DouyuLevelRewardActions {
     if (!item) { state.current = null; return this.result(state, 'scheduled', '暂无官方确认可领取的观看积分，稍后检查', 5 * POLL_MS) }
     state.current = item.id
     const key = this.guard(context, `${state.points.alias}:${item.start}:${item.id}`)
-    const receipt = automationEnvelope(await this.http.request(context, `${ORIGIN}/wgapi/activitync/gametask/takeGift`, {
+    const receipt = automationEnvelopeAny(await this.http.request(context, `${ORIGIN}/wgapi/activitync/gametask/takeGift`, {
       method: 'POST', fields: { id: item.id, actAlias: state.points.alias, startTime: item.start },
     }))
     automationRecipient(context, receipt)
@@ -173,22 +180,35 @@ export class DouyuLevelRewardActions {
     state.points = await this.catalog.points(context)
     const id = state.points.signAlias
     if (this.attempts.get(this.key(context, id)) === 'confirmed') return this.result(state, 'succeeded', '本轮积分签到已收到官方回执，不再重复提交')
+    const csrfToken = await this.http.ensureCarnivalCsrf(context)
     const key = this.guard(context, id)
-    // Existing official cvl_csrf_token is required. No fabricated token or
-    // useJiYan=false override is supplied to bypass an interactive challenge.
-    const response = automationEnvelope(await this.http.request(context, `${ORIGIN}/japi/carnivalApi/sign/doSign`, {
-      method: 'POST', carnivalCsrf: true, fields: { signAlias: id },
-    }))
+    // Official cvl_csrf_token (existing or dynamically generated via /japi/carnival/nc/common/generateCsrf)
+    // is required. Never supply useJiYan=false to bypass an interactive challenge.
+    let raw: unknown
+    try {
+      raw = await this.http.request(context, `${ORIGIN}/japi/carnivalApi/sign/doSign`, {
+        method: 'POST', carnivalCsrf: true, csrfTokenOverride: csrfToken, fields: { signAlias: id },
+        referer: `${ORIGIN}/topic/${state.points.alias}`,
+      })
+    } catch (error) {
+      if ((!context.submitted || context.writeRefused) && error instanceof AutomationFault && error.code === 'already-signed') {
+        this.confirmed(key, state, 'official-state')
+        return this.result(state, 'succeeded', '积分今日已签到')
+      }
+      throw error
+    }
+    const response = automationEnvelopeAny(raw)
     automationRecipient(context, response)
     if (Object.hasOwn(response, 'signAlias') && response.signAlias !== id) throw new AutomationFault('invalid-response')
-    if (![response.is_signed, response.isSigned, response.signStatus].some(value => value === 1 || value === '1')) throw new AutomationFault('unknown-result')
+    if (hasExplicitZeroFlag(response, ['is_signed', 'isSigned', 'signStatus'])) throw new AutomationFault('unknown-result')
     this.confirmed(key, state, 'receipt-received')
     return this.result(state, 'succeeded', '积分签到已收到官方回执，实际积分请以官方账户为准')
   }
 
   private async starRooms(context: AutomationContext): Promise<string[]> {
     const room = this.targetRoom(context)
-    const data = automationEnvelope(await this.http.request(context, `${ORIGIN}/japi/livebiznc/web/anchorstardiscover/rank/info?rid=${room}&type=5&track=3`))
+    const data = automationEnvelopeAny(await this.http.request(context, `${ORIGIN}/japi/livebiznc/web/anchorstardiscover/rank/info?rid=${room}&type=5&track=3`))
+    if (data.rankItemList === undefined || data.rankItemList === null) return []
     const rooms = automationArray(data.rankItemList, 100).map(value => {
       const id = automationId(record(value)?.rid)
       if (!id || id.length > 12) throw new AutomationFault('invalid-response')
@@ -211,7 +231,9 @@ export class DouyuLevelRewardActions {
         } else state.targets = eligible.slice(0, Math.min(task.options.maxItems ?? 3, 100))
       }
     }
-    if (state.index >= state.targets.length) return this.result(state, 'succeeded', '本批任务已处理完毕，任务奖励以官方状态为准')
+    if (state.index >= state.targets.length) {
+      return this.result(state, 'succeeded', state.targets.length === 0 ? '当前暂无可签到的星推房间' : '本批任务已处理完毕，任务奖励以官方状态为准')
+    }
     const target = state.targets[state.index]!
     state.current = target
     if (task.kind === 'yuba-read') {
@@ -223,13 +245,21 @@ export class DouyuLevelRewardActions {
       state.completed++; state.evidence = 'none'
     } else if (task.kind === 'anchor-star-sign') {
       const key = this.guard(context, target)
-      const receipt = automationEnvelope(await this.http.request(context, `${ORIGIN}/japi/livebiznc/web/anchorstardiscover/user/task/report`, {
-        method: 'POST', fields: { type: '5', rid: target },
-      }))
-      automationRecipient(context, receipt)
-      if (Object.hasOwn(receipt, 'rid') && automationId(receipt.rid) !== target
-        || ![receipt.is_signed, receipt.isSigned, receipt.taskStatus].some(value => value === 1 || value === '1')) throw new AutomationFault('unknown-result')
-      this.confirmed(key, state, 'receipt-received')
+      try {
+        const receipt = automationEnvelopeAny(await this.http.request(context, `${ORIGIN}/japi/livebiznc/web/anchorstardiscover/user/task/report`, {
+          method: 'POST', fields: { type: '5', rid: target },
+        }))
+        automationRecipient(context, receipt)
+        if (Object.hasOwn(receipt, 'rid') && automationId(receipt.rid) !== target
+          || hasExplicitZeroFlag(receipt, ['is_signed', 'isSigned', 'taskStatus'])) throw new AutomationFault('unknown-result')
+        this.confirmed(key, state, 'receipt-received')
+      } catch (error) {
+        if ((!context.submitted || context.writeRefused) && error instanceof AutomationFault && (error.code === 'already-signed' || error.code === 'eligibility')) {
+          state.skipped++
+        } else {
+          throw error
+        }
+      }
     } else await this.follow(context, state, target)
     state.index++
     return this.result(state, state.index >= state.targets.length ? 'succeeded' : 'scheduled', task.kind === 'yuba-read'

@@ -73,6 +73,7 @@ function buildQuickSignRequest(
   kind: QuickSignKind,
   room: string | null,
   liveOnly: boolean,
+  options: { arena?: 'actqzs' | 'cardArena'; badgeRooms?: readonly string[] } = {},
 ): DouyuAutomationRequest | null {
   switch (kind) {
     case 'followed-room-sign':
@@ -107,10 +108,20 @@ function buildQuickSignRequest(
         accountId,
         kind,
         target: { type: 'batch', source: 'followed-rooms' },
-        options: { arena: 'actqzs' },
+        options: { arena: options.arena ?? 'actqzs' },
       }
     case 'fans-home-sign':
-    case 'diamond-fans-sign':
+    case 'diamond-fans-sign': {
+      const badgeRooms = options.badgeRooms
+      if (badgeRooms && badgeRooms.length >= 1 && badgeRooms.length <= 100) {
+        return {
+          taskId,
+          accountId,
+          kind,
+          target: { type: 'batch', source: 'selected-rooms', rooms: [...badgeRooms] },
+          options: {},
+        }
+      }
       return {
         taskId,
         accountId,
@@ -118,6 +129,7 @@ function buildQuickSignRequest(
         target: { type: 'batch', source: 'followed-rooms' },
         options: {},
       }
+    }
     case 'level-reward':
     case 'anchor-star-sign':
       if (!room || !validDouyuRoom(room)) return null
@@ -130,6 +142,11 @@ function buildQuickSignRequest(
       }
   }
 }
+
+const isEligibilityWaiting = (outcome: DouyuAutomationOutcome): boolean =>
+  outcome.status === 'waiting-user'
+  && (outcome.progress?.completed ?? 0) === 0
+  && outcome.message.includes('官方参与条件未满足或当前活动未开放')
 
 export class QuickSignRunner {
   private readonly listeners = new Set<(snapshot: QuickSignSnapshot) => void>()
@@ -159,6 +176,7 @@ export class QuickSignRunner {
     queue: PluginDouyuTaskPort
     run: (request: DouyuAutomationRequest, signal: AbortSignal) => Promise<DouyuAutomationOutcome>
     forget?: (taskId: string) => void
+    readFanBadgeRooms?: (accountId: string, signal: AbortSignal) => Promise<string[]>
     now?: () => number
     id?: () => string
     sleep?: (ms: number, signal: AbortSignal) => Promise<boolean>
@@ -257,122 +275,185 @@ export class QuickSignRunner {
   ): Promise<void> {
     const isCurrent = () => !this.disposed && this.activeRun?.runId === runId && !controller.signal.aborted
 
+    let badgeRoomsLoaded = false
+    let badgeRooms: string[] | null = null
+
     try {
       for (const item of this.state.items) {
         if (!isCurrent()) break
 
-        const taskId = `${runId}_${item.kind}`
-        this.activeRun?.taskIds.push(taskId)
-        const request = buildQuickSignRequest(taskId, accountId, item.kind, room, liveOnly)
-        if (!request) {
-          item.status = 'skipped'
-          item.message = '当前未在斗鱼直播间，已跳过'
-          this.publish()
-          continue
+        let itemBadgeRooms: string[] | undefined
+        if ((item.kind === 'fans-home-sign' || item.kind === 'diamond-fans-sign') && this.deps.readFanBadgeRooms) {
+          if (!badgeRoomsLoaded) {
+            badgeRoomsLoaded = true
+            try {
+              const raw = await this.deps.readFanBadgeRooms(accountId, controller.signal)
+              if (!isCurrent()) break
+              badgeRooms = [...new Set(raw.filter(validDouyuRoom))]
+            } catch {
+              if (!isCurrent()) break
+              badgeRooms = null
+            }
+          }
+          if (badgeRooms !== null) {
+            if (badgeRooms.length === 0) {
+              item.status = 'skipped'
+              item.message = '当前账号暂无粉丝牌，已跳过'
+              this.publish()
+              continue
+            }
+            itemBadgeRooms = badgeRooms
+          }
         }
 
-        item.status = 'running'
-        item.message = '执行中…'
-        this.publish()
+        const baseTaskId = `${runId}_${item.kind}`
+        const arenaVariants: ReadonlyArray<'actqzs' | 'cardArena'> = item.kind === 'arena-sign' ? ['actqzs', 'cardArena'] : ['actqzs']
 
-        let busyRetries = 0
-        let stepCount = 0
-        while (isCurrent() && stepCount < MAX_STEPS_PER_KIND) {
-          stepCount += 1
-          const opContext: DouyuAccountOperationContext = {
-            accountId,
-            originRoom: room,
-            rooms: room ? [room] : [],
-            scope: 'account',
-            policy,
-          }
-          const opOutcome = await this.deps.queue.runAccountOperation(
-            opContext,
-            signal => this.deps.run(request, signal),
-            controller.signal,
-          )
+        let completedArenaFallback = false
+        for (let variantIdx = 0; variantIdx < arenaVariants.length; variantIdx++) {
           if (!isCurrent()) break
+          const arenaVariant = arenaVariants[variantIdx]!
+          const taskId = variantIdx === 0 ? baseTaskId : `${baseTaskId}_${arenaVariant}`
+          this.activeRun?.taskIds.push(taskId)
+          const request = buildQuickSignRequest(taskId, accountId, item.kind, room, liveOnly, {
+            arena: arenaVariant,
+            badgeRooms: itemBadgeRooms,
+          })
+          if (!request) {
+            item.status = 'skipped'
+            item.message = '当前未在斗鱼直播间，已跳过'
+            this.publish()
+            completedArenaFallback = true
+            break
+          }
 
-          if (opOutcome.status === 'busy') {
-            busyRetries += 1
-            if (busyRetries > MAX_BUSY_RETRIES) {
+          item.status = 'running'
+          item.message = variantIdx === 0 ? '执行中…' : '正在检查月度卡牌活动…'
+          this.publish()
+
+          let busyRetries = 0
+          let stepCount = 0
+          let retryNextArena = false
+          while (isCurrent() && stepCount < MAX_STEPS_PER_KIND) {
+            stepCount += 1
+            const opContext: DouyuAccountOperationContext = {
+              accountId,
+              originRoom: room,
+              rooms: room ? [room] : [],
+              scope: 'account',
+              policy,
+            }
+            const opOutcome = await this.deps.queue.runAccountOperation(
+              opContext,
+              signal => this.deps.run(request, signal),
+              controller.signal,
+            )
+            if (!isCurrent()) break
+
+            if (opOutcome.status === 'busy') {
+              busyRetries += 1
+              if (busyRetries > MAX_BUSY_RETRIES) {
+                item.status = 'waiting-user'
+                item.message = '当前账号有其他写入操作正在进行，请稍后重试'
+                break
+              }
+              item.message = '等待其他写入操作完成…'
+              this.publish()
+              const ok = await this.sleep(BUSY_RETRY_DELAY_MS, controller.signal)
+              if (!ok) break
+              continue
+            }
+            busyRetries = 0
+
+            if (opOutcome.status === 'unavailable') {
               item.status = 'waiting-user'
-              item.message = '当前账号有其他写入操作正在进行，请稍后重试'
+              item.message = '账号或运行条件不可用，请确认斗鱼已登录'
               break
             }
-            item.message = '等待其他写入操作完成…'
-            this.publish()
-            const ok = await this.sleep(BUSY_RETRY_DELAY_MS, controller.signal)
-            if (!ok) break
-            continue
-          }
-          busyRetries = 0
+            if (opOutcome.status === 'cancelled') {
+              item.status = 'cancelled'
+              item.message = opOutcome.started ? '已取消，已提交请求请核对结果' : '已取消'
+              break
+            }
+            if (opOutcome.status === 'failed') {
+              item.status = 'failed'
+              item.message = '执行失败，请稍后重试'
+              break
+            }
 
-          if (opOutcome.status === 'unavailable') {
-            item.status = 'waiting-user'
-            item.message = '账号或运行条件不可用，请确认斗鱼已登录'
-            break
-          }
-          if (opOutcome.status === 'cancelled') {
-            item.status = 'cancelled'
-            item.message = opOutcome.started ? '已取消，已提交请求请核对结果' : '已取消'
-            break
-          }
-          if (opOutcome.status === 'failed') {
-            item.status = 'failed'
-            item.message = '执行失败，请稍后重试'
-            break
-          }
-
-          const prevCompleted = item.completed ?? 0
-          const outcome = opOutcome.value
-          if (outcome.progress) {
-            item.completed = outcome.progress.completed
-            item.total = outcome.progress.total
-          }
-          if (outcome.status === 'scheduled') {
-            const waitMs = outcome.nextRunAt ? Math.max(0, outcome.nextRunAt - this.now()) : 1_000
-            const nextCompleted = outcome.progress?.completed ?? prevCompleted
-            const drainDone = DRAIN_ONCE_KINDS.has(item.kind) && (
-              outcome.progress?.current === null
-              || (waitMs >= IDLE_POLL_THRESHOLD_MS && nextCompleted <= prevCompleted)
-            )
-            if (drainDone) {
-              if (nextCompleted > 0) {
-                item.status = 'succeeded'
-                item.message = `已领取 ${nextCompleted} 项可领奖励`
-              } else {
+            const prevCompleted = item.completed ?? 0
+            const outcome = opOutcome.value
+            if (outcome.progress) {
+              item.completed = outcome.progress.completed
+              item.total = outcome.progress.total
+            }
+            if (outcome.status === 'scheduled') {
+              const waitMs = outcome.nextRunAt ? Math.max(0, outcome.nextRunAt - this.now()) : 1_000
+              const nextCompleted = outcome.progress?.completed ?? prevCompleted
+              const drainDone = DRAIN_ONCE_KINDS.has(item.kind) && (
+                outcome.progress?.current === null
+                || (waitMs >= IDLE_POLL_THRESHOLD_MS && nextCompleted <= prevCompleted)
+              )
+              if (drainDone) {
+                if (nextCompleted > 0) {
+                  item.status = 'succeeded'
+                  item.message = `已领取 ${nextCompleted} 项可领奖励`
+                } else {
+                  item.status = 'skipped'
+                  item.message = outcome.message.replace(/，稍后(?:重新)?检查$/, '') || '当前暂无可领取奖励'
+                }
+                break
+              }
+              item.message = outcome.message
+              this.publish()
+              const ok = await this.sleep(waitMs, controller.signal)
+              if (!ok) break
+              continue
+            }
+            if (outcome.status === 'succeeded') {
+              if (outcome.progress?.total === 0) {
                 item.status = 'skipped'
-                item.message = outcome.message.replace(/，稍后(?:重新)?检查$/, '') || '当前暂无可领取奖励'
+                item.message = outcome.message || '当前无可签到的目标'
+              } else {
+                item.status = 'succeeded'
+                item.message = outcome.message
               }
               break
             }
-            item.message = outcome.message
-            this.publish()
-            const ok = await this.sleep(waitMs, controller.signal)
-            if (!ok) break
-            continue
-          }
-          if (outcome.status === 'succeeded') {
-            item.status = 'succeeded'
+            if (outcome.status === 'waiting-user') {
+              if (item.kind === 'arena-sign' && isEligibilityWaiting(outcome)) {
+                if (variantIdx + 1 < arenaVariants.length) {
+                  retryNextArena = true
+                  break
+                }
+                item.status = 'skipped'
+                item.message = '当前暂无进行中的右侧月度活动'
+                break
+              }
+              if ((item.kind === 'points-sign' || item.kind === 'watch-points') && isEligibilityWaiting(outcome)) {
+                item.status = 'skipped'
+                item.message = '当前积分活动已结束或暂未开放'
+                break
+              }
+              item.status = 'waiting-user'
+              item.message = outcome.message
+              break
+            }
+            item.status = 'failed'
             item.message = outcome.message
             break
           }
-          if (outcome.status === 'waiting-user') {
-            item.status = 'waiting-user'
-            item.message = outcome.message
-            break
-          }
-          item.status = 'failed'
-          item.message = outcome.message
+
+          this.deps.forget?.(taskId)
+          if (retryNextArena) continue
+          completedArenaFallback = true
           break
         }
 
-        if (isCurrent() && item.status === 'running') {
+        if (isCurrent() && completedArenaFallback && item.status === 'running') {
           item.status = 'waiting-user'
           item.message = '达到单次步数上限，请到批量任务中继续'
         }
-        this.deps.forget?.(taskId)
         this.publish()
       }
     } catch {

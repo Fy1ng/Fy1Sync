@@ -97,6 +97,9 @@ export interface DouyuData {
   tasksReadDetail?: unknown
   reloadAccounts: () => Promise<void>
   reloadTasks?: () => Promise<void>
+  accountLane?: Lane
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  accountAction?: (pending: string, work: () => Promise<any>, done: string | ((snapshot: DouyuAccountsSnapshot) => any)) => Promise<boolean>
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   startRoomTask?: (task: any) => Promise<any>
   openTaskRoom?: (id: string) => Promise<unknown>
@@ -183,6 +186,7 @@ export interface HostUiKit {
   displayError: (error: unknown, fallback?: string) => { message: string; detail?: unknown }
   errorDetails: (error: unknown) => unknown
   resolveDouyuRoom: (input: string) => Promise<PluginCallResult<DouyuRoomResult>>
+  loginDouyuYuba: (id: string) => Promise<PluginCallResult<DouyuAccountsSnapshot>>
   douyuTasksApi: {
     create: (input: {
       accountId: string

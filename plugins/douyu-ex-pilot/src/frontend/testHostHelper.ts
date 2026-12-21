@@ -81,6 +81,7 @@ export function installTestPluginContext(): () => void {
       displayError,
       errorDetails,
       resolveDouyuRoom: (input: string) => apiClient.resolveDouyuRoom(input),
+      loginDouyuYuba: (id: string) => apiClient.loginDouyuYubaAccount(id),
       douyuTasksApi: {
         create: (input: Parameters<typeof apiClient.createDouyuTask>[0]) => apiClient.createDouyuTask(input),
         start: (id: string) => apiClient.startDouyuTask(id),

@@ -113,22 +113,66 @@ describe('bounded check-in batches', () => {
     expect(request.mock.calls.filter(([url]) => String(url).includes('webconf')).every(([, init]) => !new Headers(init?.headers).has('cookie'))).toBe(true)
   })
 
-  it.each(['fans-home-sign', 'diamond-fans-sign'] as const)('does not claim %s success from an empty generic acknowledgement', async kind => {
-    const { actions, request } = setup([ok({})])
+  it.each(['fans-home-sign', 'diamond-fans-sign'] as const)('accepts official error=0 receipt on %s and rejects explicit unsigned status', async kind => {
+    const okRun = setup([ok({})])
+    expect(await okRun.actions.run(task({ kind, target: { type: 'room', room: '123' } }), signal())).toMatchObject({ status: 'succeeded', progress: { evidence: 'receipt-received' } })
+
+    const rejectedRun = setup([ok({ is_signed: 0 })])
     const input = task({ kind, target: { type: 'room', room: '123' } })
-    expect(await actions.run(input, signal())).toMatchObject({ status: 'waiting-user', progress: { evidence: 'unconfirmed' } })
-    actions.forget(input.taskId)
-    expect(await actions.run(input, signal())).toMatchObject({ status: 'waiting-user' })
-    expect(posts(request)).toHaveLength(1)
+    expect(await rejectedRun.actions.run(input, signal())).toMatchObject({ status: 'waiting-user', progress: { evidence: 'unconfirmed' } })
+    rejectedRun.actions.forget(input.taskId)
+    expect(await rejectedRun.actions.run(input, signal())).toMatchObject({ status: 'waiting-user' })
+    expect(posts(rejectedRun.request)).toHaveLength(1)
   })
 
-  it('requires the room sign response to identify an explicit signed state', async () => {
-    const { actions, request } = setup([ok({})], { readFollowedRooms: async accountId => ({ accountId, checkedAt: NOW, coverage: 'all-pages', pageCount: 1, reason: null,
-      rooms: [{ room: '123', roomName: '', nickname: '', live: null, replay: null, startedAt: null, popularity: null, url: 'https://www.douyu.com/123' }] }) })
+  it('accepts official error=0 on followed-room-sign and skips ineligible or already-signed rooms in a batch', async () => {
+    const readFollowedRooms = async (accountId: string) => ({
+      accountId, checkedAt: NOW, coverage: 'all-pages' as const, pageCount: 1, reason: null,
+      rooms: ['123', '456', '789'].map(room => ({ room, roomName: '', nickname: '', live: true, replay: null, startedAt: null, popularity: null, url: `https://www.douyu.com/${room}` })),
+    })
+    const { actions, request } = setup([
+      { error: 635, msg: '今日已签到', data: [] },
+      ok({}),
+      ok({ rid: '789', is_checked: 0 }),
+    ], { readFollowedRooms })
     const input = task({ kind: 'followed-room-sign', target: { type: 'batch', source: 'followed-rooms' } })
-    expect(await actions.run(input, signal())).toMatchObject({ status: 'waiting-user' })
-    expect(await actions.run(input, signal())).toMatchObject({ status: 'waiting-user' })
-    expect(posts(request)).toHaveLength(1)
+    expect(await actions.run(input, signal())).toMatchObject({ status: 'scheduled', progress: { completed: 1, skipped: 1, total: 3 } })
+    expect(await actions.run(input, signal())).toMatchObject({ status: 'scheduled', progress: { completed: 2, skipped: 1, total: 3, evidence: 'receipt-received' } })
+    expect(await actions.run(input, signal())).toMatchObject({ status: 'waiting-user', progress: { evidence: 'unconfirmed' } })
+    expect(posts(request)).toHaveLength(3)
+  })
+
+  it('signs yuba groups with dy-token without acf_yb_t, skips closed groups, and falls back from fastSign refusal', async () => {
+    const noYubaCookie = 'acf_uid=42; acf_auth=fixture-auth; acf_biz=1; acf_stk=fixture-stk; acf_ct=1; acf_ltkid=fixture-ltk'
+    const { actions, request } = setup([
+      directory(['99', '100']),
+      { status_code: 200, message: '没有7级以上的鱼吧', data: 0 },
+      { status_code: 3002, message: '您访问的鱼吧被关闭', data: {} },
+      head('100'),
+      { status_code: 200, message: '', data: [] },
+      head('100', 1),
+    ], { cookieHeader: async () => noYubaCookie })
+    const input = yuba({ target: { type: 'batch', source: 'followed-yuba' }, options: { yubaMode: 'fast' } })
+    expect(await actions.run(input, signal())).toMatchObject({ status: 'scheduled', progress: { completed: 0, total: 2 } })
+    expect(await actions.run(input, signal())).toMatchObject({ status: 'scheduled', progress: { completed: 1, skipped: 1, total: 2 } })
+    expect(await actions.run(input, signal())).toMatchObject({ status: 'succeeded', progress: { completed: 2, skipped: 1, total: 2 } })
+    const signCall = posts(request).find(([url]) => String(url).includes('/ybapi/topic/sign'))!
+    expect(new Headers(signCall[1]?.headers).get('dy-token')).toBe('42_1_fixture-stk_1_fixture-ltk')
+    expect(new Headers(signCall[1]?.headers).get('dy-client')).toBe('pc')
+    expect(signCall[1]?.body).toBe('group_id=100')
+  })
+
+  it('skips ineligible rooms in fans-home-sign batches and falls back to ctn=1 when acf_ccn is absent', async () => {
+    const noCcnCookie = 'acf_uid=42; acf_auth=fixture-auth; acf_biz=1; acf_stk=fixture-stk; acf_ct=1; acf_ltkid=fixture-ltk'
+    const { actions, request } = setup([
+      { error: 1001, msg: '未拥有粉丝牌', data: null },
+      { error: 0, msg: 'ok', data: [] },
+    ], { cookieHeader: async () => noCcnCookie })
+    const input = task({ kind: 'fans-home-sign', target: { type: 'batch', source: 'selected-rooms', rooms: ['123', '456'] } })
+    expect(await actions.run(input, signal())).toMatchObject({ status: 'scheduled', progress: { completed: 1, skipped: 1, total: 2 } })
+    expect(await actions.run(input, signal())).toMatchObject({ status: 'succeeded', progress: { completed: 2, skipped: 1, total: 2 } })
+    expect(new URLSearchParams(posts(request)[1]![1]?.body as string).get('ctn')).toBe('1')
+    expect(new Headers(posts(request)[1]![1]?.headers).get('x-fy1-csrf-cookie')).toBe('acf_ccn=1')
   })
 
   it('allows a fresh explicit resume only after a definite write refusal', async () => {
@@ -142,6 +186,34 @@ describe('bounded check-in batches', () => {
     const { actions, request } = setup([head('99'), ok({}), { error: 1020440010, data: {} }, head('99')])
     expect(await actions.run(yuba(), signal())).toMatchObject({ status: 'waiting-user', progress: { evidence: 'unconfirmed' } })
     expect(await actions.run(yuba(), signal())).toMatchObject({ status: 'waiting-user' })
+    expect(posts(request)).toHaveLength(1)
+  })
+
+  it('never replays a submitted dy-token yuba sign via cookie fallback after a transient post-write identity failure', async () => {
+    let cookieReads = 0
+    const { actions, request } = setup([head('99'), ok({ group_id: '99' }), ok({ group_id: '99' }), head('99', 1)], {
+      cookieHeader: async () => {
+        cookieReads += 1
+        // 1: run identity; 2-4: before head(); 5-6: dy-token POST pre-checks; 7: post-POST identity glitch
+        if (cookieReads === 7) return ''
+        return COOKIE
+      },
+    })
+    expect(await actions.run(yuba(), signal())).toMatchObject({ status: 'waiting-user', progress: { evidence: 'unconfirmed' } })
+    expect(posts(request)).toHaveLength(1)
+  })
+
+  it('does not swallow post-write head eligibility errors as skipped in yuba batch mode', async () => {
+    const { actions, request } = setup([
+      directory(['99']),
+      head('99'),
+      { status_code: 200, message: '', data: [] },
+      { status_code: 3002, message: '您访问的鱼吧被关闭', data: {} },
+      head('99'),
+    ])
+    const input = yuba({ target: { type: 'batch', source: 'followed-yuba' } })
+    expect(await actions.run(input, signal())).toMatchObject({ status: 'waiting-user', progress: { completed: 0, skipped: 0, evidence: 'unconfirmed' } })
+    expect(await actions.run(input, signal())).toMatchObject({ status: 'waiting-user', message: expect.stringContaining('不会自动重发') })
     expect(posts(request)).toHaveLength(1)
   })
 

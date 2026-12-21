@@ -41,7 +41,7 @@ export function activate(ctx: PluginFrontendContext): void {
         id: 'automations',
         label: '一键签到与批量任务',
         description: '一键签到、批量鱼吧签到、客户端签到、等级任务奖励、观看积分与关注任务',
-        keywords: ['一键签到', '批量任务', '鱼吧', '客户端签到', '粉丝家园', '钻粉联赛', '积分签到', '等级任务奖励', '观看积分', '星推'],
+        keywords: ['一键签到', '批量任务', '鱼吧', '登录鱼吧', '客户端签到', '粉丝家园', '钻粉联赛', '积分签到', '等级任务奖励', '观看积分', '星推'],
       },
       {
         id: 'renewal',

@@ -11,6 +11,7 @@ import type { DouyuAccountSummary } from '../../../server/douyu/types'
 import { LaneLine } from './DouyuDesk'
 import { accountName, accountState, type DouyuData } from './useDouyu'
 import { AccountAvatar, BrowserImportButton, ManualCookieImportButton } from '../login/BrowserLoginImport'
+import { InlineConfirm } from '../InlineConfirm'
 import { ReadError } from '../ReadError'
 
 export function Accounts({ data }: { data: DouyuData }): React.ReactNode {
@@ -91,19 +92,19 @@ function AccountRow({ account, active, locked, data }: {
               设为当前
             </button>
           )}
-          <button type="button" className={account.login.loggedIn ? 'btn-quiet small' : 'btn-solid small'} disabled={locked} onClick={login}>
+          {(account.login.loggedIn || account.login.cookieCount > 0) && (
+            <InlineConfirm
+              label="退出"
+              confirmLabel="确认退出"
+              disabled={locked}
+              danger={false}
+              onConfirm={() => accountAction('正在退出', () => apiClient.logoutDouyuAccount(account.id), `${who} 已退出`)}
+            />
+          )}
+          <button type="button" className="btn-quiet small is-danger" disabled={locked} onClick={() => setRemoving(true)}>删除</button>
+          <button type="button" className="btn-solid small" disabled={locked} onClick={login}>
             {account.login.loggedIn ? '重新登录' : '登录'}
           </button>
-          <button type="button" className="btn-quiet small" disabled={locked}
-            onClick={() => void accountAction(`请在卡片中打开 ${who} 的鱼吧，完成后关闭页面`,
-              () => apiClient.loginDouyuYubaAccount(account.id), '鱼吧页面已关闭')}>
-            登录鱼吧
-          </button>
-          <button type="button" className="btn-quiet small" disabled={locked || (!account.login.loggedIn && account.login.cookieCount === 0)}
-            onClick={() => void accountAction('正在退出', () => apiClient.logoutDouyuAccount(account.id), `${who} 已退出`)}>
-            退出
-          </button>
-          <button type="button" className="btn-quiet small is-danger" disabled={locked} onClick={() => setRemoving(true)}>删除</button>
         </div>
       )}
     </li>

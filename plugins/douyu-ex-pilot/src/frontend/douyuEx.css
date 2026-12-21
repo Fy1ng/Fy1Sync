@@ -136,6 +136,13 @@
   line-height: 1.35;
 }
 
+.studio .douyuex-progress-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 4px;
+}
+
 .studio .douyuex-status-pill {
   font-size: 11px;
   padding: 1px 6px;
@@ -291,6 +298,13 @@
 .studio .douyuex-settings-brand p {
   margin: 2px 0 0;
   font-size: 12px;
+}
+
+.studio .douyuex-settings-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
 }
 
 .studio .douyuex-repo-btn {

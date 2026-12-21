@@ -58,6 +58,33 @@ describe('official activity catalog', () => {
     expect(String(request.mock.calls[0]![0])).toBe('https://www.douyu.com/')
   })
 
+  it('falls back to the pinned official OPFOY alias when the SPA homepage has no static topic links', async () => {
+    const { catalog, request } = setup([new Response('<html><body><div id="__next"></div></body></html>')])
+    expect(await catalog.points(context())).toMatchObject({
+      alias: '20250521OPFOY',
+      signAlias: '20250521OPFOY_qd2',
+      source: 'https://www.douyu.com/topic/20250521OPFOY',
+    })
+    expect(request).toHaveBeenCalledTimes(1)
+  })
+
+  it('encodes multipart POST payloads with RFC 7578 boundary instead of stringifying FormData', async () => {
+    const { http, request } = setup([Response.json({ status_code: 200, data: {} })], {
+      cookieHeader: async () => `${COOKIE}; acf_yb_t=fixture-yuba`,
+    })
+    await http.request(context(), 'https://yuba.douyu.com/ybapi/topic/sign', {
+      method: 'POST',
+      auth: 'yuba',
+      encoding: 'multipart',
+      fields: { group_id: '99', cur_exp: '100' },
+    })
+    const [, init] = request.mock.calls[0]!
+    const contentType = new Headers(init?.headers).get('content-type') ?? ''
+    expect(contentType).toMatch(/^multipart\/form-data; boundary=----Fy1SyncFormBoundary/)
+    expect(String(init?.body)).toContain('name="group_id"\r\n\r\n99')
+    expect(String(init?.body)).not.toContain('[object FormData]')
+  })
+
   it('bounds distinct candidate discovery and rejects a sign alias from a different activity', async () => {
     const first = setup([new Response(Array.from({ length: 9 }, (_, index) => `<a href="/topic/activity${index}">积分</a>`).join(''))])
     await expect(first.catalog.points(context())).rejects.toMatchObject({ code: 'capacity' })

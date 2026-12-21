@@ -372,6 +372,7 @@ export class RendererPluginHost {
       LOCAL_MESSAGE_TEMPLATES,
       isMessageTooLongError: (err: unknown) => err instanceof MessageCompositionError && err.code === 'too-long',
       resolveDouyuRoom: (input: string) => apiClient.resolveDouyuRoom(input),
+      loginDouyuYuba: (id: string) => apiClient.loginDouyuYubaAccount(id),
       douyuTasksApi: {
         create: (input: Parameters<typeof apiClient.createDouyuTask>[0]) => apiClient.createDouyuTask(input),
         start: (id: string) => apiClient.startDouyuTask(id),

@@ -117,8 +117,31 @@ describe('official points and explicit social tasks', () => {
     expect(posts(request)).toHaveLength(0)
   })
 
-  it('signs one official star room per turn and rejects an empty acknowledgement', async () => {
-    const { actions, request } = setup([ok({ rankItemList: [{ rid: 123 }, { rid: 456 }] }), ok({ rid: 123, taskStatus: 1 }), ok({})])
+  it('dynamically generates cvl_csrf_token via generateCsrf when absent and treats error=31200 as already signed', async () => {
+    const noCarnivalCookie = 'acf_uid=42; acf_auth=fixture-auth; acf_biz=1; acf_stk=fixture-stk; acf_ct=1; acf_ltkid=fixture-ltk'
+    const csrfResponse = new Response(JSON.stringify({ error: 0, msg: '操作成功', data: {} }), {
+      status: 200,
+      headers: { 'set-cookie': 'cvl_csrf_token=fresh-csrf-token; Max-Age=300; Path=/' },
+    })
+    const { actions, request } = setup([
+      new Response('<html><body><div id="__next"></div></body></html>'),
+      csrfResponse,
+      { error: 31200, msg: '今日已签到', data: null },
+    ], { cookieHeader: async () => noCarnivalCookie })
+    expect(await actions.run(task({ kind: 'points-sign', target: { type: 'account' } }), signal())).toMatchObject({
+      status: 'succeeded',
+      message: '积分今日已签到',
+    })
+    const doSignCall = posts(request).find(([url]) => String(url).endsWith('/doSign'))!
+    const body = new URLSearchParams(doSignCall[1]?.body as string)
+    expect(body.get('csrfToken')).toBe('fresh-csrf-token')
+    expect(body.get('signAlias')).toBe('20250521OPFOY_qd2')
+    expect(body.has('useJiYan')).toBe(false)
+    expect(new Headers(doSignCall[1]?.headers).get('x-fy1-csrf-cookie')).toBe('cvl_csrf_token=fresh-csrf-token')
+  })
+
+  it('signs one official star room per turn, accepts official error=0, and rejects explicit zero status', async () => {
+    const { actions, request } = setup([ok({ rankItemList: [{ rid: 123 }, { rid: 456 }] }), ok({}), ok({ rid: 456, taskStatus: 0 })])
     const input = task({ kind: 'anchor-star-sign' })
     expect(await actions.run(input, signal())).toMatchObject({ status: 'scheduled', progress: { completed: 1 } })
     expect(await actions.run(input, signal())).toMatchObject({ status: 'waiting-user', progress: { completed: 1, evidence: 'unconfirmed' } })
