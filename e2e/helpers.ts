@@ -224,7 +224,7 @@ export function builtPilotPluginPaths(): { dir: string; archive: string } {
   const base = path.join(projectRoot, 'dist', 'plugins')
   return {
     dir: path.join(base, 'douyu-ex-pilot'),
-    archive: path.join(base, 'douyu-ex-pilot.fy1plugin'),
+    archive: path.join(base, 'douyu-ex-pilot.fy'),
   }
 }
 
@@ -259,7 +259,7 @@ export async function installPilotPluginInUi(
   }, chosenPath)
   const settings = await openSettingsSection(page, '插件')
   await settings.getByRole('tablist', { name: '插件' }).getByRole('tab', { name: '插件管理', exact: true }).click()
-  const buttonName = mode === 'package' ? '导入插件包 (.fy1plugin)' : '加载本地开发目录'
+  const buttonName = mode === 'package' ? '导入插件包 (.fy)' : '加载本地开发目录'
   await settings.getByRole('button', { name: buttonName, exact: true }).click()
   await expect(settings.locator('.plugin-card')).toContainText('DouyuEx', { timeout: 15_000 })
   await expect(settings).toContainText('宿主状态：运行中', { timeout: 15_000 })

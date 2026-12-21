@@ -5,11 +5,17 @@ import { PluginManagerError } from './pluginManager'
 import { PluginManifestError } from './manifest'
 import { ZipExtractError } from './zipExtract'
 
+import type { PluginPackagePreview } from '../../packages/plugin-sdk'
+import type { PluginInstallActionResult } from '../pluginContracts'
+
 export interface PluginHandlersDeps {
   manager: PluginManager
   choosePackageFile: (senderId?: number) => Promise<string | null>
   chooseDevDirectory: (senderId?: number) => Promise<string | null>
   exitSafeModeAndRestart: () => Promise<{ restarting: boolean }>
+  getPendingPluginInstall?: (senderId?: number) => PluginPackagePreview | null
+  confirmPendingPluginInstall?: (requestId: string, senderId?: number) => Promise<PluginInstallActionResult>
+  dismissPendingPluginInstall?: (requestId: string, senderId?: number) => { cleared: boolean }
 }
 
 function makePluginApiError(code: string, message?: string, detail?: unknown): Error {
@@ -53,6 +59,31 @@ export function createPluginHandlers(deps: PluginHandlersDeps): FeatureHandlers 
       } catch (error) {
         mapPluginError(error)
       }
+    },
+    getPendingPluginInstall: (args, context) => {
+      if (args !== undefined) throw new FeatureApiError('invalid-arguments')
+      return deps.getPendingPluginInstall?.(context?.senderId) ?? null
+    },
+    confirmPendingPluginInstall: async (args, context) => {
+      const obj = readOptionalObject(args)
+      if (typeof obj.requestId !== 'string' || !obj.requestId) {
+        throw new FeatureApiError('invalid-arguments')
+      }
+      if (!deps.confirmPendingPluginInstall) {
+        throw new FeatureApiError('not-available')
+      }
+      try {
+        return await deps.confirmPendingPluginInstall(obj.requestId, context?.senderId)
+      } catch (error) {
+        mapPluginError(error)
+      }
+    },
+    dismissPendingPluginInstall: (args, context) => {
+      const obj = readOptionalObject(args)
+      if (typeof obj.requestId !== 'string' || !obj.requestId) {
+        throw new FeatureApiError('invalid-arguments')
+      }
+      return deps.dismissPendingPluginInstall?.(obj.requestId, context?.senderId) ?? { cleared: false }
     },
     loadDevPluginDirectory: async (args, context) => {
       const obj = readOptionalObject(args)

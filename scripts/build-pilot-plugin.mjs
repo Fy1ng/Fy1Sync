@@ -170,7 +170,7 @@ async function verifyBundleIsolation(outDir) {
 export async function buildPilotPlugin(options = {}) {
   const pluginSrcDir = options.pluginSrcDir ?? path.join(rootDir, 'plugins', 'douyu-ex-pilot')
   const outDir = options.outDir ?? path.join(rootDir, 'dist', 'plugins', 'douyu-ex-pilot')
-  const archivePath = options.archivePath ?? path.join(rootDir, 'dist', 'plugins', 'douyu-ex-pilot.fy1plugin')
+  const archivePath = options.archivePath ?? path.join(rootDir, 'dist', 'plugins', 'douyu-ex-pilot.fy')
 
   await rm(outDir, { recursive: true, force: true })
   await mkdir(outDir, { recursive: true })
@@ -242,7 +242,7 @@ export async function buildPilotPlugin(options = {}) {
   // 4. Verify zero host/core runtime coupling or leaked bare specifiers.
   await verifyBundleIsolation(outDir)
 
-  // 5. Pack `.fy1plugin` archive alongside the unpacked directory.
+  // 5. Pack `.fy` archive alongside the unpacked directory.
   const files = await listFilesRecursively(outDir)
   const zipEntries = await Promise.all(
     files.map(async file => ({ name: file.rel, data: await readFile(file.abs) })),

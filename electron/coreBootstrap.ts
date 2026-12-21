@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { resolveIsolatedUserDataDir } from './isolatedUserData'
+import { stripPluginPackageArgs } from './plugins/fileAssociation'
 import {
   commitVerifiedCoreSlotSync,
   fallbackFromCorruptCommittedSlotSync,
@@ -150,7 +151,7 @@ function bootCore(): void {
       resolution.releaseAttemptLease()
       resolution.releaseSlotLease()
       app.releaseSingleInstanceLock()
-      app.relaunch()
+      app.relaunch({ args: stripPluginPackageArgs(process.argv.slice(1)) })
       return true
     },
   }
@@ -182,7 +183,7 @@ function bootCore(): void {
         resolution.releaseSlotLease()
         app.releaseSingleInstanceLock()
         process.env.FY1SYNC_CORE_FALLBACK_ATTEMPTED = '1'
-        app.relaunch()
+        app.relaunch({ args: stripPluginPackageArgs(process.argv.slice(1)) })
         app.exit(0)
         return
       }

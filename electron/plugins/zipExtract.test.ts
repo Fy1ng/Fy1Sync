@@ -3,7 +3,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { crc32, deflateRawSync } from 'node:zlib'
 import { afterEach, describe, expect, it } from 'vitest'
-import { extractPluginZipToDirectory, ZipExtractError } from './zipExtract'
+import { extractPluginZipToDirectory, inspectPluginZipManifest, ZipExtractError } from './zipExtract'
 import { parsePluginManifest, PluginManifestError, resolveInsidePluginRoot } from './manifest'
 
 const tempDirs: string[] = []
@@ -100,6 +100,50 @@ describe('extractPluginZipToDirectory', () => {
     const dir = makeTempDir()
     const archive = buildZip(entries)
     expect(() => extractPluginZipToDirectory(archive, dir)).toThrow(ZipExtractError)
+  })
+})
+
+describe('inspectPluginZipManifest', () => {
+  it('inspects valid .fy plugin manifests purely in memory without writing to disk', () => {
+    const archive = buildZip([
+      { name: 'plugin.json', data: Buffer.from(JSON.stringify({ schemaVersion: 1, apiVersion: 1, id: 'fy1.demo', name: '示例插件', version: '1.2.0', backend: 'backend.mjs', frontend: 'frontend.mjs', styles: ['styles.css'] })) },
+      { name: 'backend.mjs', data: Buffer.from('export function activate() {}') },
+      { name: 'frontend.mjs', data: Buffer.from('export function activate() {}') },
+      { name: 'styles.css', data: Buffer.from('body {}') },
+    ])
+    const manifest = inspectPluginZipManifest(archive)
+    expect(manifest).toMatchObject({ id: 'fy1.demo', name: '示例插件', version: '1.2.0', backend: 'backend.mjs', frontend: 'frontend.mjs' })
+  })
+
+  it('rejects archives missing plugin.json, missing/wrong-case entry files, file-before-dir collisions, or corrupted non-manifest CRC', () => {
+    const noManifest = buildZip([{ name: 'frontend.mjs', data: Buffer.from('export {}') }])
+    expect(() => inspectPluginZipManifest(noManifest)).toThrow(ZipExtractError)
+
+    const missingEntry = buildZip([
+      { name: 'plugin.json', data: Buffer.from(JSON.stringify({ schemaVersion: 1, id: 'fy1.demo', name: '缺文件', version: '1.0.0', frontend: 'frontend.mjs' })) },
+    ])
+    expect(() => inspectPluginZipManifest(missingEntry)).toThrow(ZipExtractError)
+
+    const wrongCaseEntry = buildZip([
+      { name: 'plugin.json', data: Buffer.from(JSON.stringify({ schemaVersion: 1, id: 'fy1.demo', name: '大小写不匹配', version: '1.0.0', frontend: 'Main.mjs' })) },
+      { name: 'main.mjs', data: Buffer.from('export {}') },
+    ])
+    expect(() => inspectPluginZipManifest(wrongCaseEntry)).toThrow(ZipExtractError)
+
+    const fileBeforeDir = buildZip([
+      { name: 'plugin.json', data: Buffer.from(JSON.stringify({ schemaVersion: 1, id: 'fy1.demo', name: '冲突', version: '1.0.0', frontend: 'frontend.mjs' })) },
+      { name: 'frontend.mjs', data: Buffer.from('export {}') },
+      { name: 'assets', data: Buffer.from('file') },
+      { name: 'assets/', data: Buffer.alloc(0), method: 0 },
+    ])
+    expect(() => inspectPluginZipManifest(fileBeforeDir)).toThrow(ZipExtractError)
+    expect(() => extractPluginZipToDirectory(fileBeforeDir, makeTempDir())).toThrow(ZipExtractError)
+
+    const corruptNonManifest = buildZip([
+      { name: 'plugin.json', data: Buffer.from(JSON.stringify({ schemaVersion: 1, id: 'fy1.demo', name: '损坏', version: '1.0.0', frontend: 'frontend.mjs' })) },
+      { name: 'frontend.mjs', data: Buffer.from('export {}'), corruptCrc: true },
+    ])
+    expect(() => inspectPluginZipManifest(corruptNonManifest)).toThrow(ZipExtractError)
   })
 })
 

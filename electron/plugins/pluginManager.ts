@@ -1,6 +1,6 @@
 import fs from 'node:fs'
 import path from 'node:path'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import type { UtilityProcess } from 'electron'
 import { PrivateJsonStore } from '../privateJsonStore'
 import {
@@ -9,7 +9,7 @@ import {
   PluginManifestError,
   resolveInsidePluginRoot,
 } from './manifest'
-import { extractPluginZipToDirectory, ZipExtractError } from './zipExtract'
+import { extractPluginZipToDirectory, inspectPluginZipManifest, ZipExtractError } from './zipExtract'
 import type { DouyuPluginBridge } from './douyuBridge'
 import type {
   DouyuGiftPriceItem,
@@ -21,11 +21,74 @@ import type {
   PluginLogLevel,
   PluginManifest,
   PluginNetRequest,
+  PluginPackagePreview,
   PluginRuntimeSnapshot,
   PluginRuntimeState,
   PluginSourceKind,
   PluginSummary,
 } from '../../packages/plugin-sdk'
+
+function isRegularFile(target: string): boolean {
+  try {
+    return fs.statSync(target).isFile()
+  } catch {
+    return false
+  }
+}
+
+export interface PluginInstallTargetExpectation {
+  readonly pluginId: string
+  readonly existing: {
+    readonly version: string
+    readonly source: PluginSourceKind
+    readonly updatedAt: number
+    readonly enabled: boolean
+  } | null
+}
+
+const MAX_PACKAGE_ARCHIVE_BYTES = 32 * 1024 * 1024
+
+/**
+ * Reads a plugin package file through a single opened file descriptor with strict upper-bound
+ * chunk reads, eliminating the `statSync -> readFileSync` TOCTOU size/OOM race.
+ */
+function readBoundedPackageFile(filePath: string, maxBytes = MAX_PACKAGE_ARCHIVE_BYTES): { archive: Buffer; fileSize: number } {
+  const resolved = path.resolve(filePath)
+  let fd: number
+  try {
+    fd = fs.openSync(resolved, 'r')
+  } catch {
+    throw new PluginManagerError('invalid-archive', '未找到指定的插件包文件')
+  }
+  try {
+    const stat = fs.fstatSync(fd)
+    if (!stat.isFile()) {
+      throw new PluginManagerError('invalid-archive', '目标不是有效的插件包文件')
+    }
+    if (stat.size < 22 || stat.size > maxBytes) {
+      throw new PluginManagerError('invalid-archive', '插件包大小超出限制或格式无效')
+    }
+    const chunks: Buffer[] = []
+    let total = 0
+    const buf = Buffer.allocUnsafe(64 * 1024)
+    for (;;) {
+      const bytesRead = fs.readSync(fd, buf, 0, buf.length, null)
+      if (bytesRead <= 0) break
+      total += bytesRead
+      if (total > maxBytes) {
+        throw new PluginManagerError('invalid-archive', '插件包大小超出限制或格式无效')
+      }
+      chunks.push(Buffer.from(buf.subarray(0, bytesRead)))
+    }
+    if (total < 22) {
+      throw new PluginManagerError('invalid-archive', '插件包大小超出限制或格式无效')
+    }
+    const archive = chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks, total)
+    return { archive, fileSize: total }
+  } finally {
+    try { fs.closeSync(fd) } catch { /* Best-effort close. */ }
+  }
+}
 
 export interface InstalledPluginRecord {
   id: string
@@ -164,7 +227,7 @@ export class PluginManager {
   private inspectPluginEntry(record: InstalledPluginRecord, rootDir: string, generation: number): ManagedPlugin {
     try {
       const manifestPath = resolveInsidePluginRoot(rootDir, 'plugin.json')
-      if (!manifestPath || !fs.existsSync(manifestPath)) {
+      if (!manifestPath || !isRegularFile(manifestPath)) {
         throw new PluginManifestError('missing-manifest', '目录中未找到 plugin.json')
       }
       const manifestRaw = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as unknown
@@ -174,19 +237,19 @@ export class PluginManager {
       }
       if (manifest.backend) {
         const backendAbs = resolveInsidePluginRoot(rootDir, manifest.backend)
-        if (!backendAbs || !fs.existsSync(backendAbs)) {
+        if (!backendAbs || !isRegularFile(backendAbs)) {
           throw new PluginManifestError('missing-entry', `缺少后端入口文件: ${manifest.backend}`)
         }
       }
       if (manifest.frontend) {
         const frontendAbs = resolveInsidePluginRoot(rootDir, manifest.frontend)
-        if (!frontendAbs || !fs.existsSync(frontendAbs)) {
+        if (!frontendAbs || !isRegularFile(frontendAbs)) {
           throw new PluginManifestError('missing-entry', `缺少前端入口文件: ${manifest.frontend}`)
         }
       }
       for (const css of manifest.styles ?? []) {
         const cssAbs = resolveInsidePluginRoot(rootDir, css)
-        if (!cssAbs || !fs.existsSync(cssAbs)) {
+        if (!cssAbs || !isRegularFile(cssAbs)) {
           throw new PluginManifestError('missing-entry', `缺少样式文件: ${css}`)
         }
       }
@@ -316,33 +379,144 @@ export class PluginManager {
     return this.requireSummary(record.id)
   }
 
+  private assertExpectedInstallTarget(expectedTarget?: PluginInstallTargetExpectation): void {
+    if (!expectedTarget) return
+    const current = this.plugins.get(expectedTarget.pluginId)
+    if (expectedTarget.existing === null) {
+      if (current) {
+        throw new PluginManagerError('stale-plan', '目标插件已在确认前被安装，请关闭后重新打开核对')
+      }
+      return
+    }
+    if (!current
+      || (current.manifest?.version ?? '0.0.0') !== expectedTarget.existing.version
+      || current.record.source !== expectedTarget.existing.source
+      || current.record.updatedAt !== expectedTarget.existing.updatedAt
+      || current.record.enabled !== expectedTarget.existing.enabled) {
+      throw new PluginManagerError('stale-plan', '当前已安装插件状态在确认前已发生变化，请关闭后重新打开核对')
+    }
+  }
+
+  inspectPackageFile(filePath: string): {
+    preview: PluginPackagePreview
+    sha256?: string
+    expectedTarget?: PluginInstallTargetExpectation
+  } {
+    this.ensureAlive()
+    const requestId = randomUUID()
+    const resolved = path.resolve(filePath)
+    const fileName = path.basename(resolved)
+    let fileSize = 0
+    try {
+      const read = readBoundedPackageFile(resolved)
+      fileSize = read.fileSize
+      const manifest = inspectPluginZipManifest(read.archive)
+      const sha256 = createHash('sha256').update(read.archive).digest('hex')
+      const existing = this.plugins.get(manifest.id)
+      const expectedTarget: PluginInstallTargetExpectation = {
+        pluginId: manifest.id,
+        existing: existing ? {
+          version: existing.manifest?.version ?? '0.0.0',
+          source: existing.record.source,
+          updatedAt: existing.record.updatedAt,
+          enabled: existing.record.enabled,
+        } : null,
+      }
+      return {
+        sha256,
+        expectedTarget,
+        preview: {
+          requestId,
+          filePath: resolved,
+          fileName,
+          fileSize: read.archive.length,
+          valid: true,
+          manifest: {
+            id: manifest.id,
+            name: manifest.name,
+            version: manifest.version,
+            ...(manifest.description ? { description: manifest.description } : {}),
+            ...(manifest.author ? { author: manifest.author } : {}),
+            ...(manifest.homepage ? { homepage: manifest.homepage } : {}),
+            ...(manifest.license ? { license: manifest.license } : {}),
+            hasBackend: Boolean(manifest.backend),
+            hasFrontend: Boolean(manifest.frontend),
+          },
+          ...(existing ? {
+            existing: {
+              version: existing.manifest?.version ?? '0.0.0',
+              source: existing.record.source,
+              enabled: existing.record.enabled,
+            },
+          } : {}),
+        },
+      }
+    } catch (error) {
+      return {
+        preview: {
+          requestId,
+          filePath: resolved,
+          fileName,
+          fileSize,
+          valid: false,
+          error: error instanceof Error ? error.message : '插件包解析失败',
+        },
+      }
+    }
+  }
+
+  async installPackageFromVerifiedFile(
+    filePath: string,
+    expectedSha256: string,
+    expectedTarget?: PluginInstallTargetExpectation,
+  ): Promise<PluginSummary> {
+    this.ensureAlive()
+    const { archive } = readBoundedPackageFile(filePath)
+    const actualSha256 = createHash('sha256').update(archive).digest('hex')
+    if (actualSha256 !== expectedSha256) {
+      throw new PluginManagerError('stale-plan', '插件包内容在确认前已发生变化，请关闭后重新打开核对')
+    }
+    this.assertExpectedInstallTarget(expectedTarget)
+    return this.installPackageBuffer(archive, expectedTarget)
+  }
+
   async installPackageFromFile(filePath: string): Promise<PluginSummary> {
     this.ensureAlive()
-    const resolved = path.resolve(filePath)
-    if (!fs.existsSync(resolved) || !fs.statSync(resolved).isFile()) {
-      throw new PluginManagerError('invalid-archive', '未找到指定的插件包文件')
-    }
-    const archive = fs.readFileSync(resolved)
+    const { archive } = readBoundedPackageFile(filePath)
     return this.installPackageBuffer(archive)
   }
 
-  async installPackageBuffer(archive: Buffer): Promise<PluginSummary> {
+  async installPackageBuffer(
+    archive: Buffer,
+    expectedTarget?: PluginInstallTargetExpectation,
+  ): Promise<PluginSummary> {
     this.ensureAlive()
     if (this.options.douyuBridge?.hasActiveWrites()) {
       throw new PluginManagerError('plugin-write-busy', '当前有正在进行的写入操作，请等待完成后再安装或更新插件')
     }
+    // Enforce identical full-archive, manifest-budget, and exact case-sensitive entry file checks
+    // across BOTH preview-confirmed installs and direct manual/drag-drop installs before touching disk.
+    const preverifiedManifest = inspectPluginZipManifest(archive)
+    if (expectedTarget && expectedTarget.pluginId !== preverifiedManifest.id) {
+      throw new PluginManagerError('stale-plan', '插件包内容在确认前已发生变化，请关闭后重新打开核对')
+    }
+    this.assertExpectedInstallTarget(expectedTarget)
     fs.mkdirSync(this.stagingRoot, { recursive: true })
     fs.mkdirSync(this.installedRoot, { recursive: true })
     const stageDir = path.join(this.stagingRoot, randomUUID())
     try {
       extractPluginZipToDirectory(archive, stageDir)
       const manifestPath = resolveInsidePluginRoot(stageDir, 'plugin.json')
-      if (!manifestPath || !fs.existsSync(manifestPath)) {
+      if (!manifestPath || !isRegularFile(manifestPath)) {
         throw new PluginManifestError('invalid-manifest', '插件包根目录缺少 plugin.json')
       }
       const manifest = parsePluginManifest(JSON.parse(fs.readFileSync(manifestPath, 'utf8')))
+      if (expectedTarget && expectedTarget.pluginId !== manifest.id) {
+        throw new PluginManagerError('stale-plan', '插件包内容在确认前已发生变化，请关闭后重新打开核对')
+      }
+      this.assertExpectedInstallTarget(expectedTarget)
       const now = this.now()
-      const existing = this.plugins.get(manifest.id)
+      const initialExisting = this.plugins.get(manifest.id)
       const relInstallName = manifest.id
       const finalDir = path.join(this.installedRoot, relInstallName)
       const backupDir = path.join(this.stagingRoot, `backup-${manifest.id}-${randomUUID()}`)
@@ -352,11 +526,11 @@ export class PluginManager {
         id: manifest.id,
         source: 'installed',
         path: relInstallName,
-        enabled: existing ? existing.record.enabled : true,
-        installedAt: existing?.record.installedAt ?? now,
+        enabled: initialExisting ? initialExisting.record.enabled : true,
+        installedAt: initialExisting?.record.installedAt ?? now,
         updatedAt: now,
       }
-      const preview = this.inspectPluginEntry(tempRecord, stageDir, (existing?.generation ?? 0) + 1)
+      const preview = this.inspectPluginEntry(tempRecord, stageDir, (initialExisting?.generation ?? 0) + 1)
       if (preview.status === 'error') {
         throw new PluginManagerError('invalid-manifest', preview.lastError ?? '插件包校验失败')
       }
@@ -364,6 +538,17 @@ export class PluginManager {
       await this.enqueueLifecycle(async () => {
         if (this.options.douyuBridge?.hasActiveWrites()) {
           throw new PluginManagerError('plugin-write-busy', '当前有正在进行的写入操作，请等待完成后再安装或更新插件')
+        }
+        // Re-verify expected target inside the serialized lifecycle queue so concurrent installs cannot slip in.
+        this.assertExpectedInstallTarget(expectedTarget)
+        const existing = this.plugins.get(manifest.id)
+        const commitRecord: InstalledPluginRecord = {
+          id: manifest.id,
+          source: 'installed',
+          path: relInstallName,
+          enabled: existing ? existing.record.enabled : true,
+          installedAt: existing?.record.installedAt ?? now,
+          updatedAt: now,
         }
         // Stop worker before replacing files on Windows so open handles cannot block rename.
         const needBackendSwap = Boolean(existing?.manifest?.backend || manifest.backend)
@@ -387,8 +572,8 @@ export class PluginManager {
           try { fs.rmSync(backupDir, { recursive: true, force: true }) } catch { /* Best-effort cleanup. */ }
         }
 
-        const installedEntry = this.inspectPluginEntry(tempRecord, finalDir, (existing?.generation ?? 0) + 1)
-        this.plugins.set(tempRecord.id, installedEntry)
+        const installedEntry = this.inspectPluginEntry(commitRecord, finalDir, (existing?.generation ?? 0) + 1)
+        this.plugins.set(commitRecord.id, installedEntry)
         this.saveRegistry()
         if (!this.safeMode) {
           await this.syncBackendRuntime(true)

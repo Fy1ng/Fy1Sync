@@ -89,8 +89,15 @@ import { readHuyaOnTvPanel } from '../server/platforms/huyaOnTv'
 import type { DouyuGiftCatalog } from '../server/douyu/catalogReader'
 import type { DouyuMessageInput, DouyuRuntimeState, DouyuTaskStorage } from '../server/douyu/types'
 import { DouyuPluginBridge } from './plugins/douyuBridge'
-import { PluginManager } from './plugins/pluginManager'
+import { PluginManager, PluginManagerError, type PluginInstallTargetExpectation } from './plugins/pluginManager'
 import { createPluginHandlers } from './plugins/pluginHandlers'
+import {
+  ensureWindowsFyFileAssociation,
+  extractPluginPackagePathsFromArgv,
+  normalizePluginPackageInput,
+  stripPluginPackageArgs,
+} from './plugins/fileAssociation'
+import type { PluginPackagePreview } from '../packages/plugin-sdk'
 import { isDouyuActivityKind } from '../server/douyu/types'
 import { DanmakuFeatures, type DanmakuFeaturesStorage } from './danmakuFeatures'
 import { ActivityPreferencesStore, type ActivityPreferences } from './activityPreferences'
@@ -304,6 +311,21 @@ let relaunchAfterQuit = false
 let pendingWillQuitRelaunch = false
 let pendingWillQuitRelaunchArgs: string[] | undefined
 const initialPluginSafeMode = process.argv.includes('--safe-mode')
+const MAX_QUEUED_EXTERNAL_PLUGIN_FILES = 16
+const sameFsPath = (a: string, b: string): boolean =>
+  process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b
+const queuedExternalPluginFiles: string[] = extractPluginPackagePathsFromArgv(process.argv, { packaged: app.isPackaged })
+const relaunchWithPluginFilePaths: string[] = []
+const enqueuePathBounded = (queue: string[], rawPath: string): void => {
+  const normalized = normalizePluginPackageInput(rawPath)
+  if (!normalized) return
+  if (queue.some(existing => sameFsPath(existing, normalized))) return
+  if (queue.length >= MAX_QUEUED_EXTERNAL_PLUGIN_FILES) return
+  queue.push(normalized)
+}
+const enqueueExternalPluginFilePath = (rawPath: string): void => enqueuePathBounded(queuedExternalPluginFiles, rawPath)
+const enqueueRelaunchPluginFilePath = (rawPath: string): void => enqueuePathBounded(relaunchWithPluginFilePaths, rawPath)
+let handleExternalPluginFile: ((filePath: string) => void) | null = null
 let fatalSessionCrash = false
 let mainBootCompleted = false
 let sandboxInitCrashDetected = false
@@ -371,17 +393,46 @@ const showMenuOrMainWindow = () => {
   showMainWindow()
 }
 if (shouldBoot) {
-  app.on('second-instance', (_event, argv) => {
+  app.on('open-file', (event, filePath) => {
+    const normalized = normalizePluginPackageInput(filePath)
+    if (!normalized) return
+    event.preventDefault()
     if (quitting) {
       relaunchAfterQuit = true
+      enqueueRelaunchPluginFilePath(normalized)
+      crashLogger.info('open-file-queued-relaunch')
+      return
+    }
+    if (handleExternalPluginFile) {
+      handleExternalPluginFile(normalized)
+    } else {
+      enqueueExternalPluginFilePath(normalized)
+    }
+    showMainWindow()
+  })
+  app.on('second-instance', (_event, argv, workingDirectory) => {
+    const packagePaths = Array.isArray(argv)
+      ? extractPluginPackagePathsFromArgv(argv, {
+        packaged: app.isPackaged,
+        cwd: typeof workingDirectory === 'string' && workingDirectory.trim() ? workingDirectory : undefined,
+      })
+      : []
+    if (quitting) {
+      relaunchAfterQuit = true
+      for (const packagePath of packagePaths) enqueueRelaunchPluginFilePath(packagePath)
       crashLogger.info('second-instance-queued-relaunch')
       return
     }
     if (Array.isArray(argv) && argv.includes('--safe-mode') && !initialPluginSafeMode) {
+      for (const packagePath of packagePaths) enqueueRelaunchPluginFilePath(packagePath)
       if (exitCoordinator.commit({ kind: 'relaunch', reason: 'plugin-safe-mode' }, () => app.quit())) {
         crashLogger.warn('second-instance-plugin-safe-mode-relaunch')
         return
       }
+    }
+    for (const packagePath of packagePaths) {
+      if (handleExternalPluginFile) handleExternalPluginFile(packagePath)
+      else enqueueExternalPluginFilePath(packagePath)
     }
     showMainWindow()
   })
@@ -1546,14 +1597,70 @@ async function start(): Promise<void> {
     onStateChanged: snapshot => features.publish({ topic: 'plugins-state', data: snapshot }),
     onPluginEvent: event => features.publish({ topic: 'plugin-event', data: event }),
   })
+  let pendingPluginInstall: {
+    preview: PluginPackagePreview
+    sha256?: string
+    expectedTarget?: PluginInstallTargetExpectation
+  } | null = null
+  let pendingInstallOwnerWindowId: number | null = null
+  let pendingPluginInstallRevision = 0
+  let confirmingPluginInstallId: string | null = null
+  const resolvePendingInstallOwnerId = (): number | null => {
+    if (pendingInstallOwnerWindowId !== null) {
+      const existingOwner = primaryWindowById(pendingInstallOwnerWindowId)
+      if (existingOwner && !existingOwner.isDestroyed()) return pendingInstallOwnerWindowId
+      pendingInstallOwnerWindowId = null
+    }
+    const primary = activePrimaryWindow()
+    if (primary && !primary.isDestroyed()) {
+      pendingInstallOwnerWindowId = primary.webContents.id
+      return pendingInstallOwnerWindowId
+    }
+    return null
+  }
+  const isPendingInstallOwner = (senderId?: number): boolean => {
+    if (senderId === undefined) return true
+    const ownerId = resolvePendingInstallOwnerId()
+    return ownerId !== null && ownerId === senderId
+  }
+  const publishPendingPluginInstall = (): void => {
+    pendingPluginInstallRevision += 1
+    features.publish({
+      topic: 'plugin-install-prompt',
+      data: { revision: pendingPluginInstallRevision, requestId: pendingPluginInstall?.preview.requestId ?? null },
+    })
+  }
+  const promoteNextQueuedPluginFile = (): void => {
+    if (!pluginManager || pendingPluginInstall || confirmingPluginInstallId) return
+    const nextPath = queuedExternalPluginFiles.shift()
+    if (!nextPath) return
+    pendingPluginInstall = pluginManager.inspectPackageFile(nextPath)
+    pendingInstallOwnerWindowId = activePrimaryWindow()?.webContents.id ?? null
+    publishPendingPluginInstall()
+  }
+  handleExternalPluginFile = (filePath: string): void => {
+    const normalized = normalizePluginPackageInput(filePath)
+    if (!pluginManager || !normalized) return
+    if (pendingPluginInstall || confirmingPluginInstallId) {
+      // Queue incoming `.fy` launches instead of swapping an open confirmation modal in-place.
+      if (!pendingPluginInstall || !sameFsPath(pendingPluginInstall.preview.filePath, normalized)) {
+        enqueueExternalPluginFilePath(normalized)
+      }
+      return
+    }
+    pendingPluginInstall = pluginManager.inspectPackageFile(normalized)
+    pendingInstallOwnerWindowId = activePrimaryWindow()?.webContents.id ?? null
+    publishPendingPluginInstall()
+  }
+
   features.register(createPluginHandlers({
     manager: pluginManager,
     choosePackageFile: async () => {
       const owner = resolveOwnerWindow(senderContext.getStore())
       const options = {
-        title: '选择插件包 (.fy1plugin / .zip)',
+        title: '选择插件包 (.fy / .zip)',
         properties: ['openFile'] as Array<'openFile'>,
-        filters: [{ name: 'Fy1Sync 插件包', extensions: ['fy1plugin', 'zip'] }],
+        filters: [{ name: 'Fy1Sync 插件包', extensions: ['fy', 'zip'] }],
       }
       const result = owner ? await dialog.showOpenDialog(owner, options) : await dialog.showOpenDialog(options)
       return result.canceled || !result.filePaths?.[0] ? null : result.filePaths[0]
@@ -1567,6 +1674,59 @@ async function start(): Promise<void> {
       const result = owner ? await dialog.showOpenDialog(owner, options) : await dialog.showOpenDialog(options)
       return result.canceled || !result.filePaths?.[0] ? null : result.filePaths[0]
     },
+    getPendingPluginInstall: (senderId) => {
+      if (!pendingPluginInstall) return null
+      if (!isPendingInstallOwner(senderId)) return null
+      return pendingPluginInstall.preview
+    },
+    confirmPendingPluginInstall: async (requestId, senderId) => {
+      if (!isPendingInstallOwner(senderId)) {
+        throw new PluginManagerError('stale-plan', '请在当前显示安装确认弹窗的窗口中确认安装')
+      }
+      const current = pendingPluginInstall
+      if (!current || current.preview.requestId !== requestId) {
+        throw new PluginManagerError('stale-plan', '该插件安装确认已失效，请重新双击 .fy 文件打开')
+      }
+      if (!current.preview.valid || !current.sha256) {
+        throw new PluginManagerError('invalid-archive', current.preview.error ?? '插件包格式无效，无法安装')
+      }
+      if (confirmingPluginInstallId) {
+        throw new PluginManagerError('busy', '正在安装插件，请稍候')
+      }
+      confirmingPluginInstallId = requestId
+      let succeeded = false
+      try {
+        const plugin = await pluginManager!.installPackageFromVerifiedFile(
+          current.preview.filePath,
+          current.sha256,
+          current.expectedTarget,
+        )
+        succeeded = true
+        if (pendingPluginInstall?.preview.requestId === requestId) {
+          pendingPluginInstall = null
+          pendingInstallOwnerWindowId = null
+        }
+        return { status: 'installed' as const, plugin }
+      } finally {
+        if (confirmingPluginInstallId === requestId) confirmingPluginInstallId = null
+        if (succeeded) {
+          if (queuedExternalPluginFiles.length > 0) promoteNextQueuedPluginFile()
+          else publishPendingPluginInstall()
+        }
+      }
+    },
+    dismissPendingPluginInstall: (requestId, senderId) => {
+      if (!isPendingInstallOwner(senderId)) return { cleared: false }
+      if (confirmingPluginInstallId === requestId) return { cleared: false }
+      if (!pendingPluginInstall || pendingPluginInstall.preview.requestId !== requestId) {
+        return { cleared: false }
+      }
+      pendingPluginInstall = null
+      pendingInstallOwnerWindowId = null
+      if (queuedExternalPluginFiles.length > 0) promoteNextQueuedPluginFile()
+      else publishPendingPluginInstall()
+      return { cleared: true }
+    },
     exitSafeModeAndRestart: async () => {
       if (quitting || !exitCoordinator.commit({ kind: 'relaunch', reason: 'plugin-safe-mode-exit' }, () => app.quit())) {
         return { restarting: false }
@@ -1575,6 +1735,7 @@ async function start(): Promise<void> {
     },
   }))
   void pluginManager.start()
+  promoteNextQueuedPluginFile()
   const service = createDesktopService({
     dataDir: process.env.STREAM_SYNC_DATA_DIR || userDataDir, proxy, relay, resolveDouyuRoom: roomResolver.resolve, resolveHuyaRoom,
     registerMedia: (url, access, headers) => media.register(url, headers, undefined, access), acquisition, decoderPreferences: effectiveDecoderPreferences, hardwareAcceleration, networkPreferences: preferences, tools, diagnostics, douyuAccounts, douyuTasks,
@@ -1992,6 +2153,13 @@ async function start(): Promise<void> {
         playerWindow = null
         if (DEBUG_BUILD && audioMonitor && !audioMonitor.isDestroyed()) audioMonitor.destroy()
       }
+      if (pendingInstallOwnerWindowId === winContents.id) {
+        pendingInstallOwnerWindowId = null
+        queueMicrotask(() => {
+          if (quitting || !pendingPluginInstall) return
+          if (resolvePendingInstallOwnerId() !== null) publishPendingPluginInstall()
+        })
+      }
       syncPlayerBackgroundThrottling()
       refreshRuntime()
     })
@@ -2336,6 +2504,10 @@ async function start(): Promise<void> {
     platformRooms?.dispose()
     releasePipPresentation?.()
     desktopNotifications.dispose()
+    handleExternalPluginFile = null
+    pendingPluginInstall = null
+    pendingInstallOwnerWindowId = null
+    confirmingPluginInstallId = null
     await pluginManager?.dispose()
     await backend?.dispose()
     if (!backend) features.dispose()
@@ -2424,6 +2596,20 @@ if (shouldBoot) {
     const template = applicationMenu(process.platform, showMenuOrMainWindow)
     Menu.setApplicationMenu(template ? Menu.buildFromTemplate(template) : null)
     showMainWindow()
+    void ensureWindowsFyFileAssociation({
+      isPackaged: app.isPackaged,
+      isTestMode: process.env.STREAM_SYNC_E2E === '1' || process.env.STREAM_SYNC_OFFLINE_E2E === '1' || Boolean(windowTitleTag),
+      isIsolatedUserData: Boolean(
+        process.env.STREAM_SYNC_USER_DATA_DIR
+        || disposableOfflineUserDataDir
+        || app.commandLine.hasSwitch('user-data-dir'),
+      ),
+      execPath: process.execPath,
+    }).then((assoc) => {
+      if (assoc.status === 'registered' || assoc.status === 'failed' || assoc.status === 'skipped-other-handler') {
+        crashLogger.info('plugin-file-association', assoc)
+      }
+    }).catch(() => { /* Best-effort registration never blocks startup. */ })
   }).catch(reportStartupFailure)
   app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit() })
   app.on('will-quit', () => {
@@ -2433,11 +2619,10 @@ if (shouldBoot) {
     }
     if (!pendingWillQuitRelaunch) return
     pendingWillQuitRelaunch = false
-    const relaunchArgs = pendingWillQuitRelaunchArgs
+    const relaunchArgs = pendingWillQuitRelaunchArgs ?? stripPluginPackageArgs(process.argv.slice(1))
     pendingWillQuitRelaunchArgs = undefined
     app.releaseSingleInstanceLock()
-    if (relaunchArgs) app.relaunch({ args: relaunchArgs })
-    else app.relaunch()
+    app.relaunch({ args: relaunchArgs })
   })
   app.on('before-quit', (event) => {
     if (shutdownComplete) return
@@ -2479,11 +2664,18 @@ if (shouldBoot) {
       } else if (intent?.kind === 'relaunch' || relaunchAfterQuit) {
         relaunchAfterQuit = false
         pendingWillQuitRelaunch = true
+        const pendingPackages = relaunchWithPluginFilePaths.splice(0)
+        const baseArgs = stripPluginPackageArgs(process.argv.slice(1))
         if (intent?.kind === 'relaunch' && intent.reason === 'plugin-safe-mode') {
-          const base = process.argv.slice(1).filter(arg => arg !== '--safe-mode')
-          pendingWillQuitRelaunchArgs = [...base, '--safe-mode']
+          const args = baseArgs.filter(arg => arg !== '--safe-mode')
+          args.push('--safe-mode', ...pendingPackages)
+          pendingWillQuitRelaunchArgs = args
         } else if (intent?.kind === 'relaunch' && intent.reason === 'plugin-safe-mode-exit') {
-          pendingWillQuitRelaunchArgs = process.argv.slice(1).filter(arg => arg !== '--safe-mode')
+          const args = baseArgs.filter(arg => arg !== '--safe-mode')
+          args.push(...pendingPackages)
+          pendingWillQuitRelaunchArgs = args
+        } else if (pendingPackages.length > 0) {
+          pendingWillQuitRelaunchArgs = [...baseArgs, ...pendingPackages]
         }
       }
     })().catch((error) => {

@@ -2,6 +2,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import type { DecoderPreferenceState } from './decoderPreferences'
+import { stripPluginPackageArgs } from './plugins/fileAssociation'
 
 export type StartupStage = 'booting' | 'window-created' | 'healthy' | 'clean-exit'
 
@@ -123,9 +124,9 @@ export function isWindowsSandboxInitCrash(signal: RendererGoneSignal): boolean {
       || signal.exitCode === WINDOWS_SANDBOX_BREAKPOINT_EXIT_CODE_UNSIGNED)
 }
 
-/** Never carry a sandbox override into startup recovery. */
+/** Never carry a sandbox override or one-shot `.fy` file path into startup recovery. */
 export function buildSafeRestartArgs(argv: readonly string[]): string[] {
-  return argv.slice(1).filter(arg => !/^--no-sandbox(?:=|$)/.test(arg))
+  return stripPluginPackageArgs(argv.slice(1)).filter(arg => !/^--no-sandbox(?:=|$)/.test(arg))
 }
 
 /** GPU/shader cache directories safe to purge before a hardware acceleration recovery probe. */

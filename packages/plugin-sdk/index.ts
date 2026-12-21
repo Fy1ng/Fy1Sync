@@ -49,6 +49,31 @@ export interface PluginSummary {
   readonly updatedAt: number
 }
 
+export interface PluginPackagePreview {
+  readonly requestId: string
+  readonly filePath: string
+  readonly fileName: string
+  readonly fileSize: number
+  readonly valid: boolean
+  readonly error?: string
+  readonly manifest?: {
+    readonly id: string
+    readonly name: string
+    readonly version: string
+    readonly description?: string
+    readonly author?: string
+    readonly homepage?: string
+    readonly license?: string
+    readonly hasBackend: boolean
+    readonly hasFrontend: boolean
+  }
+  readonly existing?: {
+    readonly version: string
+    readonly source: PluginSourceKind
+    readonly enabled: boolean
+  }
+}
+
 export interface PluginLogEntry {
   readonly timestamp: number
   readonly pluginId: string

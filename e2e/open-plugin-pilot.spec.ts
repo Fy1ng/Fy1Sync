@@ -21,7 +21,7 @@ import {
 test.describe('open plugin host, unified Plugins tab, dock customization, settings search & DouyuEx', () => {
   test.skip(!pilotPluginBuilt(), '需要先运行 npm run build:plugins')
 
-  test('clean core omits DouyuEx; importing .fy1plugin mounts unified 插件 -> DouyuEx, Pokeball popover, dock customizer & settings search', async ({}, testInfo) => {
+  test('clean core omits DouyuEx; importing .fy mounts unified 插件 -> DouyuEx, Pokeball popover, dock customizer & settings search', async ({}, testInfo) => {
     test.setTimeout(150_000)
     const running = await launchApplication('open-plugin-pilot-pkg')
     try {
@@ -58,7 +58,7 @@ test.describe('open plugin host, unified Plugins tab, dock customization, settin
         await expect(running.page.locator('.dock').getByRole('button', { name: '礼物', exact: true })).toHaveCount(0)
       }
 
-      // 2. Import `.fy1plugin` archive through real 设置 -> 插件 -> 插件管理 UI.
+      // 2. Import `.fy` archive through real 设置 -> 插件 -> 插件管理 UI.
       const pluginsPane = await installPilotPluginInUi(running.page, running.application, 'package')
       await expect(pluginsPane.locator('.plugin-card')).toContainText('插件包')
       await expect(pluginsPane.locator('.plugin-card')).toContainText('MIT')
@@ -270,6 +270,32 @@ test.describe('open plugin host, unified Plugins tab, dock customization, settin
       expect(existsSync(path.join(dir, 'plugin.json'))).toBe(true)
       expect(existsSync(path.join(dir, 'backend.mjs'))).toBe(true)
       expect(existsSync(path.join(dir, 'frontend.mjs'))).toBe(true)
+    } finally {
+      await running.close()
+    }
+  })
+
+  test('opening a .fy file on launch displays confirmation modal and installs plugin on confirm', async ({}, testInfo) => {
+    test.setTimeout(90_000)
+    const { archive } = builtPilotPluginPaths()
+    const running = await launchApplication('open-plugin-pilot-fy-open', { extraArgs: [archive] })
+    try {
+      const prompt = running.page.getByRole('dialog', { name: '安装插件', exact: true })
+      await expect(prompt).toBeVisible({ timeout: 15_000 })
+      await expect(prompt).toContainText('DouyuEx')
+      await expect(prompt).toContainText('douyu-ex-pilot.fy')
+      await expect(prompt.getByRole('button', { name: '确认安装', exact: true })).toBeVisible()
+      await running.page.evaluate(async () => {
+        await Promise.all(document.getAnimations().map(anim => anim.finished.catch(() => {})))
+      })
+      await running.page.screenshot({ path: testInfo.outputPath('plugin-install-prompt.png') })
+
+      await prompt.getByRole('button', { name: '确认安装', exact: true }).click()
+      await expect(prompt).toBeHidden({ timeout: 15_000 })
+
+      const settings = running.page.getByRole('dialog', { name: '设置', exact: true })
+      await expect(settings).toBeVisible({ timeout: 15_000 })
+      await expect(settings.getByRole('tablist', { name: '插件' }).getByRole('tab', { name: 'DouyuEx', exact: true })).toBeVisible({ timeout: 15_000 })
     } finally {
       await running.close()
     }

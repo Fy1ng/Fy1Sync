@@ -335,8 +335,8 @@ function PluginManagerPane({
     setDragOver(false)
     const file = event.dataTransfer.files?.[0] as (File & { path?: string }) | undefined
     if (!file) return
-    if (!/\.(?:fy1plugin|zip)$/i.test(file.name)) {
-      setError('仅支持拖入 .fy1plugin 或 .zip 格式的插件包')
+    if (!/\.(?:fy|zip)$/i.test(file.name)) {
+      setError('仅支持拖入 .fy 或 .zip 格式的插件包')
       return
     }
     const filePath = window.streamSyncer?.getFilePath?.(file)
@@ -383,7 +383,7 @@ function PluginManagerPane({
         <div className="plugin-toolbar">
           <div className="plugin-toolbar-actions">
             <button type="button" className="btn-solid small" disabled={!!busyAction} onClick={handleInstallPackage}>
-              导入插件包 (.fy1plugin)
+              导入插件包 (.fy)
             </button>
             <button type="button" className="btn-quiet small" disabled={!!busyAction} onClick={handleLoadDevDir}>
               加载本地开发目录
@@ -405,7 +405,7 @@ function PluginManagerPane({
             </span>
           </div>
         </div>
-        <p className="muted plugin-drop-hint">也可以直接把 .fy1plugin 或 .zip 插件包拖入此区域安装。</p>
+        <p className="muted plugin-drop-hint">也可以直接把 .fy 或 .zip 插件包拖入此区域安装，或在资源管理器中双击 .fy 文件直接安装。</p>
         {runtime.hostError && <p className="form-error" role="alert">{runtime.hostError}</p>}
         {notice && <p className="lane" role="status">{notice}</p>}
         {error && <p className="form-error" role="alert"><ErrorText error={errorDetail ?? error} message={error} /></p>}

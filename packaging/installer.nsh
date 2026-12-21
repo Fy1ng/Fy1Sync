@@ -377,10 +377,70 @@ FunctionEnd
   Pop $0
 !macroend
 
+; Register current-user `.fy` plugin package association safely (zero UAC, quoted executable path,
+; explicit ProgID `Fy1Sync.fy`, never hijacking an existing third-party HKCU or HKLM handler).
+!macro fy1RegisterFyFileAssociation
+  Push $R6
+  Push $R7
+  WriteRegStr HKCU "Software\Classes\Fy1Sync.fy" "" "Fy1Sync 插件包"
+  WriteRegStr HKCU "Software\Classes\Fy1Sync.fy\DefaultIcon" "" '"$appExe",0'
+  WriteRegStr HKCU "Software\Classes\Fy1Sync.fy\shell" "" "open"
+  WriteRegStr HKCU "Software\Classes\Fy1Sync.fy\shell\open" "" "使用 Fy1Sync 打开"
+  WriteRegStr HKCU "Software\Classes\Fy1Sync.fy\shell\open\command" "" '"$appExe" "%1"'
+  WriteRegStr HKCU "Software\Classes\.fy\OpenWithProgids" "Fy1Sync.fy" ""
+
+  ClearErrors
+  ReadRegStr $R6 HKCU "Software\Classes\.fy" ""
+  ClearErrors
+  ReadRegStr $R7 HKLM "Software\Classes\.fy" ""
+  ClearErrors
+  ${If} $R6 == "Fy1Sync.fy"
+  ${OrIf} $R6 == "cn.fy1ng.fy1sync.fy"
+    WriteRegStr HKCU "Software\Classes\.fy" "" "Fy1Sync.fy"
+    WriteRegStr HKCU "Software\Classes\.fy" "Content Type" "application/x-fy1sync-plugin"
+  ${ElseIf} $R6 == ""
+    ${If} $R7 == ""
+    ${OrIf} $R7 == "Fy1Sync.fy"
+    ${OrIf} $R7 == "cn.fy1ng.fy1sync.fy"
+      WriteRegStr HKCU "Software\Classes\.fy" "" "Fy1Sync.fy"
+      WriteRegStr HKCU "Software\Classes\.fy" "Content Type" "application/x-fy1sync-plugin"
+    ${EndIf}
+  ${EndIf}
+  System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0x1000, p 0, p 0)'
+  Pop $R7
+  Pop $R6
+!macroend
+
+; Cleanly remove only Fy1Sync-owned `.fy` entries on full uninstall, leaving third-party handlers untouched.
+!macro fy1UnregisterFyFileAssociation
+  Push $R6
+  Push $R7
+  DeleteRegValue HKCU "Software\Classes\.fy\OpenWithProgids" "Fy1Sync.fy"
+  DeleteRegKey HKCU "Software\Classes\Fy1Sync.fy"
+  ClearErrors
+  ReadRegStr $R6 HKCU "Software\Classes\.fy" ""
+  ${If} $R6 == "Fy1Sync.fy"
+  ${OrIf} $R6 == "cn.fy1ng.fy1sync.fy"
+    DeleteRegValue HKCU "Software\Classes\.fy" ""
+    ClearErrors
+    ReadRegStr $R7 HKCU "Software\Classes\.fy" "Content Type"
+    ${If} $R7 == "application/x-fy1sync-plugin"
+      DeleteRegValue HKCU "Software\Classes\.fy" "Content Type"
+    ${EndIf}
+  ${EndIf}
+  DeleteRegKey /ifempty HKCU "Software\Classes\.fy\OpenWithProgids"
+  DeleteRegKey /ifempty HKCU "Software\Classes\.fy"
+  ClearErrors
+  System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0x1000, p 0, p 0)'
+  Pop $R7
+  Pop $R6
+!macroend
+
 ; Remove electron-builder's unused ~190 MB cached installer copy under %LOCALAPPDATA%\fy1sync-updater,
-; and ensure sandboxed Chromium/Electron child processes can read the install directory.
+; ensure sandboxed Chromium/Electron child processes can read the install directory, and register `.fy`.
 !macro customInstall
   !insertmacro fy1GrantSandboxReadAccess "$INSTDIR"
+  !insertmacro fy1RegisterFyFileAssociation
   Delete "$LOCALAPPDATA\${APP_INSTALLER_STORE_FILE}"
   RMDir "$LOCALAPPDATA\fy1sync-updater"
 !macroend
@@ -411,6 +471,7 @@ FunctionEnd
   Delete "$LOCALAPPDATA\${APP_INSTALLER_STORE_FILE}"
   RMDir "$LOCALAPPDATA\fy1sync-updater"
   ${ifNot} ${isUpdated}
+    !insertmacro fy1UnregisterFyFileAssociation
     WinShell::UninstShortcut "$oldDesktopLink"
     Delete "$oldDesktopLink"
     ${IfNot} ${Silent}

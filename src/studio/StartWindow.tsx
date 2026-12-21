@@ -33,6 +33,7 @@ import { SettingsSheet, type SettingsSection, type SettingsTarget } from './Sett
 import { isLoginRetryableProblem, LoaderContext, useSourceLoader, type ImportReloadTarget, type Loader, type RoleLoad, type RoleProblem, type SlotMediaView } from './sources'
 import { NotificationCenter } from './NotificationCenter'
 import { StartupUpdatePrompt } from './about/AppUpdate'
+import { PluginInstallPrompt } from './plugins/PluginInstallPrompt'
 import { OnboardingTour } from './OnboardingTour'
 import { useOnboarding } from './useOnboarding'
 import { FeedbackEntryProvider, type FeedbackTrigger } from '../ui/feedbackEntry'
@@ -681,6 +682,7 @@ function StartWindowContent({
   openPlayerAsync: () => Promise<boolean>
   embeddedLogin: ReturnType<typeof useEmbeddedLoginState>
 }): React.ReactNode {
+  const session = useSession()
   const loader = useSourceLoader()
   const playerEmpty = workspace.slots.official.status === 'empty' && workspace.slots.commentary.status === 'empty'
   const hasPlayableStream = workspace.slots.official.status === 'ready' || workspace.slots.commentary.status === 'ready'
@@ -735,6 +737,12 @@ function StartWindowContent({
 
       <NotificationCenter />
       <StartupUpdatePrompt />
+      <PluginInstallPrompt
+        onInstalled={(plugin, safeMode) => {
+          session.notice('info', `已安装插件「${plugin.name}」`)
+          setSettingsAt({ section: 'plugins', pluginId: safeMode ? '__manage__' : plugin.id })
+        }}
+      />
       {favorites && <Favorites onClose={() => setFavorites(false)} />}
       {searchTarget !== undefined && (
         <LiveSearchSheet targetRole={searchTarget} onClose={() => setSearchTarget(undefined)} />

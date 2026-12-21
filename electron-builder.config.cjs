@@ -17,7 +17,7 @@ module.exports = {
   asarUnpack: ['electron/network-runtime.cjs'],
   npmRebuild: false,
   files: [
-    'package.json', 'electron/main.cjs', 'electron/preload.cjs', 'electron/login-card-preload.cjs', 'electron/network-runtime.cjs', 'electron/icon.png', 'client/index.html',
+    'package.json', 'electron/main.cjs', 'electron/preload.cjs', 'electron/login-card-preload.cjs', 'electron/network-runtime.cjs', 'electron/plugin-worker.cjs', 'electron/icon.png', 'client/index.html',
     'client/assets/**/*.js', 'client/assets/**/*.css', 'client/assets/**/*.wasm', 'client/assets/**/*.woff2', 'client/assets/live-action-span-*.bin',
     '!node_modules', '!node_modules/**/*',
   ],
@@ -36,6 +36,15 @@ module.exports = {
     target: ['dmg', 'zip'],
     artifactName: 'Fy1Sync-${version}-mac-${arch}.${ext}',
     icon: 'packaging/icon-source.png', category: 'public.app-category.entertainment',
+    fileAssociations: [
+      {
+        ext: 'fy',
+        name: 'Fy1Sync 插件包',
+        description: 'Fy1Sync 插件包',
+        mimeType: 'application/x-fy1sync-plugin',
+        role: 'Editor',
+      },
+    ],
     extendInfo: {
       NSLocalNetworkUsageDescription: 'Fy1Sync 需要访问局域网以发现并向同一局域网内的电视/DLNA 播放设备投屏。',
     },
@@ -65,6 +74,14 @@ module.exports = {
     // Keep one CPU label across targets; builder maps ${arch} to amd64/x86_64 for DEB/AppImage.
     artifactName: 'Fy1Sync-${version}-linux-' + process.arch + '.${ext}',
     executableName: 'fy1sync', icon: 'packaging/icon-source.png', category: 'AudioVideo',
+    fileAssociations: [
+      {
+        ext: 'fy',
+        name: 'Fy1Sync 插件包',
+        description: 'Fy1Sync 插件包',
+        mimeType: 'application/x-fy1sync-plugin',
+      },
+    ],
     maintainer: 'Fy1ng <dev@fy1ng.com>',
     synopsis: '电竞双路视频对齐播放器',
     description: '同步观看电竞赛事视频, 解说和弹幕.',

@@ -1,7 +1,8 @@
 import { mkdirSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import { crc32, inflateRawSync } from 'node:zlib'
-import { normalizePluginRelativePath } from './manifest'
+import type { PluginManifest } from '../../packages/plugin-sdk'
+import { normalizePluginRelativePath, parsePluginManifest } from './manifest'
 
 const EOCD_SIG = 0x06054b50
 const CD_SIG = 0x02014b50
@@ -10,6 +11,7 @@ const LOCAL_SIG = 0x04034b50
 const MAX_ARCHIVE_BYTES = 32 * 1024 * 1024
 const MAX_TOTAL_UNCOMPRESSED_BYTES = 64 * 1024 * 1024
 const MAX_SINGLE_FILE_BYTES = 16 * 1024 * 1024
+const MAX_MANIFEST_BYTES = 256 * 1024
 const MAX_ENTRY_COUNT = 1024
 const WINDOWS_RESERVED_NAME = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)/i
 
@@ -28,7 +30,7 @@ function findEocdOffset(buf: Buffer): number {
       if (offset + 22 + commentLen === buf.length) return offset
     }
   }
-  throw new ZipExtractError('invalid-archive', '插件包不是有效的 ZIP / .fy1plugin 归档')
+  throw new ZipExtractError('invalid-archive', '插件包不是有效的 .fy / ZIP 归档')
 }
 
 function validateEntryPath(rawName: string): string {
@@ -47,12 +49,19 @@ function validateEntryPath(rawName: string): string {
   return normalized
 }
 
+type VerifiedZipEntry =
+  | { readonly kind: 'dir'; readonly relPath: string }
+  | { readonly kind: 'file'; readonly relPath: string; readonly content: Buffer }
+
 /**
- * Extract a `.fy1plugin` / `.zip` buffer into an empty staging directory.
- * Enforces path-traversal protection, symlink rejection, case-collision rejection,
- * CRC verification, and sane size budgets without any external ZIP binaries.
+ * Shared ZIP verifier that enforces archive structure, path-traversal protection, symlink
+ * rejection, bidirectional file/directory collision checks, size budgets, local headers,
+ * decompression integrity, and CRC32 for EVERY entry in the archive.
  */
-export function extractPluginZipToDirectory(archive: Buffer, targetDir: string): string[] {
+function visitVerifiedPluginZip(
+  archive: Buffer,
+  onEntry: (entry: VerifiedZipEntry) => void,
+): { exactFilePaths: Set<string> } {
   if (!Buffer.isBuffer(archive) || archive.length < 22 || archive.length > MAX_ARCHIVE_BYTES) {
     throw new ZipExtractError('invalid-archive', '插件包大小超出限制或格式无效')
   }
@@ -76,12 +85,10 @@ export function extractPluginZipToDirectory(archive: Buffer, targetDir: string):
 
   const seenLower = new Set<string>()
   const dirPrefixes = new Set<string>()
-  const filePaths = new Set<string>()
+  const filePathsLower = new Set<string>()
+  const exactFilePaths = new Set<string>()
   let totalUncompressed = 0
   let cursor = cdOffset
-  const extractedFiles: string[] = []
-
-  mkdirSync(targetDir, { recursive: true })
 
   for (let i = 0; i < entryCount; i++) {
     if (cursor + 46 > cdOffset + cdSize) {
@@ -123,12 +130,18 @@ export function extractPluginZipToDirectory(archive: Buffer, targetDir: string):
       throw new ZipExtractError('invalid-archive', `插件包禁止包含符号链接: ${rawName}`)
     }
 
-    const isDir = rawName.endsWith('/')
-    if (isDir) {
+    if (rawName.endsWith('/')) {
       if (rawName === '/' || rawName === './') continue
       const relDir = validateEntryPath(rawName)
-      dirPrefixes.add(relDir.toLowerCase())
-      mkdirSync(path.join(targetDir, relDir), { recursive: true })
+      const parts = relDir.split('/')
+      for (let depth = 1; depth <= parts.length; depth++) {
+        const prefixLower = parts.slice(0, depth).join('/').toLowerCase()
+        if (filePathsLower.has(prefixLower)) {
+          throw new ZipExtractError('invalid-archive', `插件包目录与已有文件冲突: ${relDir}`)
+        }
+        dirPrefixes.add(prefixLower)
+      }
+      onEntry({ kind: 'dir', relPath: relDir })
       continue
     }
 
@@ -138,12 +151,13 @@ export function extractPluginZipToDirectory(archive: Buffer, targetDir: string):
       throw new ZipExtractError('invalid-archive', `插件包存在重名或冲突路径: ${relPath}`)
     }
     seenLower.add(lower)
-    filePaths.add(lower)
+    filePathsLower.add(lower)
+    exactFilePaths.add(relPath)
 
     const parts = relPath.split('/')
     for (let depth = 1; depth < parts.length; depth++) {
       const parentLower = parts.slice(0, depth).join('/').toLowerCase()
-      if (filePaths.has(parentLower)) {
+      if (filePathsLower.has(parentLower)) {
         throw new ZipExtractError('invalid-archive', `插件包路径与文件冲突: ${relPath}`)
       }
       dirPrefixes.add(parentLower)
@@ -194,11 +208,67 @@ export function extractPluginZipToDirectory(archive: Buffer, targetDir: string):
       throw new ZipExtractError('invalid-archive', `文件校验和损坏: ${relPath}`)
     }
 
-    const destPath = path.join(targetDir, relPath)
-    mkdirSync(path.dirname(destPath), { recursive: true })
-    writeFileSync(destPath, content)
-    extractedFiles.push(relPath)
+    onEntry({ kind: 'file', relPath, content })
   }
 
+  return { exactFilePaths }
+}
+
+/**
+ * Inspects a `.fy` / `.zip` buffer purely in memory without extracting files to disk.
+ * Fully validates every archive entry (structure, collisions, local headers, decompression, CRC32),
+ * parses root `plugin.json`, and verifies every declared entry file exists with exact casing.
+ */
+export function inspectPluginZipManifest(archive: Buffer): PluginManifest {
+  let manifestBuffer: Buffer | null = null
+  const { exactFilePaths } = visitVerifiedPluginZip(archive, (entry) => {
+    if (entry.kind === 'file' && entry.relPath === 'plugin.json') {
+      if (entry.content.length > MAX_MANIFEST_BYTES) {
+        throw new ZipExtractError('invalid-manifest', 'plugin.json 体积超出限制')
+      }
+      manifestBuffer = entry.content
+    }
+  })
+
+  if (!manifestBuffer) {
+    throw new ZipExtractError('invalid-manifest', '插件包根目录缺少 plugin.json')
+  }
+  let rawManifest: unknown
+  try {
+    rawManifest = JSON.parse((manifestBuffer as Buffer).toString('utf8'))
+  } catch {
+    throw new ZipExtractError('invalid-manifest', 'plugin.json 不是有效的 JSON')
+  }
+  const manifest = parsePluginManifest(rawManifest)
+  const declared = [
+    ...(manifest.backend ? [manifest.backend] : []),
+    ...(manifest.frontend ? [manifest.frontend] : []),
+    ...(manifest.styles ?? []),
+  ]
+  for (const entry of declared) {
+    if (!exactFilePaths.has(entry)) {
+      throw new ZipExtractError('invalid-manifest', `插件包缺少清单声明的文件: ${entry}`)
+    }
+  }
+  return manifest
+}
+
+/**
+ * Extract a `.fy` / `.zip` buffer into an empty staging directory.
+ * Uses the exact same archive verification pass as `inspectPluginZipManifest`.
+ */
+export function extractPluginZipToDirectory(archive: Buffer, targetDir: string): string[] {
+  const extractedFiles: string[] = []
+  mkdirSync(targetDir, { recursive: true })
+  visitVerifiedPluginZip(archive, (entry) => {
+    if (entry.kind === 'dir') {
+      mkdirSync(path.join(targetDir, entry.relPath), { recursive: true })
+      return
+    }
+    const destPath = path.join(targetDir, entry.relPath)
+    mkdirSync(path.dirname(destPath), { recursive: true })
+    writeFileSync(destPath, entry.content)
+    extractedFiles.push(entry.relPath)
+  })
   return extractedFiles
 }

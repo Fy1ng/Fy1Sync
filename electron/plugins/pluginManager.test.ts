@@ -225,15 +225,15 @@ describe('PluginManager lifecycle, hot reload, packaging, and asset serving', ()
     }
   })
 
-  it('installs .fy1plugin atomically and rolls back invalid archive updates without corrupting existing plugin', async () => {
+  it('installs .fy atomically, previews manifest safely, blocks TOCTOU file swaps, and rolls back invalid updates', async () => {
     const userDataDir = makeTempDir()
-    const validZipPath = path.join(makeTempDir(), 'good.fy1plugin')
+    const validZipPath = path.join(makeTempDir(), 'good.fy')
     fs.writeFileSync(validZipPath, buildStoredZip([
       { name: 'plugin.json', data: Buffer.from(JSON.stringify({ schemaVersion: 1, apiVersion: 1, id: 'fy1.pkg', name: 'Packaged', version: '1.0.0', frontend: 'frontend.mjs' })) },
       { name: 'frontend.mjs', data: Buffer.from('export const v = 1;') },
     ]))
 
-    const badZipPath = path.join(makeTempDir(), 'bad.fy1plugin')
+    const badZipPath = path.join(makeTempDir(), 'bad.fy')
     fs.writeFileSync(badZipPath, buildStoredZip([
       { name: 'plugin.json', data: Buffer.from(JSON.stringify({ schemaVersion: 99, id: 'fy1.pkg', name: 'Bad', version: '2.0.0', frontend: 'frontend.mjs' })) },
     ]))
@@ -246,10 +246,44 @@ describe('PluginManager lifecycle, hot reload, packaging, and asset serving', ()
 
     try {
       await manager.start()
-      const first = await manager.installPackageFromFile(validZipPath)
+      const inspected = manager.inspectPackageFile(validZipPath)
+      expect(inspected.preview.valid).toBe(true)
+      expect(inspected.preview.manifest).toMatchObject({ id: 'fy1.pkg', name: 'Packaged', version: '1.0.0', hasFrontend: true, hasBackend: false })
+      expect(inspected.sha256).toMatch(/^[a-f0-9]{64}$/)
+
+      const first = await manager.installPackageFromVerifiedFile(validZipPath, inspected.sha256!, inspected.expectedTarget)
       expect(first).toMatchObject({ id: 'fy1.pkg', version: '1.0.0', source: 'installed', enabled: true })
 
+      // Re-using the initial fresh-install expectation now fails because target state drifted!
+      await expect(
+        manager.installPackageFromVerifiedFile(validZipPath, inspected.sha256!, inspected.expectedTarget),
+      ).rejects.toMatchObject({ code: 'stale-plan' })
+
+      // Inspecting again detects an existing version for update preview.
+      const inspectedUpdate = manager.inspectPackageFile(validZipPath)
+      expect(inspectedUpdate.preview.existing).toMatchObject({ version: '1.0.0', source: 'installed', enabled: true })
+
+      // Modifying the file on disk after preview must fail verified install (TOCTOU guard).
+      fs.writeFileSync(validZipPath, buildStoredZip([
+        { name: 'plugin.json', data: Buffer.from(JSON.stringify({ schemaVersion: 1, apiVersion: 1, id: 'fy1.pkg', name: 'Tampered', version: '9.9.9', frontend: 'frontend.mjs' })) },
+        { name: 'frontend.mjs', data: Buffer.from('export const v = 9;') },
+      ]))
+      await expect(manager.installPackageFromVerifiedFile(validZipPath, inspectedUpdate.sha256!, inspectedUpdate.expectedTarget)).rejects.toMatchObject({ code: 'stale-plan' })
+
+      const badPreview = manager.inspectPackageFile(badZipPath)
+      expect(badPreview.preview.valid).toBe(false)
       await expect(manager.installPackageFromFile(badZipPath)).rejects.toThrow()
+
+      // Manual install must also reject archives where declared entry is a directory instead of a file,
+      // keeping the existing healthy v1.0.0 installation completely untouched.
+      const dirEntryZipPath = path.join(makeTempDir(), 'dir-entry.fy')
+      fs.writeFileSync(dirEntryZipPath, buildStoredZip([
+        { name: 'plugin.json', data: Buffer.from(JSON.stringify({ schemaVersion: 1, apiVersion: 1, id: 'fy1.pkg', name: 'BadDirEntry', version: '2.0.0', frontend: 'frontend.mjs' })) },
+        { name: 'frontend.mjs/', data: Buffer.alloc(0) },
+      ]))
+      expect(manager.inspectPackageFile(dirEntryZipPath).preview.valid).toBe(false)
+      await expect(manager.installPackageFromFile(dirEntryZipPath)).rejects.toThrow()
+
       // Existing healthy v1.0.0 installation stays intact.
       expect(manager.snapshot().plugins[0]).toMatchObject({ id: 'fy1.pkg', version: '1.0.0', status: 'enabled' })
       expect(await manager.handleAssetRequest(new Request('app://app/plugins/fy1.pkg/1/frontend.mjs'))?.text()).toBe('export const v = 1;')

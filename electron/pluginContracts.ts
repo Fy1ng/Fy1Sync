@@ -1,5 +1,6 @@
 import type {
   PluginLogEntry,
+  PluginPackagePreview,
   PluginRuntimeSnapshot,
   PluginSummary,
 } from '../packages/plugin-sdk'
@@ -12,6 +13,9 @@ export interface PluginInstallActionResult {
 export interface PluginMethods {
   getPluginsState: { args: undefined; result: PluginRuntimeSnapshot }
   installPluginPackage: { args: { filePath?: string } | undefined; result: PluginInstallActionResult }
+  getPendingPluginInstall: { args: undefined; result: PluginPackagePreview | null }
+  confirmPendingPluginInstall: { args: { requestId: string }; result: PluginInstallActionResult }
+  dismissPendingPluginInstall: { args: { requestId: string }; result: { cleared: boolean } }
   loadDevPluginDirectory: { args: { dirPath?: string } | undefined; result: PluginInstallActionResult }
   setPluginEnabled: { args: { id: string; enabled: boolean }; result: PluginSummary }
   reloadPlugin: { args: { id: string }; result: PluginSummary }
@@ -25,6 +29,9 @@ export interface PluginMethods {
 export const PLUGIN_METHODS = [
   'getPluginsState',
   'installPluginPackage',
+  'getPendingPluginInstall',
+  'confirmPendingPluginInstall',
+  'dismissPendingPluginInstall',
   'loadDevPluginDirectory',
   'setPluginEnabled',
   'reloadPlugin',

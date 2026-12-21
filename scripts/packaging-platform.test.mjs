@@ -264,7 +264,16 @@ test('NSIS installer.nsh normalizes trailing Fy1Sync segment, guards uninstaller
   assert.match(installerNsh, /!macro customCheckAppRunning[\s\S]*?SetEnvironmentVariable\(t "FY1SYNC_CHECK_DIR"/)
   assert.equal(/StartsWith\(['"`]\$INSTDIR/.test(installerNsh), false, 'customCheckAppRunning must never interpolate $INSTDIR into PowerShell strings')
   assert.doesNotMatch(installerNsh, /\b(?:IDOK|IDRETRY)\s+\+\d+/, 'installer.nsh must use named labels instead of numeric relative jumps across System::Call')
-  assert.match(installerNsh, /!macro customInstall[\s\S]*?!insertmacro fy1GrantSandboxReadAccess "\$INSTDIR"[\s\S]*?RMDir "\$LOCALAPPDATA\\fy1sync-updater"/)
+  assert.match(installerNsh, /!macro customInstall[\s\S]*?!insertmacro fy1GrantSandboxReadAccess "\$INSTDIR"[\s\S]*?!insertmacro fy1RegisterFyFileAssociation[\s\S]*?RMDir "\$LOCALAPPDATA\\fy1sync-updater"/)
+  const registerFyMacro = macroBody('fy1RegisterFyFileAssociation')
+  assert.ok(registerFyMacro, 'fy1RegisterFyFileAssociation macro must exist')
+  assert.match(registerFyMacro, /WriteRegStr HKCU "Software\\Classes\\Fy1Sync\.fy\\shell\\open\\command" "" '"\$appExe" "%1"'/)
+  assert.match(registerFyMacro, /ReadRegStr \$R6 HKCU "Software\\Classes\\\.fy" ""/)
+  assert.match(registerFyMacro, /ReadRegStr \$R7 HKLM "Software\\Classes\\\.fy" ""/)
+  const unregisterFyMacro = macroBody('fy1UnregisterFyFileAssociation')
+  assert.ok(unregisterFyMacro, 'fy1UnregisterFyFileAssociation macro must exist')
+  assert.match(unregisterFyMacro, /DeleteRegKey HKCU "Software\\Classes\\Fy1Sync\.fy"/)
+  assert.match(unregisterFyMacro, /DeleteRegKey \/ifempty HKCU "Software\\Classes\\\.fy"/)
   const grantMacro = macroBody('fy1GrantSandboxReadAccess')
   assert.ok(grantMacro, 'fy1GrantSandboxReadAccess macro must exist')
   assert.match(grantMacro, /!insertmacro fy1StripTrailingSlashes/)
@@ -431,6 +440,7 @@ test('NSIS installer.nsh normalizes trailing Fy1Sync segment, guards uninstaller
       '  ${EndIf}',
       'SectionEnd',
       '!else',
+      'Var oldDesktopLink',
       '!insertmacro MUI_UNPAGE_INSTFILES',
       '!insertmacro MUI_LANGUAGE "SimpChinese"',
       'LangString appRunning ${LANG_SIMPCHINESE} "App running"',
@@ -465,6 +475,10 @@ test('NSIS installer.nsh normalizes trailing Fy1Sync segment, guards uninstaller
       '  !insertmacro customUnInit',
       'FunctionEnd',
       'Section "un.test"',
+      '  ${If} $INSTDIR == "__FY1SYNC_UNREACHABLE__"',
+      '    StrCpy $oldDesktopLink ""',
+      '    !insertmacro customUnInstall',
+      '  ${EndIf}',
       '  Delete "$INSTDIR\\Fy1Sync.exe"',
       '  DeleteRegKey HKCU "${INSTALL_REGISTRY_KEY}"',
       'SectionEnd',

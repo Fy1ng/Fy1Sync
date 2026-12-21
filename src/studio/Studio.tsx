@@ -84,6 +84,7 @@ import { Favorites } from './favorites/Favorites'
 import { LiveSearchSheet, type LiveSearchTarget } from './search/LiveSearchSheet'
 import type { LiveSearchItem } from '../../electron/featureContracts'
 import { StartupUpdatePrompt } from './about/AppUpdate'
+import { PluginInstallPrompt } from './plugins/PluginInstallPrompt'
 import { displayMediaInput } from '../core/mediaInput'
 import { isRtmpScheme } from '../core/rtmpUrl'
 import { useDouyuLottery } from './douyu/douyuLottery'
@@ -2201,6 +2202,12 @@ function StudioView({ settingsAt, setSettingsAt, pluginDockGuardRef, windowMode 
 
         <NotificationCenter persistentNotices={persistentNotices} />
         <StartupUpdatePrompt />
+        <PluginInstallPrompt
+          onInstalled={(plugin, safeMode) => {
+            session.notice('info', `已安装插件「${plugin.name}」`)
+            setSettingsAt({ section: 'plugins', pluginId: safeMode ? '__manage__' : plugin.id })
+          }}
+        />
         {favorites && <Favorites onClose={() => setFavorites(false)} />}
         {searchTarget !== undefined && (
           <LiveSearchSheet

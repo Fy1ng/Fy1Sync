@@ -1,0 +1,178 @@
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import type { StreamSyncerBridge } from '../../../electron/contracts'
+import type { PluginPackagePreview, PluginSummary } from '../../../packages/plugin-sdk'
+import { pluginHost } from '../../plugins/pluginHost'
+import { PluginInstallPrompt } from './PluginInstallPrompt'
+
+let pending: PluginPackagePreview | null = null
+let featureListener: ((ev: { topic: string; data: unknown }) => void) | null = null
+let invoke: ReturnType<typeof vi.fn>
+
+const validPreview = (patch: Partial<PluginPackagePreview> = {}): PluginPackagePreview => ({
+  requestId: 'req-1',
+  filePath: 'C:\\Downloads\\douyu-ex-pilot.fy',
+  fileName: 'douyu-ex-pilot.fy',
+  fileSize: 168_375,
+  valid: true,
+  manifest: {
+    id: 'fy1.douyu-ex-pilot',
+    name: 'DouyuEx 斗鱼增强',
+    version: '0.1.0',
+    description: '斗鱼一键签到与粉丝牌续牌',
+    author: 'Fy1Sync',
+    license: 'MIT',
+    hasBackend: true,
+    hasFrontend: true,
+  },
+  ...patch,
+})
+
+const installedPlugin: PluginSummary = {
+  id: 'fy1.douyu-ex-pilot',
+  name: 'DouyuEx 斗鱼增强',
+  version: '0.1.0',
+  source: 'installed',
+  sourcePath: 'C:\\data\\plugins\\installed\\fy1.douyu-ex-pilot',
+  enabled: true,
+  status: 'enabled',
+  generation: 1,
+  hasBackend: true,
+  hasFrontend: true,
+  styles: ['styles.css'],
+  installedAt: 1,
+  updatedAt: 1,
+}
+
+beforeEach(() => {
+  pluginHost.resetForTest()
+  pending = null
+  featureListener = null
+  invoke = vi.fn(async (method: string) => {
+    if (method === 'getPendingPluginInstall') return { ok: true, value: pending }
+    if (method === 'dismissPendingPluginInstall') {
+      pending = null
+      return { ok: true, value: { cleared: true } }
+    }
+    if (method === 'confirmPendingPluginInstall') {
+      pending = null
+      return { ok: true, value: { status: 'installed', plugin: installedPlugin } }
+    }
+    return { ok: true, value: null }
+  })
+  vi.stubGlobal('streamSyncer', {
+    invoke: invoke as StreamSyncerBridge['invoke'],
+    subscribeDanmaku: () => () => {},
+    subscribeDouyuAccounts: () => () => {},
+    subscribeDouyuTasks: () => () => {},
+    subscribeFeatures: (listener) => {
+      featureListener = listener as (ev: { topic: string; data: unknown }) => void
+      return () => {}
+    },
+  } satisfies StreamSyncerBridge)
+})
+
+afterEach(() => {
+  cleanup()
+  pluginHost.resetForTest()
+  vi.unstubAllGlobals()
+})
+
+describe('PluginInstallPrompt', () => {
+  it('displays .fy preview on arrival and installs cleanly on confirmation', async () => {
+    const onInstalled = vi.fn()
+    pending = validPreview()
+    render(<PluginInstallPrompt onInstalled={onInstalled} />)
+
+    const dialog = await screen.findByRole('dialog', { name: '安装插件' })
+    expect(dialog).toHaveTextContent('DouyuEx 斗鱼增强')
+    expect(dialog).toHaveTextContent('douyu-ex-pilot.fy')
+    expect(dialog).toHaveTextContent('MIT')
+
+    fireEvent.click(screen.getByRole('button', { name: '确认安装' }))
+    await waitFor(() => {
+      expect(invoke).toHaveBeenCalledWith('confirmPendingPluginInstall', { requestId: 'req-1' })
+      expect(onInstalled).toHaveBeenCalledWith(installedPlugin, false)
+    })
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: '安装插件' })).toBeNull())
+  })
+
+  it('shows update indicator for already-installed plugins and supports cancel dismissal', async () => {
+    render(<PluginInstallPrompt />)
+    pending = validPreview({
+      requestId: 'req-2',
+      existing: { version: '0.0.9', source: 'installed', enabled: true },
+    })
+    featureListener?.({ topic: 'plugin-install-prompt', data: { revision: 1, requestId: 'req-2' } })
+
+    const dialog = await screen.findByRole('dialog', { name: '更新插件' })
+    expect(dialog).toHaveTextContent('将覆盖 v0.0.9')
+    expect(screen.getByRole('button', { name: '确认更新' })).toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('button', { name: '取消' }))
+    await waitFor(() => {
+      expect(invoke).toHaveBeenCalledWith('dismissPendingPluginInstall', { requestId: 'req-2' })
+    })
+    expect(screen.queryByRole('dialog', { name: '更新插件' })).toBeNull()
+  })
+
+  it('shows clear error dialog when an invalid .fy file is opened', async () => {
+    pending = {
+      requestId: 'req-bad',
+      filePath: 'C:\\Downloads\\broken.fy',
+      fileName: 'broken.fy',
+      fileSize: 64,
+      valid: false,
+      error: '插件包不是有效的 .fy / ZIP 归档',
+    }
+    render(<PluginInstallPrompt />)
+
+    const dialog = await screen.findByRole('dialog', { name: '无法打开插件包' })
+    expect(dialog).toHaveTextContent('插件包不是有效的 .fy / ZIP 归档')
+    fireEvent.click(screen.getByRole('button', { name: '知道了' }))
+    await waitFor(() => {
+      expect(invoke).toHaveBeenCalledWith('dismissPendingPluginInstall', { requestId: 'req-bad' })
+    })
+  })
+
+  it('remounts Sheet without preserving Confirm focus and shows queued next package after confirm', async () => {
+    const secondPreview = validPreview({
+      requestId: 'req-next',
+      fileName: 'second-plugin.fy',
+      filePath: 'C:\\Downloads\\second-plugin.fy',
+      manifest: {
+        id: 'fy1.second',
+        name: '第二个插件',
+        version: '2.0.0',
+        hasBackend: false,
+        hasFrontend: true,
+      },
+    })
+    pending = validPreview({ requestId: 'req-first' })
+    invoke.mockImplementation(async (method: string) => {
+      if (method === 'getPendingPluginInstall') return { ok: true, value: pending }
+      if (method === 'confirmPendingPluginInstall') {
+        pending = secondPreview
+        featureListener?.({ topic: 'plugin-install-prompt', data: { revision: 2, requestId: 'req-next' } })
+        return { ok: true, value: { status: 'installed', plugin: installedPlugin } }
+      }
+      return { ok: true, value: { cleared: true } }
+    })
+
+    render(<PluginInstallPrompt />)
+    await screen.findByRole('dialog', { name: '安装插件' })
+    const firstConfirmBtn = screen.getByRole('button', { name: '确认安装' })
+    firstConfirmBtn.focus()
+    expect(document.activeElement).toBe(firstConfirmBtn)
+
+    fireEvent.click(firstConfirmBtn)
+    await waitFor(() => {
+      const nextDialog = screen.getByRole('dialog', { name: '安装插件' })
+      expect(nextDialog).toHaveTextContent('第二个插件')
+      expect(nextDialog).toHaveTextContent('second-plugin.fy')
+    })
+    const secondConfirmBtn = screen.getByRole('button', { name: '确认安装' })
+    expect(secondConfirmBtn).not.toBe(firstConfirmBtn)
+    expect(document.activeElement).not.toBe(secondConfirmBtn)
+  })
+})
