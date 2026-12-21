@@ -36,6 +36,16 @@ function isDroppedPluginArchive(fileName: string, filePath: string): boolean {
   return /\.(?:fy|zip)$/i.test(fileName) || /\.(?:fy|zip)$/i.test(filePath)
 }
 
+function isPluginPackagePreview(value: unknown): value is PluginPackagePreview {
+  if (!value || typeof value !== 'object') return false
+  const record = value as Record<string, unknown>
+  return typeof record.requestId === 'string'
+    && record.requestId.trim().length > 0
+    && typeof record.filePath === 'string'
+    && typeof record.fileName === 'string'
+    && typeof record.valid === 'boolean'
+}
+
 /**
  * Global Fy1Sync-styled confirmation modal and full-window file-drop guidance overlay.
  * Handles both OS `.fy` file-association launches and drag-and-drop of `.fy` / `.zip` packages
@@ -74,9 +84,10 @@ export function PluginInstallPrompt({
       const res = await apiClient.feature('getPendingPluginInstall', undefined)
       if (!mountedRef.current || readSeqRef.current !== seq) return
       if (res.ok) {
+        const nextPreview = isPluginPackagePreview(res.value) ? res.value : null
         setPreview((prev) => {
-          if (prev?.requestId !== res.value?.requestId) setError('')
-          return res.value
+          if (prev?.requestId !== nextPreview?.requestId) setError('')
+          return nextPreview
         })
       }
     } catch {

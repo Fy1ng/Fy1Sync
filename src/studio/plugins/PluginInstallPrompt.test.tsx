@@ -309,4 +309,14 @@ describe('PluginInstallPrompt', () => {
     expect(onDropError).toHaveBeenCalledWith('有 1 个插件包无法获取本地路径，已跳过')
     expect(onDropError).toHaveBeenCalledWith('单次最多处理 16 个插件包，其余 1 个已跳过')
   })
+
+  it('ignores malformed or empty catch-all payloads from getPendingPluginInstall without opening a modal', async () => {
+    invoke.mockImplementation(async (method: string) => {
+      if (method === 'getPendingPluginInstall') return { ok: true, value: {} }
+      return { ok: true, value: null }
+    })
+    render(<PluginInstallPrompt />)
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith('getPendingPluginInstall', undefined))
+    expect(screen.queryByRole('dialog')).toBeNull()
+  })
 })
