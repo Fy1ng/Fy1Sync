@@ -28,6 +28,28 @@ function formatLogTime(timestamp: number): string {
   return d.toLocaleTimeString('zh-CN', { hour12: false })
 }
 
+function formatLogDetail(detail: unknown): string | null {
+  if (detail === undefined || detail === null) return null
+  let text = ''
+  if (typeof detail === 'string') {
+    text = detail.trim()
+  } else if (typeof detail === 'bigint') {
+    text = detail.toString()
+  } else {
+    try {
+      text = JSON.stringify(detail, (_key, value) => (typeof value === 'bigint' ? value.toString() : value)) ?? ''
+    } catch {
+      try {
+        text = String(detail)
+      } catch {
+        return '[无法序列化详情]'
+      }
+    }
+  }
+  if (!text || text === '{}') return null
+  return text.length > 400 ? `${text.slice(0, 400)}…` : text
+}
+
 export function PluginSettingsSection({
   room = null,
   requestedPluginId,
@@ -537,14 +559,18 @@ function PluginManagerPane({
             <p className="muted">暂无日志记录</p>
           ) : (
             <ul className="plugin-log-list num">
-              {logs.map((entry, idx) => (
-                <li key={`${entry.timestamp}-${idx}`} data-level={entry.level}>
-                  <span className="muted">[{formatLogTime(entry.timestamp)}]</span>{' '}
-                  <span className="plugin-log-level">[{entry.level.toUpperCase()}]</span>{' '}
-                  <span className="muted">({entry.pluginId})</span>{' '}
-                  <span>{entry.message}</span>
-                </li>
-              ))}
+              {logs.map((entry, idx) => {
+                const detailText = formatLogDetail(entry.detail)
+                return (
+                  <li key={`${entry.timestamp}-${idx}`} data-level={entry.level}>
+                    <span className="muted">[{formatLogTime(entry.timestamp)}]</span>{' '}
+                    <span className="plugin-log-level">[{entry.level.toUpperCase()}]</span>{' '}
+                    <span className="muted">({entry.pluginId})</span>{' '}
+                    <span>{entry.message}</span>
+                    {detailText && <span className="muted plugin-log-detail"> {detailText}</span>}
+                  </li>
+                )
+              })}
             </ul>
           )}
         </section>

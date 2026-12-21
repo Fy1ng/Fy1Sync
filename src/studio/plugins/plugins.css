@@ -160,6 +160,15 @@
   gap: 4px;
 }
 
+.plugin-log-list li {
+  overflow-wrap: anywhere;
+  line-height: 1.45;
+}
+
+.plugin-log-detail {
+  word-break: break-all;
+}
+
 .plugin-log-list li[data-level='error'] .plugin-log-level {
   color: var(--tally);
 }

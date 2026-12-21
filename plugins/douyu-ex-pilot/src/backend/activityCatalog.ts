@@ -124,23 +124,19 @@ function attention(status: number, raw: unknown): void {
   if (!isOk && error === 8) {
     throw new AutomationFault('retired', true, error)
   }
-  if (!isOk && [31200, 635, 31000, 31202, 31203, 31204].includes(error ?? Number.NaN)) {
+  if (!isOk && [31200, 635, 6305, 31000, 31202, 31203, 31204].includes(error ?? Number.NaN)) {
     throw new AutomationFault('already-signed', true, error)
   }
   if (!isOk && code === 3002) {
     throw new AutomationFault('eligibility', true, code)
   }
-  // 2. Negative error codes (e.g. error=-1) are generic/ambiguous server faults: never let
-  //    free-form response text clear the replay ledger or trigger fallback POST retries.
-  if ((error !== null && error < 0) || (code !== null && code < 0)) {
-    throw new AutomationFault('rejected', false, error ?? code)
-  }
   const text = [result.msg, result.message].filter((value): value is string => typeof value === 'string' && value.length < 512).join(' ')
   if (!isOk && error === 1006 && !/csrf/i.test(text)) {
     throw new AutomationFault('eligibility', true, error)
   }
-  // 3. Free-form text hints: login/verification/rate-limit on an unenumerated code keep
-  //    definiteRefusal = false so ambiguous server text can never clear the replay ledger.
+  // 2. Free-form text hints: login/verification/rate-limit on an unenumerated (including negative)
+  //    code keep definiteRefusal = false so ambiguous server text can never clear the replay ledger
+  //    or trigger fallback POST retries.
   if (/验证码|人机验证|安全验证|滑块|captcha|geetest|绑定手机/i.test(text)) {
     throw new AutomationFault('verification', false, error ?? code)
   }
@@ -153,14 +149,14 @@ function attention(status: number, raw: unknown): void {
   if (!isOk && /功能已下线|接口已下线|服务已下线|活动已下线/i.test(text)) {
     throw new AutomationFault('retired', true, error ?? code)
   }
-  if (!isOk && /已签到|今日已签|今天已签|已签过|已经签过|已经签到|重复签到|请勿重复|今日已领|已经领取|already.{0,12}(check.?in|signed)/i.test(text)) {
+  if (!isOk && /已签到|今日已签|今天已签|已签过|已经签过|已经签到|已打卡|今日已打|今天已打|重复签到|请勿重复|今日已领|已经领取|每日仅[可限]签|每天仅[可限]签|今日签到次数已|already.{0,12}(check.?in|signed)/i.test(text)) {
     throw new AutomationFault('already-signed', true, error ?? code)
   }
   if (!isOk && /不满足|未满足|无资格|没有资格|权限不足|活动.{0,8}(结束|关闭|未开始|不存在|下线)|未开启|未加入|未开通|非钻粉|不是.{0,8}钻粉|仅.{0,4}钻粉|非房间粉丝|非粉丝|无粉丝牌|没有粉丝牌|未拥有粉丝牌|未关注|未开播|被关闭|已解散|已封禁|not.eligible/i.test(text)) {
     throw new AutomationFault('eligibility', true, error ?? code)
   }
   if ((error !== null && error !== 0) || (error === null && code !== null && code !== 200)) {
-    // Unclassified non-zero error codes MUST NOT clear the replay ledger (definiteRefusal = false).
+    // Unclassified non-zero (including negative) error codes MUST NOT clear the replay ledger.
     throw new AutomationFault('rejected', false, error ?? code)
   }
 }
@@ -393,7 +389,9 @@ export class DouyuAutomationHttp {
     })
     if (response.status < 200 || response.status >= 300) {
       await response.body?.cancel().catch(() => {})
-      this.logDiagnostic(context, url, response.status, null, 'http-error')
+      if (!(publicRequest && response.status === 404)) {
+        this.logDiagnostic(context, url, response.status, null, 'http-error', 'warn')
+      }
       this.inspect(context, isWrite, response.status, null)
     }
     const text = await this.readText(response, context.signal, options.limit ?? 262_144)
@@ -422,9 +420,19 @@ export class DouyuAutomationHttp {
     return { response, payload }
   }
 
-  private logDiagnostic(context: AutomationContext, url: URL, status: number, errorCode: number | null, category: string): void {
+  private logDiagnostic(
+    context: AutomationContext,
+    url: URL,
+    status: number,
+    errorCode: number | null,
+    category: string,
+    level: 'info' | 'warn' = 'warn',
+  ): void {
     // Log ONLY fixed internal categories and numeric codes, never upstream response text/headers.
-    this.deps.log?.('warn', `斗鱼接口异常 (${context.task.kind})`, {
+    const label = level === 'info'
+      ? `斗鱼签到跳过 (${context.task.kind})`
+      : `斗鱼接口异常 (${context.task.kind})`
+    this.deps.log?.(level, label, {
       host: url.hostname,
       path: url.pathname,
       status,
@@ -436,7 +444,8 @@ export class DouyuAutomationHttp {
   private inspect(context: AutomationContext, isWrite: boolean, status: number, payload: unknown, url?: URL): void {
     try { attention(status, payload) } catch (error) {
       if (url && error instanceof AutomationFault) {
-        this.logDiagnostic(context, url, status, error.errorCode ?? null, error.code)
+        const benign = error.code === 'already-signed' || error.code === 'eligibility' || error.code === 'retired'
+        this.logDiagnostic(context, url, status, error.errorCode ?? null, error.code, benign ? 'info' : 'warn')
       }
       // A later read refusal does not prove that an earlier write was refused.
       if (isWrite && error instanceof AutomationFault && error.definiteRefusal) {

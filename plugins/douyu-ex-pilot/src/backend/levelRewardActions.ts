@@ -255,6 +255,7 @@ export class DouyuLevelRewardActions {
         this.confirmed(key, state, 'receipt-received')
       } catch (error) {
         if ((!context.submitted || context.writeRefused) && error instanceof AutomationFault && (error.code === 'already-signed' || error.code === 'eligibility')) {
+          state.completed++
           state.skipped++
         } else {
           throw error
@@ -262,8 +263,20 @@ export class DouyuLevelRewardActions {
       }
     } else await this.follow(context, state, target)
     state.index++
-    return this.result(state, state.index >= state.targets.length ? 'succeeded' : 'scheduled', task.kind === 'yuba-read'
-      ? '已读取指定官方鱼吧文章。阅读任务奖励是否完成以官方状态为准。' : '本项处理完成，已保留原有关注关系')
+    const done = state.index >= state.targets.length
+    if (done) state.current = null
+    let message: string
+    if (task.kind === 'yuba-read') {
+      message = '已读取指定官方鱼吧文章。阅读任务奖励是否完成以官方状态为准。'
+    } else if (task.kind === 'anchor-star-sign' && done && state.skipped > 0) {
+      const signed = Math.max(0, state.completed - state.skipped)
+      message = signed > 0
+        ? `已完成 ${signed} 项，跳过 ${state.skipped} 项（已签到或暂不满足条件）`
+        : `共 ${state.skipped} 项已跳过（今日已签到或暂不满足条件）`
+    } else {
+      message = '本项处理完成，已保留原有关注关系'
+    }
+    return this.result(state, done ? 'succeeded' : 'scheduled', message)
   }
 
   private async followState(context: AutomationContext, target: string): Promise<number> {

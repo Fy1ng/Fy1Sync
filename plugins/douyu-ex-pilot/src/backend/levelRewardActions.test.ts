@@ -148,6 +148,36 @@ describe('official points and explicit social tasks', () => {
     expect(posts(request)).toHaveLength(2)
   })
 
+  it('counts skipped star-sign rooms toward progress and summarizes all-skipped and mixed runs cleanly', async () => {
+    const allSkipped = setup([
+      ok({ rankItemList: [{ rid: 123 }, { rid: 456 }, { rid: 789 }] }),
+      { error: -1, msg: '今日已签到', data: null },
+      { error: -1, msg: '今日已签到', data: null },
+      { error: -1, msg: '今日已签到', data: null },
+    ])
+    const inputAll = task({ kind: 'anchor-star-sign' })
+    expect(await allSkipped.actions.run(inputAll, signal())).toMatchObject({ status: 'scheduled', progress: { completed: 1, skipped: 1, total: 3 } })
+    expect(await allSkipped.actions.run(inputAll, signal())).toMatchObject({ status: 'scheduled', progress: { completed: 2, skipped: 2, total: 3 } })
+    expect(await allSkipped.actions.run(inputAll, signal())).toMatchObject({
+      status: 'succeeded',
+      message: '共 3 项已跳过（今日已签到或暂不满足条件）',
+      progress: { completed: 3, skipped: 3, total: 3, current: null },
+    })
+
+    const mixed = setup([
+      ok({ rankItemList: [{ rid: 123 }, { rid: 456 }] }),
+      ok({}),
+      { error: -1, msg: '今日已签到', data: null },
+    ])
+    const inputMixed = task({ taskId: 'level-mixed', kind: 'anchor-star-sign' })
+    expect(await mixed.actions.run(inputMixed, signal())).toMatchObject({ status: 'scheduled', progress: { completed: 1, skipped: 0, total: 2 } })
+    expect(await mixed.actions.run(inputMixed, signal())).toMatchObject({
+      status: 'succeeded',
+      message: '已完成 1 项，跳过 1 项（已签到或暂不满足条件）',
+      progress: { completed: 2, skipped: 1, total: 2, current: null },
+    })
+  })
+
   it('only fetches explicitly requested fish-bar articles without inventing completed reading time', async () => {
     const { actions, request } = setup([ok({ post: { post_id: '999', title: 'Fixture' } })])
     expect(await actions.run(task({ kind: 'yuba-read', target: { type: 'account' }, options: { postIds: ['999'] } }), signal())).toMatchObject({ status: 'succeeded', progress: { completed: 1, evidence: 'none' } })

@@ -362,5 +362,45 @@ describe('bounded check-in batches', () => {
       })
       expect(posts(yubaConflict.request)).toHaveLength(1)
     }
+
+    // 7. client-sign error=6305 and fans-home-sign error=-1 with already-signed message are recognized
+    //    as already signed (logged at info level), while public arena 404 probes stay silent.
+    const benignLogs: Array<{ level: string; message: string; detail?: unknown }> = []
+    const recordBenign = (level: 'info' | 'warn' | 'error', message: string, detail?: unknown) => {
+      benignLogs.push({ level, message, detail })
+    }
+    const clientAlready = setup([{ error: 6305, msg: '', data: [] }], { log: recordBenign })
+    expect(await clientAlready.actions.run(task(), signal())).toMatchObject({
+      status: 'succeeded',
+      message: '客户端今日已签到',
+      progress: { completed: 1, total: 1, skipped: 1 },
+    })
+
+    const fansAlready = setup([{ error: -1, msg: '今日已签到', data: null }], { log: recordBenign })
+    expect(await fansAlready.actions.run(
+      task({ kind: 'fans-home-sign', target: { type: 'batch', source: 'selected-rooms', rooms: ['123'] } }),
+      signal(),
+    )).toMatchObject({
+      status: 'succeeded',
+      message: '共 1 项已跳过（今日已签到或暂不满足条件）',
+      progress: { completed: 1, total: 1, skipped: 1 },
+    })
+
+    const arena404 = setup([
+      new Response('Not Found', { status: 404 }),
+      new Response('Not Found', { status: 404 }),
+      new Response('Not Found', { status: 404 }),
+    ], { log: recordBenign })
+    expect(await arena404.actions.run(
+      task({ kind: 'arena-sign', target: { type: 'room', room: '123' }, options: { arena: 'actqzs' } }),
+      signal(),
+    )).toMatchObject({ status: 'waiting-user' })
+
+    expect(benignLogs).toHaveLength(2)
+    expect(benignLogs.every(entry => entry.level === 'info')).toBe(true)
+    expect(benignLogs.map(entry => entry.detail)).toEqual([
+      { host: 'apiv2.douyucdn.cn', path: '/h5nc/sign/sendSign', status: 200, errorCode: 6305, category: 'already-signed' },
+      { host: 'www.douyu.com', path: '/japi/interactnc/web/fanshome/sign', status: 200, errorCode: -1, category: 'already-signed' },
+    ])
   })
 })
