@@ -1,0 +1,44 @@
+{
+  "schemaVersion": 1,
+  "apiVersion": 1,
+  "id": "fy1.platform-bilibili",
+  "name": "哔哩哔哩平台插件",
+  "version": "1.0.0",
+  "description": "提供哔哩哔哩直播流解析、二进制弹幕接收、弹幕发送与颜色设置、直播搜索、关注列表与房间资料等完整平台能力。",
+  "author": "Fy1Sync",
+  "license": "GPL-3.0-or-later",
+  "backend": "backend.mjs",
+  "hostCapabilities": [
+    "platform.v1",
+    "net.request",
+    "net.socket",
+    "auth.v1"
+  ],
+  "platforms": [
+    {
+      "id": "bilibili",
+      "label": "哔哩哔哩",
+      "domains": [
+        "live.bilibili.com"
+      ],
+      "mediaHosts": [
+        "*.hdslb.com"
+      ],
+      "socketHosts": [
+        "*.chat.bilibili.com",
+        "broadcastlv.chat.bilibili.com"
+      ],
+      "referer": "https://live.bilibili.com/",
+      "capabilities": [
+        "stream",
+        "danmaku",
+        "danmaku-send",
+        "search",
+        "room-metadata",
+        "following",
+        "room-features"
+      ],
+      "supportsRoomId": true
+    }
+  ]
+}

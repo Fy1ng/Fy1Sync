@@ -200,7 +200,11 @@ jobs:
           if ((Get-Item -LiteralPath $fixtureZip).Length -ne 105748282 -or (Get-FileHash -LiteralPath $fixtureZip -Algorithm SHA256).Hash.ToLowerInvariant() -ne '647e467caf82b9fa200a562769b5ff4d736aaf725804ed2c64ea9752106fa569') { throw 'Fixture encoder checksum mismatch' }
           Expand-Archive -LiteralPath $fixtureZip -DestinationPath $fixtureRoot -Force
           $fixtureFfmpeg = Join-Path $fixtureRoot 'ffmpeg-8.0-essentials_build/bin/ffmpeg.exe'
+          $fixtureFfprobe = Join-Path $fixtureRoot 'ffmpeg-8.0-essentials_build/bin/ffprobe.exe'
+          if (!(Test-Path -LiteralPath $fixtureFfmpeg) -or !(Test-Path -LiteralPath $fixtureFfprobe)) { throw 'Fixture ffmpeg or ffprobe missing after extraction' }
           "STREAM_SYNC_FIXTURE_FFMPEG=$fixtureFfmpeg" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "STREAM_SYNC_FFMPEG=$fixtureFfmpeg" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "STREAM_SYNC_FFPROBE=$fixtureFfprobe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
       - name: Generate synthetic test media and build app
         run: |
           npm run fixtures
