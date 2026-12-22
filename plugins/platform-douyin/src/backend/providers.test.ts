@@ -8,10 +8,17 @@ import {
   hkdfSync,
 } from 'node:crypto'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import type { PluginNetRequest, PluginNetResponse } from '../../../../packages/plugin-sdk'
+import type {
+  PluginBackendContext,
+  PluginNetRequest,
+  PluginNetResponse,
+  PluginPlatformAuthStatus,
+} from '../../../../packages/plugin-sdk'
 import { DOUYIN_USER_AGENT } from './constants'
+import type { DouyinDanmakuSessionManager } from './danmakuClient'
 import { DouyinMessageSender, douyinMessageRoom, douyinMessageText } from './danmakuSender'
 import { getDouyinFollowingStatus, readDouyinFollowing } from './followingProvider'
+import { createDouyinPlatformProvider } from './index'
 import {
   DOUYIN_HTTP_TOKEN_URL,
   DOUYIN_LOGIN_IDENTITY_URL,
@@ -316,6 +323,83 @@ describe('Douyin danmaku sender (signing readiness, cooldown, auth-epoch, uncert
     expect(outcome.message).toContain('不要重复发送')
     expect(JSON.stringify(outcome)).not.toContain('LEAK_ME')
   })
+
+  it('passes authCheckOnly with expected authEpoch and treats pre-dispatch auth-changed as clean cancelled without locking cooldown', async () => {
+    const { material } = makeSigningMaterial(HEADER, DOUYIN_USER_AGENT, '12345')
+    let now = 1_794_384_000_000
+    let authRev = 'rev-1'
+    let failChatAuthChanged = true
+    const observedChatReqs: PluginNetRequest[] = []
+    const observedAuthCheckReqs: PluginNetRequest[] = []
+
+    const sender = new DouyinMessageSender({
+      net: {
+        request: vi.fn(async (req): Promise<PluginNetResponse> => {
+          if (req.url === DOUYIN_SIGNING_TIME_URL) {
+            return { status: 200, ok: true, url: req.url, headers: { 'bd-ticket-guard-ts': '1794384000' }, bodyText: '', dispatched: true }
+          }
+          if (req.url === DOUYIN_LOGIN_IDENTITY_URL) {
+            observedAuthCheckReqs.push(req)
+            return { status: 200, ok: true, url: req.url, headers: {}, bodyText: JSON.stringify({ status_code: 0, data: { id_str: '12345' } }), dispatched: true }
+          }
+          if (req.url === 'https://live.douyin.com/100') {
+            observedAuthCheckReqs.push(req)
+            return { status: 200, ok: true, url: req.url, headers: {}, bodyText: makePageHtml(), dispatched: true }
+          }
+          if (req.url.startsWith('https://live.douyin.com/webcast/room/chat/')) {
+            observedChatReqs.push(req)
+            if (failChatAuthChanged) {
+              throw Object.assign(new Error('账号状态已变化，已中止请求'), { code: 'auth-changed', dispatched: false })
+            }
+            return {
+              status: 200,
+              ok: true,
+              url: req.url,
+              headers: { 'content-type': 'application/json' },
+              bodyText: JSON.stringify({
+                status_code: 0,
+                data: { msg_id_str: '9000000000000000779', content: INPUT.text, room_id_str: '9000000000000000001' },
+              }),
+              dispatched: true,
+            }
+          }
+          throw new Error(`Unexpected URL: ${req.url}`)
+        }),
+      },
+      auth: {
+        getStatus: vi.fn(async () => ({ platform: 'douyin', loggedIn: true, busy: false, revision: authRev })),
+        getCookieHeader: vi.fn(async () => HEADER),
+        getPlatformCredentials: async <T = unknown>() => material as unknown as T,
+      },
+      now: () => now,
+      monotonic: () => 1_000,
+    })
+    senders.push(sender)
+
+    const aborted = await sender.send(INPUT)
+    expect(aborted).toMatchObject({ status: 'failed', nextAllowedAt: null })
+    expect(aborted.message).toContain('账号状态已变化')
+    expect(aborted.message).toContain('未发送弹幕')
+    expect(aborted.message).not.toContain('不要重复发送')
+    expect(observedAuthCheckReqs.length).toBeGreaterThanOrEqual(2)
+    for (const req of [...observedAuthCheckReqs, ...observedChatReqs]) {
+      expect(req.authPlatform).toBe('douyin')
+      expect(req.authEpoch).toBe('rev-1')
+      expect(req.authCheckOnly).toBe(true)
+    }
+
+    // Cooldown must NOT have been locked by the pre-dispatch rejection: immediate send at same timestamp succeeds!
+    authRev = 'rev-2'
+    failChatAuthChanged = false
+    const succeeded = await sender.send(INPUT)
+    expect(succeeded).toMatchObject({
+      status: 'accepted',
+      messageId: '9000000000000000779',
+      nextAllowedAt: now + 5_000,
+    })
+    expect(observedChatReqs[1]?.authEpoch).toBe('rev-2')
+    expect(observedChatReqs[1]?.authCheckOnly).toBe(true)
+  })
 })
 
 describe('Douyin room features (ordinary lottery)', () => {
@@ -391,6 +475,54 @@ describe('Douyin room features (ordinary lottery)', () => {
     const handle = createDouyinRoomFeaturesHandler({ net: { request: netReq }, now: () => now })
     expect(await handle('getDouyinLottery', { room: 'douyin:100', metadata: null }, signal)).toBeNull()
     expect(await handle('getDouyinLottery', { room: 'douyin:100', metadata }, signal)).toMatchObject({ status: 'active' })
+  })
+
+  it('rejects stale lottery metadata when sessions manager shows disconnected or mismatched roomId', async () => {
+    const netReq = vi.fn(async (req: PluginNetRequest): Promise<PluginNetResponse> => ({
+      status: 200,
+      ok: true,
+      url: req.url,
+      headers: { 'content-type': 'application/json' },
+      bodyText: JSON.stringify(makeLotteryJson(90)),
+      dispatched: true,
+    }))
+    const signal = new AbortController().signal
+
+    let liveSession: {
+      getConnectedMetadata: () => typeof metadata | null
+      getLotterySignal: () => AbortSignal
+    } | null = null
+    const sessionsStub = {
+      getConnectedSessionByWebRoom: () => liveSession,
+    } as unknown as DouyinDanmakuSessionManager
+    const handle = createDouyinRoomFeaturesHandler({
+      net: { request: netReq },
+      sessions: sessionsStub,
+      now: () => now,
+    })
+
+    // 1. Disconnected session -> returns null with 0 network calls even if stale req.metadata is passed.
+    expect(await handle('getDouyinLottery', { room: 'douyin:100', metadata }, signal)).toBeNull()
+    expect(netReq).not.toHaveBeenCalled()
+
+    // 2. Live session exists for same webRoom but different roomId (stream restarted) -> returns null with 0 network calls.
+    liveSession = {
+      getConnectedMetadata: () => ({ ...metadata, roomId: '9000000000000009999' }),
+      getLotterySignal: () => new AbortController().signal,
+    }
+    expect(await handle('getDouyinLottery', { room: 'douyin:100', metadata }, signal)).toBeNull()
+    expect(netReq).not.toHaveBeenCalled()
+
+    // 3. Live session exists with matching roomId -> proceeds and returns active lottery.
+    liveSession = {
+      getConnectedMetadata: () => metadata,
+      getLotterySignal: () => new AbortController().signal,
+    }
+    expect(await handle('getDouyinLottery', { room: 'douyin:100', metadata }, signal)).toMatchObject({
+      status: 'active',
+      roomId: target.roomId,
+    })
+    expect(netReq).toHaveBeenCalledTimes(1)
   })
 })
 
@@ -569,5 +701,175 @@ describe('Douyin room metadata & following providers', () => {
         getCookieHeader: vi.fn(async () => 'sessionid=expired'),
       },
     })).rejects.toMatchObject({ code: 'following-login-required' })
+  })
+})
+
+describe('Douyin provider concurrency & auth-status cache isolation', () => {
+  const HEADER = 'sessionid=synthetic-session; msToken=synthetic-token=; UIFID=synthetic-uifid'
+
+  function makeDeferred<T>() {
+    let resolve!: (value: T) => void
+    let reject!: (reason?: unknown) => void
+    const promise = new Promise<T>((res, rej) => {
+      resolve = res
+      reject = rej
+    })
+    return { promise, resolve, reject }
+  }
+
+  function makeFollowingJson() {
+    return JSON.stringify({
+      status_code: 0,
+      data: {
+        data: [
+          {
+            web_rid: '100',
+            room: {
+              status: 2,
+              title: '并发刷新直播间',
+              room_view_stats: { display_value: 321 },
+              owner: { nickname: '关注主播A' },
+            },
+          },
+        ],
+      },
+    })
+  }
+
+  it('refreshing following during send prepare and send receipt phases does NOT abort the in-flight danmaku send', async () => {
+    const { material } = makeSigningMaterial(HEADER, DOUYIN_USER_AGENT, '12345')
+    let now = 1_794_384_000_000
+    let chatCount = 0
+    let pageGate: ReturnType<typeof makeDeferred<void>> | null = makeDeferred<void>()
+    let pageEntered = makeDeferred<void>()
+    let chatGate: ReturnType<typeof makeDeferred<void>> | null = null
+    let chatEntered = makeDeferred<void>()
+
+    const net = {
+      request: vi.fn(async (req: PluginNetRequest, signal?: AbortSignal): Promise<PluginNetResponse> => {
+        if (req.url === DOUYIN_SIGNING_TIME_URL) {
+          return { status: 200, ok: true, url: req.url, headers: { 'bd-ticket-guard-ts': '1794384000' }, bodyText: '', dispatched: true }
+        }
+        if (req.url === DOUYIN_LOGIN_IDENTITY_URL) {
+          return { status: 200, ok: true, url: req.url, headers: {}, bodyText: JSON.stringify({ status_code: 0, data: { id_str: '12345', nickname: '测试号' } }), dispatched: true }
+        }
+        if (req.url === 'https://live.douyin.com/100') {
+          if (pageGate) {
+            pageEntered.resolve()
+            await pageGate.promise
+          }
+          signal?.throwIfAborted()
+          return { status: 200, ok: true, url: req.url, headers: {}, bodyText: makePageHtml(), dispatched: true }
+        }
+        if (req.url.startsWith('https://live.douyin.com/webcast/room/chat/')) {
+          chatCount++
+          if (chatGate) {
+            chatEntered.resolve()
+            await chatGate.promise
+          }
+          signal?.throwIfAborted()
+          return {
+            status: 200,
+            ok: true,
+            url: req.url,
+            headers: { 'content-type': 'application/json' },
+            bodyText: JSON.stringify({
+              status_code: 0,
+              data: { msg_id_str: `900000000000000080${chatCount}`, content: '并发测试弹幕', room_id_str: '9000000000000000001' },
+            }),
+            dispatched: true,
+          }
+        }
+        if (req.url.startsWith('https://live.douyin.com/webcast/web/feed/follow/')) {
+          return { status: 200, ok: true, url: req.url, headers: {}, bodyText: makeFollowingJson(), dispatched: true }
+        }
+        throw new Error(`Unexpected URL: ${req.url}`)
+      }),
+      openStream: vi.fn(),
+      openSocket: vi.fn(),
+    }
+    const auth = {
+      getStatus: vi.fn(async (): Promise<PluginPlatformAuthStatus> => ({
+        platform: 'douyin',
+        loggedIn: true,
+        busy: false,
+        revision: 'rev-1',
+        nickname: '测试号',
+      })),
+      getCookieHeader: vi.fn(async () => HEADER),
+      getAuthorization: vi.fn(async () => null),
+      getPlatformCredentials: async <T = unknown>() => material as unknown as T,
+    }
+    const sender = new DouyinMessageSender({ net, auth, now: () => now, monotonic: () => 1_000 })
+    senders.push(sender)
+    const ctx = { net, auth } as unknown as PluginBackendContext
+    const { provider } = createDouyinPlatformProvider(ctx, { sender })
+
+    // Phase A: Refresh following while send is paused in prepare phase (fetching room page).
+    const sendA = provider.danmakuSend!.send({ room: 'douyin:100', text: '并发测试弹幕', expectedUid: '12345' }, new AbortController().signal)
+    await pageEntered.promise
+    const folA = await provider.following!.readFollowing!({ refresh: true }, new AbortController().signal)
+    expect(folA.channels).toHaveLength(1)
+    pageGate.resolve()
+    pageGate = null
+    expect(await sendA).toMatchObject({ status: 'accepted', messageId: '9000000000000000801' })
+    expect(chatCount).toBe(1)
+
+    // Phase B: Refresh following while send is awaiting /webcast/room/chat/ receipt.
+    now += 6_000
+    chatGate = makeDeferred<void>()
+    chatEntered = makeDeferred<void>()
+    const sendB = provider.danmakuSend!.send({ room: 'douyin:100', text: '并发测试弹幕', expectedUid: '12345' }, new AbortController().signal)
+    await chatEntered.promise
+    const folB = await provider.following!.readFollowing!({ refresh: true }, new AbortController().signal)
+    expect(folB.channels).toHaveLength(1)
+    chatGate.resolve()
+    chatGate = null
+    expect(await sendB).toMatchObject({ status: 'accepted', messageId: '9000000000000000802' })
+    expect(chatCount).toBe(2)
+  })
+
+  it('prevents an in-flight getSourceStatus() from backfilling stale auth status after auth:changed invalidation', async () => {
+    const firstStatusDeferred = makeDeferred<PluginPlatformAuthStatus>()
+    let getStatusCalls = 0
+    const auth = {
+      getStatus: vi.fn(async (): Promise<PluginPlatformAuthStatus> => {
+        getStatusCalls++
+        if (getStatusCalls === 1) return firstStatusDeferred.promise
+        return { platform: 'douyin', loggedIn: true, busy: false, revision: 'rev-2', nickname: 'FreshUser' }
+      }),
+      getCookieHeader: vi.fn(async () => HEADER),
+      getAuthorization: vi.fn(async () => null),
+      getPlatformCredentials: async <T = unknown>() => null as unknown as T,
+    }
+    const ctx = {
+      net: { request: vi.fn(), openStream: vi.fn(), openSocket: vi.fn() },
+      auth,
+    } as unknown as PluginBackendContext
+    const { provider, sender, invalidateAllAuth } = createDouyinPlatformProvider(ctx)
+    senders.push(sender)
+
+    // Start first status fetch; while in flight, auth:changed fires and invalidates cache.
+    const inflight = provider.following!.getSourceStatus!(new AbortController().signal)
+    await Promise.resolve()
+    invalidateAllAuth()
+
+    // Now the stale first status resolves.
+    firstStatusDeferred.resolve({ platform: 'douyin', loggedIn: true, busy: false, revision: 'rev-1', nickname: 'StaleUser' })
+    expect(await inflight).toMatchObject({ loggedIn: true, accountLabel: 'StaleUser' })
+
+    // Next read MUST NOT see StaleUser from cache; it must fetch FreshUser.
+    expect(await provider.following!.getSourceStatus!(new AbortController().signal)).toMatchObject({
+      loggedIn: true,
+      accountLabel: 'FreshUser',
+    })
+    expect(getStatusCalls).toBe(2)
+
+    // Subsequent immediate read hits the valid FreshUser cache.
+    expect(await provider.following!.getSourceStatus!(new AbortController().signal)).toMatchObject({
+      loggedIn: true,
+      accountLabel: 'FreshUser',
+    })
+    expect(getStatusCalls).toBe(2)
   })
 })

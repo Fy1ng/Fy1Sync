@@ -253,6 +253,7 @@ export class DouyinMessageSender {
     referer: string = DOUYIN_REFERER,
     signing: SigningContext | null = null,
     beforeDispatch?: () => Promise<void> | void,
+    expectedAuthRevision?: string,
   ): Promise<PluginNetResponse> {
     const headers: Record<string, string> = {
       'User-Agent': signing?.material.userAgent ?? this.userAgent,
@@ -280,8 +281,8 @@ export class DouyinMessageSender {
     await beforeDispatch?.()
     signal.throwIfAborted()
 
-    // NOTE: Do NOT set `authPlatform: 'douyin'` here, because NetworkBridge overwrites `headers.cookie`
-    // and would strip the appended `bd-web-sign-page-guard` cookie. Auth revision is checked explicitly above.
+    // Use `authCheckOnly: true` alongside `authPlatform` + `authEpoch` so Main synchronously enforces
+    // non-busy & revision match right before dispatch WITHOUT overwriting our signed Cookie (`bd-web-sign-page-guard`).
     const response = await abortable(
       this.deps.net.request({
         url,
@@ -292,6 +293,9 @@ export class DouyinMessageSender {
         timeoutMs: TIMEOUT_MS,
         maxBytes: MAX_DOUYIN_RESPONSE_BYTES,
         headers,
+        ...(expectedAuthRevision !== undefined
+          ? { authPlatform: DOUYIN_PLATFORM_ID, authEpoch: expectedAuthRevision, authCheckOnly: true }
+          : {}),
       }, signal),
       signal,
     )
@@ -301,8 +305,21 @@ export class DouyinMessageSender {
     return response
   }
 
-  private async fetchIdentity(header: string, signal: AbortSignal, signing: SigningContext | null = null) {
-    const response = await this.request(DOUYIN_LOGIN_IDENTITY_URL, header, signal, DOUYIN_REFERER, signing)
+  private async fetchIdentity(
+    header: string,
+    signal: AbortSignal,
+    signing: SigningContext | null = null,
+    expectedAuthRevision?: string,
+  ) {
+    const response = await this.request(
+      DOUYIN_LOGIN_IDENTITY_URL,
+      header,
+      signal,
+      DOUYIN_REFERER,
+      signing,
+      undefined,
+      expectedAuthRevision,
+    )
     if (!response.ok) {
       throw Object.assign(
         new Error('Identity unavailable'),
@@ -448,7 +465,7 @@ export class DouyinMessageSender {
       signal.throwIfAborted()
       preparationProblem = error
     }
-    const identity = await this.fetchIdentity(header, signal, signing)
+    const identity = await this.fetchIdentity(header, signal, signing, expectedAuthRev)
     const authAfterIdentity = await this.readAuthStatus(signal)
     if (revision !== this.revision || signal.aborted || authAfterIdentity.busy || authAfterIdentity.revision !== expectedAuthRev) {
       throw new Error('Account changed')
@@ -531,6 +548,7 @@ export class DouyinMessageSender {
     const signal = this.signal(AbortSignal.any([owner.signal, ...(parent ? [parent] : [])]))
     this.active = owner
     const revision = this.revision
+    const previousNextAllowedAt = this.nextAllowedAt
     let dispatched = false
 
     try {
@@ -559,7 +577,7 @@ export class DouyinMessageSender {
         return outcome('waiting-user', `${SEND_UNAVAILABLE}，本次未发送`, null, { code: 'douyin-signing-material-missing' })
       }
 
-      const identity = await this.fetchIdentity(identityHeader, signal, signing)
+      const identity = await this.fetchIdentity(identityHeader, signal, signing, startAuthRev)
       await checkContext()
       if (identity.status === 'anonymous') {
         return outcome('waiting-user', '暂时无法确认登录，未发送弹幕。请刷新账号状态。', null, identity.detail)
@@ -578,7 +596,7 @@ export class DouyinMessageSender {
       if (authFingerprintKey(pageHeader) !== authFingerprintKey(identityHeader)) {
         throw new Error('Account changed')
       }
-      const pageResponse = await this.request(pageUrl, pageHeader, signal, DOUYIN_REFERER, signing)
+      const pageResponse = await this.request(pageUrl, pageHeader, signal, DOUYIN_REFERER, signing, undefined, startAuthRev)
       if (!pageResponse.ok) {
         return outcome('failed', '无法核对抖音目标房间，未发送弹幕', null, httpResponseErrorDetails(pageResponse))
       }
@@ -655,7 +673,7 @@ export class DouyinMessageSender {
         await checkContext()
         this.nextAllowedAt = this.now() + COOLDOWN_MS
         dispatched = true
-      })
+      }, startAuthRev)
 
       const report = (
         value: DouyinMessageOutcome,
@@ -779,11 +797,19 @@ export class DouyinMessageSender {
         messageId: msgId,
       }
     } catch (error) {
-      const confirmedNotDispatched = error && typeof error === 'object' && (error as { dispatched?: unknown }).dispatched === false
+      const errObj = error && typeof error === 'object' ? (error as { code?: unknown; dispatched?: unknown }) : null
+      const confirmedNotDispatched = errObj?.dispatched === false || errObj?.code === 'auth-changed'
+      if (confirmedNotDispatched) {
+        this.nextAllowedAt = previousNextAllowedAt
+      }
       const wasDispatched = dispatched && !confirmedNotDispatched
       return outcome(
         wasDispatched ? 'waiting-user' : 'failed',
-        wasDispatched ? UNCERTAIN : '无法完成抖音发送前检查，未发送弹幕',
+        wasDispatched
+          ? UNCERTAIN
+          : errObj?.code === 'auth-changed'
+            ? '抖音账号状态已变化，已中止发送。未发送弹幕。'
+            : '无法完成抖音发送前检查，未发送弹幕',
         wasDispatched ? this.nextAllowedAt : null,
         error,
       )

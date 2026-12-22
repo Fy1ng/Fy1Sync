@@ -294,18 +294,21 @@ export function createDouyinRoomFeaturesHandler(
 
     let metadata = normalizeMetadata(req.metadata)
     let sessionSignal: AbortSignal | null = null
-    const connectedSession = deps.sessions?.getConnectedSessionByWebRoom(webRoom) ?? null
-    if (!metadata && !Object.hasOwn(req, 'metadata') && connectedSession) {
-      metadata = connectedSession.getConnectedMetadata()
-    }
-    if (!metadata || metadata.webRoom !== webRoom) {
-      return null
-    }
-    if (connectedSession) {
-      const liveMeta = connectedSession.getConnectedMetadata()
-      if (liveMeta && liveMeta.roomId === metadata.roomId) {
-        sessionSignal = connectedSession.getLotterySignal()
+    if (deps.sessions) {
+      const connectedSession = deps.sessions.getConnectedSessionByWebRoom(webRoom)
+      const liveMeta = connectedSession?.getConnectedMetadata() ?? null
+      if (!connectedSession || !liveMeta) {
+        return null
       }
+      if (!metadata && !Object.hasOwn(req, 'metadata')) {
+        metadata = liveMeta
+      }
+      if (!metadata || metadata.webRoom !== webRoom || liveMeta.roomId !== metadata.roomId) {
+        return null
+      }
+      sessionSignal = connectedSession.getLotterySignal()
+    } else if (!metadata || metadata.webRoom !== webRoom) {
+      return null
     }
 
     const combined = sessionSignal ? AbortSignal.any([signal, sessionSignal]) : signal

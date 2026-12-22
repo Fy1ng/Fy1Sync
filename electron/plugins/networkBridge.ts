@@ -231,6 +231,7 @@ export class PluginNetworkBridge {
     authPlatform: string | undefined,
     authEpoch: string | number | undefined,
     douyuAccountId: string | undefined,
+    authCheckOnly?: boolean,
   ): Promise<Record<string, string>> {
     const headers: Record<string, string> = { ...(rawHeaders ?? {}) }
     if (!authPlatform) return headers
@@ -244,6 +245,7 @@ export class PluginNetworkBridge {
       }
     }
     checkEpoch()
+    if (authCheckOnly) return headers
     if (authPlatform === 'twitch') {
       const hasAuth = Object.keys(headers).some(k => k.toLowerCase() === 'authorization')
       if (!hasAuth) {
@@ -297,6 +299,7 @@ export class PluginNetworkBridge {
         input.authPlatform,
         input.authEpoch,
         input.douyuAccountId,
+        input.authCheckOnly,
       )
 
       const bodyBytesInput = toUint8Array(input.body)

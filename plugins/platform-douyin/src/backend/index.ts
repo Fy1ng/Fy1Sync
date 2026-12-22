@@ -37,12 +37,6 @@ interface CachedAuthStatus {
 let activeDisposers: Array<() => void> = []
 let activeSessions: DouyinDanmakuSessionManager | null = null
 let activeSender: DouyinMessageSender | null = null
-let cachedAuthStatus: CachedAuthStatus | null = null
-
-function clearAuthScopedCaches(): void {
-  cachedAuthStatus = null
-  activeSender?.invalidate()
-}
 
 function readAuthChangedPlatform(data: unknown): string | null {
   if (!data || typeof data !== 'object') return null
@@ -60,18 +54,36 @@ export function createDouyinPlatformProvider(
   readonly provider: PluginPlatformProvider
   readonly sessions: DouyinDanmakuSessionManager
   readonly sender: DouyinMessageSender
+  readonly invalidateAuthStatusCache: () => void
+  readonly invalidateAllAuth: () => void
 } {
   const sessions = deps?.sessions ?? new DouyinDanmakuSessionManager({ net: ctx.net, auth: ctx.auth })
   const sender = deps?.sender ?? new DouyinMessageSender({ net: ctx.net, auth: ctx.auth })
   const roomFeaturesHandler = createDouyinRoomFeaturesHandler({ net: ctx.net, sessions })
+
+  let cachedAuthStatus: CachedAuthStatus | null = null
+  let authStatusGeneration = 0
+
+  const invalidateAuthStatusCache = (): void => {
+    authStatusGeneration++
+    cachedAuthStatus = null
+  }
+
+  const invalidateAllAuth = (): void => {
+    invalidateAuthStatusCache()
+    sender.invalidate()
+  }
 
   const getCachedOrFreshStatus = async (): Promise<PluginPlatformAuthStatus> => {
     const now = Date.now()
     if (cachedAuthStatus && now - cachedAuthStatus.fetchedAt < AUTH_STATUS_CACHE_TTL_MS) {
       return cachedAuthStatus.status
     }
+    const gen = authStatusGeneration
     const status = await ctx.auth!.getStatus(DOUYIN_PLATFORM_ID)
-    cachedAuthStatus = { status, fetchedAt: now }
+    if (gen === authStatusGeneration) {
+      cachedAuthStatus = { status, fetchedAt: Date.now() }
+    }
     return status
   }
 
@@ -144,7 +156,8 @@ export function createDouyinPlatformProvider(
         )
       },
       async readFollowing(_req, signal) {
-        clearAuthScopedCaches()
+        // Only invalidate following auth-status cache; NEVER abort an in-flight danmaku send!
+        invalidateAuthStatusCache()
         return readDouyinFollowing({ net: ctx.net, auth: ctx.auth }, signal)
       },
     },
@@ -155,7 +168,7 @@ export function createDouyinPlatformProvider(
     },
   }
 
-  return { provider, sessions, sender }
+  return { provider, sessions, sender, invalidateAuthStatusCache, invalidateAllAuth }
 }
 
 export function activate(ctx: PluginBackendContext): void {
@@ -164,14 +177,14 @@ export function activate(ctx: PluginBackendContext): void {
     throw new Error('当前宿主版本不支持 platform.v1 平台插件注册能力')
   }
 
-  const { provider, sessions, sender } = createDouyinPlatformProvider(ctx)
+  const { provider, sessions, sender, invalidateAllAuth } = createDouyinPlatformProvider(ctx)
   activeSessions = sessions
   activeSender = sender
 
   const unsubAuth = ctx.onHostEvent('auth:changed', (data) => {
     const platform = readAuthChangedPlatform(data)
     if (!platform || platform === DOUYIN_PLATFORM_ID) {
-      clearAuthScopedCaches()
+      invalidateAllAuth()
     }
   })
 
@@ -180,6 +193,7 @@ export function activate(ctx: PluginBackendContext): void {
   activeDisposers = [
     unsubAuth,
     unregPlatform,
+    () => invalidateAllAuth(),
     () => sessions.disposeAll(),
     () => sender.dispose(),
   ]
@@ -199,5 +213,4 @@ export function deactivate(): void {
   activeSessions = null
   activeSender?.dispose()
   activeSender = null
-  cachedAuthStatus = null
 }

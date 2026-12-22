@@ -411,20 +411,32 @@ describe('fy1.platform-douyin Real-Worker Pure-Core Integration', () => {
     const wsOpenRequests: Array<{ url: string; headers?: Readonly<Record<string, string>> }> = []
     let fakeWs: ReturnType<typeof createFakeWebSocket> | null = null
 
+    const emptyLogin = { loggedIn: false, cookieCount: 0, authKeysPresent: [] as string[], expiresAt: null, hasSessionCookies: false }
     const authBridge = new PluginAuthBridge({
-      offlineAuthHandler: {
-        getStatus: (platform) => platform === 'douyin'
-          ? {
-              platform: 'douyin',
-              loggedIn: Boolean(activeCookie),
-              busy: false,
-              revision: authRevision,
-              nickname: activeNickname,
-              uid: activeCookie ? '12345' : undefined,
-            }
-          : null,
-        getCookieHeader: async (platform) => (platform === 'douyin' ? activeCookie : null),
-        getPlatformCredentials: async (platform) => (platform === 'douyin' && activeCookie ? signingMaterial : null),
+      logins: {
+        localLoginStatus: async () => ({
+          youtube: { ...emptyLogin },
+          twitch: { ...emptyLogin },
+          douyu: { ...emptyLogin },
+          bilibili: { ...emptyLogin },
+          huya: { ...emptyLogin },
+          douyin: {
+            loggedIn: Boolean(activeCookie),
+            cookieCount: activeCookie ? 3 : 0,
+            authKeysPresent: activeCookie ? ['sessionid'] : [],
+            ...(activeNickname ? { nickname: activeNickname } : {}),
+            expiresAt: null,
+            hasSessionCookies: Boolean(activeCookie),
+          },
+        }),
+        savedUserId: async (platform) => (platform === 'douyin' && activeCookie ? '12345' : undefined),
+        loginInProgress: () => false,
+        readRevision: (platform) => (platform === 'douyin' ? authRevision : '0'),
+        cookieHeader: async (platform) => (platform === 'douyin' ? (activeCookie ?? '') : ''),
+        twitchAuthorization: async () => '',
+        readHuyaSendCredentials: async () => { throw new Error('unused') },
+        douyinSigningMaterial: async () => (activeCookie ? signingMaterial : null),
+        withYoutubeReadOnlyCookies: async () => { throw new Error('unused') },
       },
     })
 
@@ -903,4 +915,366 @@ describe('fy1.platform-douyin Real-Worker Pure-Core Integration', () => {
       platformHost.dispose()
     }
   }, 35_000)
+
+  it('concurrent FollowingService refresh during send prepare and send receipt phases does NOT abort in-flight danmaku send in real worker', async () => {
+    const userDataDir = makeTempDir('fy1-douyin-conc-')
+    const nowSec = Math.floor(Date.now() / 1000)
+    const loggedInCookie = 'sessionid=int-conc-1; msToken=int-ms-token=; UIFID=int-uifid'
+    const signingMaterial = makeTestSigningMaterial(loggedInCookie, '12345')
+    const emptyLogin = { loggedIn: false, cookieCount: 0, authKeysPresent: [] as string[], expiresAt: null, hasSessionCookies: false }
+
+    const makeDeferred = <T,>() => {
+      let resolve!: (value: T) => void
+      const promise = new Promise<T>((res) => { resolve = res })
+      return { promise, resolve }
+    }
+
+    let pageGate: ReturnType<typeof makeDeferred<void>> | null = makeDeferred<void>()
+    let pageEntered = makeDeferred<void>()
+    let chatGate: ReturnType<typeof makeDeferred<void>> | null = null
+    let chatEntered = makeDeferred<void>()
+    let chatDispatches = 0
+    const seenChatCookies: string[] = []
+
+    const authBridge = new PluginAuthBridge({
+      logins: {
+        localLoginStatus: async () => ({
+          youtube: { ...emptyLogin },
+          twitch: { ...emptyLogin },
+          douyu: { ...emptyLogin },
+          bilibili: { ...emptyLogin },
+          huya: { ...emptyLogin },
+          douyin: { loggedIn: true, cookieCount: 3, authKeysPresent: ['sessionid'], nickname: '并发测试号', expiresAt: null, hasSessionCookies: true },
+        }),
+        savedUserId: async () => '12345',
+        loginInProgress: () => false,
+        readRevision: () => 'rev-1',
+        cookieHeader: async (platform) => (platform === 'douyin' ? loggedInCookie : ''),
+        twitchAuthorization: async () => '',
+        readHuyaSendCredentials: async () => { throw new Error('unused') },
+        douyinSigningMaterial: async () => signingMaterial,
+        withYoutubeReadOnlyCookies: async () => { throw new Error('unused') },
+      },
+    })
+
+    const networkBridge = new PluginNetworkBridge({
+      proxy: resolveConfig({}).proxy,
+      authBridge,
+      offlineNetHandler: async (req): Promise<PluginNetResponse | null> => {
+        if (req.url === DOUYIN_SIGNING_TIME_URL) {
+          return { status: 200, ok: true, url: req.url, headers: { 'bd-ticket-guard-ts': String(nowSec) }, bodyText: '', dispatched: true }
+        }
+        if (req.url === DOUYIN_LOGIN_IDENTITY_URL) {
+          return { status: 200, ok: true, url: req.url, headers: { 'content-type': 'application/json' }, bodyText: JSON.stringify({ status_code: 0, data: { id_str: '12345', nickname: '并发测试号' } }), dispatched: true }
+        }
+        if (req.url === 'https://live.douyin.com/100') {
+          if (pageGate) {
+            pageEntered.resolve()
+            await pageGate.promise
+          }
+          return { status: 200, ok: true, url: req.url, headers: {}, bodyText: makeDouyinSsrPageHtml(nowSec), dispatched: true }
+        }
+        if (req.url.startsWith('https://live.douyin.com/webcast/room/chat/')) {
+          chatDispatches++
+          seenChatCookies.push(req.headers?.Cookie ?? '')
+          if (chatGate) {
+            chatEntered.resolve()
+            await chatGate.promise
+          }
+          return {
+            status: 200,
+            ok: true,
+            url: req.url,
+            headers: { 'content-type': 'application/json' },
+            bodyText: JSON.stringify({
+              status_code: 0,
+              data: { msg_id_str: `900000000000000090${chatDispatches}`, content: '并发纯核弹幕', room_id_str: IDS.roomId },
+            }),
+            dispatched: true,
+          }
+        }
+        if (req.url.startsWith('https://live.douyin.com/webcast/web/feed/follow/')) {
+          return {
+            status: 200,
+            ok: true,
+            url: req.url,
+            headers: { 'content-type': 'application/json' },
+            bodyText: JSON.stringify({
+              status_code: 0,
+              data: {
+                data: [
+                  {
+                    web_rid: '100',
+                    room: {
+                      status: 2,
+                      title: '并发关注直播',
+                      room_view_stats: { display_value: 777 },
+                      owner: { nickname: '集成测试主播' },
+                    },
+                  },
+                ],
+              },
+            }),
+            dispatched: true,
+          }
+        }
+        return null
+      },
+    })
+
+    const socketBridge = new PluginSocketBridge({ authBridge })
+    const toolsBridge = new PluginToolsBridge({ authBridge })
+    const platformHost = new PlatformHostRouter({ builtinPlatformsEnabled: false, networkBridge, toolsBridge })
+    const manager = new PluginManager({
+      userDataDir,
+      workerEntryPath: builtWorkerPath,
+      platformHost,
+      networkBridge,
+      socketBridge,
+      authBridge,
+      toolsBridge,
+      builtinPlatformsEnabled: false,
+      forkWorker: (entry) => forkRealPluginWorker(entry),
+    })
+    const followingService = new FollowingService({ platformHost, builtinPlatformsEnabled: false })
+
+    try {
+      await manager.start()
+      await manager.loadDevDirectory(builtDouyinDir)
+
+      // (a) Refresh following during send prepare phase (holding room page fetch).
+      const sendPrepare = platformHost.callDanmakuSend('douyin', 'danmakuSend.send', {
+        room: 'douyin:100',
+        text: '并发纯核弹幕',
+        expectedUid: '12345',
+      })
+      await pageEntered.promise
+      const fol1 = await followingService.read({ platform: 'douyin', refresh: true }, 1)
+      expect(fol1.channels).toHaveLength(1)
+      pageGate.resolve()
+      pageGate = null
+
+      expect(await sendPrepare).toMatchObject({
+        handled: true,
+        ok: true,
+        value: { status: 'accepted', messageId: '9000000000000000901' },
+      })
+      expect(chatDispatches).toBe(1)
+      expect(seenChatCookies[0]).toContain('bd-web-sign-page-guard=')
+
+      // Reset plugin worker instance cleanly so sender cooldown starts fresh without sleeping 5s.
+      await manager.setEnabled('fy1.platform-douyin', false)
+      await manager.setEnabled('fy1.platform-douyin', true)
+
+      // (b) Refresh following while send is awaiting /webcast/room/chat/ receipt.
+      chatGate = makeDeferred<void>()
+      chatEntered = makeDeferred<void>()
+      const sendReceipt = platformHost.callDanmakuSend('douyin', 'danmakuSend.send', {
+        room: 'douyin:100',
+        text: '并发纯核弹幕',
+        expectedUid: '12345',
+      })
+      await chatEntered.promise
+      const fol2 = await followingService.read({ platform: 'douyin', refresh: true }, 1)
+      expect(fol2.channels).toHaveLength(1)
+      chatGate.resolve()
+      chatGate = null
+
+      expect(await sendReceipt).toMatchObject({
+        handled: true,
+        ok: true,
+        value: { status: 'accepted', messageId: '9000000000000000902' },
+      })
+      expect(chatDispatches).toBe(2)
+      expect(seenChatCookies[1]).toContain('bd-web-sign-page-guard=')
+    } finally {
+      followingService.dispose()
+      await manager.dispose()
+      networkBridge.dispose()
+      socketBridge.dispose()
+      authBridge.dispose()
+      platformHost.dispose()
+    }
+  }, 30_000)
+
+  it('closes TOCTOU window via authCheckOnly when auth revision flips or login becomes busy after last getStatus and before chat dispatch', async () => {
+    const userDataDir = makeTempDir('fy1-douyin-toctou-')
+    const nowSec = Math.floor(Date.now() / 1000)
+    const loggedInCookie = 'sessionid=int-toctou-1; msToken=int-ms-token=; UIFID=int-uifid'
+    const signingMaterial = makeTestSigningMaterial(loggedInCookie, '12345')
+    const emptyLogin = { loggedIn: false, cookieCount: 0, authKeysPresent: [] as string[], expiresAt: null, hasSessionCookies: false }
+
+    let authRevision = 'rev-1'
+    let loginBusy = false
+    let armedMode: 'none' | 'flip-revision' | 'set-busy' = 'none'
+    let statusCallsAfterSendCookie = 0
+    let armedForSend = false
+    let toctouTriggeredCount = 0
+    let chatDispatches = 0
+    const seenChatCookies: string[] = []
+
+    const authBridge = new PluginAuthBridge({
+      logins: {
+        localLoginStatus: async () => {
+          if (armedForSend && armedMode !== 'none') {
+            statusCallsAfterSendCookie++
+            // Inside send(), after cookieHeader(SEND_URL), there are 3 auth.getStatus() checks:
+            // (1) post-cookie checkContext, (2) pre-request checkContext, (3) beforeDispatch checkContext.
+            // Because PluginAuthBridge.getStatus snapshots revision & busy BEFORE awaiting localLoginStatus(),
+            // flipping revision/busy on the 3rd call lets beforeDispatch pass with old state, opening the exact
+            // TOCTOU window right before worker invokes net.request('/webcast/room/chat/')!
+            if (statusCallsAfterSendCookie === 3) {
+              toctouTriggeredCount++
+              if (armedMode === 'flip-revision') {
+                authRevision = 'rev-2'
+              } else if (armedMode === 'set-busy') {
+                loginBusy = true
+              }
+              armedForSend = false
+            }
+          }
+          return {
+            youtube: { ...emptyLogin },
+            twitch: { ...emptyLogin },
+            douyu: { ...emptyLogin },
+            bilibili: { ...emptyLogin },
+            huya: { ...emptyLogin },
+            douyin: { loggedIn: true, cookieCount: 3, authKeysPresent: ['sessionid'], nickname: 'TOCTOU测试号', expiresAt: null, hasSessionCookies: true },
+          }
+        },
+        savedUserId: async () => '12345',
+        loginInProgress: (platform) => (platform === 'douyin' ? loginBusy : false),
+        readRevision: (platform) => (platform === 'douyin' ? authRevision : '0'),
+        cookieHeader: async (platform, url) => {
+          if (platform !== 'douyin') return ''
+          if (url === 'https://live.douyin.com/webcast/room/chat/' && armedMode !== 'none') {
+            armedForSend = true
+            statusCallsAfterSendCookie = 0
+          }
+          return loggedInCookie
+        },
+        twitchAuthorization: async () => '',
+        readHuyaSendCredentials: async () => { throw new Error('unused') },
+        douyinSigningMaterial: async () => signingMaterial,
+        withYoutubeReadOnlyCookies: async () => { throw new Error('unused') },
+      },
+    })
+
+    const networkBridge = new PluginNetworkBridge({
+      proxy: resolveConfig({}).proxy,
+      authBridge,
+      offlineNetHandler: async (req): Promise<PluginNetResponse | null> => {
+        if (req.url === DOUYIN_SIGNING_TIME_URL) {
+          return { status: 200, ok: true, url: req.url, headers: { 'bd-ticket-guard-ts': String(nowSec) }, bodyText: '', dispatched: true }
+        }
+        if (req.url === DOUYIN_LOGIN_IDENTITY_URL) {
+          return { status: 200, ok: true, url: req.url, headers: { 'content-type': 'application/json' }, bodyText: JSON.stringify({ status_code: 0, data: { id_str: '12345', nickname: 'TOCTOU测试号' } }), dispatched: true }
+        }
+        if (req.url === 'https://live.douyin.com/100') {
+          return { status: 200, ok: true, url: req.url, headers: {}, bodyText: makeDouyinSsrPageHtml(nowSec), dispatched: true }
+        }
+        if (req.url.startsWith('https://live.douyin.com/webcast/room/chat/')) {
+          chatDispatches++
+          seenChatCookies.push(req.headers?.Cookie ?? '')
+          return {
+            status: 200,
+            ok: true,
+            url: req.url,
+            headers: { 'content-type': 'application/json' },
+            bodyText: JSON.stringify({
+              status_code: 0,
+              data: { msg_id_str: '9000000000000000950', content: '有效发送验证', room_id_str: IDS.roomId },
+            }),
+            dispatched: true,
+          }
+        }
+        return null
+      },
+    })
+
+    const socketBridge = new PluginSocketBridge({ authBridge })
+    const toolsBridge = new PluginToolsBridge({ authBridge })
+    const platformHost = new PlatformHostRouter({ builtinPlatformsEnabled: false, networkBridge, toolsBridge })
+    const manager = new PluginManager({
+      userDataDir,
+      workerEntryPath: builtWorkerPath,
+      platformHost,
+      networkBridge,
+      socketBridge,
+      authBridge,
+      toolsBridge,
+      builtinPlatformsEnabled: false,
+      forkWorker: (entry) => forkRealPluginWorker(entry),
+    })
+
+    try {
+      await manager.start()
+      await manager.loadDevDirectory(builtDouyinDir)
+
+      // Case 1: Auth revision flips strictly between beforeDispatch's getStatus and chat net.request (NO auth:changed event emitted!).
+      armedMode = 'flip-revision'
+      const revFlipOutcome = await platformHost.callDanmakuSend('douyin', 'danmakuSend.send', {
+        room: 'douyin:100',
+        text: '修订号竞态拦截',
+        expectedUid: '12345',
+      })
+      expect(toctouTriggeredCount).toBe(1)
+      expect(chatDispatches).toBe(0)
+      expect(revFlipOutcome).toMatchObject({
+        handled: true,
+        ok: true,
+        value: { status: 'failed', nextAllowedAt: null },
+      })
+      if (revFlipOutcome.handled && revFlipOutcome.ok) {
+        const msg = (revFlipOutcome.value as { message: string }).message
+        expect(msg).toContain('账号状态已变化')
+        expect(msg).toContain('未发送弹幕')
+        expect(msg).not.toContain('不要重复发送')
+      }
+
+      // Case 2: Login turns busy strictly between beforeDispatch's getStatus and chat net.request (NO auth:changed event emitted!).
+      armedMode = 'set-busy'
+      const busyOutcome = await platformHost.callDanmakuSend('douyin', 'danmakuSend.send', {
+        room: 'douyin:100',
+        text: '登录忙碌竞态拦截',
+        expectedUid: '12345',
+      })
+      expect(toctouTriggeredCount).toBe(2)
+      expect(chatDispatches).toBe(0)
+      expect(busyOutcome).toMatchObject({
+        handled: true,
+        ok: true,
+        value: { status: 'failed', nextAllowedAt: null },
+      })
+      if (busyOutcome.handled && busyOutcome.ok) {
+        const msg = (busyOutcome.value as { message: string }).message
+        expect(msg).toContain('账号状态已变化')
+        expect(msg).toContain('未发送弹幕')
+        expect(msg).not.toContain('不要重复发送')
+      }
+
+      // Case 3: Once login is idle again and stable, immediate send succeeds (proving prior pre-dispatch rejections did NOT lock cooldown!)
+      // AND signed `bd-web-sign-page-guard=` cookie header is preserved intact through authCheckOnly!
+      loginBusy = false
+      armedMode = 'none'
+      const validOutcome = await platformHost.callDanmakuSend('douyin', 'danmakuSend.send', {
+        room: 'douyin:100',
+        text: '有效发送验证',
+        expectedUid: '12345',
+      })
+      expect(validOutcome).toMatchObject({
+        handled: true,
+        ok: true,
+        value: { status: 'accepted', messageId: '9000000000000000950' },
+      })
+      expect(chatDispatches).toBe(1)
+      expect(seenChatCookies[0]).toContain('bd-web-sign-page-guard=')
+    } finally {
+      await manager.dispose()
+      networkBridge.dispose()
+      socketBridge.dispose()
+      authBridge.dispose()
+      platformHost.dispose()
+    }
+  }, 30_000)
 })

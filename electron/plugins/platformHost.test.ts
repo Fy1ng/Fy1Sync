@@ -3289,4 +3289,110 @@ export function activate(ctx) {
       await manager.dispose()
     }
   }, 20_000)
+
+  it('PluginNetworkBridge authCheckOnly enforces non-busy and revision match without overwriting custom signed Cookie headers', async () => {
+    let douyinRev = 'rev-1'
+    let douyinBusy = false
+    const emptyLogin = { loggedIn: false, cookieCount: 0, authKeysPresent: [] as string[], expiresAt: null, hasSessionCookies: false }
+    const authBridge = new PluginAuthBridge({
+      logins: {
+        localLoginStatus: async () => ({
+          youtube: { ...emptyLogin },
+          twitch: { ...emptyLogin },
+          douyu: { ...emptyLogin },
+          bilibili: { ...emptyLogin },
+          huya: { ...emptyLogin },
+          douyin: { loggedIn: true, cookieCount: 2, authKeysPresent: ['sessionid'], expiresAt: null, hasSessionCookies: true },
+        }),
+        loginInProgress: (platform) => (platform === 'douyin' ? douyinBusy : false),
+        readRevision: (platform) => (platform === 'douyin' ? douyinRev : '0'),
+        cookieHeader: async () => 'sessionid=bridge-default-cookie',
+        twitchAuthorization: async () => '',
+        readHuyaSendCredentials: async () => { throw new Error('unused') },
+        douyinSigningMaterial: async () => { throw new Error('unused') },
+        withYoutubeReadOnlyCookies: async () => { throw new Error('unused') },
+      },
+    })
+
+    const dispatchedRequests: Array<{ url: string; headers?: Readonly<Record<string, string>> }> = []
+    const networkBridge = new PluginNetworkBridge({
+      proxy: resolveConfig({}).proxy,
+      authBridge,
+      offlineNetHandler: async (req) => {
+        dispatchedRequests.push({ url: req.url, headers: req.headers })
+        return {
+          status: 200,
+          ok: true,
+          url: req.url,
+          headers: {},
+          bodyText: 'ok',
+          dispatched: true,
+        }
+      },
+    })
+
+    try {
+      const signedCookie = 'sessionid=base-session; bd-web-sign-page-guard=SYNTHETIC_SIGNED_GUARD'
+      const okRes = await networkBridge.request('fy1.platform-douyin:1', 1, {
+        url: 'https://live.douyin.com/webcast/room/chat/?room_id=1',
+        method: 'GET',
+        platform: 'douyin',
+        authPlatform: 'douyin',
+        authEpoch: 'rev-1',
+        authCheckOnly: true,
+        headers: {
+          Cookie: signedCookie,
+          'bd-ticket-guard-version': '2',
+        },
+      })
+      expect(okRes.status).toBe(200)
+      expect(dispatchedRequests).toHaveLength(1)
+      expect(dispatchedRequests[0]?.headers?.Cookie).toBe(signedCookie)
+      expect(dispatchedRequests[0]?.headers?.cookie).toBeUndefined()
+      expect(dispatchedRequests[0]?.headers?.['bd-ticket-guard-version']).toBe('2')
+
+      // Control check: default mode (without authCheckOnly) still injects authBridge cookies.
+      await networkBridge.request('fy1.platform-douyin:1', 1, {
+        url: 'https://live.douyin.com/webcast/web/feed/follow/',
+        method: 'GET',
+        platform: 'douyin',
+        authPlatform: 'douyin',
+        authEpoch: 'rev-1',
+        headers: { Cookie: signedCookie },
+      })
+      expect(dispatchedRequests).toHaveLength(2)
+      expect(dispatchedRequests[1]?.headers?.cookie).toBe('sessionid=bridge-default-cookie')
+      expect(dispatchedRequests[1]?.headers?.Cookie).toBeUndefined()
+
+      // Revision mismatch -> rejects pre-dispatch with auth-changed & dispatched:false, 0 upstream requests.
+      douyinRev = 'rev-2'
+      await expect(networkBridge.request('fy1.platform-douyin:1', 1, {
+        url: 'https://live.douyin.com/webcast/room/chat/?room_id=2',
+        method: 'GET',
+        platform: 'douyin',
+        authPlatform: 'douyin',
+        authEpoch: 'rev-1',
+        authCheckOnly: true,
+        headers: { Cookie: signedCookie },
+      })).rejects.toMatchObject({ code: 'auth-changed', dispatched: false })
+      expect(dispatchedRequests).toHaveLength(2)
+
+      // Busy login state -> rejects pre-dispatch with auth-changed & dispatched:false, 0 upstream requests.
+      douyinRev = 'rev-1'
+      douyinBusy = true
+      await expect(networkBridge.request('fy1.platform-douyin:1', 1, {
+        url: 'https://live.douyin.com/webcast/room/chat/?room_id=3',
+        method: 'GET',
+        platform: 'douyin',
+        authPlatform: 'douyin',
+        authEpoch: 'rev-1',
+        authCheckOnly: true,
+        headers: { Cookie: signedCookie },
+      })).rejects.toMatchObject({ code: 'auth-changed', dispatched: false })
+      expect(dispatchedRequests).toHaveLength(2)
+    } finally {
+      networkBridge.dispose()
+      authBridge.dispose()
+    }
+  })
 })
