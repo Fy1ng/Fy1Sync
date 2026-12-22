@@ -52,11 +52,10 @@ function resolveValueClass(item: DouyuInventoryItem): PluginGiftValueClass {
   if (item.valueClass === 'verified-free' || item.valueClass === 'valuable' || item.valueClass === 'unknown') {
     return item.valueClass
   }
-  // Fail-closed fallback if a fixture omits `valueClass`: never treat unknown pricing as free.
+  // Fail-closed fallback if a fixture omits `valueClass`: honor Douyu's explicit isValuable flag when no paid currency exists.
   if (item.isValuable === true) return 'valuable'
   if (item.unitValue !== null && item.unitValue.amountMinor > 0) return 'valuable'
-  if (item.rawPrice !== null && item.rawPrice > 0) return 'valuable'
-  if (item.isValuable === false && item.unitValue === null && item.rawPrice === 0) return 'verified-free'
+  if (item.isValuable === false && item.unitValue === null) return 'verified-free'
   return 'unknown'
 }
 

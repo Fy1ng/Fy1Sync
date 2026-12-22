@@ -7,7 +7,6 @@ import type { DouyuGiftCurrency, DouyuGiftMoney, DouyuInventoryItem, DouyuInvent
 const MAX_SECONDS = 253_402_300_799
 const DEFAULT_DOUYU_GIFT_PIC_PREFIX = 'https://gfs-op.douyucdn.cn/dygift'
 const DOUYU_ICON_HOSTS = ['*.douyucdn.cn', '*.douyucdn2.cn', '*.douyu.com']
-const VERIFIED_FREE_GLOWSTICK_IDS = new Set(['268', '2358'])
 const MESSAGES = {
   'invalid-arguments': '背包查询参数无效',
   'invalid-data': '斗鱼背包数据无法完整核对，请重新读取',
@@ -88,19 +87,21 @@ export function normalizeDouyuIconUrl(raw: unknown, prefix?: unknown): string | 
   if (cleaned.startsWith('//')) {
     candidate = `https:${cleaned}`
   } else if (!/^https?:\/\//i.test(cleaned)) {
-    const cleanPrefix = typeof prefix === 'string'
+    const rawPrefix = typeof prefix === 'string'
       ? prefix.replace(/[\x00-\x1f\x7f-\x9f]/g, '').trim().replace(/\/+$/, '')
       : ''
-    const base = /^https:\/\/[^/?#]+/i.test(cleanPrefix) ? cleanPrefix : DEFAULT_DOUYU_GIFT_PIC_PREFIX
+    const cleanPrefix = rawPrefix.startsWith('//') ? `https:${rawPrefix}` : rawPrefix
+    const base = /^https?:\/\/[^/?#]+/i.test(cleanPrefix) ? cleanPrefix : DEFAULT_DOUYU_GIFT_PIC_PREFIX
     candidate = `${base}/${cleaned.replace(/^\/+/, '')}`
   }
   if (candidate.length > 512) return null
   try {
     const parsed = new URL(candidate)
-    if (parsed.protocol !== 'https:' || parsed.username || parsed.password || parsed.port !== '' || parsed.hash) {
+    if (!['https:', 'http:'].includes(parsed.protocol) || parsed.username || parsed.password || parsed.port !== '' || parsed.hash) {
       return null
     }
     if (!hostAllowed(parsed.hostname.toLowerCase(), DOUYU_ICON_HOSTS)) return null
+    parsed.protocol = 'https:'
     return parsed.href
   } catch {
     return null
@@ -108,11 +109,12 @@ export function normalizeDouyuIconUrl(raw: unknown, prefix?: unknown): string | 
 }
 
 /**
- * Strict 3-state economic classification for Douyu backpack props:
- * - `valuable`: explicitly marked valuable OR positive typed currency value (YUCHI / YUWAN).
- * - `verified-free`: explicitly non-valuable, zero typed currency value, AND either `rawPrice === 0`
- *   or verified official free glowstick prop (`268`/`2358` with name containing `荧光棒` and no positive price).
- * - `unknown`: everything else (including untyped positive `rawPrice` or missing `price` on unknown props),
+ * 3-state economic classification for Douyu backpack props:
+ * - `valuable`: explicitly marked `isValuable === 1` OR positive typed currency value (`YUCHI` / `YUWAN`).
+ * - `verified-free`: explicitly marked `isValuable === 0`, no `priceType` currency field, zero typed currency value,
+ *   and `price` is either absent or a valid non-negative integer (Douyu's backpack API returns `isValuable: 0` with a
+ *   bare display/intimacy reference `price` such as `10` for free glowsticks and event props).
+ * - `unknown`: missing/ambiguous `isValuable`, present `priceType` without valid paid pricing, or malformed `price`,
  *   which MUST always require explicit confirmation and is NEVER eligible for direct quick-send.
  */
 export function classifyDouyuInventoryValue(input: {
@@ -127,16 +129,8 @@ export function classifyDouyuInventoryValue(input: {
   if (input.isValuable === true) return 'valuable'
   if (input.unitValue !== null && input.unitValue.amountMinor > 0) return 'valuable'
   if (input.isValuable !== false) return 'unknown'
-  if (input.rawPrice === 0) return 'verified-free'
-  if (
-    !input.pricePresent
-    && !input.hasCurrency
-    && input.rawPrice === null
-    && VERIFIED_FREE_GLOWSTICK_IDS.has(input.propId)
-    && input.name.includes('荧光棒')
-  ) {
-    return 'verified-free'
-  }
+  if (input.hasCurrency) return 'unknown'
+  if (!input.pricePresent || input.rawPrice !== null) return 'verified-free'
   return 'unknown'
 }
 
@@ -146,9 +140,26 @@ export function inventoryTransactionIdentity(item: DouyuInventoryItem): Omit<Dou
   return core
 }
 
+function pickPropPicOriginUrl(raw: unknown, prefix: unknown): string | null {
+  if (!Array.isArray(raw)) return null
+  let fallback: string | null = null
+  for (const entry of raw) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue
+    const rec = entry as Record<string, unknown>
+    const resolved = normalizeDouyuIconUrl(rec.src, prefix)
+    if (!resolved) continue
+    const mime = typeof rec.type === 'string' ? rec.type.toLowerCase() : ''
+    if (mime === 'image/webp' || mime === 'image/png') return resolved
+    fallback ??= resolved
+  }
+  return fallback
+}
+
 function pickBackpackIconUrl(item: Record<string, unknown>, payloadPrefix: unknown): string | null {
   const prefix = item.picUrlPrefix ?? payloadPrefix
-  for (const key of ['himg', 'pic', 'pcIcon', 'pc_icon', 'icon', 'small_pic', 'bimg', 'cimg', 'mimg']) {
+  const fromOrigin = pickPropPicOriginUrl(item.propPicOrigin, prefix)
+  if (fromOrigin) return fromOrigin
+  for (const key of ['propPic', 'webIcon', 'himg', 'pic', 'pcIcon', 'pc_icon', 'icon', 'small_pic', 'bimg', 'cimg', 'mimg']) {
     const resolved = normalizeDouyuIconUrl(item[key], prefix)
     if (resolved) return resolved
   }

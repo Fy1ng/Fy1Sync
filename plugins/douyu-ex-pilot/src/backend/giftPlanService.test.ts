@@ -419,11 +419,11 @@ describe('verified-free quickSendFree, iconUrl invariance, context invalidation,
     expect(h.service.executionState()).toMatchObject({ status: 'completed', room: '100' })
   })
 
-  it('refuses quickSendFree for valuable, unknown-priced, and non-batch multi-unit props', async () => {
+  it('refuses quickSendFree for valuable, currency-tagged/malformed, and non-batch multi-unit props while allowing Douyu isValuable=0 free props', async () => {
     const h = harness()
     h.state.items.set('268', prop(268, 5, { isValuable: 1, price: 0 }))
-    h.state.items.set('269', prop(269, 5, { isValuable: 0, price: 600, priceType: undefined }))
-    h.state.items.set('270', prop(270, 5, { isValuable: 0, price: 0, batchInfo: {} }))
+    h.state.items.set('269', prop(269, 5, { isValuable: 0, price: 600, priceType: 'YUWAN' }))
+    h.state.items.set('270', prop(270, 5, { isValuable: 0, price: 10, priceType: undefined, batchInfo: {} }))
     h.state.items.set('2358', prop(2358, 5, { name: '粉丝荧光棒', isValuable: 0, price: 0.5, priceType: undefined }))
 
     await expect(h.service.quickSendFree('default', { room: '100', propId: '268', quantity: 1 })).resolves.toMatchObject({ status: 'failed', reason: 'requires-confirm', submittedQuantity: 0 })
@@ -432,7 +432,7 @@ describe('verified-free quickSendFree, iconUrl invariance, context invalidation,
     await expect(h.service.quickSendFree('default', { room: '100', propId: '2358', quantity: 1 })).resolves.toMatchObject({ status: 'failed', reason: 'requires-confirm', submittedQuantity: 0 })
     expect(h.donateInventory).not.toHaveBeenCalled()
 
-    // Single-unit non-batch verified-free is allowed.
+    // Single-unit non-batch isValuable=0 prop with bare reference price is verified-free and allowed.
     const single = await h.service.quickSendFree('default', { room: '100', propId: '270', quantity: 1 })
     expect(single).toMatchObject({ status: 'completed', confirmedQuantity: 1 })
   })

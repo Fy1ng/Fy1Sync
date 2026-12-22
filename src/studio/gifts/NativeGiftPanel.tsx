@@ -1089,7 +1089,7 @@ export function NativeGiftPanel({
                           ? '免费'
                           : item.valueClass === 'valuable'
                             ? (item.unitValueLabel || '有价')
-                            : '待核对'
+                            : '需确认'
                         const topLeft = item.expireSoon
                           ? (item.expireLabel || '将到期')
                           : (item.expireLabel && item.expireLabel !== '永久' && item.expireLabel !== '未知' ? item.expireLabel : null)
@@ -1250,7 +1250,7 @@ export function NativeGiftPanel({
                               ? '有价 · 需确认'
                               : !selectedBackpackItem.batchSupported && (parsedQty ?? 1) > 1
                                 ? '逐个送 · 需确认'
-                                : '待核对 · 需确认'}
+                                : '需确认'}
                         </span>
                       ) : (
                         <span className="ngp-sel-badge is-paid">需确认</span>

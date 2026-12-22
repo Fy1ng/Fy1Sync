@@ -74,26 +74,27 @@ describe('complete inventory metadata without invented precision or currency', (
     expect(JSON.stringify(inventorySnapshot('default', '100', NOW, items))).not.toMatch(/SYNTHETIC_PRIVATE|"uid"|"token"/)
   })
 
-  it('classifies valueClass strictly into verified-free, valuable, and unknown (fail-closed)', () => {
-    const [verifiedFree, unknownPriced, unknownMissing, valuableFlag, valuableYuwan] = parseDouyuInventory({
+  it('classifies valueClass by Douyu isValuable & currency contract while keeping malformed or currency-tagged items fail-closed', () => {
+    const [verifiedZero, verifiedRefPrice, verifiedMissingPrice, valuableFlag, valuableYuwan, unknownMissingValuable] = parseDouyuInventory({
       list: [
         prop({ id: 268, name: '粉丝荧光棒', isValuable: 0, price: 0, priceType: undefined }),
-        prop({ id: 269, name: '未标币种道具', isValuable: 0, price: 600, priceType: undefined }),
-        prop({ id: 270, name: '缺失价格道具', isValuable: 0, price: undefined, priceType: undefined }),
+        prop({ id: 269, name: '粉丝荧光棒', isValuable: 0, price: 10, priceType: undefined }),
+        prop({ id: 270, name: '活动免费道具', isValuable: 0, price: undefined, priceType: undefined }),
         prop({ id: 271, name: '贵重道具', isValuable: 1, price: 0 }),
         prop({ id: 272, name: '鱼丸估值道具', isValuable: 0, price: 100, priceType: 'YUWAN' }),
+        prop({ id: 273, name: '缺少有价标记道具', isValuable: undefined, price: 0, priceType: undefined }),
       ],
     }, NOW)
-    expect(verifiedFree?.valueClass).toBe('verified-free')
-    expect(unknownPriced?.valueClass).toBe('unknown')
-    expect(unknownMissing?.valueClass).toBe('unknown')
+    expect(verifiedZero?.valueClass).toBe('verified-free')
+    expect(verifiedRefPrice?.valueClass).toBe('verified-free')
+    expect(verifiedMissingPrice?.valueClass).toBe('verified-free')
     expect(valuableFlag?.valueClass).toBe('valuable')
     expect(valuableYuwan?.valueClass).toBe('valuable')
+    expect(unknownMissingValuable?.valueClass).toBe('unknown')
 
-    // Malformed / fractional / out-of-range prices or any present priceType on glowstick IDs (268/2358) must NEVER degrade into verified-free.
-    const [absentGlow, fractionalNum, fractionalStr, overflowPrice, badStr, currencyOnly, paddedCurrency, unknownCurrency] = parseDouyuInventory({
+    // Malformed / fractional / out-of-range prices or any present priceType must NEVER degrade into verified-free.
+    const [fractionalNum, fractionalStr, overflowPrice, badStr, currencyOnly, paddedCurrency, unknownCurrency] = parseDouyuInventory({
       list: [
-        prop({ id: 268, name: '粉丝荧光棒', isValuable: 0, price: undefined, priceType: undefined }),
         prop({ id: 2358, name: '粉丝荧光棒', isValuable: 0, price: 0.5, priceType: undefined }),
         prop({ id: 269, name: '粉丝荧光棒', isValuable: 0, price: '0.5', priceType: undefined }),
         prop({ id: 270, name: '粉丝荧光棒', isValuable: 0, price: Number.MAX_SAFE_INTEGER + 100, priceType: undefined }),
@@ -103,7 +104,6 @@ describe('complete inventory metadata without invented precision or currency', (
         prop({ id: 274, name: '粉丝荧光棒', isValuable: 0, price: undefined, priceType: 'OTHER' }),
       ],
     }, NOW)
-    expect(absentGlow?.valueClass).toBe('verified-free')
     expect(fractionalNum?.valueClass).toBe('unknown')
     expect(fractionalStr?.valueClass).toBe('unknown')
     expect(overflowPrice?.valueClass).toBe('unknown')
@@ -113,17 +113,34 @@ describe('complete inventory metadata without invented precision or currency', (
     expect(unknownCurrency?.valueClass).toBe('unknown')
   })
 
-  it('normalizes trusted Douyu icon URLs and drops untrusted or malformed icon URLs cleanly', () => {
-    const [relative, absolute, evil] = parseDouyuInventory({
+  it('normalizes live Douyu backpack icon fields (propPicOrigin, propPic + picUrlPrefix, webIcon, http upgrade) and drops untrusted URLs', () => {
+    const [originWebp, propPicRel, httpUpgrade, webIcon, relativeHimg, absolutePcIcon, evil] = parseDouyuInventory({
       picUrlPrefix: 'https://gfs-op.douyucdn.cn/dygift',
       list: [
+        prop({
+          id: 268,
+          name: '粉丝荧光棒',
+          picUrlPrefix: 'https://gfs-op.douyucdn.cn/dygift',
+          propPic: '/2019/05/30/fallback.png',
+          propPicOrigin: [
+            { type: 'image/gif', src: 'https://gfs-op.douyucdn.cn/dygift/2019/05/30/anim.gif' },
+            { type: 'image/webp', src: '/2019/05/30/glowstick.png/fmtwebp_rs144' },
+          ],
+        }),
+        prop({ id: 300, picUrlPrefix: 'https://gfs-op.douyucdn.cn/dygift/', propPic: '/2026/01/prop.png' }),
+        prop({ id: 304, propPic: 'http://gfs-op.douyucdn.cn/dygift/2026/01/http-icon.png' }),
+        prop({ id: 305, webIcon: '//sta-op.douyucdn.cn/dygift/rights.png' }),
         prop({ id: 301, himg: '/2026/glowstick.png' }),
         prop({ id: 302, pcIcon: 'https://sta-op.douyucdn.cn/dygift/card.webp' }),
-        prop({ id: 303, himg: 'http://evil.example/x.png', pcIcon: 'https://evil.example/y.png' }),
+        prop({ id: 303, propPic: 'https://evil.example/a.png', himg: 'http://evil.example/x.png', pcIcon: 'https://evil.example/y.png' }),
       ],
     }, NOW)
-    expect(relative?.iconUrl).toBe('https://gfs-op.douyucdn.cn/dygift/2026/glowstick.png')
-    expect(absolute?.iconUrl).toBe('https://sta-op.douyucdn.cn/dygift/card.webp')
+    expect(originWebp?.iconUrl).toBe('https://gfs-op.douyucdn.cn/dygift/2019/05/30/glowstick.png/fmtwebp_rs144')
+    expect(propPicRel?.iconUrl).toBe('https://gfs-op.douyucdn.cn/dygift/2026/01/prop.png')
+    expect(httpUpgrade?.iconUrl).toBe('https://gfs-op.douyucdn.cn/dygift/2026/01/http-icon.png')
+    expect(webIcon?.iconUrl).toBe('https://sta-op.douyucdn.cn/dygift/rights.png')
+    expect(relativeHimg?.iconUrl).toBe('https://gfs-op.douyucdn.cn/dygift/2026/glowstick.png')
+    expect(absolutePcIcon?.iconUrl).toBe('https://sta-op.douyucdn.cn/dygift/card.webp')
     expect(evil?.iconUrl).toBeNull()
   })
 })
