@@ -439,6 +439,7 @@ export class PluginNetworkBridge {
         ...(requestBody !== undefined ? { body: requestBody } : {}),
         signal: controller.signal,
         network,
+        ...(input.redirect === 'manual' ? { manualRedirect: true } : {}),
         ...(beforeRequest ? { beforeRequest } : {}),
         ...(mediaAccess ? { mediaAccess } : {}),
         ...(this.deps.fetchImpl ? { fetchImpl: this.deps.fetchImpl } : {}),

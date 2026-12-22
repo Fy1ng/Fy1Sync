@@ -11,6 +11,7 @@
 import type {
   DouyuWriteLeaseAcquireResult,
   DouyuWriteLeaseContext,
+  PluginBackendContext,
   PluginNetRequest,
   PluginNetResponse,
   PluginNetSocketHandle,
@@ -57,6 +58,15 @@ const MAX_COLOR_PALETTES = 128
 const COLOR_PALETTE_CACHE_MS = 120_000
 const DEFAULT_TIMEOUT_MS = 15_000
 const DEFAULT_COLOR_INSPECT_FALLBACK_MS = 2_500
+const PERSISTED_COLORS_FILE = 'danmaku-colors.json'
+const MAX_PERSISTED_ACCOUNTS = 32
+const MAX_PERSISTED_ROOMS_PER_ACCOUNT = 256
+const DOUYU_UID_RE = /^[1-9][0-9]{0,19}$/
+
+interface PersistedColorStore {
+  readonly version: 1
+  readonly colors: Record<string, Record<string, number>>
+}
 
 export interface DouyuMessageInput {
   readonly accountId: string
@@ -146,7 +156,9 @@ export interface DouyuDanmakuSenderDeps {
     request(input: PluginNetRequest, signal?: AbortSignal): Promise<PluginNetResponse>
     openSocket(input: PluginNetSocketRequest): Promise<PluginNetSocketHandle>
   }
+  readonly storage?: Pick<PluginBackendContext['storage'], 'readJson' | 'writeJson'>
   readonly getAccountsSnapshot: () => Promise<{ readonly accountEpoch: number; readonly snapshot: DouyuAccountsSnapshot }>
+  readonly isAccountReady?: (accountId: string) => Promise<{ readonly ready: boolean; readonly accountEpoch: number }>
   readonly getCookieHeader: (accountId: string, url: string) => Promise<string | null>
   readonly acquireWriteLease: (context: DouyuWriteLeaseContext, signal?: AbortSignal) => Promise<DouyuWriteLeaseAcquireResult>
   readonly cancelWriteLease: (operationId: string) => Promise<{ readonly cancelled: boolean; readonly submitted: boolean }>
@@ -316,7 +328,10 @@ export class DouyuPluginDanmakuSender {
   private readonly accountRevisions = new Map<string, number>()
   private readonly colorPalettes = new Map<string, { accountId: string; revision: number; expiresAt: number; palette: DouyuDanmakuColorPalette }>()
   private readonly inFlightColors = new Map<string, Promise<DouyuDanmakuColorPalette>>()
-  private readonly selectedColors = new Map<string, number>()
+  private readonly persistedColors = new Map<string, Map<string, number>>()
+  private readonly knownAccountUids = new Map<string, string>()
+  private colorsLoadPromise: Promise<void> | null = null
+  private persistQueue: Promise<void> = Promise.resolve()
   private lastCst = 0
   private disposed = false
 
@@ -351,12 +366,24 @@ export class DouyuPluginDanmakuSender {
     for (const [key, entry] of this.colorPalettes) {
       if (entry.accountId === accountId) this.colorPalettes.delete(key)
     }
-    const prefix = `${accountId}:`
-    for (const key of [...this.selectedColors.keys()]) {
-      if (key.startsWith(prefix)) this.selectedColors.delete(key)
-    }
     const activeOp = this.active.get(accountId)
     if (activeOp?.kind === 'inspect-colors') activeOp.controller.abort()
+  }
+
+  async removeAccount(accountId: string): Promise<void> {
+    this.invalidateAccount(accountId)
+    this.knownAccountUids.delete(accountId)
+    await this.ensureColorsLoaded()
+    let changed = false
+    for (const scopeKey of [...this.persistedColors.keys()]) {
+      if (scopeKey === accountId || scopeKey.startsWith(`${accountId}:`)) {
+        this.persistedColors.delete(scopeKey)
+        changed = true
+      }
+    }
+    if (changed) {
+      await this.persistColors()
+    }
   }
 
   invalidateAllAccounts(): void {
@@ -370,7 +397,8 @@ export class DouyuPluginDanmakuSender {
     this.disposed = true
     this.colorPalettes.clear()
     this.inFlightColors.clear()
-    this.selectedColors.clear()
+    this.persistedColors.clear()
+    this.knownAccountUids.clear()
     for (const controller of this.leaseAborts.values()) controller.abort()
     this.leaseAborts.clear()
     for (const op of this.active.values()) op.controller.abort()
@@ -384,8 +412,124 @@ export class DouyuPluginDanmakuSender {
       : null
   }
 
-  getSelectedColor(accountId: string, room: string): number {
-    return this.selectedColors.get(`${accountId}:${room}`) ?? DOUYU_DEFAULT_COLOR
+  private normalizeUid(raw: unknown): string | undefined {
+    return typeof raw === 'string' && DOUYU_UID_RE.test(raw.trim()) ? raw.trim() : undefined
+  }
+
+  private rememberAccountUid(accountId: string, uid?: unknown): string | undefined {
+    const clean = this.normalizeUid(uid)
+    if (clean) {
+      this.knownAccountUids.set(accountId, clean)
+      return clean
+    }
+    return this.knownAccountUids.get(accountId)
+  }
+
+  private colorScopeKey(accountId: string, uid?: string): string {
+    const cleanUid = this.normalizeUid(uid) ?? this.knownAccountUids.get(accountId)
+    return cleanUid ? `${accountId}:${cleanUid}` : accountId
+  }
+
+  private async ensureColorsLoaded(): Promise<void> {
+    if (!this.deps.storage) return
+    if (!this.colorsLoadPromise) {
+      this.colorsLoadPromise = (async () => {
+        try {
+          const raw = await this.deps.storage!.readJson<unknown>(PERSISTED_COLORS_FILE)
+          if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return
+          const record = raw as { version?: unknown; colors?: unknown }
+          if (record.version !== 1 || !record.colors || typeof record.colors !== 'object' || Array.isArray(record.colors)) return
+          for (const [scopeKey, rawRooms] of Object.entries(record.colors as Record<string, unknown>)) {
+            if (this.persistedColors.size >= MAX_PERSISTED_ACCOUNTS) break
+            if (!scopeKey || scopeKey.length > 96 || !rawRooms || typeof rawRooms !== 'object' || Array.isArray(rawRooms)) continue
+            const [accPart, uidPart] = scopeKey.split(':')
+            if (!isDouyuAccountId(accPart)) continue
+            if (uidPart !== undefined && !DOUYU_UID_RE.test(uidPart)) continue
+            const roomMap = new Map<string, number>()
+            for (const [roomKey, rawColor] of Object.entries(rawRooms as Record<string, unknown>)) {
+              if (roomMap.size >= MAX_PERSISTED_ROOMS_PER_ACCOUNT) break
+              const validRoom = validDouyuRoom(roomKey)
+              if (!validRoom || typeof rawColor !== 'number' || !Number.isInteger(rawColor) || rawColor < 1 || rawColor > 6) continue
+              roomMap.set(validRoom, rawColor)
+            }
+            if (roomMap.size > 0) {
+              // Merge without clobbering any newer in-memory update made before hydration settled.
+              const existing = this.persistedColors.get(scopeKey)
+              if (existing) {
+                for (const [r, c] of roomMap) {
+                  if (!existing.has(r)) existing.set(r, c)
+                }
+              } else {
+                this.persistedColors.set(scopeKey, roomMap)
+              }
+            }
+          }
+        } catch {
+          // Corrupt or unreadable preference file degrades cleanly to default color.
+        }
+      })()
+    }
+    await this.colorsLoadPromise
+  }
+
+  private persistColors(): Promise<void> {
+    if (!this.deps.storage || this.disposed) return Promise.resolve()
+    const payload: PersistedColorStore = {
+      version: 1,
+      colors: Object.fromEntries(
+        [...this.persistedColors.entries()]
+          .filter(([, rooms]) => rooms.size > 0)
+          .slice(-MAX_PERSISTED_ACCOUNTS)
+          .map(([scopeKey, rooms]) => [
+            scopeKey,
+            Object.fromEntries([...rooms.entries()].slice(-MAX_PERSISTED_ROOMS_PER_ACCOUNT)),
+          ]),
+      ),
+    }
+    const write = this.persistQueue.then(async () => {
+      if (this.disposed || !this.deps.storage) return
+      try {
+        await this.deps.storage.writeJson(PERSISTED_COLORS_FILE, payload)
+      } catch {
+        // Persistence errors must not block danmaku delivery.
+      }
+    })
+    this.persistQueue = write
+    return write
+  }
+
+  private setPersistedColorSync(accountId: string, room: string, color: number, uid?: string): boolean {
+    const scopeKey = this.colorScopeKey(accountId, uid)
+    const rooms = this.persistedColors.get(scopeKey)
+    if (color === DOUYU_DEFAULT_COLOR) {
+      if (!rooms || !rooms.has(room)) return false
+      rooms.delete(room)
+      if (rooms.size === 0) this.persistedColors.delete(scopeKey)
+      return true
+    }
+    let targetMap = rooms
+    if (!targetMap) {
+      if (this.persistedColors.size >= MAX_PERSISTED_ACCOUNTS) {
+        const oldest = this.persistedColors.keys().next().value
+        if (oldest !== undefined) this.persistedColors.delete(oldest)
+      }
+      targetMap = new Map()
+      this.persistedColors.set(scopeKey, targetMap)
+    }
+    if (targetMap.get(room) === color) return false
+    if (targetMap.size >= MAX_PERSISTED_ROOMS_PER_ACCOUNT && !targetMap.has(room)) {
+      const oldestRoom = targetMap.keys().next().value
+      if (oldestRoom !== undefined) targetMap.delete(oldestRoom)
+    }
+    targetMap.set(room, color)
+    return true
+  }
+
+  getSelectedColor(accountId: string, room: string, uid?: string): number {
+    const scopeKey = this.colorScopeKey(accountId, uid)
+    const scoped = this.persistedColors.get(scopeKey)?.get(room)
+    if (scoped !== undefined) return scoped
+    return DOUYU_DEFAULT_COLOR
   }
 
   async getState(
@@ -393,6 +537,7 @@ export class DouyuPluginDanmakuSender {
     signal: AbortSignal,
   ): Promise<DouyuSendStateResult> {
     if (this.disposed || signal.aborted) throw cancelledError()
+    await abortable(this.ensureColorsLoaded(), signal)
     const room = req.room ? normalizeRoomArg(req.room) ?? undefined : undefined
     const { snapshot } = await abortable(this.deps.getAccountsSnapshot(), signal)
     const targetId = req.accountId && isDouyuAccountId(req.accountId)
@@ -417,8 +562,9 @@ export class DouyuPluginDanmakuSender {
     const cookie = await abortable(this.deps.getCookieHeader(targetId, SITE), signal).catch(() => null)
     const credStatus = messageCredentialStatus(cookie ?? '')
     const creds = messageCredentials(cookie ?? '')
+    const uid = this.rememberAccountUid(targetId, account.uid ?? creds?.uid)
     const canSend = credStatus.canSend && !account.busy && targetId === snapshot.activeAccountId
-    const activeColor = room ? this.getSelectedColor(targetId, room) : DOUYU_DEFAULT_COLOR
+    const activeColor = room ? this.getSelectedColor(targetId, room, uid) : DOUYU_DEFAULT_COLOR
     return {
       platform: DOUYU_PLATFORM_ID,
       accountId: targetId,
@@ -444,6 +590,7 @@ export class DouyuPluginDanmakuSender {
     signal: AbortSignal,
   ): Promise<DouyuSetColorResult> {
     if (this.disposed || signal.aborted) throw cancelledError()
+    await abortable(this.ensureColorsLoaded(), signal)
     const room = normalizeRoomArg(req.room)
     if (!room || typeof req.color !== 'number' || !Number.isInteger(req.color) || req.color < 0 || req.color > 6) {
       throw Object.assign(new Error('斗鱼弹幕颜色参数无效'), { code: 'invalid-arguments' })
@@ -452,6 +599,7 @@ export class DouyuPluginDanmakuSender {
     const accountId = req.accountId && isDouyuAccountId(req.accountId)
       ? req.accountId
       : snapshot.activeAccountId
+    const account = accountId ? snapshot.accounts.find(a => a.id === accountId) : undefined
     if (!accountId) {
       return {
         ok: false,
@@ -463,7 +611,8 @@ export class DouyuPluginDanmakuSender {
         message: '请先登录并激活斗鱼账号',
       }
     }
-    const current = this.getSelectedColor(accountId, room)
+    const uid = this.rememberAccountUid(accountId, account?.uid)
+    const current = this.getSelectedColor(accountId, room, uid)
     if (req.color !== DOUYU_DEFAULT_COLOR) {
       const cached = this.cachedDouyuPalette(accountId, room)
       if (cached?.verified) {
@@ -481,11 +630,8 @@ export class DouyuPluginDanmakuSender {
         }
       }
     }
-    const key = `${accountId}:${room}`
-    if (req.color === DOUYU_DEFAULT_COLOR) {
-      this.selectedColors.delete(key)
-    } else {
-      this.selectedColors.set(key, req.color)
+    if (this.setPersistedColorSync(accountId, room, req.color, uid)) {
+      await this.persistColors()
     }
     return {
       ok: true,
@@ -503,6 +649,7 @@ export class DouyuPluginDanmakuSender {
     signal: AbortSignal,
   ): Promise<DouyuDanmakuColorPalette> {
     if (this.disposed || signal.aborted) throw cancelledError()
+    await abortable(this.ensureColorsLoaded(), signal)
     const room = normalizeRoomArg(req.room)
     if (!room) throw Object.assign(new Error('斗鱼房间号无效'), { code: 'invalid-arguments' })
     const { snapshot } = await abortable(this.deps.getAccountsSnapshot(), signal)
@@ -512,6 +659,8 @@ export class DouyuPluginDanmakuSender {
     if (!accountId) {
       throw Object.assign(new Error('请先登录并激活斗鱼账号'), { code: 'login-required' })
     }
+    const account = snapshot.accounts.find(a => a.id === accountId)
+    this.rememberAccountUid(accountId, account?.uid)
     return this.inspectColors(accountId, room, signal, req.refresh === true)
   }
 
@@ -523,6 +672,7 @@ export class DouyuPluginDanmakuSender {
     refresh = false,
   ): Promise<DouyuDanmakuColorPalette> {
     if (this.disposed || signal.aborted) throw cancelledError()
+    await abortable(this.ensureColorsLoaded(), signal)
     if (!validDouyuRoom(room) || !isDouyuAccountId(accountId)) {
       throw new MessageProtocolError()
     }
@@ -586,6 +736,8 @@ export class DouyuPluginDanmakuSender {
           this.clock() + this.timeoutMs,
           opRevision,
           startAccountEpoch,
+          undefined,
+          undefined,
           inspection,
         )
         if (combined.aborted) throw cancelledError()
@@ -632,19 +784,25 @@ export class DouyuPluginDanmakuSender {
    * Never nests leases, checks `accountEpoch` / `writeEpoch` consistency, and always releases in `finally`.
    */
   async sendFromPlatformCall(raw: Record<string, unknown>, signal: AbortSignal): Promise<DouyuSendOutcome> {
+    if (signal.aborted || this.disposed) {
+      return { ...failed('发送已取消。未发送弹幕。', diagnostic('aborted-before-dispatch')), nextAllowedAt: null }
+    }
+    await abortable(this.ensureColorsLoaded(), signal).catch(() => {})
     const room = normalizeRoomArg(raw.room)
     const rawAccount = typeof raw.accountId === 'string' && raw.accountId.trim() ? raw.accountId.trim() : undefined
     let accountId = rawAccount
+    let accountUid: string | undefined
+    const snap = await this.deps.getAccountsSnapshot().catch(() => null)
     if (!accountId) {
-      if (signal.aborted || this.disposed) {
-        return { ...failed('发送已取消。未发送弹幕。', diagnostic('aborted-before-dispatch')), nextAllowedAt: null }
-      }
-      const snap = await this.deps.getAccountsSnapshot().catch(() => null)
       accountId = snap?.snapshot.activeAccountId ?? undefined
+    }
+    if (accountId && snap) {
+      const account = snap.snapshot.accounts.find(a => a.id === accountId)
+      accountUid = this.rememberAccountUid(accountId, account?.uid)
     }
     const color = raw.color !== undefined
       ? Number(raw.color)
-      : (accountId && room ? this.getSelectedColor(accountId, room) : DOUYU_DEFAULT_COLOR)
+      : (accountId && room ? this.getSelectedColor(accountId, room, accountUid) : DOUYU_DEFAULT_COLOR)
     return this.send(
       {
         accountId: accountId ?? '',
@@ -762,6 +920,7 @@ export class DouyuPluginDanmakuSender {
         acquiredLeaseId = lease.leaseId
         acquiredOpId = lease.operationId
         this.leaseAborts.set(lease.leaseId, leaseAbort)
+        const grantedWriteEpoch = this.deps.getEpochs?.().writeEpoch ?? startEpochs.writeEpoch
         if (combined.aborted) {
           outcome = failed('发送已取消。未发送弹幕。', diagnostic('aborted-before-dispatch'))
         } else {
@@ -773,6 +932,8 @@ export class DouyuPluginDanmakuSender {
             deadline,
             opRevision,
             startEpochs.accountEpoch,
+            grantedWriteEpoch,
+            acquiredLeaseId,
           )
         }
       }
@@ -854,12 +1015,22 @@ export class DouyuPluginDanmakuSender {
     notice?: string,
   ): DouyuDanmakuColorPalette {
     const checkedAt = this.clock()
+    let activeColor = this.getSelectedColor(accountId, room)
+    if (activeColor !== DOUYU_DEFAULT_COLOR) {
+      const entry = details?.get(activeColor)
+      if (!entry?.unlocked) {
+        activeColor = DOUYU_DEFAULT_COLOR
+        if (this.setPersistedColorSync(accountId, room, DOUYU_DEFAULT_COLOR)) {
+          void this.persistColors()
+        }
+      }
+    }
     const palette = buildDouyuColorPalette(
       room,
       details,
       checkedAt,
       true,
-      this.getSelectedColor(accountId, room),
+      activeColor,
       notice,
     )
     if (!this.disposed && revision === this.accountRevision(accountId)) {
@@ -919,11 +1090,59 @@ export class DouyuPluginDanmakuSender {
     }
   }
 
+  private openSocketAbortable(
+    req: PluginNetSocketRequest,
+    signal: AbortSignal,
+  ): Promise<PluginNetSocketHandle> {
+    if (this.disposed || signal.aborted) {
+      return Promise.reject(cancelledError())
+    }
+    return new Promise<PluginNetSocketHandle>((resolve, reject) => {
+      let settled = false
+      const closeQuietly = (handle: PluginNetSocketHandle) => {
+        try {
+          handle.close(1000, 'cancelled')
+        } catch {
+          // Best-effort socket teardown.
+        }
+      }
+      const onAbort = () => {
+        if (settled) return
+        settled = true
+        reject(cancelledError())
+      }
+      signal.addEventListener('abort', onAbort, { once: true })
+      this.deps.net.openSocket(req).then(
+        (handle) => {
+          signal.removeEventListener('abort', onAbort)
+          if (settled || this.disposed || signal.aborted) {
+            closeQuietly(handle)
+            if (!settled) {
+              settled = true
+              reject(cancelledError())
+            }
+            return
+          }
+          settled = true
+          resolve(handle)
+        },
+        (error) => {
+          signal.removeEventListener('abort', onAbort)
+          if (settled) return
+          settled = true
+          reject(error)
+        },
+      )
+    })
+  }
+
   private async readCredentials(accountId: string, signal: AbortSignal): Promise<MessageCredentials | null> {
     this.assertActive(signal)
     const header = await abortable(this.deps.getCookieHeader(accountId, SITE), signal)
     this.assertActive(signal)
-    return messageCredentials(header ?? '')
+    const creds = messageCredentials(header ?? '')
+    if (creds) this.rememberAccountUid(accountId, creds.uid)
+    return creds
   }
 
   private async performGateway(
@@ -934,6 +1153,8 @@ export class DouyuPluginDanmakuSender {
     deadline: number,
     opRevision: number,
     startAccountEpoch: number,
+    startWriteEpoch?: number,
+    leaseId?: string,
     inspection?: ColorInspection,
   ): Promise<StepOutcome> {
     let credentials: MessageCredentials | null
@@ -953,14 +1174,10 @@ export class DouyuPluginDanmakuSender {
     )
     this.assertActive(signal)
 
-    const socket = await abortable(
-      this.deps.net.openSocket({ url: endpoint, platform: DOUYU_PLATFORM_ID }),
+    const socket = await this.openSocketAbortable(
+      { url: endpoint, platform: DOUYU_PLATFORM_ID },
       signal,
     )
-    if (signal.aborted) {
-      try { socket.close(1000, 'cancelled') } catch { /* Best-effort close. */ }
-      throw cancelledError()
-    }
 
     try {
       return await this.exchange(
@@ -974,6 +1191,8 @@ export class DouyuPluginDanmakuSender {
         deadline,
         opRevision,
         startAccountEpoch,
+        startWriteEpoch,
+        leaseId,
         inspection,
       )
     } finally {
@@ -994,6 +1213,8 @@ export class DouyuPluginDanmakuSender {
     deadline: number,
     opRevision: number,
     startAccountEpoch: number,
+    startWriteEpoch?: number,
+    leaseId?: string,
     inspection?: ColorInspection,
   ): Promise<StepOutcome> {
     return new Promise((resolve, reject) => {
@@ -1065,10 +1286,31 @@ export class DouyuPluginDanmakuSender {
         socket.send(frame)
       }
 
-      const confirmAccount = async (): Promise<boolean> => {
+      const epochsStillValid = (): boolean => {
         if (this.accountRevision(target.accountId) !== opRevision) return false
         const currentEpochs = this.deps.getEpochs?.()
-        if (currentEpochs && startAccountEpoch > 0 && currentEpochs.accountEpoch !== startAccountEpoch) return false
+        if (currentEpochs) {
+          if (startAccountEpoch > 0 && currentEpochs.accountEpoch !== startAccountEpoch) return false
+          if (startWriteEpoch !== undefined && startWriteEpoch > 0 && currentEpochs.writeEpoch !== startWriteEpoch) return false
+        }
+        return true
+      }
+
+      const confirmAccount = async (): Promise<boolean> => {
+        if (!epochsStillValid()) return false
+        if (this.deps.isAccountReady) {
+          let readiness: { readonly ready: boolean; readonly accountEpoch: number }
+          try {
+            readiness = await abortable(this.deps.isAccountReady(target.accountId), signal)
+          } catch {
+            this.assertActive(signal, context)
+            return false
+          }
+          check()
+          if (!readiness.ready || (startAccountEpoch > 0 && readiness.accountEpoch !== startAccountEpoch)) {
+            return false
+          }
+        }
         let current: MessageCredentials | null
         try {
           current = await this.readCredentials(target.accountId, signal)
@@ -1077,6 +1319,7 @@ export class DouyuPluginDanmakuSender {
           return false
         }
         check()
+        if (!epochsStillValid()) return false
         return current !== null
           && Object.keys(credentials).every(name => current[name as keyof MessageCredentials] === credentials[name as keyof MessageCredentials])
       }
@@ -1130,6 +1373,10 @@ export class DouyuPluginDanmakuSender {
         if (target.color !== 0) {
           if (!colorPalette) return
           if (!colorPalette.has(target.color)) {
+            if (this.getSelectedColor(target.accountId, target.room, credentials.uid) === target.color
+              && this.setPersistedColorSync(target.accountId, target.room, DOUYU_DEFAULT_COLOR, credentials.uid)) {
+              void this.persistColors()
+            }
             finish(waiting('尚未取得斗鱼对该账号在当前房间使用所选颜色的确认。未发送弹幕。', diagnostic('color-unconfirmed')))
             return
           }
@@ -1174,11 +1421,36 @@ export class DouyuPluginDanmakuSender {
             admzq: 0,
             cst,
           }
+          if (!leaseId || typeof socket.sendWithLease !== 'function') {
+            finish(failed('当前宿主不支持受写租约保护的弹幕发送通道。未发送弹幕。', diagnostic('unavailable')))
+            return
+          }
+          check()
+          if (!socketOpen) throw new MessageProtocolError()
+          const encodedFrame = encodeMessageFrame(chatFrame)
+          outboundBytes += encodedFrame.byteLength
+          if (outboundBytes > MAX_OUTBOUND_BYTES) throw new MessageProtocolError()
+          const writeRes = await socket.sendWithLease(encodedFrame, leaseId)
+          if (!writeRes.ok) {
+            if (writeRes.dispatched) {
+              context.dispatched = true
+              state.lastSentAt = sentAt
+              state.cooldownMs = rules.cooldown
+              state.nextAllowedAt = Math.max(state.nextAllowedAt ?? 0, sentAt + rules.cooldown)
+              finish(uncertain(diagnostic('protocol-error-after-dispatch')))
+            } else if (writeRes.code === 'account-changed') {
+              finish(needLogin())
+            } else if (writeRes.code === 'lease-aborted' || writeRes.code === 'lease-expired' || writeRes.code === 'stale-worker') {
+              finish(failed('发送已取消。未发送弹幕。', diagnostic('aborted-before-dispatch')))
+            } else {
+              finish(failed(writeRes.message || '无法安全完成斗鱼发送。未发送弹幕。', diagnostic('prepare-failed')))
+            }
+            return
+          }
           context.dispatched = true
           state.lastSentAt = sentAt
           state.cooldownMs = rules.cooldown
           state.nextAllowedAt = Math.max(state.nextAllowedAt ?? 0, sentAt + rules.cooldown)
-          write(chatFrame)
         } finally {
           authorizing = false
         }

@@ -380,6 +380,8 @@ describe('fy1.platform-douyu + fy1.douyu-ex-pilot Real-Worker Pure-Core Dual-Plu
     const requestedH5PlayCdns: string[] = []
     let activeDanmakuSocket: FakeNetworkWebSocket | null = null
     const gatewaySockets: FakeNetworkWebSocket[] = []
+    let holdNextChatRes = false
+    let onGatewayChatDispatched: (() => void) | null = null
 
     const accounts = createFakeDouyuAccountManager(VALID_COOKIE)
     const tasks = new DouyuTaskManager({
@@ -700,6 +702,7 @@ describe('fy1.platform-douyu + fy1.douyu-ex-pilot Real-Worker Pure-Core Dual-Plu
 
     const socketBridge = new PluginSocketBridge({
       authBridge,
+      douyuBridge,
       offlineSocketHandler: (req) => {
         if (req.url.startsWith('wss://danmuproxy.douyu.com:8506')) {
           const sock = new FakeNetworkWebSocket((fields, ws) => {
@@ -721,6 +724,13 @@ describe('fy1.platform-douyu + fy1.douyu-ex-pilot Real-Worker Pure-Core Dual-Plu
               ws.pushStt({ type: 'initcl', uid: '10086', maxl: '40', cd: '3000' })
               ws.pushStt({ type: 'fdm', uid: '10086', rid: '6979222', list: 'col@A=1@Sul@A=1@S/col@A=2@Sul@A=0@Subl@A=10@S/' })
             } else if (fields.type === 'chatmessage') {
+              const notify = onGatewayChatDispatched
+              onGatewayChatDispatched = null
+              notify?.()
+              if (holdNextChatRes) {
+                holdNextChatRes = false
+                return
+              }
               ws.pushStt({
                 type: 'chatres',
                 uid: '10086',
@@ -871,7 +881,7 @@ describe('fy1.platform-douyu + fy1.douyu-ex-pilot Real-Worker Pure-Core Dual-Plu
       expect(capturedMediaAccess[0]?.entry).toBe(false)
       expect(capturedMediaAccess[0]?.scope.permits(new URL('http://127.0.0.1/secret.flv'), ['127.0.0.1'], false)).toBe(false)
 
-      // CDN line rotation (`lineAttempt: 1` selects `hw-h5`, skipping `scdn-p2p`!).
+      // CDN line rotation (`lineAttempt: 1` selects `hw-h5`; `lineAttempt: 2` wraps to `tct-h5` and NEVER selects `scdn-p2p`!).
       const rotated = await platformHost.resolveStream('douyu', {
         input: '6979222',
         platform: 'douyu',
@@ -881,9 +891,20 @@ describe('fy1.platform-douyu + fy1.douyu-ex-pilot Real-Worker Pure-Core Dual-Plu
       if (rotated?.ok) {
         expect(rotated.stream.url).toBe('https://hdlhw.douyucdn2.cn/live/6979222_hw-h5.flv?token=sig1')
         expect(rotated.stream.douyuWatchCdn).toBe('hw-h5')
-        expect(rotated.stream.cdnLineCount).toBe(3)
+        expect(rotated.stream.cdnLineCount).toBe(2)
       }
-      expect(requestedH5PlayCdns).toEqual(['tct-h5', 'tct-h5', 'hw-h5'])
+      const rotatedWrap = await platformHost.resolveStream('douyu', {
+        input: '6979222',
+        platform: 'douyu',
+        lineAttempt: 2,
+      })
+      expect(rotatedWrap?.ok).toBe(true)
+      if (rotatedWrap?.ok) {
+        expect(rotatedWrap.stream.douyuWatchCdn).toBe('tct-h5')
+        expect(rotatedWrap.stream.cdnLineCount).toBe(2)
+      }
+      expect(requestedH5PlayCdns).toEqual(['tct-h5', 'tct-h5', 'hw-h5', 'tct-h5'])
+      expect(requestedH5PlayCdns).not.toContain('scdn-p2p')
       expect(recordedPurposes.h5Play!.every(p => p === 'media')).toBe(true)
       expect(recordedPurposes.roomPage).toContain('api')
       expect(recordedPurposes.roomPage).toContain('media')
@@ -1012,6 +1033,41 @@ describe('fy1.platform-douyu + fy1.douyu-ex-pilot Real-Worker Pure-Core Dual-Plu
       await waitFor(() => socketBridge.activeSocketCount() === 0)
       const sentChat = gatewaySockets.at(-1)?.sentFrames.find(f => f.type === 'chatmessage')
       expect(sentChat).toMatchObject({ content: '正式弹幕', col: '1', ifs: '1', sender: '10086' })
+
+      // Reload `fy1.platform-douyu` -> persisted color 1 survives reload & clears room cooldown for reverse contention test!
+      await manager.reloadPlugin('fy1.platform-douyu')
+      const stateAfterReload = await platformHost.callDanmakuSend('douyu', 'danmakuSend.getState', { room: '6979222' })
+      expect(stateAfterReload).toMatchObject({
+        handled: true,
+        ok: true,
+        value: { activeColor: 1 },
+      })
+
+      // Reverse write-lane contention + post-dispatch cancel:
+      // While danmakuSend has atomically dispatched `chatmessage` via `sendWithLease` and awaits receipt,
+      // Main's write lane MUST stay occupied (`busy` for another account write) until cancelled & closed!
+      holdNextChatRes = true
+      const dispatchedReady = new Promise<void>(resolve => { onGatewayChatDispatched = resolve })
+      const cancelSendAc = new AbortController()
+      const inFlightSendPromise = platformHost.callDanmakuSend(
+        'douyu',
+        'danmakuSend.send',
+        { room: '6979222', text: '占道测试弹幕' },
+        cancelSendAc.signal,
+      )
+      await dispatchedReady
+
+      expect(douyuBridge.hasActiveWrites()).toBe(true)
+      const contender = await tasks.runAccountOperation(
+        { accountId: 'default', originRoom: '6979222', rooms: ['6979222'] },
+        async () => 'should-not-run',
+        new AbortController().signal,
+      )
+      expect(contender.status).toBe('busy')
+
+      cancelSendAc.abort()
+      await inFlightSendPromise.catch(() => null)
+      await waitFor(() => !douyuBridge.hasActiveWrites() && socketBridge.activeSocketCount() === 0)
 
       // 7. Search via LiveSearchService + opaque SearchImageStore.
       const searchRes = await searchService.search({ query: '大主播', platforms: ['douyu'] })

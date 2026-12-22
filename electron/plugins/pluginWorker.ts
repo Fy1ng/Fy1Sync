@@ -23,6 +23,7 @@ import type {
   PluginNetRequest,
   PluginNetResponse,
   PluginNetSocketHandle,
+  PluginNetSocketLeaseWriteResult,
   PluginNetSocketRequest,
   PluginNetStreamHandle,
   PluginNetStreamRequest,
@@ -366,6 +367,12 @@ function createContext(entry: LoadedPlugin, dataDir: string, manifest: PluginMan
           send(data: string | Uint8Array) {
             if (record.closed) return
             post({ type: 'host-ws-send', socketId, data })
+          },
+          async sendWithLease(data: string | Uint8Array, leaseId: string): Promise<PluginNetSocketLeaseWriteResult> {
+            if (record.closed) {
+              return { ok: false, code: 'socket-closed', message: '连接已关闭，未发送请求', dispatched: false }
+            }
+            return callHost<PluginNetSocketLeaseWriteResult>('net.socketSendWithLease', { socketId, data, leaseId })
           },
           close(code?: number, reason?: string) {
             if (record.closed) return

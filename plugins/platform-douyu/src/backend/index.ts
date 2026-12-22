@@ -111,7 +111,9 @@ export function createDouyuPlatformRuntime(ctx: PluginBackendContext): {
         return ctx.net.openSocket(input)
       },
     },
+    storage: ctx.storage,
     getAccountsSnapshot,
+    isAccountReady: (accountId) => ctx.douyu.isAccountReady(accountId),
     getCookieHeader: getAccountCookieHeader,
     acquireWriteLease: (context, signal) => ctx.douyu.acquireWriteLease(context, signal),
     cancelWriteLease: (operationId) => ctx.douyu.cancelWriteLease(operationId),
@@ -141,8 +143,15 @@ export function createDouyuPlatformRuntime(ctx: PluginBackendContext): {
       accountEpoch = payload.accountEpoch
     }
     const accountId = payload.event?.accountId
-    if (accountId) danmakuSender.invalidateAccount(accountId)
-    else danmakuSender.invalidateAllAccounts()
+    if (accountId) {
+      if (payload.event?.type === 'removed') {
+        void danmakuSender.removeAccount(accountId)
+      } else {
+        danmakuSender.invalidateAccount(accountId)
+      }
+    } else {
+      danmakuSender.invalidateAllAccounts()
+    }
   }))
 
   disposers.push(ctx.onHostEvent('douyu:tasks', (raw) => {

@@ -158,6 +158,59 @@ describe('Douyu room input matching & parsing', () => {
     await resolver.resolve('6979222')
     expect(calls).toHaveLength(3)
   })
+
+  it('isolates shared in-flight room query cancellation so caller 1 aborting does not abort caller 2, while aborting all callers cancels upstream', async () => {
+    let upstreamSignal: AbortSignal | undefined
+    let resolveFetch!: (res: PluginNetResponse) => void
+    const net = {
+      request: (_input: PluginNetRequest, signal?: AbortSignal) => {
+        upstreamSignal = signal
+        return new Promise<PluginNetResponse>((resolve, reject) => {
+          resolveFetch = resolve
+          signal?.addEventListener('abort', () => reject(Object.assign(new Error('Aborted'), { name: 'AbortError' })), { once: true })
+        })
+      },
+    }
+    const resolver = new DouyuRoomResolver({ net })
+
+    // Case 1: Caller 1 aborts while Caller 2 remains subscribed -> upstream stays alive and Caller 2 succeeds!
+    const ac1 = new AbortController()
+    const ac2 = new AbortController()
+    const p1 = resolver.resolve('6657', ac1.signal)
+    const p2 = resolver.resolve('6657', ac2.signal)
+
+    ac1.abort()
+    const r1 = await p1
+    expect(r1.ok).toBe(false)
+    expect(upstreamSignal?.aborted).toBe(false)
+
+    resolveFetch({
+      status: 200,
+      ok: true,
+      url: 'https://m.douyu.com/6657',
+      headers: {},
+      bodyText: makeRoomHtml({ rid: 6979222, vipId: 6657, nickname: '主播' }),
+      dispatched: true,
+    })
+    const r2 = await p2
+    expect(r2).toEqual({
+      ok: true,
+      identity: { room: '6979222', inputRoom: '6657', displayRoom: '6657', streamerName: '主播' },
+    })
+
+    // Case 2: All subscribers abort -> upstream AbortSignal IS aborted!
+    const ac3 = new AbortController()
+    const ac4 = new AbortController()
+    const p3 = resolver.resolve('8888', ac3.signal)
+    const p4 = resolver.resolve('8888', ac4.signal)
+    ac3.abort()
+    expect(upstreamSignal?.aborted).toBe(false)
+    ac4.abort()
+    const [r3, r4] = await Promise.all([p3, p4])
+    expect(r3.ok).toBe(false)
+    expect(r4.ok).toBe(false)
+    expect(upstreamSignal?.aborted).toBe(true)
+  })
 })
 
 describe('Douyu stream signing, CDN parsing, and stream resolution', () => {
@@ -288,6 +341,7 @@ describe('Douyu stream signing, CDN parsing, and stream resolution', () => {
       { net, roomResolver, now: () => 1_792_257_600_000 },
     )
     expect(r0.ok && r0.stream.douyuWatchCdn).toBe('tct-h5')
+    expect(r0.ok && r0.stream.cdnLineCount).toBe(2)
     expect(requestedCdns).toEqual(['', 'tct-h5'])
 
     // Attempt 1 rotates to hw-h5!
@@ -297,7 +351,162 @@ describe('Douyu stream signing, CDN parsing, and stream resolution', () => {
       { net, roomResolver, now: () => 1_792_257_600_000 },
     )
     expect(r1.ok && r1.stream.douyuWatchCdn).toBe('hw-h5')
+    expect(r1.ok && r1.stream.cdnLineCount).toBe(2)
     expect(requestedCdns).toEqual(['', 'hw-h5'])
+  })
+
+  it('strictly excludes scdn* from full rotation cycles and HTTP-error fallbacks whenever regular CDNs exist, falling back to scdn* only for all-scdn rooms', async () => {
+    // 1. Full rotation cycle on ['tct-h5', 'hw-h5', 'scdncth5'] (default tct-h5): NEVER requests scdncth5!
+    const cycleRequested: string[] = []
+    const cycleNet = {
+      async request(input: PluginNetRequest): Promise<PluginNetResponse> {
+        if (input.url.includes('getEncryption')) return okResponse(input.url, { error: 0, data: ENCRYPTION })
+        const cdn = new URLSearchParams(String(input.body)).get('cdn') ?? ''
+        cycleRequested.push(cdn)
+        const actualCdn = cdn || 'tct-h5'
+        return okResponse(input.url, {
+          error: 0,
+          data: {
+            rtmp_url: `http://${actualCdn}.douyucdn.invalid/live`,
+            rtmp_live: '9999.flv?sig=1',
+            rate: 0,
+            rtmp_cdn: actualCdn,
+            multirates: MULTIRATES,
+            cdnsWithName: [
+              { name: '主线', cdn: 'tct-h5' },
+              { name: '备线', cdn: 'hw-h5' },
+              { name: '共享', cdn: 'scdncth5' },
+            ],
+          },
+        })
+      },
+    }
+    const cycleResolver = new DouyuRoomResolver({ net: cycleNet })
+    for (const [attempt, expectedCdn] of [[0, 'tct-h5'], [1, 'hw-h5'], [2, 'tct-h5'], [3, 'hw-h5']] as const) {
+      const r = await resolveDouyuStream(
+        { input: '9999', platform: 'douyu', confirmedRoom: '9999', lineAttempt: attempt },
+        { net: cycleNet, roomResolver: cycleResolver, now: () => 1_792_257_600_000 },
+      )
+      expect(r.ok).toBe(true)
+      if (r.ok) {
+        expect(r.stream.douyuWatchCdn).toBe(expectedCdn)
+        expect(r.stream.cdnLineCount).toBe(2)
+      }
+    }
+    expect(cycleRequested).not.toContain('scdncth5')
+
+    // 2. HTTP 502 failure on hw-h5 with ['tct-h5', 'hw-h5', 'scdncth5'] MUST NOT fall back to scdncth5!
+    const failRequested: string[] = []
+    const failNet = {
+      async request(input: PluginNetRequest): Promise<PluginNetResponse> {
+        if (input.url.includes('getEncryption')) return okResponse(input.url, { error: 0, data: ENCRYPTION })
+        const cdn = new URLSearchParams(String(input.body)).get('cdn') ?? ''
+        failRequested.push(cdn)
+        if (cdn === 'hw-h5') {
+          return { status: 502, ok: false, url: input.url, headers: {}, bodyText: 'bad gateway', dispatched: true }
+        }
+        const actualCdn = cdn || 'tct-h5'
+        return okResponse(input.url, {
+          error: 0,
+          data: {
+            rtmp_url: `http://${actualCdn}.douyucdn.invalid/live`,
+            rtmp_live: '9999.flv?sig=1',
+            rate: 0,
+            rtmp_cdn: actualCdn,
+            multirates: MULTIRATES,
+            cdnsWithName: [
+              { name: '主线', cdn: 'tct-h5' },
+              { name: '备线', cdn: 'hw-h5' },
+              { name: '共享', cdn: 'scdncth5' },
+            ],
+          },
+        })
+      },
+    }
+    const failRes = await resolveDouyuStream(
+      { input: '9999', platform: 'douyu', confirmedRoom: '9999', lineAttempt: 1 },
+      { net: failNet, roomResolver: new DouyuRoomResolver({ net: failNet }), now: () => 1_792_257_600_000 },
+    )
+    expect(failRes.ok && failRes.stream.douyuWatchCdn).toBe('tct-h5')
+    expect(failRequested).toEqual(['', 'hw-h5'])
+    expect(failRequested).not.toContain('scdncth5')
+
+    // 3. HTTP 502 failure on hw-h5 with 3 regular CDNs + scdn falls back to 3rd regular CDN (ali-h5), never scdn!
+    const threeRegRequested: string[] = []
+    const threeRegNet = {
+      async request(input: PluginNetRequest): Promise<PluginNetResponse> {
+        if (input.url.includes('getEncryption')) return okResponse(input.url, { error: 0, data: ENCRYPTION })
+        const cdn = new URLSearchParams(String(input.body)).get('cdn') ?? ''
+        threeRegRequested.push(cdn)
+        if (cdn === 'hw-h5') {
+          return { status: 502, ok: false, url: input.url, headers: {}, bodyText: 'bad gateway', dispatched: true }
+        }
+        const actualCdn = cdn || 'tct-h5'
+        return okResponse(input.url, {
+          error: 0,
+          data: {
+            rtmp_url: `http://${actualCdn}.douyucdn.invalid/live`,
+            rtmp_live: '9999.flv?sig=1',
+            rate: 0,
+            rtmp_cdn: actualCdn,
+            multirates: MULTIRATES,
+            cdnsWithName: [
+              { name: '主线', cdn: 'tct-h5' },
+              { name: '备线', cdn: 'hw-h5' },
+              { name: '三线', cdn: 'ali-h5' },
+              { name: '共享', cdn: 'scdncth5' },
+            ],
+          },
+        })
+      },
+    }
+    const threeRegRes = await resolveDouyuStream(
+      { input: '9999', platform: 'douyu', confirmedRoom: '9999', lineAttempt: 1 },
+      { net: threeRegNet, roomResolver: new DouyuRoomResolver({ net: threeRegNet }), now: () => 1_792_257_600_000 },
+    )
+    expect(threeRegRes.ok && threeRegRes.stream.douyuWatchCdn).toBe('ali-h5')
+    expect(threeRegRes.ok && threeRegRes.stream.cdnLineCount).toBe(3)
+    expect(threeRegRequested).toEqual(['', 'hw-h5', 'ali-h5'])
+
+    // 4. All-scdn* room retains scdn* as last-resort floor and rotates among scdn* lines.
+    const allScdnRequested: string[] = []
+    const allScdnNet = {
+      async request(input: PluginNetRequest): Promise<PluginNetResponse> {
+        if (input.url.includes('getEncryption')) return okResponse(input.url, { error: 0, data: ENCRYPTION })
+        const cdn = new URLSearchParams(String(input.body)).get('cdn') ?? ''
+        allScdnRequested.push(cdn)
+        const actualCdn = cdn || 'scdn-a'
+        return okResponse(input.url, {
+          error: 0,
+          data: {
+            rtmp_url: `http://${actualCdn}.douyucdn.invalid/live`,
+            rtmp_live: '9999.flv?sig=1',
+            rate: 0,
+            rtmp_cdn: actualCdn,
+            multirates: MULTIRATES,
+            cdnsWithName: [
+              { name: '共享A', cdn: 'scdn-a' },
+              { name: '共享B', cdn: 'scdn-b' },
+            ],
+          },
+        })
+      },
+    }
+    const allScdn0 = await resolveDouyuStream(
+      { input: '9999', platform: 'douyu', confirmedRoom: '9999', lineAttempt: 0 },
+      { net: allScdnNet, roomResolver: new DouyuRoomResolver({ net: allScdnNet }), now: () => 1_792_257_600_000 },
+    )
+    expect(allScdn0.ok && allScdn0.stream.douyuWatchCdn).toBe('scdn-a')
+    expect(allScdn0.ok && allScdn0.stream.cdnLineCount).toBe(2)
+    expect(allScdnRequested).toEqual([''])
+
+    allScdnRequested.length = 0
+    const allScdn1 = await resolveDouyuStream(
+      { input: '9999', platform: 'douyu', confirmedRoom: '9999', lineAttempt: 1 },
+      { net: allScdnNet, roomResolver: new DouyuRoomResolver({ net: allScdnNet }), now: () => 1_792_257_600_000 },
+    )
+    expect(allScdn1.ok && allScdn1.stream.douyuWatchCdn).toBe('scdn-b')
+    expect(allScdnRequested).toEqual(['', 'scdn-b'])
   })
 
   it('classifies offline, room-not-found, restricted, local-host URL, and anonymous requiresLogin tiers accurately', async () => {

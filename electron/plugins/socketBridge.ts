@@ -5,8 +5,9 @@ import type { NetworkWebSocketLike } from '../../server/danmaku/types'
 import { networkContext, type NetworkContext } from '../../server/networkPolicy'
 import type { PlatformKind } from '../../server/platforms/types'
 import type { Resolver } from '../../server/safeFetch'
-import type { PluginNetSocketRequest } from '../../packages/plugin-sdk'
+import type { PluginNetSocketLeaseWriteResult, PluginNetSocketRequest } from '../../packages/plugin-sdk'
 import type { PluginAuthBridge } from './authBridge'
+import type { DouyuPluginBridge } from './douyuBridge'
 
 const MAX_SOCKETS_PER_OWNER = 32
 
@@ -21,8 +22,18 @@ export type PluginOfflineSocketHandler = (
   meta: { readonly pluginId: string; readonly generation: number; readonly allowedHosts: readonly string[] },
 ) => Promise<NetworkWebSocketLike | null> | NetworkWebSocketLike | null
 
+export type PluginLeaseSocketWriteDispatcher = (
+  workerGeneration: number,
+  leaseId: string,
+  write: () => void,
+) =>
+  | { ok: true; dispatched: true; finish: () => void }
+  | { ok: false; code: string; message: string; dispatched: boolean }
+
 export interface PluginSocketBridgeDeps {
   authBridge?: PluginAuthBridge
+  douyuBridge?: DouyuPluginBridge
+  dispatchLeaseWrite?: PluginLeaseSocketWriteDispatcher
   network?: (platform: PlatformKind | null) => NetworkContext
   resolve?: Resolver
   offlineSocketHandler?: PluginOfflineSocketHandler
@@ -34,6 +45,7 @@ interface ManagedSocket {
   readonly pluginId: string
   readonly generation: number
   readonly socket: NetworkWebSocketLike
+  readonly pendingLeaseFinishes: Set<() => void>
   closed: boolean
 }
 
@@ -52,11 +64,17 @@ function normalizeSocketData(raw: unknown): string | Uint8Array {
  */
 export class PluginSocketBridge {
   private readonly sockets = new Map<string, ManagedSocket>()
+  private douyuBridge?: DouyuPluginBridge
   private offlineHandler?: PluginOfflineSocketHandler
   private disposed = false
 
   constructor(private readonly deps: PluginSocketBridgeDeps = {}) {
+    this.douyuBridge = deps.douyuBridge
     this.offlineHandler = deps.offlineSocketHandler
+  }
+
+  setDouyuBridge(bridge?: DouyuPluginBridge): void {
+    this.douyuBridge = bridge
   }
 
   setOfflineHandler(handler?: PluginOfflineSocketHandler): void {
@@ -132,6 +150,7 @@ export class PluginSocketBridge {
       pluginId,
       generation,
       socket,
+      pendingLeaseFinishes: new Set(),
       closed: false,
     }
     this.sockets.set(socketId, managed)
@@ -157,8 +176,10 @@ export class PluginSocketBridge {
       if (this.sockets.get(socketId) === managed) {
         this.sockets.delete(socketId)
       }
-      if (managed.closed) return
+      const alreadyClosed = managed.closed
       managed.closed = true
+      this.finishPendingLeases(managed)
+      if (alreadyClosed) return
       emit({
         socketId,
         kind: 'close',
@@ -178,16 +199,64 @@ export class PluginSocketBridge {
     managed.socket.send(payload)
   }
 
+  sendWithLease(
+    ownerKey: string,
+    generation: number,
+    socketId: string,
+    data: string | Uint8Array,
+    leaseId: string,
+  ): PluginNetSocketLeaseWriteResult {
+    const managed = this.sockets.get(socketId)
+    if (!managed || managed.ownerKey !== ownerKey || managed.closed) {
+      return { ok: false, code: 'socket-closed', message: '连接已关闭，未发送请求', dispatched: false }
+    }
+    const dispatcher: PluginLeaseSocketWriteDispatcher | undefined = this.deps.dispatchLeaseWrite
+      ?? (this.douyuBridge
+        ? (gen, id, write) => this.douyuBridge!.dispatchLeaseSocketWrite(gen, id, write)
+        : undefined)
+    if (!dispatcher) {
+      return { ok: false, code: 'lease-bridge-unavailable', message: '写入租约校验桥接不可用，未发送请求', dispatched: false }
+    }
+    const payload = typeof data === 'string' ? data : new Uint8Array(data)
+    const result = dispatcher(generation, leaseId, () => {
+      managed.socket.send(payload)
+    })
+    if (!result.ok) {
+      return result
+    }
+    if (managed.closed) {
+      result.finish()
+    } else {
+      managed.pendingLeaseFinishes.add(result.finish)
+    }
+    return { ok: true, dispatched: true }
+  }
+
   close(ownerKey: string, socketId: string, code?: number, reason?: string): void {
     const managed = this.sockets.get(socketId)
     if (!managed || managed.ownerKey !== ownerKey) return
     this.sockets.delete(socketId)
-    if (managed.closed) return
+    const alreadyClosed = managed.closed
     managed.closed = true
+    this.finishPendingLeases(managed)
+    if (alreadyClosed) return
     try {
       managed.socket.close(code, reason)
     } catch {
       // Teardown is idempotent.
+    }
+  }
+
+  private finishPendingLeases(managed: ManagedSocket): void {
+    if (managed.pendingLeaseFinishes.size === 0) return
+    const finishes = [...managed.pendingLeaseFinishes]
+    managed.pendingLeaseFinishes.clear()
+    for (const finish of finishes) {
+      try {
+        finish()
+      } catch {
+        // Best-effort lease settlement.
+      }
     }
   }
 

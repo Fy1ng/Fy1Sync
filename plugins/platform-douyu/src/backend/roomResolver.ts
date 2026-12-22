@@ -232,9 +232,16 @@ interface CachedIdentity {
   readonly expires: number
 }
 
+interface PendingLookup {
+  readonly controller: AbortController
+  promise: Promise<DouyuRoomResult>
+  subscribers: number
+  settled: boolean
+}
+
 export class DouyuRoomResolver {
   private readonly cache = new Map<string, CachedIdentity>()
-  private readonly pending = new Map<string, Promise<DouyuRoomResult>>()
+  private readonly pending = new Map<string, PendingLookup>()
   private readonly now: () => number
   private readonly ttlMs: number
   private readonly capacity: number
@@ -288,24 +295,79 @@ export class DouyuRoomResolver {
     this.cache.delete(cacheKey)
 
     const pendingKey = `${networkPurpose}:${cacheKey}`
-    const existing = this.pending.get(pendingKey)
-    if (existing) {
-      return awaitWithAbort(existing, signal)
+    let entry = this.pending.get(pendingKey)
+    if (!entry) {
+      if (this.pending.size >= this.capacity) {
+        return fail('upstream-error', '直播间查询繁忙，请稍后重试')
+      }
+      const controller = new AbortController()
+      const created: PendingLookup = {
+        controller,
+        promise: Promise.resolve(fail('upstream-error', '直播间查询已取消')),
+        subscribers: 0,
+        settled: false,
+      }
+      created.promise = this.fetchAndParse(parsed, networkPurpose, controller.signal).finally(() => {
+        created.settled = true
+        if (this.pending.get(pendingKey) === created) {
+          this.pending.delete(pendingKey)
+        }
+      })
+      this.pending.set(pendingKey, created)
+      entry = created
     }
 
-    if (this.pending.size >= this.capacity) {
-      return fail('upstream-error', '直播间查询繁忙，请稍后重试')
-    }
-
-    const lookup = this.fetchAndParse(parsed, networkPurpose, signal)
-    this.pending.set(pendingKey, lookup)
-    try {
-      return await awaitWithAbort(lookup, signal)
-    } finally {
-      if (this.pending.get(pendingKey) === lookup) {
-        this.pending.delete(pendingKey)
+    const activeEntry = entry
+    activeEntry.subscribers += 1
+    let released = false
+    const releaseSubscriber = () => {
+      if (released) return
+      released = true
+      activeEntry.subscribers = Math.max(0, activeEntry.subscribers - 1)
+      if (activeEntry.subscribers === 0 && !activeEntry.settled) {
+        activeEntry.controller.abort()
+        if (this.pending.get(pendingKey) === activeEntry) {
+          this.pending.delete(pendingKey)
+        }
       }
     }
+
+    if (!signal) {
+      try {
+        return await activeEntry.promise
+      } finally {
+        releaseSubscriber()
+      }
+    }
+
+    return new Promise<DouyuRoomResult>((resolve) => {
+      const onAbort = () => {
+        releaseSubscriber()
+        resolve({
+          ok: false,
+          failure: { code: 'upstream-error', stage: 'resolve', reason: 'cancelled', message: '直播间查询已取消' },
+        })
+      }
+      if (signal.aborted) {
+        onAbort()
+        return
+      }
+      signal.addEventListener('abort', onAbort, { once: true })
+      activeEntry.promise.then(
+        (result) => {
+          signal.removeEventListener('abort', onAbort)
+          if (released) return
+          releaseSubscriber()
+          resolve(result)
+        },
+        (err) => {
+          signal.removeEventListener('abort', onAbort)
+          if (released) return
+          releaseSubscriber()
+          resolve(fail('upstream-error', '查询斗鱼直播间失败，请检查网络后重试', err))
+        },
+      )
+    })
   }
 
   private async fetchAndParse(
@@ -425,33 +487,4 @@ function resolveRedirectTarget(location: string, baseUrl: string): string | null
   } catch {
     return null
   }
-}
-
-function awaitWithAbort(promise: Promise<DouyuRoomResult>, signal?: AbortSignal): Promise<DouyuRoomResult> {
-  if (!signal) return promise
-  if (signal.aborted) {
-    return Promise.resolve({
-      ok: false,
-      failure: { code: 'upstream-error', stage: 'resolve', reason: 'cancelled', message: '直播间查询已取消' },
-    })
-  }
-  return new Promise<DouyuRoomResult>((resolve) => {
-    const onAbort = () => {
-      resolve({
-        ok: false,
-        failure: { code: 'upstream-error', stage: 'resolve', reason: 'cancelled', message: '直播间查询已取消' },
-      })
-    }
-    signal.addEventListener('abort', onAbort, { once: true })
-    promise.then(
-      (value) => {
-        signal.removeEventListener('abort', onAbort)
-        resolve(value)
-      },
-      (err) => {
-        signal.removeEventListener('abort', onAbort)
-        resolve(fail('upstream-error', '查询斗鱼直播间失败，请检查网络后重试', err))
-      },
-    )
-  })
 }

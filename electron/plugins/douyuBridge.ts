@@ -332,6 +332,19 @@ export class DouyuPluginBridge {
     return this.leases?.status(operationId) ?? null
   }
 
+  dispatchLeaseSocketWrite(
+    workerGeneration: number,
+    leaseId: string,
+    write: () => void,
+  ):
+    | { ok: true; dispatched: true; finish: () => void }
+    | { ok: false; code: string; message: string; dispatched: boolean } {
+    if (!this.leases) {
+      return { ok: false, code: 'unavailable', message: '写入通道不可用', dispatched: false }
+    }
+    return this.leases.dispatchBoundSync(leaseId, workerGeneration, write)
+  }
+
   abortNetRequest(workerGeneration: number, requestId: string): void {
     const key = `${workerGeneration}:${requestId}`
     const controller = this.pendingNetAborts.get(key)

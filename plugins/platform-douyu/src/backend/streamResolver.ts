@@ -438,21 +438,34 @@ export async function resolveDouyuStream(
     }
   }
 
-  const cdns = parseDouyuCdns(active.data.cdnsWithName, active.cdn)
-  let lineCount = Math.max(1, cdns.length)
+  const selectEffectiveCdns = (rawCdns: unknown, currentCdn?: string): {
+    readonly all: string[]
+    readonly regular: string[]
+    readonly effective: string[]
+  } => {
+    const all = parseDouyuCdns(rawCdns, currentCdn)
+    const regular = all.filter(candidate => !isDouyuSharedCdn(candidate))
+    return { all, regular, effective: regular.length > 0 ? regular : all }
+  }
+
+  const initialCdns = selectEffectiveCdns(active.data.cdnsWithName, active.cdn)
+  let lineCount = Math.max(1, initialCdns.effective.length)
   const targetAttempt = typeof req.lineAttempt === 'number' && Number.isSafeInteger(req.lineAttempt) && req.lineAttempt > 0
     ? req.lineAttempt
     : 0
-  const shouldAvoidSharedDefault = targetAttempt === 0 && Boolean(active.cdn && isDouyuSharedCdn(active.cdn))
-  if ((targetAttempt > 0 || shouldAvoidSharedDefault) && cdns.length > 1) {
+  const shouldAvoidSharedDefault = targetAttempt === 0
+    && Boolean(active.cdn && isDouyuSharedCdn(active.cdn))
+    && initialCdns.regular.length > 0
+  if (shouldAvoidSharedDefault || (targetAttempt > 0 && initialCdns.effective.length > 1)) {
+    const pool = initialCdns.effective
     const candidateCdns: string[] = shouldAvoidSharedDefault
-      ? cdns.filter(candidate => candidate !== active.cdn && !isDouyuSharedCdn(candidate)).slice(0, 2)
+      ? initialCdns.regular.filter(candidate => candidate !== active.cdn).slice(0, 2)
       : (() => {
-          const primary = cdns[targetAttempt % cdns.length]!
+          const primary = pool[targetAttempt % pool.length]!
           if (primary === active.cdn) return []
           const list: string[] = [primary]
-          if (cdns.length > 2) {
-            const fallback = cdns[(targetAttempt + 1) % cdns.length]!
+          if (pool.length > 2) {
+            const fallback = pool[(targetAttempt + 1) % pool.length]!
             if (fallback !== active.cdn && fallback !== primary) list.push(fallback)
           }
           return list
@@ -479,7 +492,7 @@ export async function resolveDouyuStream(
       if (preservesTier) {
         active = rotated
         activeReturnedRate = rotatedRate
-        lineCount = Math.max(lineCount, parseDouyuCdns(rotated.data.cdnsWithName, rotated.cdn).length)
+        lineCount = Math.max(lineCount, selectEffectiveCdns(rotated.data.cdnsWithName, rotated.cdn).effective.length)
         break
       }
       // Tier downgrade stops immediately and preserves the confirmed stream.

@@ -298,5 +298,35 @@ describe('Douyu followingProvider', () => {
         },
       },
     )).rejects.toMatchObject({ code: 'account-changed' })
+
+    // Cross-page credential switch (cookie UID flips between page 1 and page 2 even at same epoch) -> account-changed!
+    let cookieForCall = COOKIE
+    let pageCalls = 0
+    await expect(readDouyuFollowing(
+      { accountId: 'acc-1' },
+      {
+        getAccountsSnapshot: async () => ({ accountEpoch: 5, snapshot: snap }),
+        isAccountReady: async () => ({ ready: true, accountEpoch: 5 }),
+        getCookieHeader: async () => cookieForCall,
+        net: {
+          async request(input) {
+            pageCalls += 1
+            if (pageCalls === 1) {
+              cookieForCall = 'acf_uid=20099; acf_ccn=xsrf-other; acf_auth=other-tok'
+              return okJson(input.url, {
+                error: 0,
+                data: {
+                  pageCount: 2,
+                  total: 2,
+                  list: [{ room_id: 6979222, room_name: 'A', nickname: '主播A', show_status: 1, videoLoop: 0 }],
+                },
+              })
+            }
+            return okJson(input.url, { error: 0, data: { pageCount: 2, total: 2, list: [] } })
+          },
+        },
+      },
+    )).rejects.toMatchObject({ code: 'account-changed' })
+    expect(pageCalls).toBe(1)
   })
 })

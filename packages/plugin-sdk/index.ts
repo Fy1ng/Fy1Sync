@@ -256,9 +256,14 @@ export interface PluginNetSocketRequest {
   readonly protocols?: readonly string[]
 }
 
+export type PluginNetSocketLeaseWriteResult =
+  | { readonly ok: true; readonly dispatched: true }
+  | { readonly ok: false; readonly code: string; readonly message: string; readonly dispatched: boolean }
+
 export interface PluginNetSocketHandle {
   readonly socketId: string
   send(data: string | Uint8Array): void
+  sendWithLease?(data: string | Uint8Array, leaseId: string): Promise<PluginNetSocketLeaseWriteResult>
   close(code?: number, reason?: string): void
   onOpen(listener: () => void): () => void
   onMessage(listener: (data: string | Uint8Array) => void): () => void

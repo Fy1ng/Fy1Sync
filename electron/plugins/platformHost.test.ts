@@ -3641,4 +3641,30 @@ export function activate(ctx) {
       authBridge.dispose()
     }
   })
+
+  it('returns 302 Location responses when PluginNetworkBridge receives redirect="manual" through real safeFetch', async () => {
+    const fetchImpl = vi.fn(async () => new Response('', {
+      status: 302,
+      headers: { location: 'https://m.douyu.com/6979222' },
+    }))
+    const networkBridge = new PluginNetworkBridge({
+      proxy: resolveConfig({}).proxy,
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      resolve: async () => ['93.184.216.34'],
+    })
+    try {
+      const res = await networkBridge.request('fy1.platform-douyu:1', 1, {
+        url: 'https://m.douyu.com/vanity-slug',
+        method: 'GET',
+        platform: 'douyu',
+        networkPurpose: 'api',
+        redirect: 'manual',
+      })
+      expect(res.status).toBe(302)
+      expect(res.headers.location).toBe('https://m.douyu.com/6979222')
+      expect(fetchImpl).toHaveBeenCalledTimes(1)
+    } finally {
+      networkBridge.dispose()
+    }
+  })
 })

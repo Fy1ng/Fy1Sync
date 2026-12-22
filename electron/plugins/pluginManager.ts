@@ -1859,6 +1859,25 @@ export class PluginManager {
           reply({ ok: true, value: null })
           return
         }
+        case 'net.socketSendWithLease': {
+          const sockBridge = this.options.socketBridge
+          if (!sockBridge || typeof args.socketId !== 'string' || typeof args.leaseId !== 'string') {
+            reply({
+              ok: true,
+              value: { ok: false, code: 'unavailable', message: 'WebSocket 租约写入桥接不可用', dispatched: false },
+            })
+            return
+          }
+          const rawData = args.data
+          const data = rawData instanceof Uint8Array || typeof rawData === 'string'
+            ? rawData
+            : (ArrayBuffer.isView(rawData)
+              ? new Uint8Array(rawData.buffer, rawData.byteOffset, rawData.byteLength)
+              : String(rawData ?? ''))
+          const value = sockBridge.sendWithLease(ownerKey, generation, args.socketId, data, args.leaseId)
+          reply({ ok: true, value })
+          return
+        }
         case 'auth.getStatus': {
           if (!authBridge || typeof args.platform !== 'string') throw new Error('鉴权服务不可用或参数无效')
           reply({ ok: true, value: await authBridge.getStatus(args.platform) })
