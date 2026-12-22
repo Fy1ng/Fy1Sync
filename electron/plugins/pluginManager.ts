@@ -183,6 +183,8 @@ export interface PluginManagerOptions {
   authBridge?: PluginAuthBridge
   toolsBridge?: PluginToolsBridge
   forkWorker?: (entryPath: string, pluginId?: string) => PluginWorkerProcessLike
+  /** Optional directory rename hook for deterministic update-rollback testing. */
+  renameDir?: (from: string, to: string) => void
   workerLoadTimeoutMs?: number
   danmakuOpenTimeoutMs?: number
   onStateChanged?: (snapshot: PluginRuntimeSnapshot) => void
@@ -290,9 +292,19 @@ export class PluginManager {
       const entry = this.inspectPluginEntry(record, rootDir, 1)
       this.plugins.set(record.id, entry)
       // Reserve declared platforms synchronously at boot BEFORE start() / worker ready!
-      if (!this.safeMode && entry.record.enabled && entry.manifest?.platforms?.length && entry.status !== 'error') {
+      // Keep platforms owned in `'failed'` state when an enabled plugin has a valid manifest
+      // but missing/broken entry files so it NEVER silently falls back to built-in platforms.
+      if (!this.safeMode && entry.record.enabled && entry.manifest?.platforms?.length) {
         try {
           this.platformHost.beginPluginActivation(entry.record.id, 0, entry.manifest.platforms)
+          if (entry.status === 'error' || !entry.manifest.backend) {
+            this.platformHost.completePluginActivation(
+              entry.record.id,
+              0,
+              false,
+              entry.lastError ?? '插件后端入口缺失或不可用',
+            )
+          }
         } catch (error) {
           if (error instanceof PlatformConflictError) {
             entry.record.enabled = false
@@ -322,6 +334,7 @@ export class PluginManager {
     const restartTimer = previous?.restartTimer ?? null
     const hostState: PluginHostProcessState = previous?.hostState ?? 'idle'
     const hostError = previous?.hostError
+    let parsedManifest: PluginManifest | null = null
     try {
       const manifestPath = resolveInsidePluginRoot(rootDir, 'plugin.json')
       if (!manifestPath || !isRegularFile(manifestPath)) {
@@ -332,6 +345,7 @@ export class PluginManager {
       if (manifest.id !== record.id) {
         throw new PluginManifestError('id-mismatch', `插件 ID 不匹配 (${manifest.id} !== ${record.id})`)
       }
+      parsedManifest = manifest
       if (manifest.backend) {
         const backendAbs = resolveInsidePluginRoot(rootDir, manifest.backend)
         if (!backendAbs || !isRegularFile(backendAbs)) {
@@ -365,7 +379,7 @@ export class PluginManager {
       return {
         record,
         rootDir,
-        manifest: null,
+        manifest: parsedManifest,
         status: 'error',
         generation,
         hostState: 'idle',
@@ -399,7 +413,7 @@ export class PluginManager {
 
   private computeAggregateHostState(): { hostState: PluginHostProcessState; hostError?: string; crashCount: number } {
     const activeBackends = [...this.plugins.values()].filter(
-      entry => entry.record.enabled && Boolean(entry.manifest?.backend),
+      entry => entry.record.enabled && Boolean(entry.manifest?.backend) && entry.status !== 'error',
     )
     let crashCount = 0
     for (const entry of this.plugins.values()) {
@@ -554,7 +568,11 @@ export class PluginManager {
         await this.ensurePluginWorkerRunning(inspected, true, reservedGeneration)
       } else {
         await this.stopPluginWorker(record.id, true)
-        if (!record.enabled) this.platformHost.releasePlugin(record.id)
+        if (!record.enabled) {
+          this.platformHost.releasePlugin(record.id)
+        } else if (!this.safeMode && reservedGeneration !== undefined && manifest.platforms?.length) {
+          this.platformHost.completePluginActivation(record.id, reservedGeneration, false, '插件声明了平台但缺少后端入口')
+        }
         this.publishState()
       }
     })
@@ -752,6 +770,8 @@ export class PluginManager {
         }
         this.assertExpectedInstallTarget(expectedTarget)
         const existing = this.plugins.get(manifest.id)
+        const prevPlatforms = existing?.manifest?.platforms
+        const prevWasRunning = Boolean(existing && existing.record.enabled && existing.manifest?.backend && existing.status !== 'error')
         const commitRecord: InstalledPluginRecord = {
           id: manifest.id,
           source: 'installed',
@@ -769,18 +789,49 @@ export class PluginManager {
         if (needBackendSwap && this.workers.has(manifest.id)) {
           await this.stopPluginWorker(manifest.id, true)
         }
+        const renameDir = this.options.renameDir ?? fs.renameSync
         let hadBackup = false
         try {
           if (fs.existsSync(finalDir)) {
-            fs.renameSync(finalDir, backupDir)
+            renameDir(finalDir, backupDir)
             hadBackup = true
           }
-          fs.renameSync(stageDir, finalDir)
+          renameDir(stageDir, finalDir)
         } catch (error) {
+          let backupRestored = true
           if (hadBackup && !fs.existsSync(finalDir) && fs.existsSync(backupDir)) {
-            try { fs.renameSync(backupDir, finalDir) } catch { /* Best-effort rollback. */ }
+            try {
+              renameDir(backupDir, finalDir)
+            } catch {
+              backupRestored = false
+            }
           }
-          if (!existing && reservedGeneration !== undefined) {
+          if (!existing) {
+            if (reservedGeneration !== undefined) {
+              this.platformHost.releasePlugin(manifest.id)
+            }
+          } else if (existing.record.enabled && !this.safeMode) {
+            if (prevPlatforms?.length) {
+              const rollbackGen = ++this.workerGeneration
+              this.platformHost.beginPluginActivation(manifest.id, rollbackGen, prevPlatforms)
+              if (backupRestored && prevWasRunning) {
+                await this.ensurePluginWorkerRunning(existing, true, rollbackGen)
+              } else {
+                this.platformHost.completePluginActivation(
+                  manifest.id,
+                  rollbackGen,
+                  false,
+                  backupRestored ? (existing.lastError ?? '插件后端不可用') : '插件更新回滚失败',
+                )
+              }
+            } else {
+              this.platformHost.releasePlugin(manifest.id)
+              if (backupRestored && prevWasRunning) {
+                await this.ensurePluginWorkerRunning(existing, true)
+              }
+            }
+            this.publishState()
+          } else {
             this.platformHost.releasePlugin(manifest.id)
           }
           throw error
@@ -794,10 +845,19 @@ export class PluginManager {
         installedEntry.hostError = undefined
         this.plugins.set(commitRecord.id, installedEntry)
         this.saveRegistry()
-        if (!this.safeMode && installedEntry.record.enabled && installedEntry.manifest?.backend) {
+        if (!this.safeMode && installedEntry.record.enabled && installedEntry.manifest?.backend && installedEntry.status !== 'error') {
           await this.ensurePluginWorkerRunning(installedEntry, true, reservedGeneration)
         } else {
-          if (!installedEntry.record.enabled) this.platformHost.releasePlugin(commitRecord.id)
+          if (!installedEntry.record.enabled) {
+            this.platformHost.releasePlugin(commitRecord.id)
+          } else if (!this.safeMode && reservedGeneration !== undefined && installedEntry.manifest?.platforms?.length) {
+            this.platformHost.completePluginActivation(
+              commitRecord.id,
+              reservedGeneration,
+              false,
+              installedEntry.lastError ?? '插件后端入口缺失或不可用',
+            )
+          }
           this.publishState()
         }
       })
@@ -837,9 +897,10 @@ export class PluginManager {
         updatedAt: this.now(),
       }
       const refreshed = this.inspectPluginEntry(nextRecord, current.rootDir, current.generation + 1, current)
+      const effectivePlatforms = refreshed.manifest?.platforms ?? (refreshed.status === 'error' ? current.manifest?.platforms : undefined)
       let reservedGeneration: number | undefined
       if (enabled && !this.safeMode) {
-        reservedGeneration = this.reservePlatformsAtomically(pluginId, refreshed.manifest?.platforms)
+        reservedGeneration = this.reservePlatformsAtomically(pluginId, effectivePlatforms)
       }
       refreshed.crashTimestamps = []
       refreshed.hostError = undefined
@@ -858,6 +919,14 @@ export class PluginManager {
       } else if (refreshed.manifest?.backend && refreshed.status !== 'error') {
         await this.ensurePluginWorkerRunning(refreshed, true, reservedGeneration)
       } else {
+        if (reservedGeneration !== undefined && effectivePlatforms?.length) {
+          this.platformHost.completePluginActivation(
+            pluginId,
+            reservedGeneration,
+            false,
+            refreshed.lastError ?? '插件后端入口缺失或不可用',
+          )
+        }
         this.publishState()
       }
     })
@@ -880,9 +949,10 @@ export class PluginManager {
       }
       current.record.updatedAt = this.now()
       const refreshed = this.inspectPluginEntry(current.record, current.rootDir, current.generation + 1, current)
+      const effectivePlatforms = refreshed.manifest?.platforms ?? (refreshed.status === 'error' ? current.manifest?.platforms : undefined)
       let reservedGeneration: number | undefined
       if (refreshed.record.enabled && !this.safeMode) {
-        reservedGeneration = this.reservePlatformsAtomically(pluginId, refreshed.manifest?.platforms)
+        reservedGeneration = this.reservePlatformsAtomically(pluginId, effectivePlatforms)
       }
       refreshed.crashTimestamps = []
       refreshed.hostError = undefined
@@ -895,7 +965,16 @@ export class PluginManager {
         await this.ensurePluginWorkerRunning(refreshed, true, reservedGeneration)
       } else {
         await this.stopPluginWorker(pluginId, true)
-        if (!refreshed.record.enabled) this.platformHost.releasePlugin(pluginId)
+        if (!refreshed.record.enabled) {
+          this.platformHost.releasePlugin(pluginId)
+        } else if (!this.safeMode && reservedGeneration !== undefined && effectivePlatforms?.length) {
+          this.platformHost.completePluginActivation(
+            pluginId,
+            reservedGeneration,
+            false,
+            refreshed.lastError ?? '插件后端入口缺失或不可用',
+          )
+        }
         this.publishState()
       }
     })
@@ -948,7 +1027,7 @@ export class PluginManager {
         if (!current) return
         current.crashTimestamps = []
         current.hostError = undefined
-        if (this.safeMode || !current.record.enabled || !current.manifest?.backend) {
+        if (this.safeMode || !current.record.enabled || !current.manifest?.backend || current.status === 'error') {
           await this.stopPluginWorker(pluginId, true)
           current.hostState = 'idle'
           return
@@ -965,7 +1044,7 @@ export class PluginManager {
     if (this.disposed) return { ok: false, code: 'service-closed', message: '插件宿主已关闭' }
     if (this.safeMode) return { ok: false, code: 'plugin-safe-mode', message: '安全模式下已暂停插件运行' }
     const entry = this.plugins.get(pluginId)
-    if (!entry || !entry.record.enabled || !entry.manifest?.backend) {
+    if (!entry || !entry.record.enabled || !entry.manifest?.backend || entry.status === 'error') {
       return { ok: false, code: 'plugin-disabled', message: '目标插件未启用或没有后端模块' }
     }
     if (entry.hostState === 'faulted') {
@@ -1088,7 +1167,7 @@ export class PluginManager {
   }
 
   private async ensurePluginWorkerRunning(entry: ManagedPlugin, forceRestart: boolean, preReservedGeneration?: number): Promise<void> {
-    if (this.disposed || this.safeMode || !entry.record.enabled || !entry.manifest?.backend) return
+    if (this.disposed || this.safeMode || !entry.record.enabled || !entry.manifest?.backend || entry.status === 'error') return
     const pluginId = entry.record.id
     if (entry.restartTimer) {
       clearTimeout(entry.restartTimer)
@@ -1837,7 +1916,7 @@ export class PluginManager {
         }
         case 'douyu.resolveRoom': {
           if (!bridge || typeof args.input !== 'string') throw new Error('房间参数无效')
-          reply({ ok: true, value: await bridge.resolveRoom(args.input) })
+          reply({ ok: true, value: await bridge.resolveRoom(args.input, pluginId) })
           return
         }
         case 'douyu.readFollowedRooms': {

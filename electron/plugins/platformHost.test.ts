@@ -3,6 +3,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { crc32 } from 'node:zlib'
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 import { build as viteBuild } from 'vite'
 import { resolveConfig } from '../../server/config'
@@ -22,6 +23,7 @@ import { SavedRoomsMonitor } from '../savedRoomsMonitor'
 import { StreamSessions } from '../streamSessions'
 import { readWorkspacePlayerReport } from '../workspaceContracts'
 import { PluginAuthBridge } from './authBridge'
+import { DouyuPluginBridge } from './douyuBridge'
 import { PluginNetworkBridge } from './networkBridge'
 import { getPluginStreamExtractionHandle, PlatformHostRouter } from './platformHost'
 import { PluginManager, type PluginWorkerProcessLike } from './pluginManager'
@@ -2549,6 +2551,740 @@ export function activate(ctx) {
       await expect(folPromise).rejects.toMatchObject({ code: 'account-changed' })
     } finally {
       searchService.dispose()
+      followingService.dispose()
+      await manager.dispose()
+    }
+  }, 20_000)
+
+  it('[R2-1] keeps declared platform failed with 0 built-in calls when backend entry is deleted on both reload and cold boot', async () => {
+    const userDataDir = makeTempDir('fy1-r2-1-ud-')
+    const biliDir = writeDevPlugin(
+      {
+        schemaVersion: 1,
+        apiVersion: 1,
+        id: 'fy1.bili-missing-entry',
+        name: 'Bili Missing Entry',
+        version: '1.0.0',
+        backend: 'backend.mjs',
+        platforms: [{ id: 'bilibili', label: 'B站插件', domains: ['live.bilibili.com'], capabilities: ['stream'] }],
+      },
+      `
+export function activate(ctx) {
+  ctx.platform.register({
+    id: 'bilibili',
+    label: 'B站插件',
+    domains: ['live.bilibili.com'],
+    capabilities: ['stream'],
+    async resolveStream() {
+      return { ok: true, stream: { platform: 'bilibili', url: 'https://cdn.bili.example/ok.m3u8', kind: 'hls', label: 'OK', channel: '1', requiresProxy: true } };
+    },
+  });
+}
+`,
+    )
+
+    const host1 = new PlatformHostRouter({ builtinPlatformsEnabled: true })
+    const manager1 = new PluginManager({
+      userDataDir,
+      workerEntryPath: builtWorkerPath,
+      platformHost: host1,
+      builtinPlatformsEnabled: true,
+      forkWorker: (entry) => forkRealPluginWorker(entry),
+    })
+
+    try {
+      await manager1.start()
+      await manager1.loadDevDirectory(biliDir)
+      expect(host1.getPlatformCatalog().find(p => p.id === 'bilibili')?.state).toBe('ready')
+
+      // Delete backend.mjs on disk and reload -> platform MUST stay owned in 'failed' state (NEVER release to built-in!).
+      fs.unlinkSync(path.join(biliDir, 'backend.mjs'))
+      const reloadedSummary = await manager1.reloadPlugin('fy1.bili-missing-entry')
+      expect(reloadedSummary.status).toBe('error')
+      expect(host1.isPluginOwned('bilibili')).toBe(true)
+      expect(host1.getPlatformCatalog().find(p => p.id === 'bilibili')?.state).toBe('failed')
+
+      const builtinSpy1 = vi.fn(async () => { throw new Error('built-in must never run') })
+      host1.resetInvocationStats()
+      const reloadResolve = await resolveStream(
+        'https://live.bilibili.com/777',
+        makeStubResolverDeps({ fetchJson: builtinSpy1, fetchText: builtinSpy1 }),
+        undefined,
+        { platformHost: host1, builtinPlatformsEnabled: true },
+      )
+      expect(reloadResolve.ok).toBe(false)
+      expect(builtinSpy1).not.toHaveBeenCalled()
+      expect(host1.getInvocationStats().totalBuiltinCalls).toBe(0)
+    } finally {
+      await manager1.dispose()
+    }
+
+    // Cold boot with missing backend.mjs -> platform MUST STILL be reserved in 'failed' state with 0 built-in calls!
+    const host2 = new PlatformHostRouter({ builtinPlatformsEnabled: true })
+    const manager2 = new PluginManager({
+      userDataDir,
+      workerEntryPath: builtWorkerPath,
+      platformHost: host2,
+      builtinPlatformsEnabled: true,
+      forkWorker: (entry) => forkRealPluginWorker(entry),
+    })
+    try {
+      expect(host2.isPluginOwned('bilibili')).toBe(true)
+      expect(host2.getPlatformCatalog().find(p => p.id === 'bilibili')?.state).toBe('failed')
+      await manager2.start()
+      expect(host2.getPlatformCatalog().find(p => p.id === 'bilibili')?.state).toBe('failed')
+
+      const builtinSpy2 = vi.fn(async () => { throw new Error('built-in must never run on cold boot') })
+      host2.resetInvocationStats()
+      const bootResolve = await resolveStream(
+        'https://live.bilibili.com/777',
+        makeStubResolverDeps({ fetchJson: builtinSpy2, fetchText: builtinSpy2 }),
+        undefined,
+        { platformHost: host2, builtinPlatformsEnabled: true },
+      )
+      expect(bootResolve.ok).toBe(false)
+      expect(builtinSpy2).not.toHaveBeenCalled()
+      expect(host2.getInvocationStats().totalBuiltinCalls).toBe(0)
+    } finally {
+      await manager2.dispose()
+    }
+  }, 20_000)
+
+  it('[R2-2] rolls back platform ownership and restarts old worker when plugin update rename fails', async () => {
+    const buildStoredZip = (files: Array<{ name: string; data: Buffer }>): Buffer => {
+      const local: Buffer[] = []
+      const central: Buffer[] = []
+      let offset = 0
+      for (const f of files) {
+        const nameBuf = Buffer.from(f.name, 'utf8')
+        const crc = crc32(f.data) >>> 0
+        const lh = Buffer.alloc(30)
+        lh.writeUInt32LE(0x04034b50, 0); lh.writeUInt16LE(20, 4); lh.writeUInt16LE(0x0800, 6)
+        lh.writeUInt32LE(crc, 14); lh.writeUInt32LE(f.data.length, 18); lh.writeUInt32LE(f.data.length, 22)
+        lh.writeUInt16LE(nameBuf.length, 26)
+        local.push(lh, nameBuf, f.data)
+
+        const ch = Buffer.alloc(46)
+        ch.writeUInt32LE(0x02014b50, 0); ch.writeUInt16LE((3 << 8) | 20, 4); ch.writeUInt16LE(20, 6)
+        ch.writeUInt16LE(0x0800, 8); ch.writeUInt32LE(crc, 16); ch.writeUInt32LE(f.data.length, 20)
+        ch.writeUInt32LE(f.data.length, 24); ch.writeUInt16LE(nameBuf.length, 28)
+        ch.writeUInt32LE((0o100644 << 16) >>> 0, 38); ch.writeUInt32LE(offset, 42)
+        central.push(ch, nameBuf)
+        offset += lh.length + nameBuf.length + f.data.length
+      }
+      const cd = Buffer.concat(central)
+      const eocd = Buffer.alloc(22)
+      eocd.writeUInt32LE(0x06054b50, 0); eocd.writeUInt16LE(files.length, 8); eocd.writeUInt16LE(files.length, 10)
+      eocd.writeUInt32LE(cd.length, 12); eocd.writeUInt32LE(offset, 16)
+      return Buffer.concat([...local, cd, eocd])
+    }
+
+    const v1Zip = buildStoredZip([
+      {
+        name: 'plugin.json',
+        data: Buffer.from(JSON.stringify({
+          schemaVersion: 1,
+          apiVersion: 1,
+          id: 'fy1.upgradable',
+          name: 'Upgradable',
+          version: '1.0.0',
+          backend: 'backend.mjs',
+          platforms: [{ id: 'oldtv', label: 'OldTV', domains: ['old.example'], capabilities: ['stream'] }],
+        })),
+      },
+      {
+        name: 'backend.mjs',
+        data: Buffer.from(`
+export function activate(ctx) {
+  ctx.platform.register({
+    id: 'oldtv',
+    label: 'OldTV',
+    domains: ['old.example'],
+    capabilities: ['stream'],
+    async resolveStream() {
+      return { ok: true, stream: { platform: 'oldtv', url: 'https://old.example/v1.m3u8', kind: 'hls', label: 'V1', channel: '1', requiresProxy: true } };
+    },
+  });
+}
+`),
+      },
+    ])
+
+    const v2Zip = buildStoredZip([
+      {
+        name: 'plugin.json',
+        data: Buffer.from(JSON.stringify({
+          schemaVersion: 1,
+          apiVersion: 1,
+          id: 'fy1.upgradable',
+          name: 'Upgradable',
+          version: '2.0.0',
+          backend: 'backend.mjs',
+          platforms: [
+            { id: 'oldtv', label: 'OldTV', domains: ['old.example'], capabilities: ['stream'] },
+            { id: 'newtv', label: 'NewTV', domains: ['new.example'], capabilities: ['stream'] },
+          ],
+        })),
+      },
+      {
+        name: 'backend.mjs',
+        data: Buffer.from(`
+export function activate(ctx) {
+  ctx.platform.register({
+    id: 'oldtv',
+    label: 'OldTV',
+    domains: ['old.example'],
+    capabilities: ['stream'],
+    async resolveStream() {
+      return { ok: true, stream: { platform: 'oldtv', url: 'https://old.example/v2.m3u8', kind: 'hls', label: 'V2', channel: '1', requiresProxy: true } };
+    },
+  });
+  ctx.platform.register({
+    id: 'newtv',
+    label: 'NewTV',
+    domains: ['new.example'],
+    capabilities: ['stream'],
+    async resolveStream() {
+      return { ok: true, stream: { platform: 'newtv', url: 'https://new.example/v2.m3u8', kind: 'hls', label: 'NewV2', channel: '1', requiresProxy: true } };
+    },
+  });
+}
+`),
+      },
+    ])
+
+    const userDataDir = makeTempDir('fy1-r2-2-ud-')
+    const platformHost = new PlatformHostRouter({ builtinPlatformsEnabled: false })
+    let failStageToFinal = false
+    const manager = new PluginManager({
+      userDataDir,
+      workerEntryPath: builtWorkerPath,
+      platformHost,
+      builtinPlatformsEnabled: false,
+      forkWorker: (entry) => forkRealPluginWorker(entry),
+      renameDir: (from, to) => {
+        if (failStageToFinal && from.includes('staging') && !path.basename(from).startsWith('backup-')) {
+          throw new Error('simulated-ebusy-rename-failure')
+        }
+        fs.renameSync(from, to)
+      },
+    })
+
+    try {
+      await manager.start()
+      await manager.installPackageBuffer(v1Zip)
+      expect(platformHost.getPlatformCatalog().find(p => p.id === 'oldtv')?.state).toBe('ready')
+
+      // Simulate rename failure when swapping v2 into place.
+      failStageToFinal = true
+      await expect(manager.installPackageBuffer(v2Zip)).rejects.toThrow('simulated-ebusy-rename-failure')
+
+      // Old platform MUST recover cleanly and remain usable with v1!
+      expect(platformHost.getPlatformCatalog().find(p => p.id === 'oldtv')?.state).toBe('ready')
+      const resolved = await platformHost.resolveStream('oldtv', { input: 'https://old.example/1', platform: 'oldtv' })
+      expect(resolved?.ok).toBe(true)
+      if (resolved && resolved.ok) expect(resolved.stream.url).toBe('https://old.example/v1.m3u8')
+
+      // Newly-declared platform from failed update MUST NOT have any lingering 'activating' reservation!
+      expect(platformHost.isPluginOwned('newtv')).toBe(false)
+      expect(platformHost.getPlatformCatalog().find(p => p.id === 'newtv')).toBeUndefined()
+    } finally {
+      await manager.dispose()
+    }
+  }, 20_000)
+
+  it('[R2-3] automatically recovers main and PiP DanmakuRelay subscribers after slow plugin activation exceeds readyTimeoutMs with strictly 1 openSession', async () => {
+    const userDataDir = makeTempDir('fy1-r2-3-ud-')
+    const openCountFile = path.join(userDataDir, 'open-count.txt')
+    const slowPluginDir = writeDevPlugin(
+      {
+        schemaVersion: 1,
+        apiVersion: 1,
+        id: 'fy1.slow-dm',
+        name: 'Slow Danmaku Plugin',
+        version: '1.0.0',
+        backend: 'backend.mjs',
+        platforms: [{ id: 'slowdm', label: 'SlowDM', domains: ['slowdm.example'], capabilities: ['danmaku'] }],
+      },
+      `
+import fs from 'node:fs';
+export async function activate(ctx) {
+  await new Promise(r => setTimeout(r, 240));
+  ctx.platform.register({
+    id: 'slowdm',
+    label: 'SlowDM',
+    domains: ['slowdm.example'],
+    capabilities: ['danmaku'],
+    danmaku: {
+      async openSession(_req, emit) {
+        const prev = fs.existsSync(${JSON.stringify(openCountFile)})
+          ? Number(fs.readFileSync(${JSON.stringify(openCountFile)}, 'utf8') || '0')
+          : 0;
+        fs.writeFileSync(${JSON.stringify(openCountFile)}, String(prev + 1));
+        emit.state('connected');
+      },
+      async closeSession() {},
+    },
+  });
+}
+`,
+    )
+
+    // Configure readyTimeoutMs (70ms) much shorter than plugin activation (240ms) to model >10s <=60s slow boot!
+    const platformHost = new PlatformHostRouter({ builtinPlatformsEnabled: false, readyTimeoutMs: 70 })
+    const manager = new PluginManager({
+      userDataDir,
+      workerEntryPath: builtWorkerPath,
+      platformHost,
+      builtinPlatformsEnabled: false,
+      forkWorker: (entry) => forkRealPluginWorker(entry),
+    })
+    const relay = new DanmakuRelay({ platformHost })
+    const mainStates: string[] = []
+    const pipStates: string[] = []
+
+    try {
+      await manager.start()
+      const loadPromise = manager.loadDevDirectory(slowPluginDir)
+      await waitFor(() => platformHost.getPlatformCatalog().find(p => p.id === 'slowdm')?.state === 'activating')
+
+      // Subscribe main + PiP while plugin is activating.
+      const unsubMain = relay.subscribe('slowdm:room1', {
+        write: (ev, data) => { if (ev === 'state') mainStates.push((data as { state: string }).state) },
+        close: () => {},
+      })!
+      const unsubPip = relay.subscribe('slowdm:room1', {
+        write: (ev, data) => { if (ev === 'state') pipStates.push((data as { state: string }).state) },
+        close: () => {},
+      })!
+
+      // Wait until readyTimeoutMs expires -> both subscribers see 'reconnecting' (NOT permanently 'closed'!).
+      await waitFor(() => mainStates.includes('reconnecting') && pipStates.includes('reconnecting'))
+      expect(mainStates.includes('closed')).toBe(false)
+      expect(pipStates.includes('closed')).toBe(false)
+
+      // Once slow activation completes, BOTH subscribers recover automatically to 'connected'!
+      await loadPromise
+      await waitFor(() => mainStates.at(-1) === 'connected' && pipStates.at(-1) === 'connected')
+      await new Promise(r => setTimeout(r, 60))
+
+      const totalOpens = Number(fs.readFileSync(openCountFile, 'utf8') || '0')
+      expect(totalOpens).toBe(1)
+
+      unsubMain()
+      unsubPip()
+    } finally {
+      relay.closeAll()
+      await manager.dispose()
+    }
+  }, 20_000)
+
+  it('[R2-4] rejects reentrant ctx.douyu.resolveRoom calls from the active douyu platform plugin with 0 built-in calls and strictly 1 call', async () => {
+    const userDataDir = makeTempDir('fy1-r2-4-ud-')
+    const callsFile = path.join(userDataDir, 'reentrant-calls.txt')
+    const reentrantDouyuDir = writeDevPlugin(
+      {
+        schemaVersion: 1,
+        apiVersion: 1,
+        id: 'fy1.douyu-reentrant',
+        name: 'Douyu Reentrant',
+        version: '1.0.0',
+        backend: 'backend.mjs',
+        platforms: [{ id: 'douyu', label: '斗鱼插件', domains: ['www.douyu.com'], capabilities: ['stream'] }],
+      },
+      `
+import fs from 'node:fs';
+export function activate(ctx) {
+  ctx.platform.register({
+    id: 'douyu',
+    label: '斗鱼插件',
+    domains: ['www.douyu.com'],
+    capabilities: ['stream'],
+    async resolveRoom(input) {
+      const prev = fs.existsSync(${JSON.stringify(callsFile)})
+        ? Number(fs.readFileSync(${JSON.stringify(callsFile)}, 'utf8') || '0')
+        : 0;
+      fs.writeFileSync(${JSON.stringify(callsFile)}, String(prev + 1));
+      await ctx.douyu.resolveRoom(input);
+      return { roomId: '6657', canonicalRoom: '6657' };
+    },
+  });
+}
+`,
+    )
+
+    const builtinResolveSpy = vi.fn(async () => ({
+      ok: true as const,
+      identity: { room: '6657', inputRoom: '6657' },
+    }))
+    const platformHost = new PlatformHostRouter({ builtinPlatformsEnabled: true })
+    const douyuBridge = new DouyuPluginBridge({
+      userDataDir,
+      proxy: resolveConfig({}).proxy,
+      emitHostEvent: () => {},
+      platformHost,
+      builtinPlatformsEnabled: true,
+      resolveRoom: builtinResolveSpy,
+    })
+    const manager = new PluginManager({
+      userDataDir,
+      workerEntryPath: builtWorkerPath,
+      platformHost,
+      builtinPlatformsEnabled: true,
+      douyuBridge,
+      forkWorker: (entry) => forkRealPluginWorker(entry),
+    })
+
+    try {
+      await manager.start()
+      await manager.loadDevDirectory(reentrantDouyuDir)
+
+      const res = await douyuBridge.resolveRoom('dyshow') as { ok: boolean; failure?: { code: string; message: string } }
+      expect(res.ok).toBe(false)
+      expect(res.failure?.code).toBe('reentrant-platform-call')
+      expect(Number(fs.readFileSync(callsFile, 'utf8'))).toBe(1)
+      expect(builtinResolveSpy).not.toHaveBeenCalled()
+      expect(platformHost.getInvocationStats().totalBuiltinCalls).toBe(0)
+    } finally {
+      await manager.dispose()
+    }
+  }, 20_000)
+
+  it('[R2-5] allows cold-start Search and Following calls to succeed on same-gen activating -> ready while still aborting on genuine owner change', async () => {
+    const userDataDir = makeTempDir('fy1-r2-5-ud-')
+    const slowReadyDir = writeDevPlugin(
+      {
+        schemaVersion: 1,
+        apiVersion: 1,
+        id: 'fy1.cold-sf',
+        name: 'Cold Search & Following',
+        version: '1.0.0',
+        backend: 'backend.mjs',
+        platforms: [{ id: 'coldtv', label: 'ColdTV', domains: ['cold.example'], capabilities: ['search', 'following'] }],
+      },
+      `
+export async function activate(ctx) {
+  await new Promise(r => setTimeout(r, 140));
+  ctx.platform.register({
+    id: 'coldtv',
+    label: 'ColdTV',
+    domains: ['cold.example'],
+    capabilities: ['search', 'following'],
+    search: {
+      async search(req, signal) {
+        if (req.query === 'slow-abort') {
+          await new Promise((resolve, reject) => {
+            const t = setTimeout(resolve, 400);
+            signal.addEventListener('abort', () => { clearTimeout(t); reject(new Error('aborted')); }, { once: true });
+          });
+        }
+        return [{
+          roomId: 'cold-1',
+          url: 'https://cold.example/1',
+          nickname: 'ColdStreamer',
+          title: 'Cold ' + req.query,
+          status: 'live',
+          viewerCount: 88,
+        }];
+      },
+    },
+    following: {
+      async readFollowing(req, signal) {
+        if (req.refresh) {
+          await new Promise((resolve, reject) => {
+            const t = setTimeout(resolve, 400);
+            signal.addEventListener('abort', () => { clearTimeout(t); reject(new Error('aborted')); }, { once: true });
+          });
+        }
+        return {
+          platform: 'coldtv',
+          checkedAt: Date.now(),
+          coverage: 'all-pages',
+          feedScope: 'all',
+          supportsLiveStatus: true,
+          channels: [{
+            id: 'coldtv:1',
+            platform: 'coldtv',
+            input: 'https://cold.example/1',
+            roomId: '1',
+            nickname: 'ColdFollowed',
+            title: 'Live Now',
+            status: 'live',
+          }],
+        };
+      },
+    },
+  });
+}
+`,
+    )
+
+    const platformHost = new PlatformHostRouter({ builtinPlatformsEnabled: false })
+    const manager = new PluginManager({
+      userDataDir,
+      workerEntryPath: builtWorkerPath,
+      platformHost,
+      builtinPlatformsEnabled: false,
+      forkWorker: (entry) => forkRealPluginWorker(entry),
+    })
+    const searchService = new LiveSearchService({ platformHost, builtinPlatformsEnabled: false })
+    const followingService = new FollowingService({ platformHost, builtinPlatformsEnabled: false })
+
+    try {
+      await manager.start()
+      const loadPromise = manager.loadDevDirectory(slowReadyDir)
+      await waitFor(() => platformHost.getPlatformCatalog().find(p => p.id === 'coldtv')?.state === 'activating')
+
+      // Trigger BOTH search and following while 'coldtv' is still 'activating'!
+      const coldSearchPromise = searchService.search({ query: 'hello', platforms: ['coldtv'] })
+      const coldFollowingPromise = followingService.read({ platform: 'coldtv' as FollowingPlatform }, 1)
+
+      const [, searchRes, followingRes] = await Promise.all([loadPromise, coldSearchPromise, coldFollowingPromise])
+      expect(searchRes.platforms[0]?.ok).toBe(true)
+      expect(searchRes.items).toHaveLength(1)
+      expect(searchRes.items[0]?.nickname).toBe('ColdStreamer')
+      expect(followingRes.channels).toHaveLength(1)
+      expect(followingRes.channels[0]?.nickname).toBe('ColdFollowed')
+
+      // Now trigger slow search + following and perform a GENUINE generation change (reload) mid-flight -> BOTH MUST abort/reject!
+      const staleSearchPromise = searchService.search({ query: 'slow-abort', platforms: ['coldtv'] })
+      const staleFollowingSettled = followingService
+        .read({ platform: 'coldtv' as FollowingPlatform, refresh: true }, 2)
+        .then(value => ({ ok: true as const, value }), error => ({ ok: false as const, error }))
+      await new Promise(r => setTimeout(r, 40))
+      const reloadPromise = manager.reloadPlugin('fy1.cold-sf')
+
+      const [staleSearchRes, staleFollowingRes] = await Promise.all([staleSearchPromise, staleFollowingSettled, reloadPromise])
+      expect(staleSearchRes.platforms[0]?.ok).toBe(false)
+      expect(staleSearchRes.items).toEqual([])
+      expect(staleFollowingRes.ok).toBe(false)
+      if (!staleFollowingRes.ok) {
+        expect(staleFollowingRes.error).toMatchObject({ code: 'account-changed' })
+      }
+    } finally {
+      searchService.dispose()
+      followingService.dispose()
+      await manager.dispose()
+    }
+  }, 20_000)
+
+  it('[R2-6] drops stale fast-platform items in multi-platform aggregate search when fast platform switches owner before slow sibling finishes', async () => {
+    const userDataDir = makeTempDir('fy1-r2-6-ud-')
+    const failingBiliDir = writeDevPlugin(
+      {
+        schemaVersion: 1,
+        apiVersion: 1,
+        id: 'fy1.bili-r2-6',
+        name: 'Bili Failing R2-6',
+        version: '1.0.0',
+        backend: 'backend.mjs',
+        platforms: [{ id: 'bilibili', label: 'B站失败插件', domains: ['live.bilibili.com'], capabilities: ['search'] }],
+      },
+      `
+export function activate(ctx) {
+  ctx.platform.register({
+    id: 'bilibili',
+    label: 'B站失败插件',
+    domains: ['live.bilibili.com'],
+    capabilities: ['search'],
+    search: {
+      async search() {
+        throw new Error('switched-to-failing-plugin');
+      },
+    },
+  });
+}
+`,
+    )
+
+    const platformHost = new PlatformHostRouter({ builtinPlatformsEnabled: true })
+    const manager = new PluginManager({
+      userDataDir,
+      workerEntryPath: builtWorkerPath,
+      platformHost,
+      builtinPlatformsEnabled: true,
+      forkWorker: (entry) => forkRealPluginWorker(entry),
+    })
+
+    let releaseSlowDouyu!: () => void
+    const runner = vi.fn(async (platform: string) => {
+      if (platform === 'bilibili') {
+        return [{
+          id: 'bilibili:fast-stale',
+          platform: 'bilibili' as const,
+          roomId: '101',
+          url: 'https://live.bilibili.com/101',
+          nickname: 'StaleFastBili',
+          title: 'MustBeDropped',
+          status: 'live' as const,
+          viewerCount: 999,
+          coverUrl: null,
+          avatarUrl: null,
+          relevanceRank: 0,
+        }]
+      }
+      await new Promise<void>(resolve => { releaseSlowDouyu = resolve })
+      return [{
+        id: 'douyu:slow-valid',
+        platform: 'douyu' as const,
+        roomId: '202',
+        url: 'https://www.douyu.com/202',
+        nickname: 'ValidSlowDouyu',
+        title: 'StillValid',
+        status: 'live' as const,
+        viewerCount: 500,
+        coverUrl: null,
+        avatarUrl: null,
+        relevanceRank: 0,
+      }]
+    })
+
+    const searchService = new LiveSearchService({
+      platformHost,
+      builtinPlatformsEnabled: true,
+      runner,
+    })
+
+    try {
+      await manager.start()
+
+      // Launch multi-platform aggregate search ['bilibili', 'douyu'].
+      // Fast 'bilibili' completes immediately while slow 'douyu' stays pending.
+      const aggPromise = searchService.search({ query: 'hero', platforms: ['bilibili', 'douyu'] })
+      await waitFor(() => typeof releaseSlowDouyu === 'function')
+      await new Promise(r => setTimeout(r, 20))
+
+      // While 'douyu' is still running, switch 'bilibili' to a failing plugin!
+      await manager.loadDevDirectory(failingBiliDir)
+      releaseSlowDouyu()
+
+      const aggRes = await aggPromise
+      expect(aggRes.items.some(item => item.platform === 'bilibili')).toBe(false)
+      expect(aggRes.items.map(item => item.nickname)).toEqual(['ValidSlowDouyu'])
+      expect(aggRes.platforms.find(p => p.platform === 'bilibili')?.ok).toBe(false)
+      expect(aggRes.platforms.find(p => p.platform === 'douyu')?.ok).toBe(true)
+    } finally {
+      searchService.dispose()
+      await manager.dispose()
+    }
+  }, 20_000)
+
+  it('[R2-7] isolates Douyu plugin following cache across account switches and aborts mid-flight reads on account change', async () => {
+    const userDataDir = makeTempDir('fy1-r2-7-ud-')
+    const douyuFollowingDir = writeDevPlugin(
+      {
+        schemaVersion: 1,
+        apiVersion: 1,
+        id: 'fy1.douyu-fol',
+        name: 'Douyu Following Plugin',
+        version: '1.0.0',
+        backend: 'backend.mjs',
+        platforms: [{ id: 'douyu', label: '斗鱼关注插件', domains: ['www.douyu.com'], capabilities: ['following'] }],
+      },
+      `
+let reads = 0;
+export function activate(ctx) {
+  ctx.platform.register({
+    id: 'douyu',
+    label: '斗鱼关注插件',
+    domains: ['www.douyu.com'],
+    capabilities: ['following'],
+    following: {
+      async readFollowing(req, signal) {
+        reads += 1;
+        if (req.refresh) {
+          await new Promise((resolve, reject) => {
+            const t = setTimeout(resolve, 220);
+            signal.addEventListener('abort', () => { clearTimeout(t); reject(new Error('aborted')); }, { once: true });
+          });
+        }
+        const acct = req.accountId || 'unknown';
+        return {
+          platform: 'douyu',
+          accountId: acct,
+          checkedAt: Date.now(),
+          coverage: 'all-pages',
+          feedScope: 'all',
+          supportsLiveStatus: true,
+          channels: [{
+            id: 'douyu:' + acct,
+            platform: 'douyu',
+            input: 'https://www.douyu.com/6657',
+            roomId: '6657',
+            nickname: 'Owner-' + acct + '-#' + reads,
+            title: 'Account ' + acct,
+            status: 'live',
+          }],
+        };
+      },
+    },
+  });
+}
+`,
+    )
+
+    const platformHost = new PlatformHostRouter({ builtinPlatformsEnabled: true })
+    const manager = new PluginManager({
+      userDataDir,
+      workerEntryPath: builtWorkerPath,
+      platformHost,
+      builtinPlatformsEnabled: true,
+      forkWorker: (entry) => forkRealPluginWorker(entry),
+    })
+
+    let douyuRevision = 1
+    let activeAccountId: string | null = 'acc-a'
+    const loggedInStatus = { loggedIn: true, cookieCount: 2, authKeysPresent: ['acf_uid'], expiresAt: null, hasSessionCookies: false }
+    const followingService = new FollowingService({
+      platformHost,
+      builtinPlatformsEnabled: true,
+      douyu: {
+        listAccounts: async () => ({
+          revision: douyuRevision,
+          activeAccountId,
+          accounts: [
+            { id: 'acc-a', label: '账号A', uid: '1001', active: activeAccountId === 'acc-a', busy: false, login: loggedInStatus },
+            { id: 'acc-b', label: '账号B', uid: '1002', active: activeAccountId === 'acc-b', busy: false, login: loggedInStatus },
+          ],
+        }),
+        readFollowedRooms: vi.fn(async () => { throw new Error('built-in douyu following must not run') }),
+      },
+    })
+
+    try {
+      await manager.start()
+      await manager.loadDevDirectory(douyuFollowingDir)
+
+      // 1. Read Douyu following under account A (populates cache for acc-a).
+      const resA1 = await followingService.read({ platform: 'douyu' }, 1)
+      expect(resA1.accountId).toBe('acc-a')
+      expect(resA1.channels[0]?.nickname).toBe('Owner-acc-a-#1')
+
+      // Repeated read under same account A hits cache (#1).
+      const resA2 = await followingService.read({ platform: 'douyu' }, 1)
+      expect(resA2.channels[0]?.nickname).toBe('Owner-acc-a-#1')
+
+      // 2. Switch active Douyu account to B -> MUST NOT hit account A's cache!
+      douyuRevision = 2
+      activeAccountId = 'acc-b'
+      const resB = await followingService.read({ platform: 'douyu' }, 1)
+      expect(resB.accountId).toBe('acc-b')
+      expect(resB.channels[0]?.nickname).toBe('Owner-acc-b-#2')
+
+      // 3. Start slow mid-flight read under account B, then switch back to A mid-flight -> MUST reject with 'account-changed'!
+      const inflightB = followingService.read({ platform: 'douyu', refresh: true }, 2)
+      await new Promise(r => setTimeout(r, 35))
+      douyuRevision = 3
+      activeAccountId = 'acc-a'
+      followingService.invalidate('douyu')
+      await expect(inflightB).rejects.toMatchObject({ code: 'account-changed' })
+
+      // Subsequent read under account A fetches fresh data (#4) after invalidation!
+      const resA3 = await followingService.read({ platform: 'douyu' }, 1)
+      expect(resA3.accountId).toBe('acc-a')
+      expect(resA3.channels[0]?.nickname).toMatch(/^Owner-acc-a-#/)
+      expect(resA3.channels[0]?.nickname).not.toBe('Owner-acc-a-#1')
+    } finally {
       followingService.dispose()
       await manager.dispose()
     }

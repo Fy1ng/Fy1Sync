@@ -307,4 +307,15 @@ describe('saved-room runtime integration', () => {
     expect(await runtime.api.invoke('getCaptureState', undefined)).toMatchObject({ ok: true, value: { settings: { enabled: false } } })
     expect(await runtime.api.invoke('setCaptureEnabled', { enabled: true })).toMatchObject({ ok: true, value: { settings: { enabled: true } } })
   })
+
+  it('invalidates Douyu following cache when Douyu account manager emits account events (R2-7)', () => {
+    const f = fixture()
+    const invalidateSpy = vi.spyOn(f.runtime.following, 'invalidate')
+    f.emitAccount({ type: 'changed' })
+    expect(invalidateSpy).toHaveBeenCalledWith('douyu')
+    invalidateSpy.mockClear()
+    f.accountPort.activeAccountId = secondAccount
+    f.emitAccount({ type: 'invalidated', accountId: 'default' })
+    expect(invalidateSpy).toHaveBeenCalledWith('douyu')
+  })
 })

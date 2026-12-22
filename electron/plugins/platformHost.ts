@@ -113,11 +113,14 @@ export interface PlatformWorkerTransport {
   ): Promise<PluginCallResult<unknown>>
 }
 
+export type PlatformOwnerChangeReason = 'owner-changed' | 'boot-activating' | 'ready' | 'failed' | 'released'
+
 export interface PlatformOwnerChangeEvent {
   readonly platformId: string
   readonly pluginId: string | null
   readonly generation: number | null
   readonly state: PluginPlatformOwnerState
+  readonly reason: PlatformOwnerChangeReason
 }
 
 export interface PlatformCapabilityStats {
@@ -516,19 +519,26 @@ export class PlatformHostRouter {
       if (!declaredIds.has(platformId)) {
         this.ownership.delete(platformId)
         this.settleWaiters(owner)
-        this.emitOwnerChanged({ platformId, pluginId: null, generation: null, state: 'missing' })
+        this.emitOwnerChanged({ platformId, pluginId: null, generation: null, state: 'missing', reason: 'released' })
       }
     }
 
     for (const mp of manifestPlatforms ?? []) {
       const existing = this.ownership.get(mp.id)
       if (existing && existing.pluginId === pluginId) {
+        const isBootTransition = existing.generation === 0 && existing.state === 'activating' && generation > 0
         existing.generation = generation
         existing.state = 'activating'
         existing.manifestPlatform = mp
         existing.descriptor = undefined
         existing.error = undefined
-        this.emitOwnerChanged({ platformId: mp.id, pluginId, generation, state: 'activating' })
+        this.emitOwnerChanged({
+          platformId: mp.id,
+          pluginId,
+          generation,
+          state: 'activating',
+          reason: isBootTransition ? 'boot-activating' : 'owner-changed',
+        })
       } else {
         this.ownership.set(mp.id, {
           platformId: mp.id,
@@ -538,7 +548,7 @@ export class PlatformHostRouter {
           manifestPlatform: mp,
           waiters: new Set(),
         })
-        this.emitOwnerChanged({ platformId: mp.id, pluginId, generation, state: 'activating' })
+        this.emitOwnerChanged({ platformId: mp.id, pluginId, generation, state: 'activating', reason: 'owner-changed' })
       }
     }
   }
@@ -595,13 +605,20 @@ export class PlatformHostRouter {
       : descriptor
 
     if (existing) {
+      const wasSameGenActivating = existing.generation === generation && existing.state === 'activating'
       existing.generation = generation
       existing.descriptor = merged
       existing.error = undefined
       if (activationAlreadySettled) {
         existing.state = 'ready'
         this.settleWaiters(existing)
-        this.emitOwnerChanged({ platformId: descriptor.id, pluginId, generation, state: 'ready' })
+        this.emitOwnerChanged({
+          platformId: descriptor.id,
+          pluginId,
+          generation,
+          state: 'ready',
+          reason: wasSameGenActivating ? 'ready' : 'owner-changed',
+        })
       }
     } else {
       const created: PlatformOwnership = {
@@ -614,7 +631,7 @@ export class PlatformHostRouter {
       }
       this.ownership.set(descriptor.id, created)
       if (activationAlreadySettled) {
-        this.emitOwnerChanged({ platformId: descriptor.id, pluginId, generation, state: 'ready' })
+        this.emitOwnerChanged({ platformId: descriptor.id, pluginId, generation, state: 'ready', reason: 'owner-changed' })
       }
     }
     return { ok: true }
@@ -628,11 +645,11 @@ export class PlatformHostRouter {
       existing.state = 'failed'
       existing.error = '插件已注销该平台的提供者'
       this.settleWaiters(existing)
-      this.emitOwnerChanged({ platformId, pluginId, generation, state: 'failed' })
+      this.emitOwnerChanged({ platformId, pluginId, generation, state: 'failed', reason: 'failed' })
     } else {
       this.ownership.delete(platformId)
       this.settleWaiters(existing)
-      this.emitOwnerChanged({ platformId, pluginId: null, generation: null, state: 'missing' })
+      this.emitOwnerChanged({ platformId, pluginId: null, generation: null, state: 'missing', reason: 'released' })
     }
   }
 
@@ -650,12 +667,13 @@ export class PlatformHostRouter {
         owner.state = 'ready'
         owner.error = undefined
         this.settleWaiters(owner)
-        this.emitOwnerChanged({ platformId: owner.platformId, pluginId, generation, state: 'ready' })
+        this.emitOwnerChanged({ platformId: owner.platformId, pluginId, generation, state: 'ready', reason: 'ready' })
         // Re-open ONLY sessions explicitly in `'reconnecting'` state (never `'waiting-ready'` or `'opening'`).
         for (const session of [...this.danmakuSessions.values()]) {
           if (session.closed || session.platformId !== owner.platformId) continue
           if (session.lifecycle !== 'reconnecting') continue
           if (owner.descriptor.methods.danmaku && this.transport) {
+            this.recordPluginCall(session.platformId, 'danmaku')
             session.lifecycle = 'opening'
             session.pluginId = pluginId
             session.generation = generation
@@ -696,19 +714,26 @@ export class PlatformHostRouter {
           owner.state = 'failed'
           owner.error = errorMessage ?? '平台插件激活失败'
           this.settleWaiters(owner)
-          this.emitOwnerChanged({ platformId: owner.platformId, pluginId, generation, state: 'failed' })
+          this.emitOwnerChanged({ platformId: owner.platformId, pluginId, generation, state: 'failed', reason: 'failed' })
         } else {
           this.ownership.delete(owner.platformId)
           this.settleWaiters(owner)
-          this.emitOwnerChanged({ platformId: owner.platformId, pluginId: null, generation: null, state: 'missing' })
+          this.emitOwnerChanged({ platformId: owner.platformId, pluginId: null, generation: null, state: 'missing', reason: 'released' })
         }
       } else {
         // Activation succeeded but plugin failed to register one of its declared platforms.
         this.markGenerationTerminated(pluginId, generation)
+        for (const session of [...this.danmakuSessions.values()]) {
+          if (session.closed || session.platformId !== owner.platformId) continue
+          this.danmakuSessions.delete(session.sessionId)
+          session.lifecycle = 'closed'
+          session.closed = true
+          session.client._setState('closed', '插件未在 activate() 中注册该平台的提供者')
+        }
         owner.state = 'failed'
         owner.error = '插件未在 activate() 中注册该平台的提供者'
         this.settleWaiters(owner)
-        this.emitOwnerChanged({ platformId: owner.platformId, pluginId, generation, state: 'failed' })
+        this.emitOwnerChanged({ platformId: owner.platformId, pluginId, generation, state: 'failed', reason: 'failed' })
       }
     }
   }
@@ -743,19 +768,19 @@ export class PlatformHostRouter {
         owner.state = 'activating'
         owner.descriptor = undefined
         owner.error = options.reason
-        this.emitOwnerChanged({ platformId: owner.platformId, pluginId, generation, state: 'activating' })
+        this.emitOwnerChanged({ platformId: owner.platformId, pluginId, generation, state: 'activating', reason: 'owner-changed' })
       } else if (options.faulted) {
         owner.state = 'failed'
         owner.descriptor = undefined
         owner.error = options.reason ?? '平台插件后端已暂停'
         this.settleWaiters(owner)
-        this.emitOwnerChanged({ platformId: owner.platformId, pluginId, generation, state: 'failed' })
+        this.emitOwnerChanged({ platformId: owner.platformId, pluginId, generation, state: 'failed', reason: 'failed' })
       } else if (!options.intentional) {
         owner.state = 'failed'
         owner.descriptor = undefined
         owner.error = options.reason ?? '平台插件意外退出'
         this.settleWaiters(owner)
-        this.emitOwnerChanged({ platformId: owner.platformId, pluginId, generation, state: 'failed' })
+        this.emitOwnerChanged({ platformId: owner.platformId, pluginId, generation, state: 'failed', reason: 'failed' })
       }
     }
   }
@@ -765,6 +790,7 @@ export class PlatformHostRouter {
     for (const session of [...this.danmakuSessions.values()]) {
       if (session.pluginId !== pluginId) continue
       this.danmakuSessions.delete(session.sessionId)
+      session.lifecycle = 'closed'
       session.closed = true
       session.client._setState('closed', '平台插件已停用或卸载')
     }
@@ -772,7 +798,7 @@ export class PlatformHostRouter {
       if (owner.pluginId !== pluginId) continue
       this.ownership.delete(platformId)
       this.settleWaiters(owner)
-      this.emitOwnerChanged({ platformId, pluginId: null, generation: null, state: 'missing' })
+      this.emitOwnerChanged({ platformId, pluginId: null, generation: null, state: 'missing', reason: 'released' })
     }
   }
 
@@ -810,6 +836,11 @@ export class PlatformHostRouter {
   /** True if an enabled plugin currently owns `platformId` (in activating, ready, or failed state). */
   isPluginOwned(platformId: string): boolean {
     return this.ownership.has(platformId)
+  }
+
+  /** Return the plugin ID currently owning `platformId`, or null when unowned. */
+  getOwnerPluginId(platformId: string): string | null {
+    return this.ownership.get(platformId)?.pluginId ?? null
   }
 
   /** True if `platformId` is owned by an enabled plugin (used by IPC/API allowlists for 7th platforms). */
@@ -1384,6 +1415,16 @@ export class PlatformHostRouter {
       }
       return
     }
+    // If the ready-wait timed out while the platform plugin is still activating (e.g. >10s, <=60s),
+    // keep the session recoverable in `'reconnecting'` state so when the same generation finishes
+    // activating (`completePluginActivation`), active subscribers recover automatically with strictly 1 open!
+    if (owner && owner.state === 'activating') {
+      session.lifecycle = 'reconnecting'
+      session.pluginId = owner.pluginId
+      session.generation = owner.generation
+      session.client._setState('reconnecting', '平台插件正在启动，等待恢复连接…')
+      return
+    }
     this.recordPluginCall(session.platformId, 'danmaku')
     if (!owner || owner.state !== 'ready' || !owner.descriptor || !this.transport) {
       this.danmakuSessions.delete(session.sessionId)
@@ -1428,10 +1469,11 @@ export class PlatformHostRouter {
   _detachDanmakuSession(sessionId: string, notifyWorker: boolean): void {
     const session = this.danmakuSessions.get(sessionId)
     if (!session) return
+    const wasWorkerActive = session.lifecycle === 'opening' || session.lifecycle === 'open'
     this.danmakuSessions.delete(sessionId)
     session.lifecycle = 'closed'
     session.closed = true
-    if (notifyWorker && session.pluginId && session.generation !== null && this.transport) {
+    if (notifyWorker && wasWorkerActive && session.pluginId && session.generation !== null && this.transport) {
       void this.transport.closeDanmakuSession(session.pluginId, session.generation, session.platformId, sessionId)
     }
   }

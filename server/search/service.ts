@@ -195,9 +195,11 @@ export class LiveSearchService {
       for (const entry of options.platformHost.getPlatformCatalog()) {
         if (entry.source === 'plugin') syncPolicy(entry.id)
       }
-      this.releaseOwnerWatcher = options.platformHost.onPlatformOwnerChanged(({ platformId }) => {
+      this.releaseOwnerWatcher = options.platformHost.onPlatformOwnerChanged(({ platformId, reason }) => {
         syncPolicy(platformId)
-        this.invalidatePlatform(platformId)
+        if (reason !== 'ready' && reason !== 'boot-activating') {
+          this.invalidatePlatform(platformId)
+        }
       })
     }
   }
@@ -246,7 +248,11 @@ export class LiveSearchService {
     const normalizedQuery = normalizeCacheQuery(request.query)
     const startedAt = this.now()
 
-    const outcomes = await Promise.all(
+    const epochsBefore = new Map<LiveSearchPlatform, number>(
+      targetPlatforms.map(platform => [platform, this.platformEpochs.get(platform) ?? 0]),
+    )
+
+    const rawOutcomes = await Promise.all(
       targetPlatforms.map(async (platform): Promise<{ state: LiveSearchPlatformState; items: LiveSearchItem[] }> => {
         const key = `${platform}\0${normalizedQuery}`
         if (!request.refresh) {
@@ -282,6 +288,23 @@ export class LiveSearchService {
         }
       }),
     )
+
+    const outcomes = rawOutcomes.map(outcome => {
+      const platform = outcome.state.platform
+      if ((this.platformEpochs.get(platform) ?? 0) !== (epochsBefore.get(platform) ?? 0)) {
+        return {
+          state: {
+            platform,
+            ok: false,
+            count: 0,
+            error: '平台来源已切换，请重新搜索',
+            errorCode: 'unavailable' as const,
+          },
+          items: [] as LiveSearchItem[],
+        }
+      }
+      return outcome
+    })
 
     const allItems = outcomes.flatMap(entry => entry.items)
     return {

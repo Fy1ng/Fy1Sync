@@ -877,4 +877,57 @@ describe('batch following import (saveMany)', () => {
       fs.rmSync(dir, { recursive: true, force: true })
     }
   })
+
+  it('keeps distinct rooms intact when metadata drops only part of query parameters (R2-8)', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fy1-saved-partial-query-'))
+    try {
+      const store = new SavedRoomsStore(dir, { isPluginPlatform: p => p === 'mocktv' })
+      const r1 = store.save({
+        role: 'official',
+        platform: 'mocktv',
+        input: 'https://mock.example/live?id=1&lang=zh',
+        label: '房间 1',
+      })
+      const r2 = store.save({
+        role: 'official',
+        platform: 'mocktv',
+        input: 'https://mock.example/live?id=2&lang=zh',
+        label: '房间 2',
+      })
+      const now = Date.now()
+      store.recordAttempt(r1.id, now, {
+        roomId: '1',
+        url: 'https://mock.example/live?lang=zh',
+        nickname: '主播1',
+        title: '标题1',
+        avatarUrl: null,
+        coverUrl: null,
+        status: 'live',
+        lastStartedAt: null,
+        collectedAt: now,
+        startTimeSource: null,
+      })
+      store.recordAttempt(r2.id, now + 1, {
+        roomId: '2',
+        url: 'https://mock.example/live?lang=zh',
+        nickname: '主播2',
+        title: '标题2',
+        avatarUrl: null,
+        coverUrl: null,
+        status: 'live',
+        lastStartedAt: null,
+        collectedAt: now + 1,
+        startTimeSource: null,
+      })
+      expect(store.list()).toHaveLength(2)
+      const reloaded = new SavedRoomsStore(dir, { isPluginPlatform: p => p === 'mocktv' })
+      expect(reloaded.list()).toHaveLength(2)
+      expect(reloaded.list().map(r => r.input).sort()).toEqual([
+        'https://mock.example/live?id=1&lang=zh',
+        'https://mock.example/live?id=2&lang=zh',
+      ])
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+  })
 })

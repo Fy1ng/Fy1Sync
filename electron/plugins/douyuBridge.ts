@@ -201,8 +201,14 @@ export class DouyuPluginBridge {
     }
   }
 
-  async resolveRoom(input: string): Promise<unknown> {
+  async resolveRoom(input: string, callerPluginId?: string): Promise<unknown> {
     const platformHost = this.deps.platformHost
+    if (callerPluginId && platformHost?.getOwnerPluginId('douyu') === callerPluginId) {
+      throw Object.assign(
+        new Error('斗鱼平台插件不能在 resolveRoom 中重入调用 ctx.douyu.resolveRoom'),
+        { code: 'reentrant-platform-call' },
+      )
+    }
     const builtinEnabled = this.deps.builtinPlatformsEnabled ?? platformHost?.builtinPlatformsEnabled ?? true
     if (platformHost && (platformHost.isPluginOwned('douyu') || !builtinEnabled)) {
       const delegated = await platformHost.resolveRoom('douyu', input, undefined, { requireExplicitMethod: true })
@@ -211,7 +217,13 @@ export class DouyuPluginBridge {
           return {
             ok: false,
             failure: {
-              code: delegated.code === 'plugin-required' ? 'plugin-required' : delegated.code === 'room-not-found' ? 'room-not-found' : 'upstream-error',
+              code: delegated.code === 'plugin-required'
+                ? 'plugin-required'
+                : delegated.code === 'room-not-found'
+                  ? 'room-not-found'
+                  : delegated.code === 'reentrant-platform-call'
+                    ? 'reentrant-platform-call'
+                    : 'upstream-error',
               message: delegated.message,
               ...(delegated.code === 'plugin-required' ? { requiredPlatform: 'douyu' } : {}),
             },

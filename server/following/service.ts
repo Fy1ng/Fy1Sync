@@ -161,8 +161,10 @@ export class FollowingService {
   constructor(private readonly options: FollowingServiceOptions) {
     this.now = options.now ?? Date.now
     if (options.platformHost) {
-      this.releaseOwnerWatcher = options.platformHost.onPlatformOwnerChanged(({ platformId }) => {
-        this.invalidate(platformId as FollowingPlatform)
+      this.releaseOwnerWatcher = options.platformHost.onPlatformOwnerChanged(({ platformId, reason }) => {
+        if (reason !== 'ready' && reason !== 'boot-activating') {
+          this.invalidate(platformId as FollowingPlatform)
+        }
       })
     }
   }
@@ -294,14 +296,40 @@ export class FollowingService {
       const builtinEnabled = this.options.builtinPlatformsEnabled ?? platformHost?.builtinPlatformsEnabled ?? true
 
       if (platformHost && (platformHost.isPluginOwned(platform) || !builtinEnabled)) {
+        const isManagedDouyu = Boolean(platform === 'douyu' && this.options.douyu)
         const hasManagedLogin = Boolean(this.options.auth && isFollowingPlatform(platform) && platform !== 'douyu')
+        const douyuAuthFingerprint = (snap: DouyuAccountsSnapshot, accountId: string | undefined): string => {
+          const acc = accountId ? snap.accounts.find(a => a.id === accountId) : undefined
+          return `douyu:${snap.revision}:${snap.activeAccountId ?? 'none'}:${accountId ?? 'none'}:${acc?.uid ?? ''}:${acc?.login.loggedIn ? '1' : '0'}`
+        }
+        let effectiveAccountId = rawRequest.accountId
+        let douyuSnapBefore: DouyuAccountsSnapshot | null = null
+        if (isManagedDouyu) {
+          douyuSnapBefore = await this.options.douyu!.listAccounts()
+          if (callerSignal.aborted) throw new FeatureApiError('cancelled')
+          const activeId = douyuSnapBefore.activeAccountId
+          if (rawRequest.accountId && rawRequest.accountId !== activeId) {
+            throw new FeatureApiError('account-changed')
+          }
+          effectiveAccountId = rawRequest.accountId ?? activeId ?? undefined
+          const activeAccount = activeId
+            ? douyuSnapBefore.accounts.find(acc => acc.id === activeId)
+            : undefined
+          if (activeAccount?.busy) {
+            throw new FeatureApiError('account-busy')
+          }
+        }
         if (hasManagedLogin && this.options.auth!.loginInProgress(platform)) {
           throw new FeatureApiError('account-busy')
         }
-        const authRevision = hasManagedLogin
-          ? this.options.auth!.readRevision(platform)
-          : 'plugin'
-        const cacheKey = `${platform}:${rawRequest.accountId ?? 'default'}`
+        const authRevision = isManagedDouyu && douyuSnapBefore
+          ? douyuAuthFingerprint(douyuSnapBefore, effectiveAccountId)
+          : hasManagedLogin
+            ? this.options.auth!.readRevision(platform)
+            : 'plugin'
+        const cacheKey = isManagedDouyu
+          ? `douyu:${effectiveAccountId ?? 'none'}`
+          : `${platform}:${effectiveAccountId ?? 'default'}`
         const currentGen = this.generations.get(platform) ?? 0
         if (!refresh) {
           const cached = this.cache.get(cacheKey)
@@ -323,7 +351,7 @@ export class FollowingService {
         let delegated: Awaited<ReturnType<PlatformHostRouter['readFollowing']>>
         try {
           delegated = await platformHost.readFollowing(platform, {
-            ...(rawRequest.accountId ? { accountId: rawRequest.accountId } : {}),
+            ...(effectiveAccountId ? { accountId: effectiveAccountId } : {}),
             refresh,
           }, combinedSignal)
         } catch (error) {
@@ -337,6 +365,17 @@ export class FollowingService {
         if (callerSignal.aborted) throw new FeatureApiError('cancelled')
         if (flightController.signal.aborted || (this.generations.get(platform) ?? 0) !== currentGen) {
           throw new FeatureApiError('account-changed')
+        }
+        if (isManagedDouyu && douyuSnapBefore) {
+          const douyuSnapAfter = await this.options.douyu!.listAccounts()
+          if (callerSignal.aborted) throw new FeatureApiError('cancelled')
+          const activeAfter = douyuSnapAfter.activeAccountId
+            ? douyuSnapAfter.accounts.find(acc => acc.id === douyuSnapAfter.activeAccountId)
+            : undefined
+          if (activeAfter?.busy) throw new FeatureApiError('account-busy')
+          if (douyuAuthFingerprint(douyuSnapAfter, effectiveAccountId) !== authRevision) {
+            throw new FeatureApiError('account-changed')
+          }
         }
         if (hasManagedLogin) {
           if (this.options.auth!.loginInProgress(platform)) throw new FeatureApiError('account-busy')

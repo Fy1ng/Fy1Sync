@@ -702,6 +702,7 @@ export function createBackendRuntime(options: BackendRuntimeOptions) {
       if (event.type === 'invalidated' || event.type === 'removed') watch.invalidateAccount(event.accountId)
       refreshActiveLogin()
       readCache.invalidate()
+      following.invalidate('douyu')
       const next = options.accounts!.activeAccountId
       const invalidated = event.type === 'invalidated' || event.type === 'removed' ? event.accountId : previous !== next ? previous : null
       if (invalidated) {

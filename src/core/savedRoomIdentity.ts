@@ -76,10 +76,22 @@ export function savedRoomTarget(room: { platform: string; input: string; metadat
     try {
       const inUrl = new URL(/^https?:\/\//i.test(input) ? input : `https://${input}`)
       const metaUrl = new URL(/^https?:\/\//i.test(metadataUrl) ? metadataUrl : `https://${metadataUrl}`)
-      if (inUrl.search && !metaUrl.search
-        && inUrl.hostname.toLowerCase() === metaUrl.hostname.toLowerCase()
-        && inUrl.pathname.replace(/\/+$/, '') === metaUrl.pathname.replace(/\/+$/, '')) {
-        return input
+      if (inUrl.search) {
+        const metaCounts = new Map<string, number>()
+        for (const [k, v] of metaUrl.searchParams.entries()) {
+          const pair = `${k}\0${v}`
+          metaCounts.set(pair, (metaCounts.get(pair) ?? 0) + 1)
+        }
+        const inCounts = new Map<string, number>()
+        for (const [k, v] of inUrl.searchParams.entries()) {
+          const pair = `${k}\0${v}`
+          inCounts.set(pair, (inCounts.get(pair) ?? 0) + 1)
+        }
+        for (const [pair, needed] of inCounts.entries()) {
+          if ((metaCounts.get(pair) ?? 0) < needed) {
+            return input
+          }
+        }
       }
     } catch { /* Fall through to metadataUrl. */ }
   }
