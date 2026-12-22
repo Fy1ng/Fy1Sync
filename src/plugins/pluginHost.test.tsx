@@ -7,7 +7,7 @@ import { Session } from '../app/session'
 import { SessionProvider } from '../app/SessionContext'
 import { PluginSettingsSection } from '../studio/plugins/PluginSettingsSection'
 import { PluginErrorBoundary } from './PluginErrorBoundary'
-import { pluginHost, RendererPluginHost } from './pluginHost'
+import { getDynamicPlatformLabels, pluginHost, RendererPluginHost } from './pluginHost'
 
 const sessions: Session[] = []
 
@@ -231,6 +231,54 @@ describe('RendererPluginHost', () => {
     expect(host.getSnapshot().followingProviders[0]?.contribution.id).toBe('live-following')
     host.applyRuntimeSnapshot(makeSnapshot([], 'idle'))
     expect(host.getSnapshot().followingProviders).toEqual([])
+  })
+
+  it('exposes platforms catalog, builtinPlatformsEnabled flag, and dynamic label map on snapshot', () => {
+    const host = new RendererPluginHost()
+    expect(host.getSnapshot().platforms).toEqual([])
+    expect(host.getSnapshot().builtinPlatformsEnabled).toBe(true)
+    expect(getDynamicPlatformLabels(host.getSnapshot())).toEqual({})
+
+    host.applyRuntimeSnapshot({
+      safeMode: false,
+      hostState: 'running',
+      crashCount: 0,
+      plugins: [],
+      builtinPlatformsEnabled: false,
+      platforms: [
+        {
+          id: 'mocktv',
+          label: 'MockTV',
+          ownerPluginId: 'fy1.mocktv',
+          ownerGeneration: 1,
+          source: 'plugin',
+          state: 'ready',
+          domains: ['live.mocktv.example'],
+          mediaHosts: ['*.cdn.mocktv.example'],
+          capabilities: ['stream', 'danmaku'],
+        },
+        {
+          id: 'youtube',
+          label: 'YouTube',
+          ownerPluginId: null,
+          ownerGeneration: null,
+          source: 'plugin',
+          state: 'missing',
+          domains: ['youtube.com'],
+          mediaHosts: [],
+          capabilities: [],
+        },
+      ],
+    })
+
+    const snap = host.getSnapshot()
+    expect(snap.builtinPlatformsEnabled).toBe(false)
+    expect(snap.platforms).toHaveLength(2)
+    expect(snap.platforms[0]?.id).toBe('mocktv')
+    expect(getDynamicPlatformLabels(snap)).toEqual({
+      mocktv: 'MockTV',
+      youtube: 'YouTube',
+    })
   })
 })
 

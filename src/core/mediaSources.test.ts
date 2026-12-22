@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { parseSourceInput, toDescriptor } from './mediaSources'
+import { getPlatformLabel, matchesPlatformDomain, parseSourceInput, toDescriptor, type DynamicPlatformMatchEntry } from './mediaSources'
 
 function expectOk(input: string) {
   const result = parseSourceInput(input)
@@ -191,4 +191,89 @@ it('classifies numeric Douyu aliases and preserves rid URLs for main-process ide
   expect(expectOk('6657')).toMatchObject({ platform: 'douyu', url: '6657', needsResolve: true })
   const input = 'https://www.douyu.com/topic/x?rid=6657'
   expect(expectOk(input)).toMatchObject({ platform: 'douyu', url: input, channel: '6657', needsResolve: true })
+})
+
+describe('dynamic plugin platform matching', () => {
+  const dynamicPlatforms: readonly DynamicPlatformMatchEntry[] = [
+    {
+      id: 'direct',
+      label: 'Ignored Reserved',
+      domains: ['reserved.example'],
+    },
+    {
+      id: 'mocktv',
+      label: 'MockTV',
+      domains: ['live.mocktv.example', '*.play.mocktv.example'],
+      supportsRoomId: false,
+    },
+  ]
+
+  it('matches exact and wildcard subdomain patterns strictly', () => {
+    expect(matchesPlatformDomain('live.mocktv.example', ['live.mocktv.example'])).toBe(true)
+    expect(matchesPlatformDomain('LIVE.MOCKTV.EXAMPLE.', ['live.mocktv.example'])).toBe(true)
+    expect(matchesPlatformDomain('cn.play.mocktv.example', ['*.play.mocktv.example'])).toBe(true)
+    expect(matchesPlatformDomain('a.b.play.mocktv.example', ['*.play.mocktv.example'])).toBe(true)
+    expect(matchesPlatformDomain('play.mocktv.example', ['*.play.mocktv.example'])).toBe(false)
+    expect(matchesPlatformDomain('evilplay.mocktv.example', ['*.play.mocktv.example'])).toBe(false)
+    expect(matchesPlatformDomain('other.example', ['live.mocktv.example'])).toBe(false)
+    expect(matchesPlatformDomain('', ['live.mocktv.example'])).toBe(false)
+    expect(matchesPlatformDomain('live.mocktv.example', [])).toBe(false)
+  })
+
+  it('classifies dynamic plugin platform URLs instead of falling through to direct media', () => {
+    const exact = parseSourceInput('https://live.mocktv.example/room99', dynamicPlatforms)
+    expect(exact).toMatchObject({
+      ok: true,
+      platform: 'mocktv',
+      kind: 'hls',
+      url: 'https://live.mocktv.example/room99',
+      channel: 'room99',
+      needsResolve: true,
+      suggestProxy: true,
+      label: 'MockTV / room99',
+    })
+
+    const wildcard = parseSourceInput('cn.play.mocktv.example/finals', dynamicPlatforms)
+    expect(wildcard).toMatchObject({
+      ok: true,
+      platform: 'mocktv',
+      channel: 'finals',
+      needsResolve: true,
+      label: 'MockTV / finals',
+    })
+
+    const rootOnly = parseSourceInput('https://live.mocktv.example/', dynamicPlatforms)
+    expect(rootOnly).toMatchObject({
+      ok: true,
+      platform: 'mocktv',
+      needsResolve: true,
+      label: 'MockTV',
+    })
+    if (rootOnly.ok) expect(rootOnly.channel).toBeUndefined()
+
+    // Reserved platform IDs in dynamic catalog must never hijack direct streams.
+    expect(parseSourceInput('https://reserved.example/live', dynamicPlatforms)).toMatchObject({
+      ok: true,
+      platform: 'direct',
+    })
+  })
+
+  it('preserves bare numeric Douyu IDs, explicit direct extensions, RTMP, test fixtures, and built-in platforms when dynamicPlatforms is passed', () => {
+    expect(parseSourceInput('6657', dynamicPlatforms)).toMatchObject({ ok: true, platform: 'douyu', channel: '6657' })
+    expect(parseSourceInput('https://live.mocktv.example/cdn/stream.m3u8', dynamicPlatforms)).toMatchObject({ ok: true, platform: 'direct', kind: 'hls' })
+    expect(parseSourceInput('https://live.mocktv.example/vod/clip.mp4', dynamicPlatforms)).toMatchObject({ ok: true, platform: 'direct', kind: 'progressive' })
+    expect(parseSourceInput('https://live.mocktv.example/live/feed.flv', dynamicPlatforms)).toMatchObject({ ok: true, platform: 'direct', kind: 'progressive' })
+    expect(parseSourceInput('rtmp://live.mocktv.example/live/key', dynamicPlatforms)).toMatchObject({ ok: true, platform: 'direct' })
+    expect(parseSourceInput('/test-sources/official.mp4', dynamicPlatforms)).toMatchObject({ ok: true, platform: 'test', needsResolve: false })
+    expect(parseSourceInput('https://live.bilibili.com/123456', dynamicPlatforms)).toMatchObject({ ok: true, platform: 'bilibili', channel: '123456' })
+    expect(parseSourceInput('https://www.twitch.tv/eslcs', dynamicPlatforms)).toMatchObject({ ok: true, platform: 'twitch', channel: 'eslcs' })
+    expect(parseSourceInput('https://www.youtube.com/watch?v=abcdefghijk', dynamicPlatforms)).toMatchObject({ ok: true, platform: 'youtube' })
+  })
+
+  it('resolves built-in and dynamic platform labels with fallback', () => {
+    expect(getPlatformLabel('bilibili')).toBe('哔哩哔哩')
+    expect(getPlatformLabel('mocktv', { mocktv: 'MockTV' })).toBe('MockTV')
+    expect(getPlatformLabel('mocktv', { mocktv: '   ' })).toBe('mocktv')
+    expect(getPlatformLabel('unknown_tv')).toBe('unknown_tv')
+  })
 })

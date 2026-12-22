@@ -8,6 +8,7 @@ import { apiClient } from '../app/apiClient'
 import { Session } from '../app/session'
 import { SessionProvider } from '../app/SessionContext'
 import { SETTINGS_KEY, loadSettings } from '../app/settings'
+import { pluginHost } from '../plugins/pluginHost'
 import { primeMediaElement } from '../test/setup'
 import { StartWindow } from './StartWindow'
 import { Studio } from './Studio'
@@ -60,6 +61,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup()
+  pluginHost.resetForTest()
   resetSavedRooms()
   while (sessions.length > 0) sessions.pop()?.dispose()
   vi.restoreAllMocks()
@@ -755,5 +757,92 @@ describe('decoupled Start Menu and Player windows', () => {
     fireEvent.click(importBtn)
     await waitFor(() => expect(screen.getByText(/已导入账号/)).toBeInTheDocument())
     expect(featureSpy.mock.calls.slice(callsBeforeImport).filter(([m]) => m === 'dispatchPlayerAction')).toHaveLength(0)
+  })
+
+  it('shows missing-plugin guidance in StartWindow for pure-core mode and opens SettingsSheet directly to plugins section', async () => {
+    pluginHost.applyRuntimeSnapshot({
+      safeMode: false,
+      hostState: 'idle',
+      crashCount: 0,
+      plugins: [],
+      platforms: [],
+      builtinPlatformsEnabled: false,
+    })
+    const featureSpy = vi.spyOn(apiClient, 'feature').mockImplementation(async (method) => {
+      if (method === 'getWorkspaceState') return { ok: true, value: makeWorkspace() } as never
+      if (method === 'getPluginsState') return { ok: true, value: pluginHost.getSnapshot().runtime } as never
+      return { ok: true, value: { ok: true } } as never
+    })
+
+    render(<SessionProvider session={makeSession()}><StartWindow /></SessionProvider>)
+    fireEvent.click(screen.getByRole('radio', { name: /^画面/ }))
+    const field = screen.getByRole('textbox', { name: '直播间链接' })
+    fireEvent.change(field, { target: { value: 'https://www.youtube.com/watch?v=abcdefghijk' } })
+    fireEvent.click(screen.getByRole('button', { name: '添加' }))
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('YouTube 需要先安装或启用对应的 .fy 平台插件')
+    expect(featureSpy).not.toHaveBeenCalledWith('dispatchPlayerAction', expect.anything())
+    expect(screen.queryByRole('button', { name: /登录 YouTube/ })).toBeNull()
+
+    fireEvent.click(screen.getByRole('button', { name: '前往「设置 > 插件」' }))
+    const settingsDialog = await screen.findByRole('dialog', { name: '设置' })
+    expect(settingsDialog).toBeInTheDocument()
+    expect(screen.getByRole('tab', { name: '插件' })).toHaveAttribute('aria-selected', 'true')
+    expect(screen.getByRole('button', { name: '导入插件包 (.fy)' })).toBeInTheDocument()
+  })
+
+  it('classifies dynamic 7th platform URLs in StartWindow and renders plugin guidance for remote plugin-required failures', async () => {
+    pluginHost.applyRuntimeSnapshot({
+      safeMode: false,
+      hostState: 'running',
+      crashCount: 0,
+      plugins: [],
+      builtinPlatformsEnabled: false,
+      platforms: [
+        {
+          id: 'mocktv',
+          label: 'MockTV',
+          ownerPluginId: 'fy1.mocktv',
+          ownerGeneration: 1,
+          source: 'plugin',
+          state: 'ready',
+          domains: ['live.mocktv.example'],
+          mediaHosts: [],
+          capabilities: ['stream'],
+        },
+      ],
+    })
+    const featureSpy = vi.spyOn(apiClient, 'feature').mockImplementation(async (method) => {
+      if (method === 'getWorkspaceState') return { ok: true, value: makeWorkspace() } as never
+      if (method === 'dispatchPlayerAction') return { ok: true, value: { ok: true } } as never
+      return { ok: true, value: {} } as never
+    })
+
+    render(<SessionProvider session={makeSession()}><StartWindow /></SessionProvider>)
+    fireEvent.click(screen.getByRole('radio', { name: /^画面/ }))
+    const field = screen.getByRole('textbox', { name: '直播间链接' })
+    fireEvent.change(field, { target: { value: 'https://live.mocktv.example/room99' } })
+    fireEvent.click(screen.getByRole('button', { name: '添加' }))
+
+    await waitFor(() => expect(featureSpy).toHaveBeenCalledWith('dispatchPlayerAction', {
+      kind: 'load-input',
+      role: 'official',
+      input: 'https://live.mocktv.example/room99',
+    }))
+
+    // Remote Player reporting plugin-required must show plugin button without offering login retry.
+    const failedSlots = createEmptyWorkspaceSlots()
+    failedSlots.official = {
+      ...failedSlots.official,
+      problem: { message: '哔哩哔哩 需要先安装或启用对应的 .fy 平台插件', code: 'plugin-required', platform: 'bilibili' },
+      login: 'bilibili',
+    }
+    act(() => {
+      for (const listener of featureListeners) {
+        listener({ topic: 'workspace', data: makeWorkspace({ playerOpen: true, playerPresented: false, slots: failedSlots }) })
+      }
+    })
+    expect(await screen.findByRole('button', { name: '前往「设置 > 插件」' })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /登录哔哩哔哩/ })).toBeNull()
   })
 })

@@ -16,8 +16,38 @@ export const PLATFORM_LABEL: Record<BuiltinPlatformId, string> & Record<string, 
   direct: '直链', file: '本地文件', test: '测试片源',
 }
 
+export interface DynamicPlatformMatchEntry {
+  readonly id: string
+  readonly label: string
+  readonly domains?: readonly string[]
+  readonly supportsRoomId?: boolean
+}
+
+const RESERVED_DYNAMIC_PLATFORM_IDS = new Set(['direct', 'file', 'test'])
+
 export function getPlatformLabel(platform: PlatformId, dynamicLabels?: Readonly<Record<string, string>>): string {
-  return dynamicLabels?.[platform] ?? PLATFORM_LABEL[platform] ?? platform
+  const dynamic = dynamicLabels?.[platform]?.trim()
+  if (dynamic) return dynamic
+  return PLATFORM_LABEL[platform] ?? platform
+}
+
+/** Match a hostname against exact domains or `*.domain` subdomain wildcard patterns. */
+export function matchesPlatformDomain(hostname: string, patterns: readonly string[] | undefined): boolean {
+  const host = hostname.trim().toLowerCase().replace(/\.+$/u, '')
+  if (!host || !patterns || patterns.length === 0) return false
+  for (const rawPattern of patterns) {
+    const pattern = rawPattern.trim().toLowerCase().replace(/\.+$/u, '')
+    if (!pattern) continue
+    if (pattern.startsWith('*.')) {
+      const suffix = pattern.slice(2)
+      if (suffix && host.endsWith(`.${suffix}`) && host.length > suffix.length + 1) {
+        return true
+      }
+    } else if (host === pattern) {
+      return true
+    }
+  }
+  return false
 }
 
 export interface SourceClassification {
@@ -46,7 +76,10 @@ const HLS_PATTERN = /\.(m3u8|m3u)(\?|$)/iu
 const DASH_PATTERN = /\.mpd(\?|$)/iu
 const PROGRESSIVE_PATTERN = /\.(mp4|m4v|m4s|webm|ogv|mov|mkv|flv|xs|ts|m2ts|aac)(\?|$)/iu
 
-export function parseSourceInput(raw: string): SourceParseResult {
+export function parseSourceInput(
+  raw: string,
+  dynamicPlatforms?: readonly DynamicPlatformMatchEntry[],
+): SourceParseResult {
   const input = raw.trim()
   if (!input) return { ok: false, reason: 'empty', message: '请输入直播间地址或媒体链接' }
 
@@ -198,7 +231,36 @@ export function parseSourceInput(raw: string): SourceParseResult {
     }
   }
 
+  if (dynamicPlatforms && dynamicPlatforms.length > 0) {
+    const matched = matchDynamicPlatform(url, dynamicPlatforms)
+    if (matched) return matched
+  }
+
   return directMedia(url, 'progressive')
+}
+
+function matchDynamicPlatform(
+  url: URL,
+  dynamicPlatforms: readonly DynamicPlatformMatchEntry[],
+): SourceClassification | null {
+  for (const entry of dynamicPlatforms) {
+    const id = entry.id?.trim()
+    if (!id || RESERVED_DYNAMIC_PLATFORM_IDS.has(id)) continue
+    if (!matchesPlatformDomain(url.hostname, entry.domains)) continue
+    const channel = firstPathSegment(url) ?? undefined
+    const displayLabel = entry.label?.trim() || id
+    return {
+      ok: true,
+      platform: id,
+      kind: 'hls',
+      url: url.href,
+      ...(channel ? { channel } : {}),
+      needsResolve: true,
+      suggestProxy: true,
+      label: channel ? `${displayLabel} / ${channel}` : displayLabel,
+    }
+  }
+  return null
 }
 
 function directMedia(url: URL, kind: MediaKind): SourceClassification {

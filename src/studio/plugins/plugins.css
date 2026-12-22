@@ -77,8 +77,55 @@
   background: var(--panel-2);
 }
 
-.plugin-card[data-status='error'] {
+.plugin-card[data-status='error'],
+.plugin-card[data-host-state='faulted'] {
   border-color: color-mix(in srgb, var(--tally) 45%, transparent);
+}
+
+.plugin-card-platforms {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  align-items: center;
+}
+
+.plugin-platform-group {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.plugin-platform-badge {
+  font-size: 11px;
+  font-weight: 500;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--lock) 42%, transparent);
+  background: color-mix(in srgb, var(--lock) 10%, var(--panel));
+  color: var(--chalk);
+}
+
+.plugin-platform-badge.is-failed {
+  border-color: color-mix(in srgb, var(--tally) 50%, transparent);
+  background: color-mix(in srgb, var(--tally) 12%, var(--panel));
+  color: var(--tally);
+}
+
+.plugin-platform-caps {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.plugin-capability-chip {
+  font-size: 10.5px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--panel);
+  color: var(--ash);
 }
 
 .plugin-card-head {

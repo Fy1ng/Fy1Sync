@@ -9,7 +9,12 @@ import { InlineConfirmButtons } from '../InlineConfirm'
 import { usePluginHost } from '../../plugins/pluginHost'
 import { PluginErrorBoundary } from '../../plugins/PluginErrorBoundary'
 import { pluginDockItemId, setDockItemVisible } from '../dockCustomization'
-import type { PluginHostProcessState, PluginLogEntry, PluginSummary } from '../../../packages/plugin-sdk'
+import type {
+  PluginHostProcessState,
+  PluginLogEntry,
+  PluginPlatformCapability,
+  PluginSummary,
+} from '../../../packages/plugin-sdk'
 import './plugins.css'
 
 const MANAGE_TAB_ID = '__manage__'
@@ -20,6 +25,23 @@ const HOST_STATE_LABEL: Record<PluginHostProcessState, string> = {
   running: '运行中',
   restarting: '正在重启',
   faulted: '已暂停（连续异常）',
+}
+
+const PLUGIN_HOST_STATE_BADGE: Partial<Record<PluginHostProcessState, string>> = {
+  starting: '进程启动中',
+  restarting: '进程重启中',
+  faulted: '进程异常（已暂停）',
+}
+
+const PLATFORM_CAPABILITY_LABEL: Record<PluginPlatformCapability, string> = {
+  stream: '取流',
+  danmaku: '弹幕',
+  'danmaku-send': '发弹幕',
+  search: '搜索',
+  'room-metadata': '房间信息',
+  following: '关注',
+  'room-features': '房间扩展',
+  gift: '送礼',
 }
 
 function formatLogTime(timestamp: number): string {
@@ -272,7 +294,7 @@ function PluginManagerPane({
   onOpenPlugin: (pluginId: string) => void
   frontendErrors: Readonly<Record<string, string>>
 }): React.ReactNode {
-  const { runtime } = usePluginHost()
+  const { runtime, platforms } = usePluginHost()
   const [busyAction, setBusyAction] = useState<string | null>(null)
   const [notice, setNotice] = useState('')
   const [error, setError, errorDetail] = useErrorState('')
@@ -414,8 +436,10 @@ function PluginManagerPane({
               const combinedError = plugin.lastError || uiError
               const isRemoving = confirmUninstall === plugin.id
               const canOpen = openablePluginIds.has(plugin.id)
+              const pluginHostBadge = plugin.hostState ? PLUGIN_HOST_STATE_BADGE[plugin.hostState] : undefined
+              const declaredPlatforms = plugin.platforms ?? []
               return (
-                <li key={plugin.id} className="plugin-card" data-status={plugin.status}>
+                <li key={plugin.id} className="plugin-card" data-status={plugin.status} data-host-state={plugin.hostState}>
                   <div className="plugin-card-head">
                     <div className="plugin-card-title">
                       <strong>{plugin.name}</strong>
@@ -425,6 +449,11 @@ function PluginManagerPane({
                       </span>
                       {plugin.license && (
                         <span className="plugin-source-tag">{plugin.license}</span>
+                      )}
+                      {pluginHostBadge && (
+                        <span className={`plugin-host-badge is-${plugin.hostState}`}>
+                          {pluginHostBadge}
+                        </span>
                       )}
                       <span className="muted num">#{plugin.generation}</span>
                     </div>
@@ -437,6 +466,31 @@ function PluginManagerPane({
                     />
                   </div>
                   {plugin.description && <p className="muted plugin-card-desc">{plugin.description}</p>}
+                  {declaredPlatforms.length > 0 && (
+                    <div className="plugin-card-platforms" aria-label="插件声明平台">
+                      {declaredPlatforms.map((platform) => {
+                        const caps = platform.capabilities ?? []
+                        const catalogEntry = platforms.find(item => item.id === platform.id && item.ownerPluginId === plugin.id)
+                        const failed = catalogEntry?.state === 'failed'
+                        return (
+                          <div key={platform.id} className="plugin-platform-group">
+                            <span className={`plugin-platform-badge${failed ? ' is-failed' : ''}`}>
+                              平台：{platform.label}
+                            </span>
+                            {caps.length > 0 && (
+                              <span className="plugin-platform-caps">
+                                {caps.map((cap) => (
+                                  <span key={cap} className="plugin-capability-chip">
+                                    {PLATFORM_CAPABILITY_LABEL[cap] ?? cap}
+                                  </span>
+                                ))}
+                              </span>
+                            )}
+                          </div>
+                        )
+                      })}
+                    </div>
+                  )}
                   <p className="muted num plugin-card-meta">
                     ID: {plugin.id}
                     {plugin.author ? ` · 作者: ${plugin.author}` : ''}
@@ -451,9 +505,13 @@ function PluginManagerPane({
                       </>
                     ) : null}
                   </p>
-                  {combinedError && (
+                  {combinedError ? (
                     <p className="form-error" role="alert">最近错误：{combinedError}</p>
-                  )}
+                  ) : plugin.hostState === 'faulted' ? (
+                    <p className="form-error" role="alert">
+                      插件进程连续异常已暂停{plugin.crashCount ? `（累计 ${plugin.crashCount} 次）` : ''}，请查看日志后热重载或重启插件宿主。
+                    </p>
+                  ) : null}
                   <div className="plugin-card-actions">
                     {canOpen && (
                       <button

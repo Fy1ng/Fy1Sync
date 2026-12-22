@@ -4,6 +4,7 @@ import type { StreamSyncerBridge } from '../../electron/contracts'
 import { apiClient } from '../app/apiClient'
 import { Session } from '../app/session'
 import { SessionProvider } from '../app/SessionContext'
+import { pluginHost } from '../plugins/pluginHost'
 import { Intake } from './Intake'
 import { deriveProblemActions, SourceIssue, SourceLoaderProvider, useSourceLoader } from './sources'
 import { ToolUpdateProgressCollapse } from './ToolUpdateProgress'
@@ -19,6 +20,7 @@ beforeEach(() => {
 })
 afterEach(() => {
   cleanup()
+  pluginHost.resetForTest()
   for (const session of sessions.splice(0)) session.dispose()
   vi.restoreAllMocks()
   vi.unstubAllGlobals()
@@ -448,5 +450,117 @@ describe('source failure explanations', () => {
         canRetryPlain: true,
       })
     }
+  })
+
+  it('prioritizes missing-plugin guidance ahead of YouTube login and yt-dlp prompts in pure-core mode', async () => {
+    const onOpenSettings = vi.fn()
+    const loginStatusSpy = vi.spyOn(apiClient, 'loginStatus')
+    const resolveSpy = vi.spyOn(apiClient, 'resolve')
+    pluginHost.applyRuntimeSnapshot({
+      safeMode: false,
+      hostState: 'idle',
+      crashCount: 0,
+      plugins: [],
+      platforms: [],
+      builtinPlatformsEnabled: false,
+    })
+
+    const session = new Session({ createSampler: () => null })
+    sessions.push(session)
+    render(
+      <SessionProvider session={session}>
+        <SourceLoaderProvider onOpenSettings={onOpenSettings}>
+          <Intake onClose={() => {}} onSchedule={() => {}} />
+        </SourceLoaderProvider>
+      </SessionProvider>,
+    )
+
+    fireEvent.click(screen.getByRole('radio', { name: /画面/ }))
+    const field = screen.getByLabelText('直播间链接')
+    fireEvent.change(field, { target: { value: 'https://www.youtube.com/watch?v=abcdefghijk' } })
+    fireEvent.submit(field.closest('form')!)
+
+    const alert = await screen.findByRole('alert')
+    expect(alert).toHaveTextContent('YouTube 需要先安装或启用对应的 .fy 平台插件')
+    const pluginsBtn = screen.getByRole('button', { name: '前往「设置 > 插件」' })
+    expect(screen.queryByRole('button', { name: /登录 YouTube/ })).toBeNull()
+    expect(screen.queryByRole('button', { name: '更新 yt-dlp 并重试' })).toBeNull()
+    expect(loginStatusSpy).not.toHaveBeenCalled()
+    expect(resolveSpy).not.toHaveBeenCalled()
+
+    fireEvent.click(pluginsBtn)
+    expect(onOpenSettings).toHaveBeenCalledWith({ section: 'plugins', pluginId: '__manage__' })
+  })
+
+  it('surfaces missing-plugin guidance when backend resolve returns plugin-required and routes 7th platform URLs dynamically', async () => {
+    const onOpenSettings = vi.fn()
+    const resolveSpy = vi.spyOn(apiClient, 'resolve').mockResolvedValue({
+      ok: true,
+      value: {
+        ok: false,
+        failure: {
+          code: 'plugin-required',
+          requiredPlatform: 'mocktv',
+          message: 'MockTV 需要先安装或启用对应的 .fy 平台插件',
+        },
+      },
+    })
+    pluginHost.applyRuntimeSnapshot({
+      safeMode: false,
+      hostState: 'running',
+      crashCount: 0,
+      plugins: [],
+      builtinPlatformsEnabled: true,
+      platforms: [
+        {
+          id: 'mocktv',
+          label: 'MockTV',
+          ownerPluginId: 'fy1.mocktv',
+          ownerGeneration: 1,
+          source: 'plugin',
+          state: 'ready',
+          domains: ['live.mocktv.example', '*.mocktv.example'],
+          mediaHosts: [],
+          capabilities: ['stream'],
+        },
+      ],
+    })
+
+    const session = new Session({ createSampler: () => null })
+    sessions.push(session)
+    render(
+      <SessionProvider session={session}>
+        <SourceLoaderProvider onOpenSettings={onOpenSettings}>
+          <Intake onClose={() => {}} onSchedule={() => {}} />
+        </SourceLoaderProvider>
+      </SessionProvider>,
+    )
+
+    fireEvent.click(screen.getByRole('radio', { name: /画面/ }))
+    const field = screen.getByLabelText('直播间链接')
+    fireEvent.change(field, { target: { value: 'https://live.mocktv.example/room99' } })
+    fireEvent.submit(field.closest('form')!)
+
+    await waitFor(() => expect(resolveSpy).toHaveBeenCalledTimes(1))
+    expect(resolveSpy.mock.calls[0]?.[0]).toBe('https://live.mocktv.example/room99')
+    expect(resolveSpy.mock.calls[0]?.[1]).toBe('mocktv')
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('MockTV 需要先安装或启用对应的 .fy 平台插件')
+    fireEvent.click(screen.getByRole('button', { name: '前往「设置 > 插件」' }))
+    expect(onOpenSettings).toHaveBeenCalledWith({ section: 'plugins', pluginId: '__manage__' })
+
+    const actions = deriveProblemActions(
+      { code: 'plugin-required', platform: 'youtube', message: 'YouTube 需要先安装或启用对应的 .fy 平台插件' },
+      null,
+      { busy: false, staleBuffer: null, problem: null, notes: [], login: 'youtube', signedIn: false, loggingIn: false, updatingTool: false },
+    )
+    expect(actions).toEqual({
+      canOpenPlugins: true,
+      canLoginRetry: false,
+      canUpdateYtDlp: false,
+      canOpenNetwork: false,
+      canOpenDecoding: false,
+      canRetryPlain: true,
+    })
   })
 })

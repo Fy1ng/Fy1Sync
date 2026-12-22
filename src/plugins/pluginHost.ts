@@ -34,6 +34,7 @@ import type {
   PluginFrontendModule,
   PluginGiftExtensionContribution,
   PluginGiftProviderContribution,
+  PluginPlatformCatalogEntry,
   PluginRuntimeSnapshot,
   PluginSettingsSectionContribution,
   PluginSimpleSlotContribution,
@@ -91,6 +92,8 @@ export interface RegisteredGiftExtension {
 
 export interface PluginHostViewSnapshot {
   readonly runtime: PluginRuntimeSnapshot
+  readonly platforms: readonly PluginPlatformCatalogEntry[]
+  readonly builtinPlatformsEnabled: boolean
   readonly frontendErrors: Readonly<Record<string, string>>
   readonly reloadingIds: readonly string[]
   readonly settingsSections: readonly RegisteredSettingsSection[]
@@ -109,6 +112,8 @@ const EMPTY_RUNTIME: PluginRuntimeSnapshot = {
   hostState: 'idle',
   crashCount: 0,
   plugins: [],
+  platforms: [],
+  builtinPlatformsEnabled: true,
 }
 
 interface MountedFrontend {
@@ -192,6 +197,8 @@ export class RendererPluginHost {
     if (!this.cachedSnapshot) {
       this.cachedSnapshot = {
         runtime: this.runtime,
+        platforms: this.runtime.platforms ? [...this.runtime.platforms] : [],
+        builtinPlatformsEnabled: this.runtime.builtinPlatformsEnabled ?? true,
         frontendErrors: Object.fromEntries(this.frontendErrors.entries()),
         reloadingIds: [...this.reloading],
         settingsSections: [...this.settingsSections].sort((a, b) => (a.contribution.order ?? 100) - (b.contribution.order ?? 100)),
@@ -577,6 +584,18 @@ export const DEFAULT_DOCK_SLOT_STATE: PluginDockSlotState = {
   retain: false,
   busy: false,
   canClose: true,
+}
+
+export function getDynamicPlatformLabels(
+  source: Pick<PluginHostViewSnapshot, 'platforms'> | readonly Pick<PluginPlatformCatalogEntry, 'id' | 'label'>[],
+): Record<string, string> {
+  const entries = Array.isArray(source) ? source : (source as Pick<PluginHostViewSnapshot, 'platforms'>).platforms
+  const labels: Record<string, string> = {}
+  for (const entry of entries) {
+    const label = entry.label?.trim()
+    if (entry.id && label) labels[entry.id] = label
+  }
+  return labels
 }
 
 export const pluginHost = new RendererPluginHost()

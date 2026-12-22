@@ -12,7 +12,8 @@ import { useRemembered } from '../app/remembered'
 import { useSession, useSessionSnapshot } from '../app/SessionContext'
 import { youtubeResolveQuality } from '../app/settings'
 import { hasDirectOptions, hasExplicitDirectHeaders, validateDirectOptions, type DirectStreamOptions } from '../core/directStream'
-import { parseSourceInput, PLATFORM_LABEL, toDescriptor } from '../core/mediaSources'
+import { getPlatformLabel, parseSourceInput, PLATFORM_LABEL, toDescriptor } from '../core/mediaSources'
+import { getDynamicPlatformLabels, pluginHost, usePluginHost, type PluginHostViewSnapshot } from '../plugins/pluginHost'
 import { parseDouyinInput } from '../core/douyinInput'
 import { isRtmpScheme } from '../core/rtmpUrl'
 import { douyinDanmakuRoom, parseRoomInput, roomFromInput, type RoomPlatform } from '../core/sourceDanmaku'
@@ -139,9 +140,44 @@ export { douyinDanmakuRoom, parseDanmakuRoomInput, parseRoomInput, roomFromInput
 export const SOURCE_HINT = '粘贴直播间链接、房间号或 HTTP / RTMP 直播流地址'
 export const SOURCE_KINDS = '未添加'
 
+const CORE_NON_PLUGIN_PLATFORMS = new Set<string>(['direct', 'file', 'test'])
+
+export function isPlatformMissingPlugin(
+  platform: PlatformId,
+  pluginSnapshot: Pick<PluginHostViewSnapshot, 'platforms' | 'builtinPlatformsEnabled'>,
+): boolean {
+  if (!platform || CORE_NON_PLUGIN_PLATFORMS.has(platform)) return false
+  const entry = pluginSnapshot.platforms.find(item => item.id === platform)
+  if (entry) {
+    if (entry.state === 'missing') return true
+    if (entry.state === 'ready' || entry.state === 'activating') return false
+  }
+  return pluginSnapshot.builtinPlatformsEnabled === false
+}
+
+export function buildPluginRequiredProblem(
+  platform: PlatformId,
+  pluginSnapshot: Pick<PluginHostViewSnapshot, 'platforms'> = pluginHost.getSnapshot(),
+  overrideMessage?: string,
+  overrideHint?: string,
+): RoleProblem {
+  const label = getPlatformLabel(platform, getDynamicPlatformLabels(pluginSnapshot))
+  const message = overrideMessage?.trim() || `${label} 需要先安装或启用对应的 .fy 平台插件`
+  const hasSettingsGuidance = message.includes('设置 > 插件')
+  const hint = overrideHint?.trim() || (hasSettingsGuidance ? undefined : '请在「设置 > 插件」导入或启用对应插件后重试')
+  return {
+    message,
+    ...(hint ? { hint } : {}),
+    code: 'plugin-required',
+    platform,
+  }
+}
+
 /** How a loaded source is named in the top bar and on the intake screen. */
 export function sourceTitle(descriptor: MediaDescriptor): string {
-  const platform = descriptor.platform ? (PLATFORM_LABEL[descriptor.platform] ?? descriptor.platform) : ''
+  const platform = descriptor.platform
+    ? getPlatformLabel(descriptor.platform, getDynamicPlatformLabels(pluginHost.getSnapshot()))
+    : ''
   if (descriptor.platform === 'direct' && descriptor.customLabel) {
     return descriptor.label
   }
@@ -226,6 +262,7 @@ export function SourceLoaderProvider({ children, onOpenSettings, onSourceAttachi
   onSourceAttaching?: (role: SourceRole) => void
 }): React.ReactNode {
   const session = useSession()
+  usePluginHost()
   const [state, setState] = useState<Record<SourceRole, RoleLoad>>({ official: IDLE, commentary: IDLE })
   const snapshot = useSessionSnapshot()
   const [previousSources, setPreviousSources] = useState(loadLastSources)
@@ -504,7 +541,8 @@ export function SourceLoaderProvider({ children, onOpenSettings, onSourceAttachi
     const roomPlatform = typed?.platform ?? platform
     const roomInput = typed && roomPlatform === 'douyin' ? `https://live.douyin.com/${typed.room}`
       : typed && roomPlatform === 'huya' ? `https://www.huya.com/${typed.room}` : typed ? typed.room : input
-    let parsed = parseSourceInput(roomInput)
+    const pluginSnapshot = pluginHost.getSnapshot()
+    let parsed = parseSourceInput(roomInput, pluginSnapshot.platforms)
     if (!parsed.ok) {
       patch(role, { problem: { message: parsed.message, reason: parsed.reason, ok: false }, login: null })
       return false
@@ -525,6 +563,15 @@ export function SourceLoaderProvider({ children, onOpenSettings, onSourceAttachi
     let generation = session.beginSourceChange(role)
     const platformOf = parsed.platform
     try {
+      // Pure-core / missing-plugin check must precede YouTube pre-login, tool checks, and resolution.
+      if (isPlatformMissingPlugin(platformOf, pluginSnapshot)) {
+        patch(role, {
+          problem: buildPluginRequiredProblem(platformOf, pluginSnapshot),
+          login: null,
+          signedIn: false,
+        })
+        return false
+      }
       // Most YouTube live streams reject anonymous sessions with misleading bot-check / network errors.
       // Check YouTube login status first so signed-out viewers are prompted to sign in immediately.
       if (parsed.platform === 'youtube') {
@@ -583,6 +630,20 @@ export function SourceLoaderProvider({ children, onOpenSettings, onSourceAttachi
       }
       if (!result.ok) {
         const detail = errorDetails(result)
+        if (result.code === 'plugin-required') {
+          const requiredPlatform = typeof detail.requiredPlatform === 'string' && detail.requiredPlatform
+            ? detail.requiredPlatform as PlatformId
+            : platformOf
+          patch(role, {
+            problem: {
+              ...buildPluginRequiredProblem(requiredPlatform, pluginHost.getSnapshot(), result.message),
+              detail,
+            },
+            login: null,
+            signedIn: false,
+          })
+          return false
+        }
         const toolName = typeof detail.tool === 'string' ? detail.tool : undefined
         patch(role, {
           problem: {
@@ -601,6 +662,18 @@ export function SourceLoaderProvider({ children, onOpenSettings, onSourceAttachi
       }
       if (!result.value.ok) {
         const { failure } = result.value
+        if (failure.code === 'plugin-required') {
+          const requiredPlatform = (failure.requiredPlatform || platformOf) as PlatformId
+          patch(role, {
+            problem: {
+              ...buildPluginRequiredProblem(requiredPlatform, pluginHost.getSnapshot(), failure.message, failure.hint),
+              detail: errorDetails(failure),
+            },
+            login: null,
+            signedIn: false,
+          })
+          return false
+        }
         // A proxy that cannot be reached is not the platform's fault; say which to check.
         const hint = streamFailureHint(failure.reason) ?? failure.hint
         patch(role, {
@@ -1322,6 +1395,17 @@ export function deriveProblemActions(problem: RoleProblem | null, mediaError: Pi
   const platform = problem?.platform
   const hasMediaError = Boolean(mediaError)
 
+  if (code === 'plugin-required') {
+    return {
+      canOpenPlugins: true,
+      canLoginRetry: false,
+      canUpdateYtDlp: false,
+      canOpenNetwork: false,
+      canOpenDecoding: false,
+      canRetryPlain: !load.busy && !load.loggingIn,
+    }
+  }
+
   const canLoginRetry = Boolean(load.login && !load.busy && !load.loggingIn)
   const isYtDlpToolFailure = TOOL_ERROR_CODES.has(code) && (problem?.tool === 'yt-dlp' || /yt-dlp/i.test(problem?.message ?? ''))
   const isFfmpegToolFailure = TOOL_ERROR_CODES.has(code) && !isYtDlpToolFailure
@@ -1349,7 +1433,7 @@ export function deriveProblemActions(problem: RoleProblem | null, mediaError: Pi
     || NETWORK_SETTING_CODES.has(code) && !NON_RETRYABLE_UPSTREAM_REASONS.has(code)
   )
 
-  return { canLoginRetry, canUpdateYtDlp, canOpenNetwork, canOpenDecoding, canRetryPlain }
+  return { canOpenPlugins: false, canLoginRetry, canUpdateYtDlp, canOpenNetwork, canOpenDecoding, canRetryPlain }
 }
 
 /**
@@ -1530,13 +1614,22 @@ export function SourceIssue({ role, className }: { role: SourceRole; className?:
   const actions = deriveProblemActions(problem, mediaError, load)
   const busy = load.busy || load.loggingIn || load.updatingTool
   const loginName = load.login ? spaced(LOGIN_LABEL[load.login]) : ''
-  const canReport = Boolean(openFeedback && shouldShowErrorDetails(rawError, undefined, text))
+  const canReport = Boolean(!actions.canOpenPlugins && openFeedback && shouldShowErrorDetails(rawError, undefined, text))
 
   return (
     <div className={className ? `source-issue ${className}` : 'source-issue'} role="alert">
       <p className="source-issue-text">{text}</p>
       <div className="tool-update-slot">
         <ErrorActionRow error={rawError} summary={text}>
+          {actions.canOpenPlugins && (
+            <button
+              type="button"
+              className="btn-solid small"
+              onClick={() => loader.openSettings?.({ section: 'plugins', pluginId: '__manage__' })}
+            >
+              {'前往「设置 > 插件」'}
+            </button>
+          )}
           {actions.canLoginRetry && load.login && (() => {
             const loginPlatform = load.login
             const importReload = !mediaError && isLoginRetryableProblem(problem) && loader.captureImportReload

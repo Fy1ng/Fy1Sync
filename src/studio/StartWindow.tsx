@@ -14,6 +14,7 @@ import { parseSourceInput } from '../core/mediaSources'
 import { isRtmpScheme } from '../core/rtmpUrl'
 import { parseRoomInput, type RoomPlatform } from '../core/sourceDanmaku'
 import { type MediaDescriptor, type SourceRole } from '../core/types'
+import { pluginHost, usePluginHost } from '../plugins/pluginHost'
 import {
   createEmptyWorkspaceSlots,
   type WorkspaceSnapshot,
@@ -30,7 +31,18 @@ import type { LoginPlatform } from '../../electron/login'
 import { ScheduleSheet } from './schedule/ScheduleSheet'
 import { prefetchSchedule } from './schedule/store'
 import { SettingsSheet, type SettingsSection, type SettingsTarget } from './SettingsSheet'
-import { isLoginRetryableProblem, LoaderContext, useSourceLoader, type ImportReloadTarget, type Loader, type RoleLoad, type RoleProblem, type SlotMediaView } from './sources'
+import {
+  buildPluginRequiredProblem,
+  isLoginRetryableProblem,
+  isPlatformMissingPlugin,
+  LoaderContext,
+  useSourceLoader,
+  type ImportReloadTarget,
+  type Loader,
+  type RoleLoad,
+  type RoleProblem,
+  type SlotMediaView,
+} from './sources'
 import { NotificationCenter } from './NotificationCenter'
 import { StartupUpdatePrompt } from './about/AppUpdate'
 import { PluginInstallPrompt } from './plugins/PluginInstallPrompt'
@@ -69,6 +81,7 @@ function RemoteSourceLoaderProvider({ workspace, onOpenSettings, children }: {
   children: React.ReactNode
 }): React.ReactNode {
   const session = useSession()
+  usePluginHost()
   const [previousSources, setPreviousSources] = useState(loadLastSources)
   const [local, setLocal] = useState<Record<SourceRole, LocalRoleOverride>>({
     official: EMPTY_LOCAL,
@@ -167,13 +180,19 @@ function RemoteSourceLoaderProvider({ workspace, onOpenSettings, children }: {
     const roomPlatform = typed?.platform ?? platform
     const roomInput = typed && roomPlatform === 'douyin' ? `https://live.douyin.com/${typed.room}`
       : typed && roomPlatform === 'huya' ? `https://www.huya.com/${typed.room}` : typed ? typed.room : input
-    const parsed = parseSourceInput(roomInput)
+    const pluginSnapshot = pluginHost.getSnapshot()
+    const parsed = parseSourceInput(roomInput, pluginSnapshot.platforms)
     if (!parsed.ok) {
       patchLocal(role, { problem: { message: parsed.message, reason: parsed.reason, ok: false } })
       return false
     }
-    const direct = parsed.platform === 'direct' && hasDirectOptions(validatedDirect) ? validatedDirect : undefined
+    const resolvedPlatform = typed && roomPlatform === 'bilibili' ? 'bilibili' : parsed.platform
+    const direct = resolvedPlatform === 'direct' && hasDirectOptions(validatedDirect) ? validatedDirect : undefined
     asked.current[role] = { input, platform, ...(direct ? { direct } : {}) }
+    if (isPlatformMissingPlugin(resolvedPlatform, pluginSnapshot)) {
+      patchLocal(role, { problem: buildPluginRequiredProblem(resolvedPlatform, pluginSnapshot) })
+      return false
+    }
     const generation = ++generations.current[role]
     patchLocal(role, { busy: true, problem: null })
     try {
@@ -186,7 +205,11 @@ function RemoteSourceLoaderProvider({ workspace, onOpenSettings, children }: {
       })
       if (generation !== generations.current[role]) return false
       if (!result.ok) {
-        patchLocal(role, { problem: displayError(result, '无法打开播放窗口，请重试') })
+        patchLocal(role, {
+          problem: result.code === 'plugin-required'
+            ? buildPluginRequiredProblem(resolvedPlatform, pluginHost.getSnapshot(), result.message)
+            : { ...displayError(result, '无法打开播放窗口，请重试'), code: result.code, platform: resolvedPlatform },
+        })
         return false
       }
       return result.value.ok
@@ -472,13 +495,16 @@ function RemoteSourceLoaderProvider({ workspace, onOpenSettings, children }: {
           ...(detail !== undefined ? { detail: detail as RoleProblem['detail'] } : {}),
         }
       }
-      const ownProblemPlatform = isLoginPlatformKey(own.problem?.platform) ? own.problem.platform : null
+      const ownProblemPlatform = own.problem?.code !== 'plugin-required' && isLoginPlatformKey(own.problem?.platform)
+        ? own.problem.platform
+        : null
+      const effectiveProblem = own.problem ?? remoteProblem
       return {
         busy: own.busy || remote.busy,
         staleBuffer: null,
-        problem: own.problem ?? remoteProblem,
+        problem: effectiveProblem,
         notes: remote.notes,
-        login: own.problem ? ownProblemPlatform : remote.login,
+        login: own.problem ? ownProblemPlatform : (remoteProblem?.code === 'plugin-required' ? null : remote.login),
         signedIn: remote.signedIn,
         loggingIn: own.loggingIn || remote.loggingIn,
         updatingTool: own.updatingTool || remote.updatingTool,
