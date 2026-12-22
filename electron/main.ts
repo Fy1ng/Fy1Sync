@@ -134,6 +134,13 @@ import { PeerSyncService } from './peerSyncService'
 import { InstallerAuthorizationRevokedError, launchApplicationInstaller, supportsApplicationInstall } from './applicationInstaller'
 import { createCrashLogger, type CrashLogger } from './crashLogger'
 import {
+  attachWebContentsDiagnostics,
+  createTestDiagnosticsLogger,
+  extractDiagnosticHost,
+  NOOP_TEST_DIAGNOSTICS,
+  resolveTestDiagnosticsEnabled,
+} from './testDiagnostics'
+import {
   HardwareAccelerationError,
   StartupGuard,
   buildSafeRestartArgs,
@@ -575,6 +582,24 @@ async function start(): Promise<void> {
   let releaseLoginCardIpc: (() => void) | undefined
   const e2e = process.env.STREAM_SYNC_E2E === '1'
   const offlineE2e = process.env.STREAM_SYNC_OFFLINE_E2E === '1'
+  const testDiagnostics = primaryInstance
+    ? createTestDiagnosticsLogger(userDataDir, {
+        enabled: resolveTestDiagnosticsEnabled(process.env, app.isPackaged, windowTitleTag),
+      })
+    : NOOP_TEST_DIAGNOSTICS
+  if (testDiagnostics.enabled) {
+    testDiagnostics.record('session-start', {
+      tag: windowTitleTag ?? null,
+      version: appPackage.version,
+      electron: process.versions.electron,
+      windowMode,
+      e2e,
+      offlineE2e,
+    })
+  }
+  const onGiftIconFailure = testDiagnostics.enabled
+    ? (event: import('./giftIconRoute').GiftIconProxyFailureEvent) => { testDiagnostics.record('gift-icon-proxy', { ...event }) }
+    : undefined
   const fixtureGiftIconPng = Buffer.from(
     'iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAYAAAAf8/9hAAAAGUlEQVR4nGPwutfwnxLMMGrAqAGjBgwXAwCsTqcf4foJkAAAAABJRU5ErkJggg==',
     'base64',
@@ -583,6 +608,7 @@ async function start(): Promise<void> {
     ? new GiftIconProxy({
         offline: () => !(douyuToolsFixture && renewalFixture !== null),
         resolve: async () => ['93.184.216.34'],
+        onFailure: onGiftIconFailure,
         fetchImpl: async (_url, init) => {
           await new Promise<void>((resolve, reject) => {
             if (init?.signal?.aborted) { reject(new DOMException('Aborted', 'AbortError')); return }
@@ -595,7 +621,7 @@ async function start(): Promise<void> {
           })
         },
       })
-    : new GiftIconProxy({ offline: offlineE2e })
+    : new GiftIconProxy({ offline: offlineE2e, onFailure: onGiftIconFailure })
   // Releases are published on GitHub. E2E and offline E2E runs keep the unconfigured state
   // so no scenario reaches the network, even when backend.json points elsewhere.
   const defaultUpdateSource: AppUpdateSource | null = e2e || offlineE2e ? null : { kind: 'github', owner: 'Fy1ng', repository: 'Fy1Sync' }
@@ -1787,6 +1813,9 @@ async function start(): Promise<void> {
     douyuBridge: douyuPluginBridge,
     onStateChanged: snapshot => features.publish({ topic: 'plugins-state', data: snapshot }),
     onPluginEvent: event => features.publish({ topic: 'plugin-event', data: event }),
+    ...(testDiagnostics.enabled ? {
+      onDiagnostic: event => testDiagnostics.record(event.kind === 'rpc-error' ? 'plugin-rpc-error' : 'plugin-log', { ...event }),
+    } : {}),
   })
   let pendingPluginInstall: {
     preview: PluginPackagePreview
@@ -1995,6 +2024,16 @@ async function start(): Promise<void> {
       }
       else response = await serveStatic(request, { root: clientDir })
       if (!response) response = url.pathname === '/' ? missingClientResponse(clientDir) : new Response(null, { status: 404 })
+      if (testDiagnostics.enabled && response.status >= 400
+        && (url.pathname === '/gift-icon' || url.pathname === '/bilibili-emote'
+          || url.pathname.startsWith('/search-image/') || url.pathname.startsWith('/room-image/') || url.pathname.startsWith('/plugins/'))) {
+        const targetHost = url.pathname === '/gift-icon' ? extractDiagnosticHost(url.searchParams.get('url')) : null
+        testDiagnostics.record('app-protocol-error', {
+          route: url.pathname.split('/').slice(0, 2).join('/'),
+          status: response.status,
+          ...(targetHost ? { targetHost } : {}),
+        })
+      }
       response.headers.set('Content-Security-Policy', CONTENT_SECURITY_POLICY)
       response.headers.set('X-Content-Type-Options', 'nosniff')
       if (response.headers.get('content-type')?.startsWith('text/html')) response.headers.set('Cache-Control', 'no-store')
@@ -2180,6 +2219,7 @@ async function start(): Promise<void> {
     if (isStart) startWindow = created
     else playerWindow = created
     const winContents = created.webContents
+    attachWebContentsDiagnostics(testDiagnostics, winContents, titleRole)
     windowDocumentGenerations.set(winContents.id, 0)
     winContents.on('did-start-navigation', (_event, _url, inPlace, mainFrame) => {
       if (mainFrame && !inPlace) {

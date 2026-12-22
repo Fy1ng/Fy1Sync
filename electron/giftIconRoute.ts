@@ -118,11 +118,20 @@ interface IconFlight {
   controller: AbortController | null
 }
 
+export interface GiftIconProxyFailureEvent {
+  readonly outcome: '404-invalid-target' | '429-queue-full' | 'dns-blocked-private' | 'upstream-status' | 'body-invalid' | 'mime-rejected' | 'fetch-error'
+  readonly host?: string
+  readonly status?: number
+  readonly detectedMime?: string | null
+  readonly headerMime?: string
+}
+
 export interface GiftIconProxyOptions {
   readonly offline?: boolean | (() => boolean)
   readonly fetchImpl?: typeof fetch
   readonly resolve?: Resolver
   readonly networkFor?: (platform: GiftIconPlatform) => NetworkContext
+  readonly onFailure?: (event: GiftIconProxyFailureEvent) => void
 }
 
 /**
@@ -144,6 +153,10 @@ export class GiftIconProxy {
     return typeof this.options.offline === 'function' ? this.options.offline() : Boolean(this.options.offline)
   }
 
+  private reportFailure(event: GiftIconProxyFailureEvent): void {
+    try { this.options.onFailure?.(event) } catch { /* Isolate observer errors. */ }
+  }
+
   async response(request: Request): Promise<Response> {
     if (this.isOffline()) {
       return new Response(null, { status: 404 })
@@ -157,6 +170,7 @@ export class GiftIconProxy {
     }
     const target = normalizeGiftIconTarget(reqUrl.searchParams.get('url'))
     if (!target) {
+      this.reportFailure({ outcome: '404-invalid-target' })
       return new Response(null, { status: 404 })
     }
 
@@ -168,6 +182,7 @@ export class GiftIconProxy {
     }
 
     if (!this.inflight.has(target.url) && this.queue.length >= MAX_QUEUED_URLS) {
+      this.reportFailure({ outcome: '429-queue-full', host: target.hostname })
       return new Response(null, { status: 429 })
     }
 
@@ -325,6 +340,7 @@ export class GiftIconProxy {
     const guardedResolve: Resolver = async (hostname) => {
       const addresses = await baseResolve(hostname)
       if (!Array.isArray(addresses) || addresses.length === 0 || addresses.some(addr => localMediaAddress(addr))) {
+        this.reportFailure({ outcome: 'dns-blocked-private', host: hostname })
         throw new Error('Blocked private or loopback address for gift icon')
       }
       return addresses
@@ -349,20 +365,28 @@ export class GiftIconProxy {
         },
       })
       if (!response.ok || response.redirected) {
+        this.reportFailure({ outcome: 'upstream-status', host: target.hostname, status: response.status })
         await response.body?.cancel().catch(() => undefined)
       } else {
         const headerType = response.headers.get('content-type')?.split(';')[0]?.trim().toLowerCase() ?? ''
         const bytes = await readBoundedImage(response, controller.signal)
-        if (bytes) {
+        if (!bytes) {
+          this.reportFailure({ outcome: 'body-invalid', host: target.hostname, headerMime: headerType })
+        } else {
           const detected = detectImageMimeType(bytes)
           if (detected && ALLOWED_MIME.has(detected) && (!headerType || headerType === 'application/octet-stream' || ALLOWED_MIME.has(headerType))) {
             const icon: CachedIcon = { bytes, type: detected }
             this.writeCache(target.url, icon)
             result = icon
+          } else {
+            this.reportFailure({ outcome: 'mime-rejected', host: target.hostname, detectedMime: detected, headerMime: headerType })
           }
         }
       }
     } catch {
+      if (!controller.signal.aborted) {
+        this.reportFailure({ outcome: 'fetch-error', host: target.hostname })
+      }
       result = null
     } finally {
       clearTimeout(timer)

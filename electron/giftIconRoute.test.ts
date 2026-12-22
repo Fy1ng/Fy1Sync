@@ -234,4 +234,30 @@ describe('GiftIconProxy', () => {
     expect(calls).toBe(2)
     proxy.dispose()
   })
+
+  it('reports sanitized failure outcomes via onFailure without emitting on cache or 200 hits', async () => {
+    const failures: Array<{ outcome: string; host?: string; status?: number }> = []
+    const fetchImpl = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(new Response(PNG_BYTES, { status: 200, headers: { 'content-type': 'image/png' } }))
+      .mockResolvedValueOnce(new Response('not image', { status: 200, headers: { 'content-type': 'image/png' } }))
+      .mockResolvedValueOnce(new Response(null, { status: 503 }))
+    const proxy = new GiftIconProxy({
+      fetchImpl,
+      resolve: PUBLIC_RESOLVE,
+      onFailure: (ev) => { failures.push({ outcome: ev.outcome, host: ev.host, status: ev.status }) },
+    })
+    expect((await proxy.response(makeRequest('https://gfs-op.douyucdn.cn/dygift/ok.png'))).status).toBe(200)
+    expect((await proxy.response(makeRequest('https://gfs-op.douyucdn.cn/dygift/ok.png'))).status).toBe(200)
+    expect(failures).toHaveLength(0)
+
+    expect((await proxy.response(makeRequest('https://evil.test/x.png'))).status).toBe(404)
+    expect((await proxy.response(makeRequest('https://gfs-op.douyucdn.cn/dygift/bad-mime.png'))).status).toBe(502)
+    expect((await proxy.response(makeRequest('https://gfs-op.douyucdn.cn/dygift/err-503.png'))).status).toBe(502)
+    expect(failures).toEqual([
+      { outcome: '404-invalid-target', host: undefined, status: undefined },
+      { outcome: 'mime-rejected', host: 'gfs-op.douyucdn.cn', status: undefined },
+      { outcome: 'upstream-status', host: 'gfs-op.douyucdn.cn', status: 503 },
+    ])
+    proxy.dispose()
+  })
 })

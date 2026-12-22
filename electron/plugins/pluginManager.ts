@@ -123,6 +123,15 @@ export interface PluginWorkerProcessLike {
   readonly stderr?: NodeJS.ReadableStream | null
 }
 
+export interface PluginDiagnosticEvent {
+  readonly kind: 'log' | 'rpc-error'
+  readonly pluginId: string
+  readonly level?: PluginLogLevel
+  readonly method?: string
+  readonly code?: string
+  readonly message: string
+}
+
 export interface PluginManagerOptions {
   userDataDir: string
   workerEntryPath: string
@@ -132,6 +141,7 @@ export interface PluginManagerOptions {
   forkWorker?: (entryPath: string) => PluginWorkerProcessLike
   onStateChanged?: (snapshot: PluginRuntimeSnapshot) => void
   onPluginEvent?: (event: PluginEventPayload) => void
+  onDiagnostic?: (event: PluginDiagnosticEvent) => void
   now?: () => number
 }
 
@@ -726,7 +736,13 @@ export class PluginManager {
     if (!this.worker || this.hostState !== 'running') {
       return { ok: false, code: 'plugin-host-unavailable', message: this.hostError ?? '插件后端宿主当前不可用' }
     }
-    return this.callWorker('invoke', { pluginId, method, args })
+    const res = await this.callWorker('invoke', { pluginId, method, args })
+    if (!res.ok) {
+      try {
+        this.options.onDiagnostic?.({ kind: 'rpc-error', pluginId, method, code: res.code, message: res.message })
+      } catch { /* Isolate diagnostic hooks. */ }
+    }
+    return res
   }
 
   /**
@@ -1237,6 +1253,11 @@ export class PluginManager {
     })
     if (bucket.length > MAX_LOGS_PER_PLUGIN) {
       bucket.splice(0, bucket.length - MAX_LOGS_PER_PLUGIN)
+    }
+    if (level === 'warn' || level === 'error') {
+      try {
+        this.options.onDiagnostic?.({ kind: 'log', pluginId, level, message })
+      } catch { /* Isolate diagnostic hooks. */ }
     }
   }
 
