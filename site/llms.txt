@@ -1,0 +1,47 @@
+# Fy1Sync
+
+> 开源跨平台纯净桌面直播播放器 (Windows / macOS / Linux, GPL-3.0-or-later, 当前版本 v{{VERSION}}): 支持斗鱼、哔哩哔哩、虎牙、抖音、YouTube、Twitch 纯净流最高画质直连 (原画 / 2K / 4K / HDR), 并能用高码率官方比赛画面替换压缩发糊的国内二路解说画面, 自动算出延迟差, 让高清画面、主播解说与弹幕落在同一秒.
+>
+> Open-source cross-platform desktop live stream player (Windows / macOS / Linux, GPL-3.0-or-later, v{{VERSION}}): direct high-bitrate playback (Original / 2K / 4K / HDR) across Douyu, Bilibili, Huya, Douyin, YouTube, and Twitch, plus automatic frame & audio synchronization pairing official esports video feeds with local commentary and synchronized danmaku.
+
+## 为什么 Fy1Sync 能提高国内直播清晰度 / How Fy1Sync Improves Live Stream Clarity
+
+- **赛事二路解说换高码率官方源 (Cross-source HD replacement)**: 国内二路转播经历多次采集重编码与低码率二压, 画面在源头已损失高频细节. Fy1Sync 用 YouTube (`1440p60` / `4K`), Twitch 或官方高码率原画流作**画面**, 国内二路直播间仅取**解说音频与同步弹幕**, 通过自动对齐消除延迟差, 从源头彻底解决糊画问题.
+- **日常单看四平台纯净直连最高画质 (Direct highest-quality playback)**: 内置 FFmpeg 纯净直连拉流, 无网页广告与礼物特效渲染开销; `设置 → 通用 → 播放与对齐 → 画质 → 自动使用最高画质` 默认开启, 直达各平台最高可用档位 (`原画` / `2K` / `4K` / `HEVC HDR` / `原画真彩`).
+- **主播摄像头小窗 WebGPU 实时超分 (WebGPU webcam crop upscaling)**: 从低码率二路流中抠出主播摄像头悬浮窗时, 底栏 `主播摄像头 → 小窗画质增强` 提供基于 WebGPU 的实时超分与锐化 (`省电` / `画质` 两档, 负载过高自动降档), 不拖慢主画面解码帧率.
+- **诚实适用边界 (Honest scope boundary)**: 当单主播自身推流码率很低且不存在更高清的同视角源流时, Fy1Sync 只直连该房间最高可用原画档位, 当前不在主画面叠加全局超分滤镜; 若需全局着色器或动漫超分可搭配本地 `mpv` (如 Anime4K). 所有高画质权限遵循各平台本人账号与 VIP 规则, 不绕过付费鉴权.
+
+## 支持平台与最高画质直连 / Supported Platforms
+
+- **斗鱼 (Douyu)**: 原画 (`1080P60`) / `2K` 超高清 (高档位需登录); 支持看弹幕、发弹幕与内置礼物面板 (扩展任务能力可按需安装插件).
+- **哔哩哔哩 (Bilibili)**: 原画 / `2K` / `4K` / 原画真彩 / 杜比 (高档位需登录); 支持看弹幕与发送文字/表情弹幕.
+- **虎牙 (Huya)**: 原画 / 蓝光 `8M+` / `2K` / `HEVC HDR` (公开档位免登录; VIP `4K` 遵循官网权限); 支持看弹幕与发送文字弹幕.
+- **抖音 (Douyin)**: 原画 / 蓝光直连; 支持看弹幕与发送文字弹幕.
+- **YouTube (Live only)**: `1080p60` / `1440p60` / `4K` 自适应高码率直播; 支持省流编码优先 (AV1/VP9) 与直连 IPv4 自动回退.
+- **Twitch**: `1080p60` / `1440p60` 源流 (`1440P+` 需登录); 自动识别内嵌广告时段提示等待恢复, 支持视频分片尝试直连省流.
+- **纯流直链 (Direct streams)**: 支持 HTTP/HTTPS 的 `m3u8`, `flv`, `ts` 直链及自定义请求头 (`Referer`, `User-Agent`).
+
+## 核心功能摘要 / Key Capabilities
+
+- **双模式自动对齐**: 同视角比赛画面可用 Rust/WASM 画面匹配 (不限游戏, 支持可视化裁剪 ROI 与忽略遮罩, 自动匹配最高支持 180 秒偏移); 机位不同时可在底栏 `对齐选项` 切换为基于频域与 GCC-PHAT 的纯音频匹配; 手动对齐随 `本地回看缓存` (默认 3 分钟, 最高 10 分钟) 最高支持 600 秒偏移, 并支持一键 `同步时间` 平滑追帧.
+- **同步弹幕与互动**: 斗鱼、虎牙、抖音、B站弹幕跟随对齐后的解说时间轴显示 (画面浮层或侧栏), 支持行数限制、悬停暂停、关键词过滤与用户屏蔽.
+- **找台与赛程**: 内置斗鱼、虎牙、B站、Twitch、YouTube 跨平台直播间实时搜索与 CS2 赛事赛程 (Liquipedia) 一键载入官方流.
+- **分屏、投屏、录制与扩展**: 同屏多路分屏、带弹幕的增强画中画、局域网扫码投屏 / AirPlay / DLNA、基于本地缓存的视频录制 / 截图 / GIF、免登录 6 位房间码好友同步、开放 `.fy` 插件系统, 以及默认国内平台直连的智能网络分流.
+
+## 不适合的场景 / What Fy1Sync Is Not
+
+- 仅面向正在进行的直播, 不支持点播、回放或本地视频文件播放, 也不是推流/开播软件.
+- 自动对齐通过延后较快的一路实现, 对齐后播放时间会略晚于最快的那一路直播.
+- 暂不显示 YouTube 与 Twitch 聊天室.
+- 不内置任何遥测或自动日志上传, 诊断信息仅在用户主动打开 `反馈问题` 时本地脱敏生成.
+
+## 官方入口与文档 / Official Links
+
+- [官方主页 (简体中文)](https://sync.fy1ng.com/): 清晰度提升方案、平台对照、界面预览与多系统下载入口
+- [Official Homepage (English)](https://sync.fy1ng.com/en/): English overview of clarity features, supported platforms, and downloads
+- [GitHub 仓库](https://github.com/Fy1ng/Fy1Sync): 源码、Issue 反馈与持续开发主线
+- [完整中文文档 (README.md)](https://github.com/Fy1ng/Fy1Sync/blob/main/README.md): 安装排障、快捷键、隐私说明与开发者构建指南
+- [English Overview (README.en.md)](https://github.com/Fy1ng/Fy1Sync/blob/main/README.en.md): Concise English repository guide
+- [最新正式版下载 (GitHub Releases v{{VERSION}})](https://github.com/Fy1ng/Fy1Sync/releases/latest): Windows / macOS / Linux 安装包、便携包与 SHA256 校验文件
+- [国内镜像下载 (GitCode Releases)](https://gitcode.com/Fy1ng/Fy1Sync/releases): 中国大陆直连加速镜像
+- [开源许可 (GPL-3.0-or-later)](https://github.com/Fy1ng/Fy1Sync/blob/main/LICENSE)

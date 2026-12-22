@@ -1,0 +1,270 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Fy1Sync — Open-Source 4K/HDR Live Stream Player &amp; Esports Commentary Sync</title>
+  <meta name="description" content="Fy1Sync is an open-source desktop live stream player for Windows, macOS, and Linux: direct Original/2K/4K/HDR playback across Douyu, Bilibili, Huya, Douyin, YouTube, and Twitch, plus automatic video & audio alignment for esports commentary and danmaku.">
+  <meta name="robots" content="index, follow">
+  <link rel="canonical" href="https://sync.fy1ng.com/en/">
+  <link rel="alternate" hreflang="zh-CN" href="https://sync.fy1ng.com/">
+  <link rel="alternate" hreflang="en" href="https://sync.fy1ng.com/en/">
+  <link rel="alternate" hreflang="x-default" href="https://sync.fy1ng.com/">
+  <link rel="icon" type="image/png" href="../assets/icon.png">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="Fy1Sync">
+  <meta property="og:locale" content="en_US">
+  <meta property="og:title" content="Fy1Sync — Direct 4K/HDR Live Stream Player &amp; Auto-Synced Commentary">
+  <meta property="og:description" content="Direct high-bitrate playback across Douyu, Bilibili, Huya, Douyin, YouTube, and Twitch, with automatic frame & audio synchronization for clean official video + local commentary and danmaku.">
+  <meta property="og:url" content="https://sync.fy1ng.com/en/">
+  <meta property="og:image" content="https://sync.fy1ng.com/assets/player.webp">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Fy1Sync — Open-Source 4K/HDR Live Stream Player">
+  <meta name="twitter:description" content="Direct high-bitrate live playback and automatic commentary/danmaku sync across 6 platforms.">
+  <meta name="twitter:image" content="https://sync.fy1ng.com/assets/player.webp">
+  <link rel="stylesheet" href="../styles.css">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@graph": [
+      {
+        "@type": "WebSite",
+        "name": "Fy1Sync",
+        "url": "https://sync.fy1ng.com/en/",
+        "inLanguage": "en",
+        "description": "Official English overview of Fy1Sync, an open-source desktop live stream player for direct 4K/2K/HDR playback and synchronized commentary."
+      },
+      {
+        "@type": "SoftwareApplication",
+        "name": "Fy1Sync",
+        "applicationCategory": "MultimediaApplication",
+        "operatingSystem": "Windows 10, Windows 11, macOS 13+, Linux",
+        "softwareVersion": "{{VERSION}}",
+        "url": "https://sync.fy1ng.com/en/",
+        "downloadUrl": "https://github.com/Fy1ng/Fy1Sync/releases/latest",
+        "codeRepository": "https://github.com/Fy1ng/Fy1Sync",
+        "license": "https://www.gnu.org/licenses/gpl-3.0.html",
+        "screenshot": "https://sync.fy1ng.com/assets/player.webp",
+        "description": "Open-source cross-platform desktop live stream player for direct 4K/2K/HDR playback and automatic official video, commentary, and danmaku synchronization across Douyu, Bilibili, Huya, Douyin, YouTube, and Twitch.",
+        "offers": {
+          "@type": "Offer",
+          "price": "0",
+          "priceCurrency": "USD"
+        }
+      }
+    ]
+  }
+  </script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="wrap topbar-inner">
+      <a class="brand" href="#top">
+        <img src="../assets/icon.png" alt="Fy1Sync Icon" width="28" height="28">
+        <span class="brand-name">Fy1Sync</span>
+        <span class="brand-ver">v{{VERSION}}</span>
+      </a>
+      <nav class="nav" aria-label="Page navigation">
+        <a href="#clarity">Clarity</a>
+        <a href="#platforms">Platforms</a>
+        <a href="#download">Download</a>
+      </nav>
+      <div class="nav-actions">
+        <a class="pill-link" href="../" hreflang="zh-CN">简体中文</a>
+        <a class="pill-link" href="https://github.com/Fy1ng/Fy1Sync" rel="noopener">GitHub</a>
+      </div>
+    </div>
+  </header>
+
+  <main id="top">
+    <section class="hero">
+      <div class="wrap hero-grid">
+        <div>
+          <div class="eyebrow">
+            <span class="tally-dot" aria-hidden="true"></span>
+            <span class="hatch-bar" aria-hidden="true"></span>
+            <span>Open-Source Live Stream Player · GPL-3.0</span>
+          </div>
+          <h1>Direct <em>4K / HDR</em> Live Playback &amp; Auto-Synced Esports Commentary</h1>
+          <p class="hero-lead">
+            <strong>Fy1Sync</strong> is a native desktop live player for <strong>Douyu, Bilibili, Huya, Douyin, YouTube, and Twitch</strong>.
+            Watch single streams directly at their highest available quality without web bloat, or replace blurry low-bitrate costreams with clean official broadcasts while keeping commentary audio and danmaku locked to the exact same second.
+          </p>
+          <div class="cta-row">
+            <a class="btn btn-primary" href="https://github.com/Fy1ng/Fy1Sync/releases/latest" rel="noopener">Download v{{VERSION}}</a>
+            <a class="btn btn-secondary" href="https://github.com/Fy1ng/Fy1Sync/blob/main/README.en.md" rel="noopener">English README</a>
+            <a class="btn btn-ghost" href="../" hreflang="zh-CN">完整中文主页</a>
+          </div>
+          <ul class="hero-facts">
+            <li>Windows, macOS &amp; Linux</li>
+            <li>Bundled FFmpeg &amp; yt-dlp</li>
+            <li>Rust / WASM Frame &amp; Audio Sync</li>
+            <li>WebGPU Webcam Crop Upscaling</li>
+          </ul>
+        </div>
+
+        <div class="monitor" aria-label="Fy1Sync synchronization comparison">
+          <div class="monitor-head">
+            <span style="font-size: 13px; font-weight: 600; color: var(--chalk);">Dual-Stream Sync Preview</span>
+            <span class="sync-badge">● Locked · 1:11</span>
+          </div>
+          <div class="monitor-screen">
+            <figure class="monitor-panel">
+              <img src="../assets/before-after.webp" alt="Fy1Sync before and after synchronization screenshot showing a 7.7 second offset locked to 1:11." width="2000" height="917">
+            </figure>
+          </div>
+          <div class="monitor-foot">
+            <span class="tc-pill tc-drift">Before -7.7s</span>
+            <div class="tc-track" aria-hidden="true"></div>
+            <span class="tc-pill tc-lock">Synced 0.00s</span>
+          </div>
+          <p class="monitor-caption">Pair high-bitrate official feeds (YouTube 1440p60/4K, Twitch, or official domestic rooms) with your favorite costreamer's voice and danmaku.</p>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="clarity">
+      <div class="wrap">
+        <div class="section-head">
+          <div class="section-kicker">How It Improves Clarity</div>
+          <h2>Four Clear Scenarios — Including Honest Boundaries</h2>
+          <p>Fy1Sync addresses low-bitrate re-encoding at the stream source and avoids overpromising when a single streamer's upstream bitrate is intrinsically low.</p>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Scenario</th>
+                <th>Root Cause</th>
+                <th>How Fy1Sync Handles It</th>
+                <th>Boundary</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>Esports + Local Costream</strong></td>
+                <td>Multi-hop capture and platform re-encoding blur 1080p streams</td>
+                <td>Plays the clean official broadcast as <strong>Video</strong> while keeping <strong>Commentary Audio + Synced Danmaku</strong> aligned automatically</td>
+                <td><span class="tag-lock">Source Swap</span>Replaces compressed pixels at the source</td>
+              </tr>
+              <tr>
+                <td><strong>Floating Streamer Webcam</strong></td>
+                <td>Cropped webcam from a low-bitrate costream looks soft when enlarged</td>
+                <td>Built-in WebGPU <strong>Camera Upscaling</strong> (Performance / Quality tiers with automatic overload downgrade)</td>
+                <td><span class="tag-lock">Local GPU</span>Enhances webcam crop without slowing main video decode</td>
+              </tr>
+              <tr>
+                <td><strong>Single-Stream Viewing</strong></td>
+                <td>Heavy web players, default lower tiers, frequent quality fallback</td>
+                <td>Direct FFmpeg playback with <strong>Auto Highest Quality</strong> enabled by default (Original / 2K / 4K / HEVC HDR)</td>
+                <td><span class="tag-lock">Clean Direct</span>Follows your own account login &amp; VIP entitlements</td>
+              </tr>
+              <tr>
+                <td><strong>Low-Bitrate Single Streamer</strong></td>
+                <td>Broadcaster uploads low bitrate with no HD alternate feed</td>
+                <td>Direct-plays the room's highest original tier; no global main-stage super-resolution filter yet</td>
+                <td><span class="tag-drift">Honest Limit</span>For global shader/anime upscaling, use local <code>mpv</code> (e.g., Anime4K)</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="platforms">
+      <div class="wrap">
+        <div class="section-head">
+          <div class="section-kicker">Supported Platforms</div>
+          <h2>Six Live Platforms + Direct Stream URLs</h2>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Platform</th>
+                <th>Max Direct Quality</th>
+                <th>Danmaku / Chat</th>
+                <th>Login</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>Douyu (斗鱼)</strong></td>
+                <td>Original (<code>1080p60</code>) / <code>2K</code> (login required for higher tiers)</td>
+                <td>View &amp; send danmaku, native gift panel (optional plugin for tasks)</td>
+                <td>Optional</td>
+              </tr>
+              <tr>
+                <td><strong>Bilibili (哔哩哔哩)</strong></td>
+                <td>Original / <code>2K</code> / <code>4K</code> / True Color / Dolby (login for high tiers)</td>
+                <td>View &amp; send text/emote danmaku</td>
+                <td>Optional</td>
+              </tr>
+              <tr>
+                <td><strong>Huya (虎牙)</strong></td>
+                <td>Original / <code>8M+</code> / <code>2K</code> / <code>HEVC HDR</code> (public tiers without login; VIP <code>4K</code> follows site entitlement)</td>
+                <td>View &amp; send text danmaku</td>
+                <td>Optional</td>
+              </tr>
+              <tr>
+                <td><strong>Douyin (抖音)</strong></td>
+                <td>Original / Blu-ray direct stream</td>
+                <td>View &amp; send text danmaku</td>
+                <td>Optional</td>
+              </tr>
+              <tr>
+                <td><strong>YouTube (Live Only)</strong></td>
+                <td><code>1080p60</code> / <code>1440p60</code> / <code>4K</code> adaptive live streams</td>
+                <td>Not yet supported</td>
+                <td>Optional</td>
+              </tr>
+              <tr>
+                <td><strong>Twitch</strong></td>
+                <td><code>1080p60</code> / <code>1440p60</code> source (<code>1440p+</code> requires login)</td>
+                <td>Not yet supported</td>
+                <td>Optional</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <p class="note-line">Also supports direct HTTP/HTTPS live streams (<code>m3u8</code>, <code>flv</code>, <code>ts</code>) with custom <code>Referer</code> and <code>User-Agent</code> headers.</p>
+      </div>
+    </section>
+
+    <section class="section" id="download">
+      <div class="wrap split-grid">
+        <div class="card">
+          <h3>Download Fy1Sync v{{VERSION}}</h3>
+          <p>Pre-built binaries for Windows x64, macOS (Apple Silicon &amp; Intel), and Linux (x64 &amp; arm64) include FFmpeg, yt-dlp, and <code>SHA256SUMS.txt</code>.</p>
+          <div class="cta-row" style="margin-bottom: 0;">
+            <a class="btn btn-primary" href="https://github.com/Fy1ng/Fy1Sync/releases/latest" rel="noopener">GitHub Releases</a>
+            <a class="btn btn-secondary" href="https://gitcode.com/Fy1ng/Fy1Sync/releases" rel="noopener">GitCode Mirror</a>
+          </div>
+        </div>
+
+        <div class="card">
+          <h3>What Fy1Sync Is Not</h3>
+          <ul class="boundary-list">
+            <li><strong>Live-only viewer</strong>: Does not play VODs, replays, or local video files, and is not a broadcasting tool.</li>
+            <li><strong>Latency trade-off</strong>: Alignment delays the faster stream by a few seconds so both streams match.</li>
+            <li><strong>Privacy-first</strong>: Zero telemetry or automatic log uploads; cookies stay local on your device.</li>
+          </ul>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <div class="wrap footer-inner">
+      <div><strong>Fy1Sync</strong> · GPL-3.0-or-later · Open Source Desktop Live Stream Player</div>
+      <div class="footer-links">
+        <a href="https://github.com/Fy1ng/Fy1Sync" rel="noopener">GitHub</a>
+        <a href="../" hreflang="zh-CN">简体中文</a>
+        <a href="../llms.txt">llms.txt</a>
+      </div>
+    </div>
+  </footer>
+</body>
+</html>

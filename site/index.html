@@ -1,0 +1,520 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Fy1Sync — 跨平台高清直播播放器｜斗鱼/虎牙/B站/抖音原画直连与官方画面解说对齐</title>
+  <meta name="description" content="Fy1Sync 是开源跨平台纯净桌面直播播放器: 支持斗鱼、哔哩哔哩、虎牙、抖音、YouTube、Twitch 原画/2K/4K/HDR 最高画质直连, 并可用高码率官方比赛画面替换发糊的国内二路解说画面, 自动对齐音画与弹幕.">
+  <meta name="robots" content="index, follow">
+  <link rel="canonical" href="https://sync.fy1ng.com/">
+  <link rel="alternate" hreflang="zh-CN" href="https://sync.fy1ng.com/">
+  <link rel="alternate" hreflang="en" href="https://sync.fy1ng.com/en/">
+  <link rel="alternate" hreflang="x-default" href="https://sync.fy1ng.com/">
+  <link rel="icon" type="image/png" href="assets/icon.png">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="Fy1Sync">
+  <meta property="og:locale" content="zh_CN">
+  <meta property="og:title" content="Fy1Sync — 跨平台高清直播播放器与双路音画弹幕自动对齐">
+  <meta property="og:description" content="支持斗鱼、哔哩哔哩、虎牙、抖音、YouTube、Twitch 原画/2K/4K/HDR 纯净直连, 用高码率官方画面替换发糊的国内二路解说画面并自动同步延迟与弹幕.">
+  <meta property="og:url" content="https://sync.fy1ng.com/">
+  <meta property="og:image" content="https://sync.fy1ng.com/assets/player.webp">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Fy1Sync — 跨平台高清直播播放器与双路音画弹幕对齐">
+  <meta name="twitter:description" content="斗鱼/虎牙/B站/抖音/YouTube/Twitch 最高画质直连 + 官方高清画面配国内二路解说自动对时.">
+  <meta name="twitter:image" content="https://sync.fy1ng.com/assets/player.webp">
+  <link rel="stylesheet" href="styles.css">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@graph": [
+      {
+        "@type": "WebSite",
+        "name": "Fy1Sync",
+        "url": "https://sync.fy1ng.com/",
+        "inLanguage": "zh-CN",
+        "description": "开源跨平台纯净桌面直播播放器官方网站: 直播高画质直连、跨源提清原理、六平台画质对照与安装包下载."
+      },
+      {
+        "@type": "SoftwareApplication",
+        "name": "Fy1Sync",
+        "applicationCategory": "MultimediaApplication",
+        "operatingSystem": "Windows 10, Windows 11, macOS 13+, Linux",
+        "softwareVersion": "{{VERSION}}",
+        "url": "https://sync.fy1ng.com/",
+        "downloadUrl": "https://github.com/Fy1ng/Fy1Sync/releases/latest",
+        "codeRepository": "https://github.com/Fy1ng/Fy1Sync",
+        "license": "https://www.gnu.org/licenses/gpl-3.0.html",
+        "screenshot": "https://sync.fy1ng.com/assets/player.webp",
+        "description": "开源跨平台纯净桌面直播播放器: 支持斗鱼、哔哩哔哩、虎牙、抖音、YouTube、Twitch 原画/2K/4K/HDR 最高画质直连, 并可用高码率官方流替换发糊的国内二路解说画面, 自动对齐音画与弹幕.",
+        "offers": {
+          "@type": "Offer",
+          "price": "0",
+          "priceCurrency": "CNY"
+        },
+        "featureList": [
+          "斗鱼、哔哩哔哩、虎牙、抖音、YouTube、Twitch 最高画质纯净直连 (原画 / 2K / 4K / HEVC HDR)",
+          "高码率官方比赛画面替换低码率国内二路解说画面, 画面/音频双模式自动对齐",
+          "同步弹幕浮层与侧栏显示, 支持四平台登录发弹幕",
+          "主播摄像头小窗独立框选与 WebGPU 实时画质增强",
+          "内置跨平台直播间搜索、CS2 赛事赛程、同屏分屏、局域网投屏与开放插件系统"
+        ]
+      },
+      {
+        "@type": "FAQPage",
+        "mainEntity": [
+          {
+            "@type": "Question",
+            "name": "国内直播间或二路解说画面太糊, 怎么用 Fy1Sync 提高清晰度?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "看比赛配国内二路解说时, 将画面设为 YouTube (1440p60/4K)、Twitch 或官方赛事高码率原画流, 解说选国内二路主播并点自动对齐, 从源头绕开二路转播的多次压缩损耗; 主播摄像头可单独框选并开启基于 WebGPU 的小窗画质增强. 日常单看国内直播时, 直接载入为画面即可, 设置 → 通用 → 播放与对齐 → 画质 → 自动使用最高画质默认开启, 跳过臃肿网页端直达平台最高可用原画档位."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "一定要登录平台账号才能看原画或 2K/4K 吗?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "大多数公开直播不登录即可观看和对齐. 虎牙公开直播免登录即可选择原画、2K 与 HEVC HDR (VIP 4K 遵循官网权限); 斗鱼、哔哩哔哩、Twitch 的部分高码率档位 (如原画、2K/4K、1440P+) 需要登录本人账号, 在设置 → 账号登录或从本机浏览器一键导入 Cookie 后重新载入即可解锁. Fy1Sync 不绕过付费 VIP 权限."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "看国内平台需要开启代理吗? 海外官方流怎么分流?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "斗鱼、虎牙、哔哩哔哩、抖音等国内平台无需代理直接连接. 载入 YouTube、Twitch 或 CS2 赛程官方流时在国内网络下需开启系统代理, 设置 → 通用 → 网络默认开启国内平台直接连接, 代理开启时国内平台仍保持直连."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "如果单主播本身推流码率很低且没有高清同源流怎么办?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "Fy1Sync 会直连该直播间最高可用原画档位并免去网页端渲染开销, 但主画面当前不叠加全局 AI 超分滤镜, 清晰度仍受主播原始推流码率上限约束. 若需全局着色器或动漫超分滤镜, 可搭配本地 mpv 与 Anime4K 等播放器方案."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "支持哪些操作系统? 需要自己安装 FFmpeg 或 yt-dlp 吗?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "支持 Windows 10/11 (x64)、macOS 13+ (Apple 芯片与 Intel) 以及 Linux (x64 与 arm64). 官方发布包已内置 FFmpeg 与 yt-dlp, 下载安装即可直接使用, 并以 GPL-3.0-or-later 完全开源, 无内置统计或自动日志上报."
+            }
+          }
+        ]
+      }
+    ]
+  }
+  </script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="wrap topbar-inner">
+      <a class="brand" href="#top">
+        <img src="assets/icon.png" alt="Fy1Sync 图标" width="28" height="28">
+        <span class="brand-name">Fy1Sync</span>
+        <span class="brand-ver">v{{VERSION}}</span>
+      </a>
+      <nav class="nav" aria-label="页面导航">
+        <a href="#clarity">提清原理</a>
+        <a href="#platforms">平台画质</a>
+        <a href="#workflow">核心功能</a>
+        <a href="#faq">常见问题</a>
+        <a href="#download">下载安装</a>
+      </nav>
+      <div class="nav-actions">
+        <a class="pill-link" href="en/" hreflang="en">EN</a>
+        <a class="pill-link" href="https://github.com/Fy1ng/Fy1Sync" rel="noopener">GitHub</a>
+      </div>
+    </div>
+  </header>
+
+  <main id="top">
+    <section class="hero">
+      <div class="wrap hero-grid">
+        <div>
+          <div class="eyebrow">
+            <span class="tally-dot" aria-hidden="true"></span>
+            <span class="hatch-bar" aria-hidden="true"></span>
+            <span>开源跨平台桌面直播播放器 · GPL-3.0</span>
+          </div>
+          <h1>提高国内直播清晰度,<br>把<em>高清官方画面</em>与二路解说对到同一秒</h1>
+          <p class="hero-lead">
+            <strong>Fy1Sync</strong> 支持 <strong>斗鱼 · 哔哩哔哩 · 虎牙 · 抖音 · YouTube · Twitch</strong> 纯净流最高画质直连 (原画 / 2K / 4K / HDR),
+            并用高码率官方比赛画面替换多次二压发糊的国内二路解说画面, 自动算出延迟差, 让高清画面、主播解说与弹幕精准同步.
+          </p>
+          <div class="cta-row">
+            <a class="btn btn-primary" href="https://github.com/Fy1ng/Fy1Sync/releases/download/v{{VERSION}}/Fy1Sync-{{VERSION}}-win-x64-nsis.exe">下载 Windows 安装版 (.exe)</a>
+            <a class="btn btn-secondary" href="#download">全部系统下载</a>
+            <a class="btn btn-ghost" href="https://gitcode.com/Fy1ng/Fy1Sync/releases" rel="noopener">国内镜像 (GitCode)</a>
+          </div>
+          <ul class="hero-facts">
+            <li>Windows / macOS / Linux</li>
+            <li>内置 FFmpeg 与 yt-dlp</li>
+            <li>零网页广告与礼物特效开销</li>
+            <li>支持画面 / 音频双模式自动对齐</li>
+          </ul>
+        </div>
+
+        <div class="monitor" aria-label="Fy1Sync 实机画面预览">
+          <div class="monitor-head">
+            <div class="monitor-tabs" role="tablist" aria-label="切换预览视图">
+              <button type="button" class="monitor-tab" role="tab" id="tab-compare" aria-selected="true" aria-controls="panel-compare" data-caption="对齐前画面与解说相差 7.7 秒, 点击自动对齐后回合时间均锁定在 1:11, 弹幕同步跟随解说时间轴.">对齐前后对比</button>
+              <button type="button" class="monitor-tab" role="tab" id="tab-player" aria-selected="false" aria-controls="panel-player" data-caption="高码率官方比赛流作主画面, 国内二路解说置于小窗与独立弹幕侧栏, 音量与画质各自独立控制.">播放器主界面</button>
+              <button type="button" class="monitor-tab" role="tab" id="tab-intake" aria-selected="false" aria-controls="panel-intake" data-caption="支持链接、房间号、跨平台直播间搜索与 CS2 赛程一键载入官方高清流.">选流与赛程</button>
+            </div>
+            <span class="sync-badge">● 已对齐 · 1:11</span>
+          </div>
+          <div class="monitor-screen">
+            <figure class="monitor-panel" id="panel-compare" role="tabpanel" aria-labelledby="tab-compare">
+              <img src="assets/before-after.webp" alt="Fy1Sync 对齐前后对比截图: 对齐前画面 1:19、解说 1:27 相差 7.7 秒; 自动对齐后两路均停在 1:11." width="2000" height="917">
+            </figure>
+            <figure class="monitor-panel" id="panel-player" role="tabpanel" aria-labelledby="tab-player" hidden>
+              <img src="assets/player.webp" alt="Fy1Sync 主界面实机截图: 高清比赛主画面、右下角解说副画面、底部对齐控制栏与右侧同步弹幕栏." loading="lazy" width="1800" height="1125">
+            </figure>
+            <figure class="monitor-panel" id="panel-intake" role="tabpanel" aria-labelledby="tab-intake" hidden>
+              <img src="assets/schedule.webp" alt="Fy1Sync CS2 赛程界面: 左侧赛事筛选与右侧进行中比赛官方直播一键载入入口." loading="lazy" width="1100" height="688">
+            </figure>
+          </div>
+          <div class="monitor-foot">
+            <span class="tc-pill tc-drift">对齐前 -7.7s</span>
+            <div class="tc-track" aria-hidden="true"></div>
+            <span class="tc-pill tc-lock">锁定 0.00s</span>
+          </div>
+          <p class="monitor-caption" id="monitor-caption">对齐前画面与解说相差 7.7 秒, 点击自动对齐后回合时间均锁定在 1:11, 弹幕同步跟随解说时间轴.</p>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="clarity">
+      <div class="wrap">
+        <div class="section-head">
+          <div class="section-kicker">Clarity Architecture · 提清原理与边界</div>
+          <h2>为什么国内直播会发糊? Fy1Sync 如何按场景提高清晰度</h2>
+          <p>
+            国内直播发糊通常有两层原因: 日常单路观看时网页播放器默认低档位起播且叠加大量广告与礼物特效开销; 看赛事二路解说时,
+            画面经历了"官方源流 → 转播压缩 → 主播采集重编码 → 平台推流二压", 高频细节在源头已严重损失, 单靠本地锐化滤镜很难还原.
+          </p>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>观看场景</th>
+                <th>画质受限原因</th>
+                <th>Fy1Sync 的解决方式</th>
+                <th>适用边界</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>电竞比赛 + 国内二路解说</strong></td>
+                <td>二路转播经历多次重编码与低码率压缩, 1080P 细节严重丢失起马赛克</td>
+                <td>用 YouTube (<code>1440p60</code> / <code>4K</code>)、Twitch 或官方高码率原画流作<strong>画面</strong>, 国内二路直播间只取<strong>解说声音 + 同步弹幕</strong>并自动对齐</td>
+                <td><span class="tag-lock">源头治本</span>直接替换高码率原始画面, 彻底绕开二路转播画质损耗</td>
+              </tr>
+              <tr>
+                <td><strong>抠出二路主播摄像头浮窗</strong></td>
+                <td>从低码率二路解说流裁出的局部摄像头放大后人像发虚</td>
+                <td>底栏 <strong>主播摄像头 → 小窗画质增强</strong> 提供基于 WebGPU 的实时超分与锐化 (<code>省电</code> / <code>画质</code> 两档, 负载过高自动降档)</td>
+                <td><span class="tag-lock">局部超分</span>改善摄像头悬浮小窗清晰度, 不拖慢主画面解码帧率</td>
+              </tr>
+              <tr>
+                <td><strong>日常单看斗鱼 / 虎牙 / B站 / 抖音</strong></td>
+                <td>网页端广告弹层臃肿、默认低清档位、高码率容易回退</td>
+                <td>内置 FFmpeg 纯净直连拉流, <strong>设置 → 通用 → 播放与对齐 → 画质 → 自动使用最高画质</strong> 默认开启, 直达平台最高可用档位 (<code>原画</code> / <code>2K</code> / <code>4K</code> / <code>HEVC HDR</code> / <code>原画真彩</code>)</td>
+                <td><span class="tag-lock">纯净直连</span>免除网页前端开销; 平台要求登录的高画质档位需登录本人账号</td>
+              </tr>
+              <tr>
+                <td><strong>单主播推流码率极低 (无高清同源流)</strong></td>
+                <td>主播推流源本身分辨率或码率很低, 不存在更高清的同视角流</td>
+                <td>直连该直播间最高可用原画档位; 主画面当前不叠加全局超分滤镜</td>
+                <td><span class="tag-drift">客观边界</span>受主播原始推流上限约束; 若需全局着色器/动漫滤镜可搭配本地 <code>mpv</code> (如 Anime4K)</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="platforms">
+      <div class="wrap">
+        <div class="section-head">
+          <div class="section-kicker">Platforms · 支持平台与最高画质直连</div>
+          <h2>六大直播平台与纯流直链支持一览</h2>
+          <p>两路直播可自由跨平台组合 (例如 YouTube <code>1440p60</code> 官方画面配斗鱼或虎牙主播解说与弹幕), 也支持单独打开一路作为纯净桌面播放器.</p>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>平台</th>
+                <th>画面 / 解说</th>
+                <th>最高画质直连</th>
+                <th>弹幕与互动</th>
+                <th>账号登录</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>斗鱼 (Douyu)</strong></td>
+                <td>支持</td>
+                <td>原画 (<code>1080P60</code>) / <code>2K</code> 超高清 (高档位需登录)</td>
+                <td>看弹幕、发弹幕、内置礼物面板 (扩展任务能力可按需安装插件)</td>
+                <td>可选</td>
+              </tr>
+              <tr>
+                <td><strong>哔哩哔哩 (Bilibili)</strong></td>
+                <td>支持</td>
+                <td>原画 / <code>2K</code> / <code>4K</code> / 原画真彩 / 杜比 (高档位需登录)</td>
+                <td>看弹幕、发送文字与表情弹幕</td>
+                <td>可选</td>
+              </tr>
+              <tr>
+                <td><strong>虎牙 (Huya)</strong></td>
+                <td>支持</td>
+                <td>原画 / 蓝光 <code>8M+</code> / <code>2K</code> / <code>HEVC HDR</code> (公开档位免登录; VIP <code>4K</code> 遵循官网权限)</td>
+                <td>看弹幕、发送普通文字弹幕</td>
+                <td>可选</td>
+              </tr>
+              <tr>
+                <td><strong>抖音 (Douyin)</strong></td>
+                <td>支持</td>
+                <td>原画 / 蓝光直连</td>
+                <td>看弹幕、发送文字弹幕</td>
+                <td>可选</td>
+              </tr>
+              <tr>
+                <td><strong>YouTube (仅直播)</strong></td>
+                <td>支持</td>
+                <td><code>1080p60</code> / <code>1440p60</code> / <code>4K</code> 自适应高码率直播</td>
+                <td>暂不支持聊天室</td>
+                <td>可选</td>
+              </tr>
+              <tr>
+                <td><strong>Twitch</strong></td>
+                <td>支持</td>
+                <td><code>1080p60</code> / <code>1440p60</code> 源流 (<code>1440P+</code> 需登录)</td>
+                <td>暂不支持聊天室</td>
+                <td>可选</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <p class="note-line">
+          除上述六平台外, 还支持直接粘贴 HTTP/HTTPS 的 <code>m3u8</code>、<code>flv</code>、<code>ts</code> 纯直播流直链并自定义 <code>Referer</code>、<code>User-Agent</code> 等请求头.
+        </p>
+      </div>
+    </section>
+
+    <section class="section" id="workflow">
+      <div class="wrap">
+        <div class="section-head">
+          <div class="section-kicker">Capabilities · 工作原理与真实能力</div>
+          <h2>从取流、对时到观赛交互的一体化桌面体验</h2>
+          <p>界面与状态层基于 Electron + React 打造, 音画识别核心采用 Rust 编译为 WebAssembly 在后台 Worker 静默运行, 不阻塞主画面解码.</p>
+        </div>
+
+        <div class="feature-grid">
+          <article class="card card-wide">
+            <h3>画面指纹 + 音频 GCC-PHAT 双模式自动对齐</h3>
+            <p>
+              两路同视角直播默认通过画面匹配自动算出精确秒差 (不限游戏), 支持可视化框选有效区域与忽略遮罩以避开主播摄像头和贴图;
+              机位不同时可在底栏 <strong>对齐选项</strong> 切到纯音频匹配. 自动画面匹配最高支持 180 秒偏移, 手动对齐随 <strong>本地回看缓存</strong> (默认 3 分钟, 最高 10 分钟) 放宽至 600 秒, 并支持一键 <strong>同步时间</strong> 平滑追帧.
+            </p>
+            <div class="align-diagram">
+              <img src="assets/align.svg" alt="Fy1Sync 自动对齐原理图: 后台提取双路画面或音频特征算出时差, 延后较快一路并在复核通过后锁定已对齐." loading="lazy" width="1200" height="400">
+            </div>
+          </article>
+
+          <article class="card">
+            <h3>内置跨平台搜索与 CS2 赛程直达</h3>
+            <p>
+              无需在浏览器来回翻找链接: 内置斗鱼、虎牙、哔哩哔哩、Twitch、YouTube 实时搜台, 输入房间号也能直接点选平台载入;
+              <strong>CS2 赛程</strong> 接入 Liquipedia 数据, 一键载入正在进行的官方高清流, YouTube 持续卡顿时还可自动匹配同场虎牙官方流提示切换.
+            </p>
+            <figure>
+              <img src="assets/intake.webp" alt="Fy1Sync 添加直播间界面: 支持直接输入房间号并点选斗鱼、哔哩哔哩、虎牙、抖音平台." loading="lazy" width="1100" height="688">
+            </figure>
+          </article>
+
+          <article class="card">
+            <h3>同步弹幕、主播摄像头小窗与 WebGPU 超分</h3>
+            <p>
+              弹幕严格跟随对齐后的解说时间轴显示在画面浮层或侧栏, 支持行数上限、悬停暂停、关键词过滤与屏蔽用户;
+              从二路画面单独框选主播摄像头悬浮到高清主画面任意角落, 支持八向等比缩放、按房间记忆位置及 WebGPU <strong>小窗画质增强</strong>.
+            </p>
+            <figure>
+              <img src="assets/player.webp" alt="Fy1Sync 播放实景: 高清官方主画面搭配可拖放解说小窗与右侧同步弹幕." loading="lazy" width="1800" height="1125">
+            </figure>
+          </article>
+        </div>
+
+        <div class="compact-list">
+          <div class="mini-card">
+            <h4>国内直连分流与省流编码</h4>
+            <p>开启系统代理看 YouTube/Twitch 时, 国内四平台默认保持直连; 支持 YouTube AV1/VP9 省流编码优先与直连 IPv4 回退.</p>
+          </div>
+          <div class="mini-card">
+            <h4>同屏、投屏与本地录制</h4>
+            <p>支持多路分屏、带弹幕的增强画中画、局域网扫码投屏 / AirPlay / DLNA, 以及基于本地缓存的视频录制、截图和 GIF.</p>
+          </div>
+          <div class="mini-card">
+            <h4>好友同步与开放插件</h4>
+            <p>免登录 6 位房间码与好友同步观赛进度; 内置开放 <code>.fy</code> 插件系统与可自定义底部控制栏, 按需扩展平台工具.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="faq">
+      <div class="wrap">
+        <div class="section-head">
+          <div class="section-kicker">FAQ · 常见问题</div>
+          <h2>关于清晰度、登录权限与网络的常见疑问</h2>
+        </div>
+
+        <div class="faq-list">
+          <details class="faq-item" open>
+            <summary>国内直播间或二路解说画面太糊, 怎么用 Fy1Sync 提高清晰度?</summary>
+            <div class="faq-body">
+              <ul>
+                <li><strong>看比赛配国内二路解说</strong>: <strong>画面</strong>选高码率官方流 (如 <strong>CS2 赛程</strong>一键载入 YouTube <code>1440p60</code> / <code>4K</code> 或 Twitch, 或粘贴国内平台官方赛事间), <strong>解说</strong>选国内二路主播后点击<strong>自动对齐</strong>; 想看主播表情可抠出<strong>主播摄像头</strong>并开启<strong>小窗画质增强</strong>.</li>
+                <li><strong>日常单看国内平台直播</strong>: 直接载入为<strong>画面</strong>单独观看, <strong>设置 → 通用 → 播放与对齐 → 画质 → 自动使用最高画质</strong>默认开启, 跳过网页端直达平台最高可用原画档位.</li>
+              </ul>
+            </div>
+          </details>
+
+          <details class="faq-item">
+            <summary>一定要登录平台账号才能看原画或 2K/4K 吗?</summary>
+            <div class="faq-body">
+              <p>大多数公开直播免登录即可观看和对齐. 虎牙公开直播免登录即可选择原画、<code>2K</code> 与 <code>HEVC HDR</code> (VIP <code>4K</code> 遵循官网权限); 斗鱼、哔哩哔哩、Twitch 等标注<strong>需登录</strong>的高码率档位, 在<strong>设置 → 账号</strong>登录或从本机浏览器一键导入 Cookie 后重新载入即可使用. Fy1Sync 遵循各平台权限规则, 不绕过付费 VIP 鉴权.</p>
+            </div>
+          </details>
+
+          <details class="faq-item">
+            <summary>看国内平台需要开启代理吗? 海外官方流怎么分流?</summary>
+            <div class="faq-body">
+              <p>虎牙、哔哩哔哩、斗鱼、抖音全部直连, 不需要代理. 载入 YouTube、Twitch 或 CS2 赛程里的海外官方流时在国内网络下需要开启系统代理; <strong>设置 → 通用 → 网络</strong>默认开启<strong>国内平台直接连接</strong>, 即使开着代理, 国内平台依然保持直连不绕路.</p>
+            </div>
+          </details>
+
+          <details class="faq-item">
+            <summary>如果单主播本身推流码率很低且没有高清同源流怎么办?</summary>
+            <div class="faq-body">
+              <p>Fy1Sync 会直连该直播间最高可用原画档位并免去网页端渲染开销, 但主画面当前不叠加全局超分滤镜, 清晰度上限仍由主播原始推流决定. 如果你需要对低码率单路视频做全局着色器锐化或动漫超分, 可以搭配本地 <code>mpv</code> + Anime4K 使用.</p>
+            </div>
+          </details>
+
+          <details class="faq-item">
+            <summary>支持哪些系统? 安装包安全吗, 会上传我的登录状态或日志吗?</summary>
+            <div class="faq-body">
+              <p>支持 Windows 10/11 (x64)、macOS 13+ (Apple 芯片 / Intel) 和 Linux (x64 / arm64), 安装包已内置 FFmpeg 与 yt-dlp 并附带 <code>SHA256SUMS.txt</code>. 项目以 <code>GPL-3.0-or-later</code> 完全开源, 无内置统计或自动日志上报; 登录 Cookie 仅保存在本机并优先使用系统安全存储加密, 仅发送给对应直播平台.</p>
+            </div>
+          </details>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="download">
+      <div class="wrap">
+        <div class="section-head">
+          <div class="section-kicker">Download &amp; Scope · 下载安装与适用边界</div>
+          <h2>获取 Fy1Sync v{{VERSION}}</h2>
+          <p>所有安装包均通过 GitHub Actions 在原生系统环境自动构建. 国内访问 GitHub 较慢时可直接前往 GitCode 镜像发布页.</p>
+        </div>
+
+        <div class="split-grid">
+          <div class="card">
+            <h3>多平台安装包</h3>
+            <div class="dl-list">
+              <div class="dl-row">
+                <div>
+                  <strong>Windows 10 / 11 (x64)</strong>
+                  <span>支持应用内增量更新 · 首次运行若遇 SmartScreen 点“更多信息 → 仍要运行”</span>
+                </div>
+                <div class="dl-links">
+                  <a class="dl-btn dl-btn-accent" href="https://github.com/Fy1ng/Fy1Sync/releases/download/v{{VERSION}}/Fy1Sync-{{VERSION}}-win-x64-nsis.exe">.exe 安装版</a>
+                  <a class="dl-btn" href="https://github.com/Fy1ng/Fy1Sync/releases/download/v{{VERSION}}/Fy1Sync-{{VERSION}}-win-x64-portable.zip">.zip 便携版</a>
+                </div>
+              </div>
+
+              <div class="dl-row">
+                <div>
+                  <strong>macOS 13+ (Apple 芯片 / Intel)</strong>
+                  <span>未付费签名, 拖入 Applications 后首次提示已损坏可执行 <code>xattr -cr /Applications/Fy1Sync.app</code></span>
+                </div>
+                <div class="dl-links">
+                  <a class="dl-btn" href="https://github.com/Fy1ng/Fy1Sync/releases/download/v{{VERSION}}/Fy1Sync-{{VERSION}}-mac-arm64.dmg">Apple 芯片 .dmg</a>
+                  <a class="dl-btn" href="https://github.com/Fy1ng/Fy1Sync/releases/download/v{{VERSION}}/Fy1Sync-{{VERSION}}-mac-x64.dmg">Intel .dmg</a>
+                </div>
+              </div>
+
+              <div class="dl-row">
+                <div>
+                  <strong>Linux (x64 / arm64) &amp; 历史版本</strong>
+                  <span>提供 <code>.deb</code>、<code>.AppImage</code>、<code>.tar.gz</code> 及 <code>SHA256SUMS.txt</code> 校验文件</span>
+                </div>
+                <div class="dl-links">
+                  <a class="dl-btn" href="https://github.com/Fy1ng/Fy1Sync/releases/latest" rel="noopener">GitHub Releases</a>
+                  <a class="dl-btn" href="https://gitcode.com/Fy1ng/Fy1Sync/releases" rel="noopener">GitCode 国内镜像</a>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="card">
+            <h3>不适合的情况 (坦诚边界)</h3>
+            <ul class="boundary-list">
+              <li><strong>点播、回放与本地视频</strong>: 仅支持正在进行的直播, 不支持 YouTube 点播、直播回放或打开本地视频文件.</li>
+              <li><strong>追求最低延迟看直播</strong>: 双路对齐依靠把较快的一路延后实现, 对齐后播放时间会略晚于最快的那一路.</li>
+              <li><strong>YouTube / Twitch 聊天室</strong>: 当前仅支持斗鱼、虎牙、哔哩哔哩、抖音弹幕, 暂不显示海外平台聊天室.</li>
+              <li><strong>推流或开播工具</strong>: Fy1Sync 只负责“看”, 不提供推流、混流输出或直播间开播功能.</li>
+            </ul>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <div class="wrap footer-inner">
+      <div>
+        <strong>Fy1Sync</strong> · 开源 GPL-3.0-or-later · CS2 赛程数据来自 Liquipedia (CC BY-SA 3.0)
+      </div>
+      <div class="footer-links">
+        <a href="https://github.com/Fy1ng/Fy1Sync" rel="noopener">GitHub 源码</a>
+        <a href="https://github.com/Fy1ng/Fy1Sync/blob/main/README.md" rel="noopener">完整中文文档</a>
+        <a href="https://gitcode.com/Fy1ng/Fy1Sync" rel="noopener">GitCode 镜像</a>
+        <a href="en/" hreflang="en">English</a>
+        <a href="llms.txt">llms.txt</a>
+      </div>
+    </div>
+  </footer>
+
+  <script>
+    (() => {
+      const tabs = Array.from(document.querySelectorAll('.monitor-tab'));
+      const caption = document.getElementById('monitor-caption');
+      if (!tabs.length) return;
+      const activate = (target) => {
+        for (const tab of tabs) {
+          const selected = tab === target;
+          tab.setAttribute('aria-selected', String(selected));
+          const panel = document.getElementById(tab.getAttribute('aria-controls'));
+          if (panel) panel.hidden = !selected;
+        }
+        if (caption && target.dataset.caption) {
+          caption.textContent = target.dataset.caption;
+        }
+      };
+      for (const tab of tabs) {
+        tab.addEventListener('click', () => activate(tab));
+      }
+    })();
+  </script>
+</body>
+</html>

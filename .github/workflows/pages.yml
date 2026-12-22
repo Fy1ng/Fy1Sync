@@ -1,0 +1,58 @@
+name: Deploy Static Site (GitHub Pages)
+
+on:
+  push:
+    branches: ['main']
+    paths:
+      - 'site/**'
+      - 'assets/readme/**'
+      - 'packaging/icon.png'
+      - 'package.json'
+      - 'scripts/build-site.mjs'
+      - 'scripts/build-site.test.mjs'
+      - 'scripts/render-release-notes.mjs'
+      - '.github/workflows/pages.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build & verify static site
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24.15.0'
+      - uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
+      - name: Run site verification tests
+        run: node --test scripts/build-site.test.mjs
+      - name: Build static site bundle
+        run: node scripts/build-site.mjs --out .runtime-cache/site-dist
+      - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
+        with:
+          path: .runtime-cache/site-dist
+
+  deploy:
+    name: Deploy to GitHub Pages
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    needs: build
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
