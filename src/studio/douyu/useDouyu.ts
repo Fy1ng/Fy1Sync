@@ -198,3 +198,126 @@ export function accountState(account: { busy: boolean; login: { loggedIn: boolea
   const at = account.login.expiresAt ? new Date(account.login.expiresAt * 1000) : null
   return at && Number.isFinite(at.getTime()) ? `已登录 · ${at.toLocaleDateString('zh-CN')} 到期` : '已登录'
 }
+
+export interface DouyuLiveSnapshot {
+  readonly accounts: DouyuAccountsSnapshot | null
+  readonly tasks: DouyuTasksSnapshot | null
+  readonly version: number
+}
+
+/**
+ * Ref-counted non-hook Douyu live state store for plugin capability providers
+ * (such as the native Gift Panel provider). Subscribes to host IPC push channels
+ * only while at least one consumer is active and resets cleanly when idle so
+ * clean-core builds make zero Douyu calls and tests stay isolated.
+ */
+class DouyuLiveStore {
+  private accounts: DouyuAccountsSnapshot | null = null
+  private tasks: DouyuTasksSnapshot | null = null
+  private accountRevision = -1
+  private taskRevision = 0
+  private version = 0
+  private cached: DouyuLiveSnapshot = { accounts: null, tasks: null, version: 0 }
+  private readonly listeners = new Set<() => void>()
+  private unsubAccounts: (() => void) | null = null
+  private unsubTasks: (() => void) | null = null
+  private generation = 0
+
+  getSnapshot = (): DouyuLiveSnapshot => this.cached
+
+  subscribe = (listener: () => void): (() => void) => {
+    const first = this.listeners.size === 0
+    this.listeners.add(listener)
+    if (first) this.start()
+    return () => {
+      this.listeners.delete(listener)
+      if (this.listeners.size === 0) this.stop()
+    }
+  }
+
+  refresh = async (): Promise<void> => {
+    if (this.listeners.size === 0) return
+    const gen = this.generation
+    const startRev = this.accountRevision
+    const startTaskRev = this.taskRevision
+    try {
+      const [accountsRes, tasksRes] = await Promise.all([
+        apiClient.listDouyuAccounts(),
+        apiClient.getDouyuTasks(),
+      ])
+      if (gen !== this.generation || this.listeners.size === 0) return
+      let changed = false
+      if (accountsRes.ok && validAccounts(accountsRes.value)) {
+        const rev = typeof accountsRes.value.revision === 'number' ? accountsRes.value.revision : startRev + 1
+        if (rev >= this.accountRevision) {
+          this.accountRevision = rev
+          this.accounts = accountsRes.value
+          remember('douyu:accounts', accountsRes.value)
+          changed = true
+        }
+      }
+      if (tasksRes.ok && validTasks(tasksRes.value) && this.taskRevision === startTaskRev) {
+        this.tasks = tasksRes.value
+        remember('douyu:tasks', tasksRes.value)
+        changed = true
+      }
+      if (changed) this.notify()
+    } catch {
+      // Ignore outside desktop bridge or transient read errors; subscribers retain prior view.
+    }
+  }
+
+  private start(): void {
+    this.generation += 1
+    this.accounts = null
+    this.tasks = null
+    this.accountRevision = -1
+    this.taskRevision = 0
+    const gen = this.generation
+    try {
+      this.unsubAccounts = apiClient.subscribeDouyuAccounts((snapshot) => {
+        if (gen !== this.generation || !validAccounts(snapshot)) return
+        const rev = typeof snapshot.revision === 'number' ? snapshot.revision : this.accountRevision + 1
+        if (rev < this.accountRevision) return
+        this.accountRevision = rev
+        this.accounts = snapshot
+        remember('douyu:accounts', snapshot)
+        this.notify()
+      })
+      this.unsubTasks = apiClient.subscribeDouyuTasks((snapshot) => {
+        if (gen !== this.generation || !validTasks(snapshot)) return
+        this.taskRevision += 1
+        this.tasks = snapshot
+        remember('douyu:tasks', snapshot)
+        this.notify()
+      })
+    } catch {
+      // Ignore outside desktop environment.
+    }
+    void this.refresh()
+  }
+
+  private stop(): void {
+    this.generation += 1
+    this.unsubAccounts?.()
+    this.unsubAccounts = null
+    this.unsubTasks?.()
+    this.unsubTasks = null
+    this.accounts = null
+    this.tasks = null
+    this.accountRevision = -1
+    this.taskRevision = 0
+    this.version += 1
+    this.cached = { accounts: null, tasks: null, version: this.version }
+  }
+
+  private notify(): void {
+    this.version += 1
+    this.cached = { accounts: this.accounts, tasks: this.tasks, version: this.version }
+    for (const listener of [...this.listeners]) {
+      try { listener() } catch { /* Isolate subscriber errors. */ }
+    }
+  }
+}
+
+export const douyuLiveStore = new DouyuLiveStore()

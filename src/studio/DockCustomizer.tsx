@@ -19,6 +19,7 @@ import {
   resolveDockItems,
   restoreDockItemAt,
   setDockItemVisible,
+  type BuiltinDockItemId,
   type PluginDockItemDescriptor,
   type ResolvedDockItem,
 } from './dockCustomization'
@@ -28,10 +29,11 @@ import { applyScrollOffsets, canAnimateElement, cancelSlotGhost, cloneVisualSubt
 interface PluginDockMeta {
   descriptors: PluginDockItemDescriptor[]
   iconRenderers: Map<string, { pluginId: string; generation: number; label: string; renderIcon?: () => unknown }>
+  hasGiftProviders: boolean
 }
 
 function usePluginDockMeta(): PluginDockMeta {
-  const { runtime, playerDockActions } = usePluginHost()
+  const { runtime, playerDockActions, giftProviders } = usePluginHost()
   return useMemo(() => {
     const names = new Map<string, string>()
     for (const plugin of runtime.plugins) names.set(plugin.id, plugin.name)
@@ -55,8 +57,8 @@ function usePluginDockMeta(): PluginDockMeta {
         renderIcon: item.contribution.renderIcon,
       })
     })
-    return { descriptors, iconRenderers }
-  }, [runtime.plugins, playerDockActions])
+    return { descriptors, iconRenderers, hasGiftProviders: giftProviders.length > 0 }
+  }, [runtime.plugins, playerDockActions, giftProviders.length])
 }
 
 function DockItemGlyph({
@@ -103,6 +105,8 @@ function DockItemGlyph({
       return <Icon name="pip" />
     case 'builtin:cast':
       return <Icon name="cast" />
+    case 'builtin:gift':
+      return <Icon name="gift" />
     case 'builtin:danmaku':
       return (
         <span className="dock-glyph-danmaku">
@@ -136,10 +140,14 @@ const DRAG_THRESHOLD_PX = 4
 export function DockCustomizer({ compact = false }: { compact?: boolean }): ReactNode {
   const session = useSession()
   const { settings } = useSessionSnapshot()
-  const { descriptors: pluginDescriptors, iconRenderers } = usePluginDockMeta()
+  const { descriptors: pluginDescriptors, iconRenderers, hasGiftProviders } = usePluginDockMeta()
+  const excludeBuiltins = useMemo<ReadonlySet<BuiltinDockItemId> | undefined>(
+    () => (hasGiftProviders ? undefined : new Set<BuiltinDockItemId>(['builtin:gift'])),
+    [hasGiftProviders],
+  )
   const items = useMemo(
-    () => resolveDockItems(settings.dockLayout, pluginDescriptors),
-    [settings.dockLayout, pluginDescriptors],
+    () => resolveDockItems(settings.dockLayout, pluginDescriptors, { excludeBuiltins }),
+    [settings.dockLayout, pluginDescriptors, excludeBuiltins],
   )
   const visibleItems = useMemo(() => items.filter(item => !item.hidden), [items])
   const hiddenItems = useMemo(() => items.filter(item => item.hidden), [items])

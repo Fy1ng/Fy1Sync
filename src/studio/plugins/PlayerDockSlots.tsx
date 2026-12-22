@@ -52,7 +52,8 @@ export interface PlayerDockSlotsResult {
 export function usePlayerDockSlots(options: {
   player: PluginPlayerContext
   hiddenDockIds?: ReadonlySet<string>
-  onBeforeOpenPanel?: () => void
+  /** Called before opening a plugin dock panel; return `false` to reject opening (e.g. another panel is busy). */
+  onBeforeOpenPanel?: () => boolean | void
   openSettings: (section?: string, target?: PluginSettingsOpenTarget) => void
   notify: (kind: 'info' | 'error', text: string) => void
 }): PlayerDockSlotsResult {
@@ -127,7 +128,14 @@ export function usePlayerDockSlots(options: {
     if (!nextOpen && current && (current.state.busy || !current.state.canClose)) {
       return
     }
-    if (nextOpen) onBeforeOpenPanel?.()
+    if (nextOpen) {
+      // Refuse opening a competing plugin panel when another open plugin panel is busy/unclosable.
+      const blockingSibling = Object.entries(effectiveRef.current).some(
+        ([k, v]) => k !== item.key && v.open && (v.state.busy || !v.state.canClose),
+      )
+      if (blockingSibling) return
+      if (onBeforeOpenPanel?.() === false) return
+    }
     setEntries((prev) => {
       const next: Record<string, DockEntryRuntime> = {}
       for (const [k, v] of Object.entries(prev)) {

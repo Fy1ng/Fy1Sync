@@ -1,4 +1,5 @@
 export type DouyuGiftCurrency = 'YUCHI' | 'YUWAN'
+export type DouyuInventoryValueClass = 'verified-free' | 'valuable' | 'unknown'
 
 /** Integer accounting units: 100 per fish fin, one per fish ball. */
 export interface DouyuGiftMoney {
@@ -10,9 +11,11 @@ export interface DouyuGiftMoney {
 export interface DouyuInventoryItem {
   propId: string
   name: string
+  iconUrl: string | null
   quantity: number
   propType: number | null
   isValuable: boolean | null
+  valueClass: DouyuInventoryValueClass
   expiration: { kind: 'timestamp' | 'permanent' | 'unknown'; expiresAt: number | null; dayBucket: number | null }
   rawPrice: number | null
   unitValue: DouyuGiftMoney | null
@@ -42,6 +45,7 @@ export interface DouyuInventorySnapshot {
 export interface DouyuGiftCatalogItem {
   giftId: string
   name: string
+  iconUrl: string | null
   unitPrice: DouyuGiftMoney | null
   skinId: number
   available: boolean
@@ -100,6 +104,12 @@ export interface DouyuInventoryGiftInput {
   intervalMs?: number
 }
 
+export interface DouyuQuickSendFreeInput {
+  room: string
+  propId: string
+  quantity: number
+}
+
 export interface DouyuPurchaseGiftInput {
   room: string
   giftId: string
@@ -155,5 +165,15 @@ export interface DouyuGiftResult {
   submittedQuantity: number
   confirmedQuantity: number
   message: string
-  reason?: 'plan-changed' | 'inventory-changed' | 'balance-changed' | 'price-changed' | 'account-changed' | 'unconfirmed' | 'cancelled' | 'queue-busy' | 'unavailable'
+  reason?: 'plan-changed' | 'inventory-changed' | 'balance-changed' | 'price-changed' | 'account-changed' | 'requires-confirm' | 'unconfirmed' | 'cancelled' | 'queue-busy' | 'unavailable'
+}
+
+export interface DouyuGiftExecutionState {
+  operationId: string
+  status: 'running' | 'completed' | 'waiting-user' | 'cancelled' | 'failed'
+  accountId: string
+  room: string
+  label: string | null
+  result: DouyuGiftResult | null
+  updatedAt: number
 }

@@ -23,11 +23,11 @@ let catalogReply: ((args: unknown) => Promise<unknown> | unknown) | null = null
 const inventory: DouyuInventorySnapshot = {
   accountId: 'a1', room: '100', checkedAt: 1_700_000_000_000, message: '',
   items: [
-    { propId: '268', name: '荧光棒', quantity: 5, propType: 1, isValuable: false,
+    { propId: '268', name: '荧光棒', iconUrl: null, quantity: 5, propType: 1, isValuable: false, valueClass: 'valuable',
       expiration: { kind: 'timestamp', expiresAt: 1_800_000_000_000, dayBucket: null }, rawPrice: 10,
       unitValue: { currency: 'YUWAN', amountMinor: 100, scale: 1 }, totalValue: { currency: 'YUWAN', amountMinor: 500, scale: 1 },
       intimacyPerUnit: 1, intimacyTotal: 5, canGift: true, unavailableReason: null, batchSupported: true },
-    { propId: '777', name: '神秘道具', quantity: 2, propType: null, isValuable: null,
+    { propId: '777', name: '神秘道具', iconUrl: null, quantity: 2, propType: null, isValuable: null, valueClass: 'unknown',
       expiration: { kind: 'unknown', expiresAt: null, dayBucket: null }, rawPrice: null,
       unitValue: null, totalValue: null, intimacyPerUnit: null, intimacyTotal: null,
       canGift: false, unavailableReason: '类型不受支持', batchSupported: false },

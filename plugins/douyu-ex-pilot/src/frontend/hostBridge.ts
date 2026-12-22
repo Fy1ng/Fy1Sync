@@ -158,6 +158,15 @@ export interface HostUiKit {
   useRemembered: <T>(key: string | null, fallback: T) => [T, (next: T) => void]
   remember: (key: string, value: unknown) => void
   useDouyu: () => DouyuData
+  douyuLive: {
+    getSnapshot: () => {
+      readonly accounts: DouyuAccountsSnapshot | null
+      readonly tasks: DouyuTasksSnapshotTyped | null
+      readonly version: number
+    }
+    subscribe: (listener: () => void) => () => void
+    refresh: () => Promise<void>
+  }
   accountName: (account: DouyuAccountsSnapshot['accounts'][number]) => string
   roomTaskStartBlock: (account: DouyuAccountsSnapshot['accounts'][number] | undefined, activeId: string | null) => string
   colorForIndex: (index: number) => string

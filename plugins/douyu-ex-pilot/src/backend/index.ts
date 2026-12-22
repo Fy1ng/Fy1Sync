@@ -133,12 +133,17 @@ export async function activate(ctx: PluginBackendContext): Promise<void> {
   disposers.push(ctx.onHostEvent('douyu:tasks', (raw) => {
     const payload = raw as { roomEpoch?: number; writeEpoch?: number; snapshot?: DouyuTasksSnapshot } | null
     if (!payload) return
-    if (typeof payload.roomEpoch === 'number' && payload.roomEpoch > roomEpoch) roomEpoch = payload.roomEpoch
+    const prevRoom = tasksSnapshot.currentRoom
+    const roomEpochChanged = typeof payload.roomEpoch === 'number' && payload.roomEpoch > roomEpoch
+    if (roomEpochChanged) roomEpoch = payload.roomEpoch!
     if (typeof payload.writeEpoch === 'number' && payload.writeEpoch > writeEpoch) writeEpoch = payload.writeEpoch
     invalidateAllCaches()
     if (payload.snapshot) {
       tasksSnapshot = payload.snapshot
       taskBridge.updateSnapshot(payload.snapshot)
+    }
+    if (roomEpochChanged || prevRoom !== tasksSnapshot.currentRoom) {
+      giftPlanService?.invalidateRoom(prevRoom)
     }
   }))
 
@@ -321,6 +326,8 @@ export async function activate(ctx: PluginBackendContext): Promise<void> {
     tasks: taskBridge.port,
     accountReady: syncAccountReady,
     resolveRoom,
+    contextVersion: () => `${accountEpoch}:${roomEpoch}`,
+    onExecutionState: (state) => { ctx.emit('gift-execution', state) },
   })
 
   renewalService = new DouyuRenewalService({
@@ -448,6 +455,37 @@ export async function activate(ctx: PluginBackendContext): Promise<void> {
     if (!validDouyuRoom(room)) fail('invalid-arguments', '房间参数无效')
     return readCatalog(room)
   }))
+
+  disposers.push(ctx.handle('getGiftBalance', async (raw) => {
+    const args = (raw ?? {}) as { accountId?: unknown; room?: unknown }
+    if (!isDouyuAccountId(args.accountId)) fail('invalid-arguments', '账号参数无效')
+    const accountId = args.accountId
+    const targetRoom = args.room === undefined ? taskBridge.port.snapshot().currentRoom : args.room
+    if (!validDouyuRoom(targetRoom)) fail('invalid-arguments', '目标房间无效')
+    await requireReadyAccount(accountId)
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), 15_000)
+    try {
+      return await ambientLeaseScope.run(
+        { accountId },
+        () => purchase.readBalance(accountId, targetRoom, controller.signal),
+      )
+    } finally {
+      clearTimeout(timer)
+    }
+  }))
+
+  disposers.push(ctx.handle('quickSendFreeInventory', async (raw) => {
+    const args = (raw ?? {}) as { accountId?: unknown; input?: unknown }
+    if (!isDouyuAccountId(args.accountId)) fail('invalid-arguments', '账号参数无效')
+    const accountId = args.accountId
+    await requireReadyAccount(accountId)
+    const result = await giftPlanService!.quickSendFree(accountId, args.input)
+    invalidateAllCaches()
+    return result
+  }))
+
+  disposers.push(ctx.handle('getGiftExecutionState', () => giftPlanService!.executionState()))
 
   disposers.push(ctx.handle('previewInventoryGift', async (raw) => {
     const args = (raw ?? {}) as { accountId?: unknown; input?: unknown }

@@ -15,7 +15,7 @@ import {
   EASE_OUT,
   scheduleSlotGhost,
 } from '../studio/motion'
-import { accountName, roomTaskStartBlock, useDouyu } from '../studio/douyu/useDouyu'
+import { accountName, douyuLiveStore, roomTaskStartBlock, useDouyu } from '../studio/douyu/useDouyu'
 import { useTaskActions } from '../studio/douyu/taskActions'
 import { LaneLine, TaskFormButtons, startsOnSubmit } from '../studio/douyu/taskUi'
 import { colorForIndex } from '../../server/danmaku/douyuProtocol'
@@ -31,6 +31,8 @@ import type {
   PluginEventPayload,
   PluginFrontendContext,
   PluginFrontendModule,
+  PluginGiftExtensionContribution,
+  PluginGiftProviderContribution,
   PluginRuntimeSnapshot,
   PluginSettingsSectionContribution,
   PluginSimpleSlotContribution,
@@ -65,6 +67,20 @@ export interface RegisteredSimpleSlot {
   readonly contribution: PluginSimpleSlotContribution
 }
 
+export interface RegisteredGiftProvider {
+  readonly pluginId: string
+  readonly generation: number
+  readonly key: string
+  readonly contribution: PluginGiftProviderContribution
+}
+
+export interface RegisteredGiftExtension {
+  readonly pluginId: string
+  readonly generation: number
+  readonly key: string
+  readonly contribution: PluginGiftExtensionContribution
+}
+
 export interface PluginHostViewSnapshot {
   readonly runtime: PluginRuntimeSnapshot
   readonly frontendErrors: Readonly<Record<string, string>>
@@ -74,6 +90,8 @@ export interface PluginHostViewSnapshot {
   readonly playerDockActions: readonly RegisteredPlayerDockAction[]
   readonly chatHeaderActions: readonly RegisteredSimpleSlot[]
   readonly playerOverlays: readonly RegisteredSimpleSlot[]
+  readonly giftProviders: readonly RegisteredGiftProvider[]
+  readonly giftExtensions: readonly RegisteredGiftExtension[]
   readonly version: number
 }
 
@@ -110,6 +128,8 @@ export class RendererPluginHost {
   private playerDockActions: RegisteredPlayerDockAction[] = []
   private chatHeaderActions: RegisteredSimpleSlot[] = []
   private playerOverlays: RegisteredSimpleSlot[] = []
+  private giftProviders: RegisteredGiftProvider[] = []
+  private giftExtensions: RegisteredGiftExtension[] = []
 
   private version = 0
   private cachedSnapshot: PluginHostViewSnapshot | null = null
@@ -169,6 +189,8 @@ export class RendererPluginHost {
         playerDockActions: [...this.playerDockActions].sort((a, b) => (a.contribution.order ?? 100) - (b.contribution.order ?? 100)),
         chatHeaderActions: [...this.chatHeaderActions].sort((a, b) => (a.contribution.order ?? 100) - (b.contribution.order ?? 100)),
         playerOverlays: [...this.playerOverlays].sort((a, b) => (a.contribution.order ?? 100) - (b.contribution.order ?? 100)),
+        giftProviders: [...this.giftProviders].sort((a, b) => (a.contribution.order ?? 100) - (b.contribution.order ?? 100) || a.key.localeCompare(b.key)),
+        giftExtensions: [...this.giftExtensions].sort((a, b) => (a.contribution.order ?? 100) - (b.contribution.order ?? 100) || a.key.localeCompare(b.key)),
         version: this.version,
       }
     }
@@ -360,6 +382,11 @@ export class RendererPluginHost {
       useRemembered,
       remember,
       useDouyu,
+      douyuLive: {
+        getSnapshot: douyuLiveStore.getSnapshot,
+        subscribe: douyuLiveStore.subscribe,
+        refresh: douyuLiveStore.refresh,
+      },
       accountName,
       roomTaskStartBlock,
       useTaskActions,
@@ -443,6 +470,16 @@ export class RendererPluginHost {
           () => this.playerOverlays,
           (next) => { this.playerOverlays = next },
           { pluginId, generation, key: `${pluginId}:${contribution.id}`, contribution },
+        ),
+        registerGiftProvider: (contribution) => register(
+          () => this.giftProviders,
+          (next) => { this.giftProviders = next },
+          { pluginId, generation, key: `${pluginId}:${contribution.platform}:${contribution.id}`, contribution },
+        ),
+        registerGiftExtension: (contribution) => register(
+          () => this.giftExtensions,
+          (next) => { this.giftExtensions = next },
+          { pluginId, generation, key: `${pluginId}:${contribution.platform}:${contribution.id}`, contribution },
         ),
       },
       ui,

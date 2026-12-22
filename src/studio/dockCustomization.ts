@@ -11,6 +11,7 @@ export const BUILTIN_DOCK_ITEMS = [
   { id: 'builtin:capture', label: '录制与截图', description: '截图、回看录制与录像导出' },
   { id: 'builtin:pip', label: '画中画', description: '切换系统画中画悬浮播放' },
   { id: 'builtin:cast', label: '局域网投屏', description: '将当前直播画面投屏到其他设备' },
+  { id: 'builtin:gift', label: '礼物', description: '打开原生礼物面板；当前直播间所属平台支持送礼时显示' },
   { id: 'builtin:danmaku', label: '弹幕', description: '开关弹幕显示与打开弹幕设置面板' },
   { id: 'builtin:fullscreen', label: '全屏', description: '进入或退出全屏播放' },
 ] as const
@@ -53,6 +54,11 @@ export interface ResolvedDockItem {
 const VALID_DOCK_ID_RE = /^(?:builtin:[a-z0-9-]+|plugin:[a-z0-9._-]+:[a-zA-Z0-9._-]+)$/
 const MAX_STORED_DOCK_IDS = 128
 
+/** Legacy plugin dock button IDs migrated cleanly to built-in native slots. */
+const LEGACY_DOCK_ID_MAP: Readonly<Record<string, BuiltinDockItemId>> = {
+  'plugin:fy1.douyu-ex-pilot:douyu-gift': 'builtin:gift',
+}
+
 export function pluginDockItemId(pluginId: string, slotId: string): string {
   return `plugin:${pluginId}:${slotId}`
 }
@@ -68,13 +74,23 @@ export function normalizeDockLayout(raw: unknown): DockLayoutSettings {
   const obj = raw as { order?: unknown; hidden?: unknown }
   const sanitizeList = (value: unknown): string[] => {
     if (!Array.isArray(value)) return []
+    // If both the canonical new ID and a legacy alias exist, the canonical new ID takes precedence in position.
+    const explicitCanonical = new Set<string>()
+    for (const item of value) {
+      if (typeof item === 'string' && Object.values(LEGACY_DOCK_ID_MAP).includes(item as BuiltinDockItemId)) {
+        explicitCanonical.add(item)
+      }
+    }
     const seen = new Set<string>()
     const result: string[] = []
     for (const item of value) {
       if (typeof item !== 'string' || item.length > 160 || !VALID_DOCK_ID_RE.test(item)) continue
-      if (seen.has(item)) continue
-      seen.add(item)
-      result.push(item)
+      const mapped = LEGACY_DOCK_ID_MAP[item]
+      if (mapped && explicitCanonical.has(mapped)) continue
+      const effective = mapped ?? item
+      if (seen.has(effective)) continue
+      seen.add(effective)
+      result.push(effective)
       if (result.length >= MAX_STORED_DOCK_IDS) break
     }
     return result
@@ -88,18 +104,22 @@ export function normalizeDockLayout(raw: unknown): DockLayoutSettings {
 /**
  * Resolve the effective ordered list of active dock items (built-ins + active plugins).
  * - Preserves saved relative order for all active IDs present in `layout.order`.
- * - Inserts newly registered plugin buttons right before `builtin:danmaku` (matching the
- *   classic default dock layout: `... -> 投屏 -> [插件按钮] -> 弹幕 -> 全屏`).
- * - Inserts any missing built-in buttons at their canonical relative positions.
+ * - Inserts newly registered plugin buttons right before `builtin:gift` / `builtin:danmaku`.
+ * - Optional `excludeBuiltins` hides conditional built-in controls (such as `builtin:gift` when no
+ *   gift provider plugin is installed) from both the player dock and DockCustomizer without erasing
+ *   saved layout preferences.
  */
 export function resolveDockItems(
   layout: DockLayoutSettings,
   pluginItems: readonly PluginDockItemDescriptor[],
+  options?: { readonly excludeBuiltins?: ReadonlySet<BuiltinDockItemId> },
 ): ResolvedDockItem[] {
+  const excludedBuiltins = options?.excludeBuiltins
   const hiddenSet = new Set(layout.hidden)
   const activeById = new Map<string, ResolvedDockItem>()
 
   for (const builtin of BUILTIN_DOCK_ITEMS) {
+    if (excludedBuiltins?.has(builtin.id)) continue
     activeById.set(builtin.id, {
       id: builtin.id,
       kind: 'builtin',
@@ -132,6 +152,7 @@ export function resolveDockItems(
       'builtin:pip',
       'builtin:cast',
       ...sortedPlugins.map(item => item.dockId),
+      'builtin:gift',
       'builtin:danmaku',
       'builtin:fullscreen',
     ]
@@ -148,14 +169,16 @@ export function resolveDockItems(
     placed.add(id)
   }
 
-  // Insert newly discovered plugin items right before `builtin:danmaku` (or at the end).
+  // Insert newly discovered plugin items right before `builtin:gift` or `builtin:danmaku` (or at the end).
   const newPluginIds = sortedPlugins
     .map(item => item.dockId)
     .filter(id => !placed.has(id))
   if (newPluginIds.length > 0) {
+    const giftIdx = orderedIds.indexOf('builtin:gift')
     const danmakuIdx = orderedIds.indexOf('builtin:danmaku')
-    if (danmakuIdx >= 0) {
-      orderedIds.splice(danmakuIdx, 0, ...newPluginIds)
+    const anchorIdx = giftIdx >= 0 ? giftIdx : danmakuIdx
+    if (anchorIdx >= 0) {
+      orderedIds.splice(anchorIdx, 0, ...newPluginIds)
     } else {
       orderedIds.push(...newPluginIds)
     }
@@ -163,7 +186,7 @@ export function resolveDockItems(
   }
 
   // Insert any missing built-ins near their canonical neighbors.
-  const builtinCanonical = BUILTIN_DOCK_ITEMS.map(item => item.id)
+  const builtinCanonical = BUILTIN_DOCK_ITEMS.map(item => item.id).filter(id => activeById.has(id))
   for (let i = 0; i < builtinCanonical.length; i++) {
     const id = builtinCanonical[i]!
     if (placed.has(id)) continue

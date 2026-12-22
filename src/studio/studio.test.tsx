@@ -22,6 +22,8 @@ import { balanceOf, volumesFor } from './transport'
 import { AutoAlign, startAutoAlign } from './sync'
 import { Intake } from './Intake'
 import { pluginHost } from '../plugins/pluginHost'
+import { douyuLiveStore } from './douyu/useDouyu'
+import { giftSessionStore } from './gifts/giftSessionStore'
 import * as douyuPilotFrontend from '../../plugins/douyu-ex-pilot/src/frontend/index'
 
 const sessions: Session[] = []
@@ -43,6 +45,7 @@ function renderStudio(session: Session): ReturnType<typeof render> {
 const flush = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0))
 
 beforeEach(() => {
+  giftSessionStore.resetForTest()
   embeddedLoginListeners.clear()
   featureListeners.clear()
   mockEnhancedPipState = { phase: 'closed', streamId: null, audioOwner: 'main' }
@@ -72,6 +75,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup()
+  giftSessionStore.resetForTest()
   while (sessions.length > 0) sessions.pop()?.dispose()
   vi.unstubAllGlobals()
 })
@@ -1308,17 +1312,18 @@ describe('the studio', () => {
       await flush()
 
       fireEvent.click(screen.getByRole('button', { name: '礼物' }))
-      await screen.findByText('荧光棒')
-      fireEvent.click(screen.getByRole('button', { name: '荧光棒 填入 1' }))
-      fireEvent.click(screen.getByRole('button', { name: '生成确认单' }))
+      await screen.findByRole('option', { name: /荧光棒/ })
+      fireEvent.click(screen.getByRole('button', { name: '核对并赠送' }))
       await screen.findByRole('region', { name: '赠送确认单' })
       fireEvent.click(screen.getByRole('button', { name: '确认赠送' }))
       await waitFor(() => expect(screen.getByRole('button', { name: '关闭礼物面板' })).toBeDisabled())
 
-      // Attempting to open Settings while gifting is in flight is blocked without unmounting GiftPanel.
+      // Attempting to open Settings or DouyuEx Pokeball while gifting is in flight is blocked without unmounting NativeGiftPanel.
       fireEvent.click(screen.getByRole('button', { name: '设置' }))
+      fireEvent.click(screen.getByRole('button', { name: 'DouyuEx' }))
       await flush()
       expect(screen.queryByRole('dialog', { name: '设置' })).toBeNull()
+      expect(screen.queryByRole('complementary', { name: 'DouyuEx 快捷面板' })).toBeNull()
       expect(screen.getByRole('complementary', { name: '斗鱼礼物' })).toBeInTheDocument()
 
       // Disconnecting the Douyu danmaku room mid-flight MUST NOT unmount GiftPanel or discard the pending receipt.
@@ -1352,6 +1357,216 @@ describe('the studio', () => {
       act(() => {
         pluginHost.applyRuntimeSnapshot({ safeMode: false, hostState: 'idle', crashCount: 0, plugins: [] })
       })
+    }
+  })
+
+  it('pins active gift operation to originating platform provider when switching to another platform mid-execution', async () => {
+    let resolveExecuteA!: (value: unknown) => void
+    const cancelA = vi.fn(async () => ({ cancelled: true }))
+    const cancelB = vi.fn(async () => ({ cancelled: true }))
+    const now = Date.now()
+    const multiPlatformFrontend = {
+      activate(ctx: Parameters<typeof douyuPilotFrontend.activate>[0]) {
+        ctx.slots.registerGiftProvider({
+          id: 'douyu-mock',
+          platform: 'douyu',
+          label: '斗鱼',
+          order: 10,
+          resolveContext: (player) => player.douyuRoom ? {
+            platform: 'douyu',
+            platformLabel: '斗鱼',
+            roomId: player.douyuRoom,
+            accountId: 'acc-a',
+            accountLabel: '账号A',
+            loggedIn: true,
+            ready: true,
+            canGift: true,
+            contextKey: `douyu:${player.douyuRoom}`,
+          } : null,
+          loadSnapshot: async () => ({
+            checkedAt: now,
+            balances: { status: 'ready', items: [] },
+            backpack: {
+              status: 'ready',
+              items: [{
+                id: 'p-1', name: '有价道具A', stock: 2, valueClass: 'valuable', canGift: true, batchSupported: true,
+              }],
+            },
+            store: { status: 'idle', items: [] },
+          }),
+          previewGift: async (req) => ({
+            planId: 'plan-a',
+            kind: 'inventory',
+            targetRoomId: req.target.roomId,
+            accountId: 'acc-a',
+            title: '确认赠送背包道具',
+            requiresPaymentAccent: true,
+            rows: [{ itemId: 'p-1', source: 'inventory', name: '有价道具A', quantity: 1, repeat: 1 }],
+            totalQuantity: 1,
+            totalOperations: 1,
+            expiresAt: now + 60_000,
+          }),
+          executePlan: () => new Promise((resolve) => { resolveExecuteA = (v) => resolve(v as never) }),
+          cancelPlan: cancelA,
+        })
+        ctx.slots.registerGiftProvider({
+          id: 'bilibili-mock',
+          platform: 'bilibili',
+          label: 'B站',
+          order: 20,
+          resolveContext: (player) => player.chatRoom?.startsWith('bilibili:') ? {
+            platform: 'bilibili',
+            platformLabel: 'B站',
+            roomId: player.chatRoom.slice('bilibili:'.length),
+            accountId: 'acc-b',
+            accountLabel: '账号B',
+            loggedIn: true,
+            ready: true,
+            canGift: true,
+            contextKey: `bilibili:${player.chatRoom}`,
+          } : null,
+          loadSnapshot: async () => ({
+            checkedAt: now,
+            balances: { status: 'ready', items: [] },
+            backpack: { status: 'ready', items: [] },
+            store: { status: 'idle', items: [] },
+          }),
+          previewGift: async () => { throw new Error('unexpected B preview') },
+          executePlan: async () => { throw new Error('unexpected B execute') },
+          cancelPlan: cancelB,
+        })
+      },
+    }
+
+    pluginHost.setImporter(async () => multiPlatformFrontend)
+    try {
+      await act(async () => {
+        pluginHost.applyRuntimeSnapshot({
+          safeMode: false,
+          hostState: 'running',
+          crashCount: 0,
+          plugins: [{
+            id: 'fy1.multi-gift-test',
+            name: 'Multi Gift',
+            version: '0.1.0',
+            source: 'dev',
+            sourcePath: '/fixture/multi-gift',
+            enabled: true,
+            status: 'enabled',
+            generation: 1,
+            hasBackend: false,
+            hasFrontend: true,
+            frontendEntry: 'frontend.mjs',
+            styles: [],
+            installedAt: 1,
+            updatedAt: 1,
+          }],
+        })
+        await flush()
+      })
+
+      const session = makeSession()
+      for (const role of ['official', 'commentary'] as const) {
+        await session.loadSource(role, { kind: 'progressive', url: `https://example.test/${role}.mp4`,
+          input: `${role}.mp4`, label: role, loop: false, viaProxy: false })
+        primeMediaElement(session.engine.element(role), { duration: 600, currentTime: 100 })
+      }
+      session.connectDanmaku('6657')
+      session.flush()
+      renderStudio(session)
+      await flush()
+
+      fireEvent.click(screen.getByRole('button', { name: '礼物' }))
+      await screen.findByRole('option', { name: /有价道具A/ })
+      fireEvent.click(screen.getByRole('button', { name: '核对并赠送' }))
+      await screen.findByRole('region', { name: '赠送确认单' })
+      fireEvent.click(screen.getByRole('button', { name: '确认赠送' }))
+      await waitFor(() => expect(screen.getByRole('button', { name: '停止剩余' })).toBeEnabled())
+
+      // Switch to Bilibili room while Douyu execution is still running -> active provider MUST stay pinned to Douyu!
+      act(() => { session.connectDanmaku('bilibili:21452505'); session.flush() })
+      await flush()
+      expect(screen.getByRole('complementary', { name: '斗鱼礼物' })).toBeInTheDocument()
+
+      fireEvent.click(screen.getByRole('button', { name: '停止剩余' }))
+      await flush()
+      expect(cancelA).toHaveBeenCalledWith('plan-a')
+      expect(cancelB).not.toHaveBeenCalled()
+
+      await act(async () => {
+        resolveExecuteA({
+          operationId: 'plan-a',
+          status: 'cancelled',
+          rows: [],
+          submittedQuantity: 0,
+          confirmedQuantity: 0,
+          message: '已停止',
+        })
+        await Promise.resolve()
+      })
+      expect(await screen.findByRole('region', { name: '赠送结果' })).toBeInTheDocument()
+      fireEvent.click(screen.getByRole('button', { name: '知道了' }))
+      await flush()
+      expect(screen.getByRole('complementary', { name: 'B站礼物' })).toBeInTheDocument()
+    } finally {
+      act(() => {
+        pluginHost.applyRuntimeSnapshot({ safeMode: false, hostState: 'idle', crashCount: 0, plugins: [] })
+      })
+    }
+  })
+
+  it('prevents stale DouyuLiveStore refresh response from overwriting a newer pushed tasks room', async () => {
+    let resolveTasks!: (value: unknown) => void
+    const taskListeners = new Set<(state: unknown) => void>()
+    const bridge = window.streamSyncer!
+    const prevSubTasks = bridge.subscribeDouyuTasks
+    bridge.subscribeDouyuTasks = ((listener: (state: unknown) => void) => {
+      taskListeners.add(listener)
+      return () => { taskListeners.delete(listener) }
+    }) as StreamSyncerBridge['subscribeDouyuTasks']
+    const invoke = vi.mocked(bridge.invoke)
+    const original = invoke.getMockImplementation()!
+    invoke.mockImplementation((async (method: string, args: unknown) => {
+      if (method === 'listDouyuAccounts') {
+        return { ok: true, value: { activeAccountId: 'acc-1', revision: 1, accounts: [] } }
+      }
+      if (method === 'getDouyuTasks') {
+        return await new Promise<unknown>((resolve) => { resolveTasks = resolve })
+      }
+      return original(method as never, args as never)
+    }) as StreamSyncerBridge['invoke'])
+
+    const unsub = douyuLiveStore.subscribe(() => {})
+    try {
+      await flush()
+      // Push newer room 200 BEFORE the initial refresh for room 100 settles.
+      for (const listener of taskListeners) {
+        listener({
+          activeAccountId: 'acc-1',
+          currentRoom: '200',
+          retainedRooms: [],
+          runtime: { foreground: true, locked: false, suspended: false },
+          tasks: [],
+        })
+      }
+      expect(douyuLiveStore.getSnapshot().tasks?.currentRoom).toBe('200')
+
+      // Now let the older refresh read resolve with stale room 100 -> must NOT overwrite 200!
+      resolveTasks({
+        ok: true,
+        value: {
+          activeAccountId: 'acc-1',
+          currentRoom: '100',
+          retainedRooms: [],
+          runtime: { foreground: true, locked: false, suspended: false },
+          tasks: [],
+        },
+      })
+      await flush()
+      expect(douyuLiveStore.getSnapshot().tasks?.currentRoom).toBe('200')
+    } finally {
+      unsub()
+      bridge.subscribeDouyuTasks = prevSubTasks
     }
   })
 

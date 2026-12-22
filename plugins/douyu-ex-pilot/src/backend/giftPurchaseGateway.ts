@@ -2,7 +2,7 @@
 import { hostAllowed, safeFetch, validDouyuRoom, type DouyuActionDependencies } from './coreShim'
 import { abortable, cancelBody } from './actionHttp'
 import { DouyuBackpackGateway, DouyuRenewalGatewayError, parseDouyuGatewayJson } from './backpackGateway'
-import { giftMoney, inventoryArray, inventoryFields, inventoryInteger, inventoryName, multiplyGiftMoney } from './inventoryService'
+import { giftMoney, inventoryArray, inventoryFields, inventoryInteger, inventoryName, multiplyGiftMoney, normalizeDouyuIconUrl } from './inventoryService'
 import type { DouyuGiftBalanceProvider, DouyuGiftBalanceRead, DouyuGiftCatalog, DouyuGiftCatalogItem, DouyuGiftPurchase, DouyuGiftReceipt } from './inventoryTypes'
 
 const PURCHASE_URL = 'https://www.douyu.com/japi/gift/donate/mainsite/v3'
@@ -62,6 +62,32 @@ export function purchaseWithinOnceLimit(cost: { currency: 'YUCHI' | 'YUWAN'; amo
   return Number.isSafeInteger(onceLimit) && onceLimit > 0 && cost.amountMinor <= onceLimit
 }
 
+/** Transaction-critical projection of a catalog gift, excluding pure display `iconUrl`. */
+export function catalogTransactionIdentity(gift: DouyuGiftCatalogItem): Omit<DouyuGiftCatalogItem, 'iconUrl'> {
+  const { iconUrl: _iconUrl, ...core } = gift
+  return core
+}
+
+function pickCatalogIconUrl(gift: Record<string, unknown>, basic: Record<string, unknown>): string | null {
+  const prefix = gift.picUrlPrefix
+  const tryMediaArray = (raw: unknown): string | null => {
+    if (!Array.isArray(raw)) return null
+    for (const entry of raw) {
+      if (entry && typeof entry === 'object' && !Array.isArray(entry)) {
+        const src = (entry as Record<string, unknown>).src
+        const resolved = normalizeDouyuIconUrl(src, prefix)
+        if (resolved) return resolved
+      }
+    }
+    return null
+  }
+  return tryMediaArray(basic.giftPic)
+    ?? normalizeDouyuIconUrl(basic.sendPic, prefix)
+    ?? tryMediaArray(basic.chatPic)
+    ?? normalizeDouyuIconUrl(gift.himg, prefix)
+    ?? normalizeDouyuIconUrl(gift.pic, prefix)
+}
+
 export function parseDouyuGiftCatalog(payload: unknown, room: string, checkedAt: number): DouyuGiftCatalog {
   if (!validDouyuRoom(room) || inventoryInteger(checkedAt) === null) return invalid()
   const envelope = inventoryFields(payload)
@@ -93,7 +119,8 @@ export function parseDouyuGiftCatalog(payload: unknown, room: string, checkedAt:
             : skinId === null ? '礼物信息不完整，请刷新或到斗鱼赠送'
               : countLimit === null || !batch.valid ? '礼物数量限制尚未核验'
                 : start === null || end === null || (start > 0 && start * 1000 > checkedAt) || (end > 0 && end * 1000 <= checkedAt) ? '礼物有效时段尚未满足' : null
-    return { giftId: String(id), name: inventoryName(gift.name), unitPrice, skinId: skinId ?? 0,
+    const iconUrl = pickCatalogIconUrl(gift, basic)
+    return { giftId: String(id), name: inventoryName(gift.name), iconUrl, unitPrice, skinId: skinId ?? 0,
       countLimit, allowedQuantities: reason === null ? batch.allowedQuantities : null, available: reason === null, unavailableReason: reason }
   })
   return { room, checkedAt, onceLimit, items }

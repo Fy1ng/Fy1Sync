@@ -20,6 +20,7 @@ const REASON: Record<NonNullable<DouyuGiftResult['reason']>, string> = {
   'balance-changed': '余额未知、不足或已变化',
   'price-changed': '价格或可赠状态已变化',
   'account-changed': '账号或房间已变化',
+  'requires-confirm': '需经确认单赠送',
   unconfirmed: '结果未能确认',
   cancelled: '已按要求停止',
   'queue-busy': '执行队列繁忙，未送出',

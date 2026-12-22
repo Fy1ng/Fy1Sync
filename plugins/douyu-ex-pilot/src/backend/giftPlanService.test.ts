@@ -401,3 +401,89 @@ describe('full HTTP fixture flow through the actual gateways and shared task man
     await expect(h.service.previewPurchase('default', { ...purchaseInput, quantity: 2, repeat: 1 })).rejects.toMatchObject({ code: 'price-changed' })
   })
 })
+
+describe('verified-free quickSendFree, iconUrl invariance, context invalidation, and executionState', () => {
+  it('sends verified-free backpack items directly with stock verification and emits running -> completed state', async () => {
+    const states: Array<{ status: string; room: string }> = []
+    const h = harness({
+      onExecutionState: (state) => { states.push({ status: state.status, room: state.room }) },
+    })
+    h.state.items.set('268', prop(268, 5, { isValuable: 0, price: 0, priceType: undefined }))
+
+    const result = await h.service.quickSendFree('default', { room: '100', propId: '268', quantity: 3 })
+    expect(result).toMatchObject({ status: 'completed', submittedQuantity: 3, confirmedQuantity: 3 })
+    expect(h.state.items.get('268')?.count).toBe(2)
+    expect(h.donateInventory).toHaveBeenCalledOnce()
+    expect(h.purchase).not.toHaveBeenCalled()
+    expect(states.map(s => s.status)).toEqual(['running', 'completed'])
+    expect(h.service.executionState()).toMatchObject({ status: 'completed', room: '100' })
+  })
+
+  it('refuses quickSendFree for valuable, unknown-priced, and non-batch multi-unit props', async () => {
+    const h = harness()
+    h.state.items.set('268', prop(268, 5, { isValuable: 1, price: 0 }))
+    h.state.items.set('269', prop(269, 5, { isValuable: 0, price: 600, priceType: undefined }))
+    h.state.items.set('270', prop(270, 5, { isValuable: 0, price: 0, batchInfo: {} }))
+    h.state.items.set('2358', prop(2358, 5, { name: '粉丝荧光棒', isValuable: 0, price: 0.5, priceType: undefined }))
+
+    await expect(h.service.quickSendFree('default', { room: '100', propId: '268', quantity: 1 })).resolves.toMatchObject({ status: 'failed', reason: 'requires-confirm', submittedQuantity: 0 })
+    await expect(h.service.quickSendFree('default', { room: '100', propId: '269', quantity: 1 })).resolves.toMatchObject({ status: 'failed', reason: 'requires-confirm', submittedQuantity: 0 })
+    await expect(h.service.quickSendFree('default', { room: '100', propId: '270', quantity: 2 })).resolves.toMatchObject({ status: 'failed', reason: 'requires-confirm', submittedQuantity: 0 })
+    await expect(h.service.quickSendFree('default', { room: '100', propId: '2358', quantity: 1 })).resolves.toMatchObject({ status: 'failed', reason: 'requires-confirm', submittedQuantity: 0 })
+    expect(h.donateInventory).not.toHaveBeenCalled()
+
+    // Single-unit non-batch verified-free is allowed.
+    const single = await h.service.quickSendFree('default', { room: '100', propId: '270', quantity: 1 })
+    expect(single).toMatchObject({ status: 'completed', confirmedQuantity: 1 })
+  })
+
+  it('rejects concurrent quickSendFree double-clicks and active preview plans synchronously', async () => {
+    const h = harness()
+    h.state.items.set('268', prop(268, 5, { isValuable: 0, price: 0 }))
+    const pendingDonate = deferred<DouyuGiftReceipt>()
+    h.donateInventory.mockImplementationOnce(async (input) => {
+      const res = await pendingDonate.promise
+      const item = h.state.items.get(input.propId)!
+      item.count = Number(item.count) - input.quantity
+      return res
+    })
+
+    const first = h.service.quickSendFree('default', { room: '100', propId: '268', quantity: 1 })
+    // Second call BEFORE awaiting anything must immediately reject with busy.
+    await expect(h.service.quickSendFree('default', { room: '100', propId: '268', quantity: 1 })).rejects.toMatchObject({ code: 'busy' })
+    pendingDonate.resolve({ ...receipt })
+    expect((await first).status).toBe('completed')
+
+    // Active unexecuted confirmation plan also blocks quickSendFree until cancelled.
+    const plan = await h.service.previewInventory('default', { room: '100', selection: [{ propId: '268', quantity: 1 }], intervalMs: 0 })
+    await expect(h.service.quickSendFree('default', { room: '100', propId: '268', quantity: 1 })).rejects.toMatchObject({ code: 'busy' })
+    h.service.cancel(plan.id)
+    expect((await h.service.quickSendFree('default', { room: '100', propId: '268', quantity: 1 })).status).toBe('completed')
+  })
+
+  it('invalidates plans across room A -> B -> A transitions via contextVersion and invalidateRoom', async () => {
+    let roomEpoch = 1
+    const h = harness({ contextVersion: () => `1:${roomEpoch}` })
+    const plan = await h.service.previewPurchase('default', { ...purchaseInput, repeat: 1 })
+    roomEpoch += 1
+    h.tasks.setRoom('200')
+    h.service.invalidateRoom('100')
+    roomEpoch += 1
+    h.tasks.setRoom('100')
+    await expect(h.service.execute(plan.id)).rejects.toMatchObject({ code: 'stale-plan' })
+    expect(h.purchase).not.toHaveBeenCalled()
+  })
+
+  it('ignores pure display iconUrl changes between preview and execute while still aborting on price or stock changes', async () => {
+    const h = harness()
+    h.state.items.set('268', prop(268, 5, { himg: 'https://gfs-op.douyucdn.cn/dygift/v1.png' }))
+    const invPlan = await h.service.previewInventory('default', { room: '100', selection: [{ propId: '268', quantity: 1 }], intervalMs: 0 })
+    h.state.items.get('268')!.himg = 'https://gfs-op.douyucdn.cn/dygift/v2.png'
+    expect(await h.service.execute(invPlan.id)).toMatchObject({ status: 'completed', confirmedQuantity: 1 })
+
+    h.state.gift = { ...h.state.gift, iconUrl: 'https://gfs-op.douyucdn.cn/dygift/store-v1.png' }
+    const storePlan = await h.service.previewPurchase('default', { ...purchaseInput, repeat: 1 })
+    h.state.gift = { ...h.state.gift, iconUrl: 'https://gfs-op.douyucdn.cn/dygift/store-v2.png' }
+    expect(await h.service.execute(storePlan.id)).toMatchObject({ status: 'completed', confirmedQuantity: 2 })
+  })
+})

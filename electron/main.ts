@@ -84,6 +84,7 @@ import { DouyuGatewayCoordinator } from '../server/douyu/gatewayCoordinator'
 import { DouyuLotteryReader } from '../server/douyu/douyuLottery'
 import { registerPlatformRoomFeatures } from './platformRoomFeatures'
 import { bilibiliEmoteResponse } from './bilibiliEmoteRoute'
+import { GiftIconProxy } from './giftIconRoute'
 import { readBilibiliRoomIdentity } from '../server/platforms/bilibiliWeb'
 import { readHuyaOnTvPanel } from '../server/platforms/huyaOnTv'
 import type { DouyuGiftCatalog } from '../server/douyu/catalogReader'
@@ -569,6 +570,7 @@ async function start(): Promise<void> {
   let releaseLoginCardIpc: (() => void) | undefined
   const e2e = process.env.STREAM_SYNC_E2E === '1'
   const offlineE2e = process.env.STREAM_SYNC_OFFLINE_E2E === '1'
+  const giftIcons = new GiftIconProxy({ offline: offlineE2e })
   // Releases are published on GitHub. E2E and offline E2E runs keep the unconfigured state
   // so no scenario reaches the network, even when backend.json points elsewhere.
   const defaultUpdateSource: AppUpdateSource | null = e2e || offlineE2e ? null : { kind: 'github', owner: 'Fy1ng', repository: 'Fy1Sync' }
@@ -1546,15 +1548,101 @@ async function start(): Promise<void> {
           }
         }
         if (parsed.pathname === '/japi/prop/backpack/web/v5') {
-          const list = renewalFixture!.stock
-            ? [{ id: 268, name: '离线测试荧光棒', count: renewalFixture!.stock, met: -1, propType: 1, isClick: 1, isValuable: 0 }]
-            : []
+          const expiresSoonSec = Math.floor(Date.now() / 1000) + 3600
+          const list = [
+            ...(renewalFixture!.stock
+              ? [{
+                  id: 268,
+                  name: '离线测试荧光棒',
+                  count: renewalFixture!.stock,
+                  met: expiresSoonSec,
+                  expiry: 1,
+                  propType: 1,
+                  isClick: 1,
+                  isValuable: 0,
+                  price: 0,
+                  intimate: 1,
+                  batchInfo: { '1': { batchNum: 1 }, '10': { batchNum: 10 } },
+                }]
+              : []),
+            {
+              id: 777,
+              name: '离线办卡道具',
+              count: 2,
+              met: -1,
+              propType: 1,
+              isClick: 1,
+              isValuable: 1,
+              price: 600,
+              priceType: 'YUCHI',
+              intimate: 60,
+              batchInfo: { '1': { batchNum: 1 } },
+            },
+          ]
           return {
             status: 200,
             ok: true,
             url: input.url,
             headers: { 'content-type': 'application/json; charset=utf-8' },
             bodyText: JSON.stringify({ error: 0, data: { list } }),
+            dispatched: true,
+          }
+        }
+        if (parsed.pathname === '/api/gift/v5/web/list') {
+          return {
+            status: 200,
+            ok: true,
+            url: input.url,
+            headers: { 'content-type': 'application/json; charset=utf-8' },
+            bodyText: JSON.stringify({
+              error: 0,
+              data: {
+                onceLimit: 500000,
+                giftList: [
+                  {
+                    id: 20001,
+                    name: '赞',
+                    basicInfo: { giftType: 0, guardLevel: 0 },
+                    priceInfo: { priceType: 'YUWAN', price: 100 },
+                    donateStatus: 1,
+                    defaultSkinId: 0,
+                    fansLevel: 0,
+                    countLimit: 100,
+                    isBatchLimited: 1,
+                    batchInfoFlag: 1,
+                    batchInfo: { '1': { batchNum: 1 }, '10': { batchNum: 10 } },
+                    startTime: 0,
+                    endTime: 0,
+                  },
+                  {
+                    id: 20002,
+                    name: '办卡',
+                    basicInfo: { giftType: 0, guardLevel: 0 },
+                    priceInfo: { priceType: 'YUCHI', price: 600 },
+                    donateStatus: 1,
+                    defaultSkinId: 9,
+                    fansLevel: 0,
+                    countLimit: 100,
+                    isBatchLimited: 0,
+                    startTime: 0,
+                    endTime: 0,
+                  },
+                  {
+                    id: 20003,
+                    name: '飞机',
+                    basicInfo: { giftType: 0, guardLevel: 0 },
+                    priceInfo: { priceType: 'YUCHI', price: 10000 },
+                    donateStatus: 1,
+                    defaultSkinId: 0,
+                    fansLevel: 0,
+                    countLimit: 10,
+                    isBatchLimited: 0,
+                    startTime: 0,
+                    endTime: 0,
+                  },
+                ],
+              },
+            }),
             dispatched: true,
           }
         }
@@ -1596,6 +1684,16 @@ async function start(): Promise<void> {
           }
         }
         throw new Error(`未覆盖的离线插件网络请求: ${parsed.pathname}`)
+      },
+      offlineBalanceHandler: async (accountId) => {
+        if (app.isPackaged || !douyuToolsFixture || renewalFixture === null) return null
+        const header = await douyuAccounts?.cookieHeader(accountId, 'https://www.douyu.com/')
+        const uidMatch = header?.match(/(?:^|;\s*)acf_uid=([^;\s]+)/)
+        return {
+          uid: uidMatch?.[1] ?? '1',
+          checkedAt: Date.now(),
+          balances: { YUCHI: 1850, YUWAN: 3420 },
+        }
       },
     } : {}),
   })
@@ -1808,6 +1906,7 @@ async function start(): Promise<void> {
       else if (url.pathname.startsWith('/room-image/')) response = backend?.roomImages.response(request) ?? new Response(null, { status: 404 })
       else if (url.pathname.startsWith('/search-image/')) response = offlineE2e ? new Response(null, { status: 404 }) : await (backend?.searchImages.response(request) ?? new Response(null, { status: 404 }))
       else if (url.pathname === '/bilibili-emote') response = offlineE2e ? new Response(null, { status: 404 }) : await bilibiliEmoteResponse(request)
+      else if (url.pathname === '/gift-icon') response = await giftIcons.response(request)
       else if (['/pip', '/pip/', '/start', '/start/', '/player', '/player/', SECONDARY_POPOUT_PATH, `${SECONDARY_POPOUT_PATH}/`, CHAT_POPOUT_PATH, `${CHAT_POPOUT_PATH}/`].includes(url.pathname)
         || (DEBUG_BUILD && url.pathname === '/audio-monitor')) {
         response = await serveStatic(new Request(APP_URL, { method: request.method }), { root: clientDir })
@@ -2546,6 +2645,7 @@ async function start(): Promise<void> {
     pendingInstallOwnerWindowId = null
     confirmingPluginInstallId = null
     await pluginManager?.dispose()
+    giftIcons.dispose()
     await backend?.dispose()
     if (!backend) features.dispose()
     danmakuFeatures?.dispose()

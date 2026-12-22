@@ -251,8 +251,19 @@ export function buildSettingsSearchCatalog(options: {
   plugins: readonly PluginSummary[]
   settingsSections: readonly RegisteredSettingsSection[]
   playerDockActions: readonly RegisteredPlayerDockAction[]
+  hasGiftProviders?: boolean
 }): SettingsSearchEntry[] {
   const entries: SettingsSearchEntry[] = [...STATIC_ENTRIES]
+  if (options.hasGiftProviders) {
+    entries.push({
+      id: 'builtin:dock:gift',
+      title: '底栏按钮：礼物（原生礼物面板）',
+      path: '通用 › 播放与对齐 › 底部控制栏',
+      description: '控制播放器底栏是否显示原生礼物按钮，并支持拖拽排序',
+      keywords: ['礼物', '送礼', '背包', '原生礼物面板', '底栏', '按钮'],
+      target: { section: 'general', general: 'playback', focusGroup: '底部控制栏' },
+    })
+  }
   const pluginById = new Map(options.plugins.map(item => [item.id, item]))
 
   for (const section of options.settingsSections) {

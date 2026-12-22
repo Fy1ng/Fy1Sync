@@ -88,9 +88,13 @@ import { PluginInstallPrompt } from './plugins/PluginInstallPrompt'
 import { displayMediaInput } from '../core/mediaInput'
 import { isRtmpScheme } from '../core/rtmpUrl'
 import { useDouyuLottery } from './douyu/douyuLottery'
+import { usePluginHost, type RegisteredGiftProvider } from '../plugins/pluginHost'
+import type { PluginSettingsOpenTarget } from '../../packages/plugin-sdk'
 import { usePlayerDockSlots } from './plugins/PlayerDockSlots'
+import { NativeGiftPanel } from './gifts/NativeGiftPanel'
+import { giftSessionStore, useGiftSession } from './gifts/giftSessionStore'
 import { DockCustomizePopover } from './DockCustomizer'
-import { resolveDockItems } from './dockCustomization'
+import { resolveDockItems, type BuiltinDockItemId } from './dockCustomization'
 import { Fragment } from 'react'
 import { usePlatformRoomActivities } from './PlatformRoomActivities'
 import { OnboardingTour } from './OnboardingTour'
@@ -259,11 +263,10 @@ export function Studio({ windowMode = 'single' }: { windowMode?: WindowMode } = 
     if (splitWindow) void apiClient.feature('presentPlayerWindow', undefined)
   }, [splitWindow])
   const openSettingsTarget = useCallback((target: SettingsTarget) => {
-    if (pluginDockGuardRef.current.isBusy()) {
-      session.notice('info', '插件操作正在进行，请等待结果返回后再打开设置')
+    if (pluginDockGuardRef.current.isBusy() || !pluginDockGuardRef.current.closeOpenPanels()) {
+      session.notice('info', '正在执行插件或赠礼操作，请等待结果返回后再打开设置')
       return
     }
-    pluginDockGuardRef.current.closeOpenPanels()
     setSettingsAt(target)
   }, [session])
   const openFeedback = useCallback((trigger?: FeedbackTrigger) => {
@@ -368,12 +371,30 @@ function StudioView({ settingsAt, setSettingsAt, pluginDockGuardRef, windowMode 
   const [browserImportOpen, setBrowserImportOpen] = useState(false)
   const [tuning, setTuning] = useState(false)
   const [dockCustomizing, setDockCustomizing] = useState(false)
+  const [giftPanelOpen, setGiftPanelOpen] = useState(false)
+  const [giftProviderTick, setGiftProviderTick] = useState(0)
+  const { giftProviders, giftExtensions } = usePluginHost()
+  const giftSession = useGiftSession()
+  const giftBusy = giftSession.activeOperation?.status === 'running'
+  const giftHasReceipt = giftSession.unacknowledgedReceipt
   // The gear reopens 设置 where it was left; links that name a section go there.
   const openSettings = useCallback((section?: SettingsSection, account?: SettingsTarget['account'], accountSubTab?: string) => {
     setSettingsAt({
       section: section ?? remembered<SettingsSection>('settings:section') ?? 'general',
       ...(account ? { account } : {}),
       ...(accountSubTab ? { accountSubTab } : {}),
+    })
+  }, [setSettingsAt])
+  const openPluginOrGiftSettings = useCallback((section?: string, target?: PluginSettingsOpenTarget) => {
+    const nextSection = (section as SettingsSection | undefined) ?? remembered<SettingsSection>('settings:section') ?? 'general'
+    setSettingsAt({
+      section: nextSection,
+      ...(target?.account ? { account: target.account as SettingsTarget['account'] } : {}),
+      ...(target?.subTab ? { accountSubTab: target.subTab } : {}),
+      ...(target?.pluginId ? { pluginId: target.pluginId } : {}),
+      ...(target?.pluginSubTab ? { pluginSubTab: target.pluginSubTab } : {}),
+      ...(target?.general ? { general: target.general as SettingsTarget['general'] } : {}),
+      ...(target?.focusGroup ? { focusGroup: target.focusGroup } : {}),
     })
   }, [setSettingsAt])
   const hiddenDockIds = useMemo(
@@ -385,44 +406,125 @@ function StudioView({ settingsAt, setSettingsAt, pluginDockGuardRef, windowMode 
     douyuRoom,
     danmakuConnected: snapshot.danmaku.connected,
   }), [chatRoom, douyuRoom, snapshot.danmaku.connected])
+  useEffect(() => {
+    if (giftProviders.length === 0) return
+    let alive = true
+    const unsubs: Array<() => void> = []
+    for (const entry of giftProviders) {
+      if (entry.contribution.subscribe) {
+        try {
+          unsubs.push(entry.contribution.subscribe(() => {
+            if (alive) setGiftProviderTick(tick => tick + 1)
+          }))
+        } catch { /* Isolate provider errors. */ }
+      }
+      const meta = {
+        providerKey: entry.key,
+        platform: entry.contribution.platform,
+        platformLabel: entry.contribution.label,
+      }
+      if (entry.contribution.subscribeOperation) {
+        try {
+          unsubs.push(entry.contribution.subscribeOperation((state) => {
+            if (alive) giftSessionStore.applyBackendState(meta, state)
+          }))
+        } catch { /* Isolate provider errors. */ }
+      }
+      if (entry.contribution.getOperationState) {
+        void Promise.resolve(entry.contribution.getOperationState()).then((state) => {
+          if (alive && state) giftSessionStore.applyBackendState(meta, state)
+        }).catch(() => {})
+      }
+    }
+    return () => {
+      alive = false
+      for (const off of unsubs) {
+        try { off() } catch { /* ignore */ }
+      }
+    }
+  }, [giftProviders])
+  const activeGiftBinding = useMemo(() => {
+    for (const entry of giftProviders) {
+      try {
+        const target = entry.contribution.resolveContext(playerPluginContext)
+        if (target) return { provider: entry, target }
+      } catch { /* Isolate provider errors. */ }
+    }
+    return null
+  }, [giftProviders, playerPluginContext, giftProviderTick])
+  const retainedGiftProviderRef = useRef<RegisteredGiftProvider | null>(null)
+  const activeOpProvider = (giftBusy || giftHasReceipt) && giftSession.activeOperation
+    ? giftProviders.find(p => p.key === giftSession.activeOperation?.providerKey)
+      ?? (retainedGiftProviderRef.current?.key === giftSession.activeOperation.providerKey ? retainedGiftProviderRef.current : null)
+    : null
+  const mountedGiftProvider = activeOpProvider ?? activeGiftBinding?.provider ?? retainedGiftProviderRef.current
+  if (activeOpProvider) {
+    retainedGiftProviderRef.current = activeOpProvider
+  } else if (activeGiftBinding && !giftBusy && !giftHasReceipt) {
+    retainedGiftProviderRef.current = activeGiftBinding.provider
+  } else if (!giftBusy && !giftHasReceipt && !giftPanelOpen) {
+    retainedGiftProviderRef.current = null
+  }
+  const giftDockHidden = hiddenDockIds.has('builtin:gift')
+  const giftPanelVisible = Boolean(
+    giftPanelOpen
+    && mountedGiftProvider
+    && ((activeGiftBinding !== null && !giftDockHidden) || giftBusy || giftHasReceipt),
+  )
+  useEffect(() => {
+    if (giftPanelOpen && !giftPanelVisible) {
+      setGiftPanelOpen(false)
+    }
+  }, [giftPanelOpen, giftPanelVisible])
   const pluginDockSlots = usePlayerDockSlots({
     player: playerPluginContext,
     hiddenDockIds,
     onBeforeOpenPanel: () => {
+      if (giftSessionStore.isBusy()) {
+        session.notice('info', '正在赠送礼物，请等待结果返回后再切换面板')
+        return false
+      }
       setTuning(false)
       setDockCustomizing(false)
+      giftSessionStore.dismissReceipt()
+      setGiftPanelOpen(false)
+      return true
     },
-    openSettings: (section, target) => {
-      const nextSection = (section as SettingsSection | undefined) ?? remembered<SettingsSection>('settings:section') ?? 'general'
-      setSettingsAt({
-        section: nextSection,
-        ...(target?.account ? { account: target.account as SettingsTarget['account'] } : {}),
-        ...(target?.subTab ? { accountSubTab: target.subTab } : {}),
-        ...(target?.pluginId ? { pluginId: target.pluginId } : {}),
-        ...(target?.pluginSubTab ? { pluginSubTab: target.pluginSubTab } : {}),
-        ...(target?.general ? { general: target.general as SettingsTarget['general'] } : {}),
-        ...(target?.focusGroup ? { focusGroup: target.focusGroup } : {}),
-      })
-    },
+    openSettings: openPluginOrGiftSettings,
     notify: (kind, text) => { session.notice(kind, text) },
   })
-  const resolvedDockItems = useMemo(
-    () => resolveDockItems(snapshot.settings.dockLayout, pluginDockSlots.descriptors),
-    [snapshot.settings.dockLayout, pluginDockSlots.descriptors],
+  const excludedDockBuiltins = useMemo(
+    () => (giftProviders.length > 0 ? undefined : new Set<BuiltinDockItemId>(['builtin:gift'])),
+    [giftProviders.length],
   )
+  const resolvedDockItems = useMemo(
+    () => resolveDockItems(snapshot.settings.dockLayout, pluginDockSlots.descriptors, { excludeBuiltins: excludedDockBuiltins }),
+    [snapshot.settings.dockLayout, pluginDockSlots.descriptors, excludedDockBuiltins],
+  )
+  const isAnyFloatingBusy = useCallback(
+    () => pluginDockSlots.isAnyBusy() || giftSessionStore.isBusy(),
+    [pluginDockSlots],
+  )
+  const closeAllFloatingPanels = useCallback((): boolean => {
+    if (isAnyFloatingBusy()) return false
+    if (!pluginDockSlots.closeOpenPanels()) return false
+    giftSessionStore.dismissReceipt()
+    setGiftPanelOpen(false)
+    return true
+  }, [isAnyFloatingBusy, pluginDockSlots])
   pluginDockGuardRef.current = {
-    isBusy: pluginDockSlots.isAnyBusy,
-    closeOpenPanels: pluginDockSlots.closeOpenPanels,
+    isBusy: isAnyFloatingBusy,
+    closeOpenPanels: closeAllFloatingPanels,
   }
-  const pluginDockOpen = pluginDockSlots.isAnyOpen()
+  const pluginDockOpen = pluginDockSlots.isAnyOpen() || giftPanelVisible
   useLayoutEffect(() => {
     if (settingsAt !== null) {
       setDockCustomizing(false)
-      if (!pluginDockSlots.isAnyBusy() && pluginDockOpen) {
-        pluginDockSlots.closeOpenPanels()
+      if (!isAnyFloatingBusy() && pluginDockOpen) {
+        closeAllFloatingPanels()
       }
     }
-  }, [settingsAt, pluginDockOpen, pluginDockSlots])
+  }, [settingsAt, pluginDockOpen, isAnyFloatingBusy, closeAllFloatingPanels])
   const [framing, setFraming] = useState(false)
   const [previewHidden, setPreviewHidden] = useState(false)
   const [previewPlaced, setPreviewPlaced] = useState(() => loadPreviewWindow() !== null)
@@ -2036,12 +2138,11 @@ function StudioView({ settingsAt, setSettingsAt, pluginDockGuardRef, windowMode 
                 data-tour="dock-right"
                 onContextMenu={(event) => {
                   event.preventDefault()
-                  if (pluginDockSlots.isAnyBusy()) {
-                    session.notice('info', '插件操作正在进行，请等待结果返回后再调整底栏')
+                  if (isAnyFloatingBusy() || !closeAllFloatingPanels()) {
+                    session.notice('info', '正在执行插件或赠礼操作，请等待结果返回后再调整底栏')
                     return
                   }
                   setTuning(false)
-                  pluginDockSlots.closeOpenPanels()
                   setDockCustomizing(open => !open)
                 }}
               >
@@ -2118,6 +2219,37 @@ function StudioView({ settingsAt, setSettingsAt, pluginDockGuardRef, windowMode 
                       )
                     case 'builtin:pip':
                       return <PipButton key={dockItem.id} />
+                    case 'builtin:gift':
+                      if (!activeGiftBinding && !giftPanelVisible) return null
+                      return (
+                        <button
+                          key={dockItem.id}
+                          type="button"
+                          className={`icon-btn dock-gift-btn${giftPanelVisible ? ' is-open' : ''}`}
+                          aria-expanded={giftPanelVisible}
+                          aria-label="礼物"
+                          title={giftPanelVisible ? (giftBusy ? '正在赠送礼物' : '关闭礼物面板') : `赠送${activeGiftBinding?.target.platformLabel ?? ''}礼物`}
+                          onClick={() => {
+                            if (giftPanelVisible) {
+                              if (!giftSessionStore.isBusy()) {
+                                giftSessionStore.dismissReceipt()
+                                setGiftPanelOpen(false)
+                              }
+                              return
+                            }
+                            if (pluginDockSlots.isAnyBusy()) {
+                              session.notice('info', '插件操作正在进行，请等待结果返回后再打开礼物面板')
+                              return
+                            }
+                            if (!pluginDockSlots.closeOpenPanels()) return
+                            setTuning(false)
+                            setDockCustomizing(false)
+                            setGiftPanelOpen(true)
+                          }}
+                        >
+                          <Icon name="gift" />
+                        </button>
+                      )
                     case 'builtin:danmaku':
                       return (
                         <DanmakuSwitch
@@ -2125,9 +2257,9 @@ function StudioView({ settingsAt, setSettingsAt, pluginDockGuardRef, windowMode 
                           tuningOpen={tuning}
                           onTune={() => {
                             setDockCustomizing(false)
-                            if (!tuning && pluginDockSlots.isAnyOpen()) {
-                              if (!pluginDockSlots.closeOpenPanels()) {
-                                session.notice('info', '插件操作正在进行，请等待结果返回后再切换面板')
+                            if (!tuning && pluginDockOpen) {
+                              if (!closeAllFloatingPanels()) {
+                                session.notice('info', '正在执行插件或赠礼操作，请等待结果返回后再切换面板')
                                 return
                               }
                             }
@@ -2165,6 +2297,21 @@ function StudioView({ settingsAt, setSettingsAt, pluginDockGuardRef, windowMode 
             />
           )}
           {pluginDockSlots.panels}
+          {giftPanelVisible && mountedGiftProvider && (
+            <NativeGiftPanel
+              provider={mountedGiftProvider}
+              target={activeGiftBinding?.provider.key === mountedGiftProvider.key ? activeGiftBinding.target : null}
+              extensions={giftExtensions}
+              onClose={() => {
+                if (!giftSessionStore.isBusy()) {
+                  giftSessionStore.dismissReceipt()
+                  setGiftPanelOpen(false)
+                }
+              }}
+              onOpenSettings={openPluginOrGiftSettings}
+              onNotify={(kind, text) => { session.notice(kind, text) }}
+            />
+          )}
           {intake && (
             <Intake
               onClose={closeIntake}
