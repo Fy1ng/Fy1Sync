@@ -5,6 +5,9 @@ import { safeFetch, type Resolver } from '../safeFetch'
 import { isAppOrigin } from '../../electron/security'
 import type { LiveSearchPlatform } from './types'
 
+/** Image proxy covers live search platforms plus Douyin following preview avatars. */
+export type ImageProxyPlatform = LiveSearchPlatform | 'douyin'
+
 const TOKEN_RE = /^[a-f0-9]{32}$/
 const MAX_TOKENS = 2000
 const MAX_CACHE_ENTRIES = 160
@@ -13,18 +16,20 @@ const MAX_CACHE_TOTAL_BYTES = 24 * 1024 * 1024
 const IMAGE_TIMEOUT_MS = 10_000
 const DEFAULT_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36'
 
-const IMAGE_HOSTS: Record<LiveSearchPlatform, readonly string[]> = {
+const IMAGE_HOSTS: Record<ImageProxyPlatform, readonly string[]> = {
   douyu: ['*.douyucdn.cn', '*.douyucdn2.cn'],
   huya: ['*.msstatic.com', '*.huya.com'],
   bilibili: ['*.hdslb.com'],
+  douyin: ['*.douyinpic.com', '*.douyincdn.com', '*.byteimg.com', '*.bytecdn.cn'],
   twitch: ['static-cdn.jtvnw.net'],
   youtube: ['i.ytimg.com', 'yt3.ggpht.com', 'yt3.googleusercontent.com'],
 }
 
-const PLATFORM_REFERER: Partial<Record<LiveSearchPlatform, string>> = {
+const PLATFORM_REFERER: Partial<Record<ImageProxyPlatform, string>> = {
   douyu: 'https://www.douyu.com/',
   huya: 'https://www.huya.com/',
   bilibili: 'https://live.bilibili.com/',
+  douyin: 'https://live.douyin.com/',
 }
 
 const ALLOWED_TYPES = new Set([
@@ -35,16 +40,16 @@ const ALLOWED_TYPES = new Set([
   'image/avif',
 ])
 
-type TokenRecord = { platform: LiveSearchPlatform; url: string }
+type TokenRecord = { platform: ImageProxyPlatform; url: string }
 type CachedImage = { bytes: Uint8Array<ArrayBuffer>; type: string }
 
 export interface SearchImageStoreOptions {
   fetchImpl?: typeof fetch
   resolve?: Resolver
-  networkFor?: (platform: LiveSearchPlatform) => NetworkContext
+  networkFor?: (platform: ImageProxyPlatform) => NetworkContext
 }
 
-export function normalizeSearchImageUrl(raw: unknown, platform: LiveSearchPlatform): string | null {
+export function normalizeSearchImageUrl(raw: unknown, platform: ImageProxyPlatform): string | null {
   if (typeof raw !== 'string') return null
   const trimmed = raw.replace(/[\x00-\x1f\x7f-\x9f]/g, '').trim()
   if (!trimmed || trimmed.length > 2048) return null
@@ -135,7 +140,7 @@ export class SearchImageStore {
 
   constructor(private readonly options: SearchImageStoreOptions = {}) {}
 
-  register(platform: LiveSearchPlatform, rawUrl: unknown): string | null {
+  register(platform: ImageProxyPlatform, rawUrl: unknown): string | null {
     const normalized = normalizeSearchImageUrl(rawUrl, platform)
     if (!normalized) return null
     const token = createHash('sha256').update(`${platform}\0${normalized}`).digest('hex').slice(0, 32)

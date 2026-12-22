@@ -2,7 +2,10 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testi
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { Favorites } from './Favorites'
 import { reorderSavedRoomIds, reorderSavedRooms, resetSavedRooms, savedFor, useSavedRooms } from '../savedRooms'
-import type { FeatureEvent, SavedRoom } from '../../../electron/featureContracts'
+import { notifyLoginStateChanged } from '../../core/loginEvents'
+import type { FeatureEvent, FollowingListResult, FollowingSourceSummary, SavedRoom } from '../../../electron/featureContracts'
+import type { PluginFrontendContext, PluginRuntimeSnapshot, PluginSummary } from '../../../packages/plugin-sdk'
+import { pluginHost } from '../../plugins/pluginHost'
 
 const { loadInput, notice, updateSettings, settings } = vi.hoisted(() => ({ loadInput: vi.fn(async () => true), notice: vi.fn(), updateSettings: vi.fn(),
   settings: { savedRoomSystemNotice: true } }))
@@ -14,7 +17,7 @@ const initial: SavedRoom = { id: 'one', role: 'official', input: '100', platform
     status: 'live', lastStartedAt: NOW - 60_000, startTimeSource: 'platform', collectedAt: NOW } }
 let rooms: SavedRoom[]
 let listeners: Set<(event: FeatureEvent) => void>
-const invoke = vi.fn(async (method: string, args: unknown) => {
+const invoke = vi.fn(async (method: string, args: unknown): Promise<unknown> => {
   if (method === 'listSavedRooms' || method === 'refreshSavedRooms') return { ok: true, value: structuredClone(rooms) }
   if (method === 'saveRoom') {
     const room = { ...args as SavedRoom, id: 'two', savedAt: NOW }
@@ -44,7 +47,14 @@ beforeEach(() => {
   resetSavedRooms(); rooms = [structuredClone(initial)]; listeners = new Set(); invoke.mockClear(); loadInput.mockClear()
   vi.stubGlobal('streamSyncer', { invoke, subscribeFeatures: (listener: (event: FeatureEvent) => void) => { listeners.add(listener); return () => listeners.delete(listener) } })
 })
-afterEach(() => { cleanup(); resetSavedRooms(); vi.unstubAllGlobals() })
+afterEach(() => {
+  cleanup()
+  act(() => {
+    pluginHost.applyRuntimeSnapshot({ safeMode: false, hostState: 'idle', crashCount: 0, plugins: [] })
+  })
+  resetSavedRooms()
+  vi.unstubAllGlobals()
+})
 const publish = () => act(() => { for (const listener of listeners) listener({ topic: 'saved-rooms', data: { rooms: structuredClone(rooms) } }) })
 
 describe('favorite rooms panel', () => {
@@ -571,5 +581,298 @@ describe('favorite rooms panel', () => {
       role: 'official',
       label: '新增 RTMP',
     }))
+  })
+})
+
+describe('import following inside favorites', () => {
+  function stubFollowingApi(options: {
+    sources: FollowingSourceSummary[]
+    lists: Partial<Record<string, FollowingListResult>>
+    onImport?: (args: unknown) => void
+  }) {
+    invoke.mockImplementation(async (method: string, args: unknown) => {
+      if (method === 'listSavedRooms' || method === 'refreshSavedRooms') return { ok: true, value: structuredClone(rooms) }
+      if (method === 'listFollowingSources') return { ok: true, value: structuredClone(options.sources) }
+      if (method === 'readFollowingChannels') {
+        const req = args as { platform: string }
+        const data = options.lists[req.platform]
+        if (!data) return { ok: false, code: 'following-unavailable', message: '读取失败' }
+        return { ok: true, value: structuredClone(data) }
+      }
+      if (method === 'cancelFollowingRead') return { ok: true, value: { cancelled: true } }
+      if (method === 'importSavedRooms') {
+        options.onImport?.(args)
+        const payload = args as { role: 'official' | 'commentary'; notify?: boolean; items: Array<{ platform: SavedRoom['platform']; input: string; label: string }> }
+        let added = 0
+        for (const item of payload.items) {
+          rooms = [{
+            id: `imp-${++added}-${item.input}`,
+            role: payload.role,
+            platform: item.platform,
+            input: item.input,
+            label: item.label,
+            savedAt: NOW + added,
+            ...(payload.notify ? { notify: true } : {}),
+          }, ...rooms]
+        }
+        publish()
+        return { ok: true, value: { addedCount: added, skippedExistingCount: 0, skippedLimitCount: 0, invalidCount: 0 } }
+      }
+      return { ok: false, message: '测试不支持此接口' }
+    })
+  }
+
+  const baseSources = (): FollowingSourceSummary[] => [
+    {
+      platform: 'douyu',
+      loggedIn: true,
+      busy: false,
+      feedScope: 'all',
+      supportsLiveStatus: true,
+      accountLabel: '斗鱼大号',
+      accounts: [
+        { id: 'default', label: '斗鱼大号', loggedIn: true, active: true },
+        { id: '00000000-0000-4000-8000-000000000002', label: '斗鱼小号', loggedIn: true, active: false },
+      ],
+    },
+    { platform: 'bilibili', loggedIn: false, busy: false, feedScope: 'all', supportsLiveStatus: true },
+    { platform: 'huya', loggedIn: true, busy: false, feedScope: 'all', supportsLiveStatus: true, scopeUntrusted: true },
+    { platform: 'twitch', loggedIn: false, busy: false, feedScope: 'all', supportsLiveStatus: true },
+    { platform: 'douyin', loggedIn: false, busy: false, feedScope: 'live-only', supportsLiveStatus: true },
+    { platform: 'youtube', loggedIn: true, busy: false, feedScope: 'all', supportsLiveStatus: false, accountLabel: 'YT频道' },
+  ]
+
+  it('opens import view on demand, handles Escape layering, role badges, filters, login handoff, and batch import', async () => {
+    const importedPayloads: unknown[] = []
+    stubFollowingApi({
+      sources: baseSources(),
+      lists: {
+        douyu: {
+          platform: 'douyu',
+          accountId: 'default',
+          checkedAt: NOW,
+          coverage: 'all-pages',
+          feedScope: 'all',
+          supportsLiveStatus: true,
+          notice: null,
+          channels: [
+            { id: '100', platform: 'douyu', input: 'https://www.douyu.com/100', roomId: '100', nickname: '测试主播', title: '已收藏房间', avatarUrl: null, status: 'live', startedAt: null, popularity: 100, url: 'https://www.douyu.com/100' },
+            { id: '200', platform: 'douyu', input: 'https://www.douyu.com/200', roomId: '200', nickname: '新开播主播', title: '精彩赛事', avatarUrl: null, status: 'live', startedAt: null, popularity: 500, url: 'https://www.douyu.com/200' },
+            { id: '300', platform: 'douyu', input: 'https://www.douyu.com/300', roomId: '300', nickname: '休息中主播', title: '明天见', avatarUrl: null, status: 'offline', startedAt: null, popularity: null, url: 'https://www.douyu.com/300' },
+          ],
+        },
+        youtube: {
+          platform: 'youtube',
+          checkedAt: NOW,
+          coverage: 'all-pages',
+          feedScope: 'all',
+          supportsLiveStatus: false,
+          notice: 'YouTube 订阅列表导入频道地址，收藏后将自动检测开播状态',
+          channels: [
+            { id: 'UC1111111111111111111111', platform: 'youtube', input: 'https://www.youtube.com/channel/UC1111111111111111111111/live', roomId: '@PGL', nickname: 'PGL', title: '官方频道', avatarUrl: null, status: 'unknown', startedAt: null, popularity: null, url: 'https://www.youtube.com/channel/UC1111111111111111111111/live' },
+          ],
+        },
+      },
+      onImport: args => importedPayloads.push(args),
+    })
+
+    const onClose = vi.fn()
+    const onOpenSettings = vi.fn()
+    render(<Favorites onClose={onClose} onOpenSettings={onOpenSettings} />)
+    await screen.findByText('测试主播')
+    // Entering Favorites list alone must NOT eagerly call listFollowingSources.
+    expect(invoke.mock.calls.filter(([m]) => m === 'listFollowingSources')).toHaveLength(0)
+
+    fireEvent.click(screen.getByRole('button', { name: '导入关注' }))
+    expect(await screen.findByText('新开播主播')).toBeInTheDocument()
+
+    // Channel 100 is already saved as official -> marked 已收藏; switching to commentary flips badge to 已收藏为画面.
+    const row100 = screen.getByRole('checkbox', { name: '选择 测试主播' })
+    expect(row100).toBeDisabled()
+    fireEvent.change(screen.getByLabelText('导入默认载入位置'), { target: { value: 'commentary' } })
+    expect(screen.getByText('已收藏为画面')).toBeInTheDocument()
+    expect(screen.getByRole('checkbox', { name: '选择 测试主播' })).not.toBeDisabled()
+
+    // Switch back to official, filter live-only + select visible, verify notify defaults OFF, and submit.
+    fireEvent.change(screen.getByLabelText('导入默认载入位置'), { target: { value: 'official' } })
+    fireEvent.click(screen.getByLabelText('仅看直播中'))
+    expect(screen.queryByText('休息中主播')).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: '全选当前' }))
+    expect(screen.getByRole('button', { name: '导入已选 (1)' })).not.toBeDisabled()
+    fireEvent.click(screen.getByRole('button', { name: '导入已选 (1)' }))
+    await waitFor(() => expect(importedPayloads).toHaveLength(1))
+    expect(importedPayloads[0]).toEqual({
+      role: 'official',
+      notify: false,
+      items: [{ platform: 'douyu', input: 'https://www.douyu.com/200', label: '新开播主播' }],
+    })
+    expect(await screen.findByText('已导入 1 个直播间')).toBeInTheDocument()
+
+    // Huya untrusted scope shows guidance; YouTube disables live-only filter; Bilibili logged-out opens Settings -> accounts.
+    fireEvent.click(screen.getByRole('tab', { name: '虎牙' }))
+    expect(await screen.findByText('需要重新验证虎牙登录作用域')).toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('tab', { name: 'YouTube' }))
+    expect(await screen.findByText('PGL')).toBeInTheDocument()
+    expect(screen.getByLabelText('仅看直播中')).toBeDisabled()
+
+    // First Escape (and held repeat) returns from import view to Favorites list without closing dialog.
+    const dialog = screen.getByRole('dialog', { name: '导入关注直播间' })
+    fireEvent.keyDown(dialog, { key: 'Escape' })
+    fireEvent.keyDown(dialog, { key: 'Escape', repeat: true })
+    expect(await screen.findByRole('list', { name: '收藏直播间列表' })).toBeInTheDocument()
+    expect(onClose).not.toHaveBeenCalled()
+
+    // Re-enter import view, pick logged-out Bilibili, click 前往登录 -> closes Favorites and routes to Settings -> accounts -> bilibili.
+    fireEvent.click(screen.getByRole('button', { name: '导入关注' }))
+    fireEvent.click(await screen.findByRole('tab', { name: '哔哩哔哩' }))
+    fireEvent.click(await screen.findByRole('button', { name: '前往登录' }))
+    expect(onClose).toHaveBeenCalledTimes(1)
+    expect(onOpenSettings).toHaveBeenCalledWith({ section: 'accounts', account: 'bilibili' })
+  })
+
+  it('supports plugin followingProviders, strips untrusted remote avatars, honors single replacesBuiltin, and rejects multi-plugin takeover conflicts', async () => {
+    const makePlugin = (id: string, generation = 1): PluginSummary => ({
+      id,
+      name: id,
+      version: '1.0.0',
+      source: 'dev',
+      sourcePath: `/fixture/${id}`,
+      enabled: true,
+      status: 'enabled',
+      generation,
+      hasBackend: false,
+      hasFrontend: true,
+      frontendEntry: 'frontend.mjs',
+      styles: [],
+      installedAt: 1,
+      updatedAt: 1,
+    })
+    const makeRuntime = (plugins: PluginSummary[]): PluginRuntimeSnapshot => ({
+      safeMode: false,
+      hostState: plugins.length ? 'running' : 'idle',
+      crashCount: 0,
+      plugins,
+    })
+
+    const safeAvatar = `/search-image/${'a'.repeat(32)}`
+    pluginHost.setImporter(async (url: string) => {
+      if (url.includes('fy1.bili-takeover-a')) {
+        return {
+          activate(ctx: PluginFrontendContext) {
+            ctx.slots.registerFollowingProvider({
+              id: 'bili-a',
+              platform: 'bilibili',
+              label: 'B站接管插件A',
+              replacesBuiltin: true,
+              readFollowing: async () => ({
+                providerId: 'bili-a',
+                platform: 'bilibili',
+                checkedAt: NOW,
+                coverage: 'all-pages',
+                channels: [
+                  { id: '1', platform: 'bilibili', input: 'https://live.bilibili.com/11', roomId: '11', nickname: '插件主播安全头像', title: '安全', avatarUrl: safeAvatar, status: 'live', startedAt: null, popularity: null, url: 'https://live.bilibili.com/11' },
+                  { id: '2', platform: 'bilibili', input: 'https://live.bilibili.com/22', roomId: '22', nickname: '插件主播远程头像', title: '远程剥离', avatarUrl: 'https://evil.invalid/leak.png', status: 'offline', startedAt: null, popularity: null, url: 'https://live.bilibili.com/22' },
+                ],
+              }),
+            })
+          },
+        }
+      }
+      return {
+        activate(ctx: PluginFrontendContext) {
+          ctx.slots.registerFollowingProvider({
+            id: 'bili-b',
+            platform: 'bilibili',
+            label: 'B站接管插件B',
+            replacesBuiltin: true,
+            readFollowing: async () => ({ providerId: 'bili-b', platform: 'bilibili', checkedAt: NOW, coverage: 'all-pages', channels: [] }),
+          })
+        },
+      }
+    })
+
+    await act(async () => {
+      pluginHost.applyRuntimeSnapshot(makeRuntime([makePlugin('fy1.bili-takeover-a')]))
+      await Promise.resolve()
+    })
+
+    stubFollowingApi({
+      sources: baseSources(),
+      lists: {},
+    })
+
+    render(<Favorites onClose={() => {}} />)
+    await screen.findByText('测试主播')
+    fireEvent.click(screen.getByRole('button', { name: '导入关注' }))
+
+    // Single replacesBuiltin plugin replaces built-in Bilibili tab and sanitizes avatars.
+    const takeoverTab = await screen.findByRole('tab', { name: 'B站接管插件A' })
+    fireEvent.click(takeoverTab)
+    expect(await screen.findByText('插件主播安全头像')).toBeInTheDocument()
+    expect(screen.getByText('插件主播远程头像')).toBeInTheDocument()
+    const imgs = document.querySelectorAll<HTMLImageElement>('img.following-avatar')
+    expect(imgs).toHaveLength(1)
+    expect(imgs[0]!.getAttribute('src')).toBe(safeAvatar)
+    expect(document.body.innerHTML).not.toContain('evil.invalid')
+
+    // Adding a second competing replacesBuiltin plugin rejects takeover and restores built-in Bilibili + conflict banner.
+    await act(async () => {
+      pluginHost.applyRuntimeSnapshot(makeRuntime([makePlugin('fy1.bili-takeover-a'), makePlugin('fy1.bili-takeover-b')]))
+      await Promise.resolve()
+    })
+    expect(await screen.findByText(/存在多个插件同时请求接管关注来源/)).toBeInTheDocument()
+    expect(screen.getByRole('tab', { name: '哔哩哔哩' })).toBeInTheDocument()
+  })
+
+  it('clears old list/selection and re-reads immediately when the same platform switches from account A to account B while staying logged in', async () => {
+    let accountVersion = 1
+    invoke.mockImplementation(async (method: string) => {
+      if (method === 'listSavedRooms' || method === 'refreshSavedRooms') return { ok: true, value: structuredClone(rooms) }
+      if (method === 'listFollowingSources') {
+        return {
+          ok: true,
+          value: [
+            { platform: 'bilibili', loggedIn: true, busy: false, feedScope: 'all', supportsLiveStatus: true, accountLabel: accountVersion === 1 ? '账号A' : '账号B' },
+          ] satisfies FollowingSourceSummary[],
+        }
+      }
+      if (method === 'readFollowingChannels') {
+        return {
+          ok: true,
+          value: {
+            platform: 'bilibili',
+            checkedAt: NOW,
+            coverage: 'all-pages',
+            feedScope: 'all',
+            supportsLiveStatus: true,
+            notice: null,
+            channels: [
+              accountVersion === 1
+                ? { id: '111', platform: 'bilibili', input: 'https://live.bilibili.com/111', roomId: '111', nickname: '账号A的主播', title: 'A标题', avatarUrl: null, status: 'live', startedAt: null, popularity: null, url: 'https://live.bilibili.com/111' }
+                : { id: '222', platform: 'bilibili', input: 'https://live.bilibili.com/222', roomId: '222', nickname: '账号B的主播', title: 'B标题', avatarUrl: null, status: 'live', startedAt: null, popularity: null, url: 'https://live.bilibili.com/222' },
+            ],
+          } satisfies FollowingListResult,
+        }
+      }
+      if (method === 'cancelFollowingRead') return { ok: true, value: { cancelled: true } }
+      return { ok: false, message: 'unsupported' }
+    })
+
+    render(<Favorites onClose={() => {}} />)
+    await screen.findByText('测试主播')
+    fireEvent.click(screen.getByRole('button', { name: '导入关注' }))
+    expect(await screen.findByText('账号A的主播')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('checkbox', { name: '选择 账号A的主播' }))
+    expect(screen.getByRole('button', { name: '导入已选 (1)' })).not.toBeDisabled()
+
+    // Another window imports account B cookies for Bilibili while both A and B remain loggedIn=true.
+    accountVersion = 2
+    act(() => { notifyLoginStateChanged(['bilibili'], 'import') })
+
+    expect(await screen.findByText('账号B的主播')).toBeInTheDocument()
+    expect(screen.queryByText('账号A的主播')).toBeNull()
+    expect(screen.getByRole('button', { name: '导入已选 (0)' })).toBeDisabled()
+    expect(invoke.mock.calls.filter(([m]) => m === 'readFollowingChannels')).toHaveLength(2)
   })
 })

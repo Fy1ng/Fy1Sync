@@ -1,7 +1,7 @@
 import { mkdir, writeFile } from 'node:fs/promises'
 import { launchApplication, expect, test } from './electron'
 import { invoke, openPlayer } from './helpers'
-import type { SavedRoomMetadata } from '../electron/featureContracts'
+import type { FollowingListResult, FollowingPlatform, FollowingSourceSummary, SavedRoomMetadata } from '../electron/featureContracts'
 
 const metadata = (patch: Partial<SavedRoomMetadata> = {}): SavedRoomMetadata => ({
   roomId: '100', url: 'https://www.douyu.com/100', nickname: '测试主播', title: '缓存中的直播标题',
@@ -177,5 +177,164 @@ test('收藏开播提醒只提示一次且重启后保留开关', async () => {
     await running.page.getByRole('button', { name: '收藏直播间', exact: true }).click()
     await expect(running.page.getByRole('dialog', { name: '收藏直播间', exact: true })
       .getByRole('switch', { name: '开播提醒 测试主播', exact: true })).toBeChecked()
+  } finally { await running.close() }
+})
+
+test('收藏夹导入关注：多平台切换、筛选批量导入、窄屏无溢出、Escape 分层、登录跳转及重启持久化', async () => {
+  test.setTimeout(120_000)
+  const running = await launchApplication('favorite-import-following')
+  try {
+    const now = Date.now()
+    const sources: FollowingSourceSummary[] = [
+      {
+        platform: 'douyu',
+        loggedIn: true,
+        busy: false,
+        feedScope: 'all',
+        supportsLiveStatus: true,
+        accountLabel: '斗鱼主号',
+        accounts: [
+          { id: 'default', label: '斗鱼主号', loggedIn: true, active: true },
+          { id: '00000000-0000-4000-8000-000000000009', label: '斗鱼备用号', loggedIn: true, active: false },
+        ],
+      },
+      { platform: 'bilibili', loggedIn: true, busy: false, feedScope: 'all', supportsLiveStatus: true, accountLabel: 'B站主号' },
+      { platform: 'huya', loggedIn: true, busy: false, feedScope: 'all', supportsLiveStatus: true, scopeUntrusted: true, accountLabel: '虎牙旧导入' },
+      { platform: 'twitch', loggedIn: false, busy: false, feedScope: 'all', supportsLiveStatus: true },
+      { platform: 'douyin', loggedIn: true, busy: false, feedScope: 'live-only', supportsLiveStatus: true, accountLabel: '抖音主号' },
+      { platform: 'youtube', loggedIn: true, busy: false, feedScope: 'all', supportsLiveStatus: false, accountLabel: 'YT主频道' },
+    ]
+    const lists: Partial<Record<FollowingPlatform, FollowingListResult>> = {
+      douyu: {
+        platform: 'douyu',
+        accountId: 'default',
+        checkedAt: now,
+        coverage: 'all-pages',
+        feedScope: 'all',
+        supportsLiveStatus: true,
+        notice: null,
+        channels: [
+          { id: '6657', platform: 'douyu', input: 'https://www.douyu.com/6657', roomId: '6657', nickname: '斗鱼赛事官方台', title: 'CS2 淘汰赛主舞台', avatarUrl: null, status: 'live', startedAt: now - 1_800_000, popularity: 120000, area: 'CS2', url: 'https://www.douyu.com/6657' },
+          { id: '74751', platform: 'douyu', input: 'https://www.douyu.com/74751', roomId: '74751', nickname: '解说老白', title: '同步二路解说', avatarUrl: null, status: 'live', startedAt: now - 900_000, popularity: 45000, area: 'CS2', url: 'https://www.douyu.com/74751' },
+          { id: '88888', platform: 'douyu', input: 'https://www.douyu.com/88888', roomId: '88888', nickname: '休播主播丙', title: '明晚八点见', avatarUrl: null, status: 'offline', startedAt: null, popularity: null, area: '主机游戏', url: 'https://www.douyu.com/88888' },
+        ],
+      },
+      bilibili: {
+        platform: 'bilibili',
+        checkedAt: now,
+        coverage: 'all-pages',
+        feedScope: 'all',
+        supportsLiveStatus: true,
+        notice: null,
+        channels: [
+          { id: '21452505', platform: 'bilibili', input: 'https://live.bilibili.com/21452505', roomId: '21452505', nickname: 'B站赛事二路', title: '高清蓝光解说', avatarUrl: null, status: 'live', startedAt: now - 600_000, popularity: null, area: '电竞', url: 'https://live.bilibili.com/21452505' },
+        ],
+      },
+      douyin: {
+        platform: 'douyin',
+        checkedAt: now,
+        coverage: 'all-pages',
+        feedScope: 'live-only',
+        supportsLiveStatus: true,
+        notice: '抖音网页接口仅返回当前正在直播的关注主播',
+        channels: [
+          { id: '90012345', platform: 'douyin', input: 'https://live.douyin.com/90012345', roomId: '90012345', nickname: '抖音现场解说', title: '比赛实况拆解', avatarUrl: null, status: 'live', startedAt: null, popularity: 8800, url: 'https://live.douyin.com/90012345' },
+        ],
+      },
+      youtube: {
+        platform: 'youtube',
+        checkedAt: now,
+        coverage: 'all-pages',
+        feedScope: 'all',
+        supportsLiveStatus: false,
+        notice: 'YouTube 订阅列表导入频道地址，收藏后将自动检测开播状态',
+        channels: [
+          { id: 'UC1234567890123456789012', platform: 'youtube', input: 'https://www.youtube.com/channel/UC1234567890123456789012/live', roomId: '@PGL', nickname: 'PGL', title: 'Official Esports Broadcast', avatarUrl: null, status: 'unknown', startedAt: null, popularity: null, url: 'https://www.youtube.com/channel/UC1234567890123456789012/live' },
+        ],
+      },
+    }
+
+    await running.application.evaluate((_electron, payload) => {
+      const main = globalThis as typeof globalThis & {
+        __streamSyncerTest: {
+          setFollowingFixtures(s: FollowingSourceSummary[], l: Partial<Record<FollowingPlatform, FollowingListResult>>): void
+        }
+      }
+      main.__streamSyncerTest.setFollowingFixtures(payload.sources, payload.lists)
+    }, { sources, lists })
+
+    await openPlayer(running.page)
+    await running.page.getByRole('button', { name: '收藏直播间', exact: true }).click()
+    const panel = running.page.getByRole('dialog', { name: '收藏直播间', exact: true })
+    await panel.getByRole('button', { name: '导入关注', exact: true }).click()
+    const importPanel = running.page.getByRole('dialog', { name: '导入关注直播间', exact: true })
+
+    // Desktop layout screenshot on Douyu following list.
+    await expect(importPanel.getByText('斗鱼赛事官方台')).toBeVisible()
+    await expect(importPanel.getByText('当前账号：斗鱼主号')).toBeVisible()
+    await mkdir('.runtime-cache', { recursive: true })
+    await writeFile('.runtime-cache/favorites-import-desktop.png', await running.page.screenshot())
+
+    // Filter live-only -> select visible (2 live rooms) -> batch import as official (notify default off).
+    await importPanel.getByLabel('仅看直播中').check()
+    await expect(importPanel.getByText('休播主播丙')).toHaveCount(0)
+    await importPanel.getByRole('button', { name: '全选当前', exact: true }).click()
+    await expect(importPanel.getByRole('button', { name: '导入已选 (2)', exact: true })).toBeEnabled()
+    await importPanel.getByRole('button', { name: '导入已选 (2)', exact: true }).click()
+    await expect(importPanel.getByText('已导入 2 个直播间')).toBeVisible()
+    await expect(importPanel.getByRole('checkbox', { name: '选择 斗鱼赛事官方台' })).toBeDisabled()
+
+    // Douyin live-only tab -> import as commentary.
+    await importPanel.getByRole('tab', { name: '抖音' }).click()
+    await expect(importPanel.getByText('抖音网页接口仅返回当前正在直播的关注主播')).toBeVisible()
+    await importPanel.getByLabel('导入默认载入位置').selectOption('commentary')
+    await importPanel.getByRole('checkbox', { name: '选择 抖音现场解说' }).check()
+    await importPanel.getByRole('button', { name: '导入已选 (1)', exact: true }).click()
+    await expect(importPanel.getByText('已导入 1 个直播间')).toBeVisible()
+
+    // YouTube disables live-only filter; Huya shows scope-untrusted guidance.
+    await importPanel.getByRole('tab', { name: 'YouTube' }).click()
+    await expect(importPanel.getByText('PGL')).toBeVisible()
+    await expect(importPanel.getByLabel('仅看直播中')).toBeDisabled()
+
+    await importPanel.getByRole('tab', { name: '虎牙' }).click()
+    await expect(importPanel.getByText('需要重新验证虎牙登录作用域')).toBeVisible()
+
+    // Narrow 520x740 screenshot & zero horizontal overflow check.
+    await importPanel.getByRole('tab', { name: '斗鱼' }).click()
+    await expect(importPanel.getByText('斗鱼赛事官方台')).toBeVisible()
+    await running.application.evaluate(({ BrowserWindow }) => {
+      const win = BrowserWindow.getAllWindows()[0]!
+      win.setMinimumSize(400, 400)
+      win.setSize(520, 740)
+    })
+    await expect.poll(() => running.page.evaluate(() => window.innerWidth)).toBeLessThanOrEqual(520)
+    await writeFile('.runtime-cache/favorites-import-narrow.png', await running.page.screenshot())
+    const overflow = await importPanel.evaluate(node => node.scrollWidth > node.clientWidth + 1)
+    expect(overflow).toBe(false)
+
+    // Escape returns from import view to Favorites list without closing the Favorites dialog.
+    await running.page.keyboard.press('Escape')
+    await expect(panel).toBeVisible()
+    await expect(panel.getByRole('list', { name: '收藏直播间列表' })).toBeVisible()
+    await expect(panel.locator('.favorite-card')).toHaveCount(3)
+    await expect(panel.locator('.favorite-name', { hasText: '抖音现场解说' })).toBeVisible()
+
+    // Logged-out Twitch -> 前往登录 closes Favorites and jumps to Settings -> 账号.
+    await panel.getByRole('button', { name: '导入关注', exact: true }).click()
+    await importPanel.getByRole('tab', { name: 'Twitch' }).click()
+    await importPanel.getByRole('button', { name: '前往登录', exact: true }).click()
+    await expect(importPanel).not.toBeVisible()
+    await expect(running.page.getByRole('dialog', { name: '设置', exact: true })).toBeVisible()
+
+    // Restart persists all 3 imported favorites cleanly.
+    await running.restart()
+    await openPlayer(running.page)
+    await running.page.getByRole('button', { name: '收藏直播间', exact: true }).click()
+    const reloadedPanel = running.page.getByRole('dialog', { name: '收藏直播间', exact: true })
+    await expect(reloadedPanel.locator('.favorite-card')).toHaveCount(3)
+    await expect(reloadedPanel.locator('.favorite-name', { hasText: '斗鱼赛事官方台' })).toBeVisible()
+    await expect(reloadedPanel.locator('.favorite-name', { hasText: '解说老白' })).toBeVisible()
+    await expect(reloadedPanel.locator('.favorite-name', { hasText: '抖音现场解说' })).toBeVisible()
   } finally { await running.close() }
 })

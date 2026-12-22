@@ -183,6 +183,55 @@ describe('RendererPluginHost', () => {
     expect(screen.queryByRole('tab', { name: '试点插件' })).toBeNull()
     expect(await screen.findByRole('tab', { name: '插件管理' })).toHaveAttribute('aria-selected', 'true')
   })
+
+  it('stages followingProviders until async activate completes and revokes stale registrations if disabled mid-activation', async () => {
+    const host = new RendererPluginHost()
+    let releaseSlowActivate!: () => void
+    host.setImporter((url: string) => {
+      if (url.includes('/1/')) {
+        return Promise.resolve({
+          async activate(ctx: PluginFrontendContext) {
+            ctx.slots.registerFollowingProvider({
+              id: 'slow-following',
+              platform: 'bilibili',
+              label: '慢插件',
+              readFollowing: async () => ({ providerId: 'slow-following', platform: 'bilibili', checkedAt: 1, coverage: 'all-pages', channels: [] }),
+            })
+            await new Promise<void>(resolve => { releaseSlowActivate = resolve })
+          },
+        })
+      }
+      return Promise.resolve({
+        activate(ctx: PluginFrontendContext) {
+          ctx.slots.registerFollowingProvider({
+            id: 'live-following',
+            platform: 'bilibili',
+            label: '正常关注插件',
+            replacesBuiltin: true,
+            readFollowing: async () => ({ providerId: 'live-following', platform: 'bilibili', checkedAt: 2, coverage: 'all-pages', channels: [] }),
+          })
+        },
+      })
+    })
+
+    // Start gen 1 whose activate() stays pending, then disable BEFORE activate resolves.
+    host.applyRuntimeSnapshot(makeSnapshot([makeSummary({ generation: 1, styles: [] })]))
+    await waitFor(() => expect(releaseSlowActivate).toBeTypeOf('function'))
+    // Staged registration must NOT leak before activate() settles.
+    expect(host.getSnapshot().followingProviders).toEqual([])
+    host.applyRuntimeSnapshot(makeSnapshot([makeSummary({ generation: 1, enabled: false, status: 'disabled', styles: [] })]))
+    releaseSlowActivate()
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(host.getSnapshot().followingProviders).toEqual([])
+
+    // Enable gen 2 -> provider activates cleanly and is removed upon disable.
+    host.applyRuntimeSnapshot(makeSnapshot([makeSummary({ generation: 2, styles: [] })]))
+    await waitFor(() => expect(host.getSnapshot().followingProviders).toHaveLength(1))
+    expect(host.getSnapshot().followingProviders[0]?.contribution.id).toBe('live-following')
+    host.applyRuntimeSnapshot(makeSnapshot([], 'idle'))
+    expect(host.getSnapshot().followingProviders).toEqual([])
+  })
 })
 
 describe('PluginErrorBoundary', () => {

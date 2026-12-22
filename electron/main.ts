@@ -103,7 +103,12 @@ import { DanmakuFeatures, type DanmakuFeaturesStorage } from './danmakuFeatures'
 import { ActivityPreferencesStore, type ActivityPreferences } from './activityPreferences'
 import { createBackendRuntime } from './backendRuntime'
 import { buildOnboardingBootstrap } from './onboardingBootstrap'
-import type { SavedRoomMetadata } from './featureContracts'
+import type {
+  FollowingListResult,
+  FollowingPlatform,
+  FollowingSourceSummary,
+  SavedRoomMetadata,
+} from './featureContracts'
 import { DesktopNotifier } from './desktopNotifications'
 import { PLATFORM_LABEL } from '../src/core/mediaSources'
 import type { PlatformId } from '../src/core/types'
@@ -911,35 +916,37 @@ async function start(): Promise<void> {
   }
   const playbackLogins = {
     async login(platform: LoginPlatform) {
+      backend?.following.invalidate(platform)
       if (platform === 'douyu') return douyuAccounts ? douyuAccounts.loginActive() : Promise.reject(new DouyuAccountError('storage-failed'))
       if (platform === 'douyin') {
         douyinMessages.invalidate()
         try { return await logins.login(platform) }
-        finally { douyinMessages.invalidate(); relay.refreshPlatform('douyin') }
+        finally { douyinMessages.invalidate(); backend?.following.invalidate('douyin'); relay.refreshPlatform('douyin') }
       }
       if (platform === 'bilibili') {
         refreshBilibili()
-        try { return await logins.login(platform) } finally { refreshBilibili() }
+        try { return await logins.login(platform) } finally { refreshBilibili(); backend?.following.invalidate('bilibili') }
       }
       if (platform === 'huya') {
         huyaMessages.invalidate()
-        try { return await logins.login(platform) } finally { huyaMessages.invalidate(); relay.refreshPlatform('huya') }
+        try { return await logins.login(platform) } finally { huyaMessages.invalidate(); backend?.following.invalidate('huya'); relay.refreshPlatform('huya') }
       }
-      return logins.login(platform)
+      try { return await logins.login(platform) } finally { backend?.following.invalidate(platform) }
     },
     async logout(platform: LoginPlatform) {
+      backend?.following.invalidate(platform)
       if (platform === 'douyu') return douyuAccounts ? douyuAccounts.logoutActive() : Promise.reject(new DouyuAccountError('storage-failed'))
-      if (platform === 'douyin') { douyinMessages.invalidate(); try { await logins.logout(platform) } finally { douyinMessages.invalidate(); relay.refreshPlatform('douyin') } return }
+      if (platform === 'douyin') { douyinMessages.invalidate(); try { await logins.logout(platform) } finally { douyinMessages.invalidate(); backend?.following.invalidate('douyin'); relay.refreshPlatform('douyin') } return }
       if (platform === 'bilibili') {
         refreshBilibili()
-        try { return await logins.logout(platform) } finally { refreshBilibili() }
+        try { return await logins.logout(platform) } finally { refreshBilibili(); backend?.following.invalidate('bilibili') }
       }
       if (platform === 'huya') {
         huyaMessages.invalidate()
-        try { await logins.logout(platform) } finally { huyaMessages.invalidate(); relay.refreshPlatform('huya') }
+        try { await logins.logout(platform) } finally { huyaMessages.invalidate(); backend?.following.invalidate('huya'); relay.refreshPlatform('huya') }
         return
       }
-      return logins.logout(platform)
+      try { return await logins.logout(platform) } finally { backend?.following.invalidate(platform) }
     },
     async loginStatus() {
       const status = await logins.loginStatus()
@@ -978,6 +985,7 @@ async function start(): Promise<void> {
       if (platform === 'douyin') douyinMessages.invalidate()
       if (platform === 'bilibili') bilibiliMessages.invalidate()
       if (platform === 'huya') huyaMessages.invalidate()
+      backend?.following.invalidate(platform)
       try {
         const result = await logins.importCookies(platform, cookies, identity, signal, options?.douyinSigning, options?.cookieScope, options?.youtubeKeepalive)
         return result.signingReady === undefined ? {} : { signingReady: result.signingReady }
@@ -986,6 +994,7 @@ async function start(): Promise<void> {
         if (platform === 'huya') huyaMessages.invalidate()
         if (platform === 'huya' || platform === 'douyin') relay.refreshPlatform(platform)
         if (platform === 'bilibili') refreshBilibili()
+        backend?.following.invalidate(platform)
       }
     },
   })
@@ -1156,6 +1165,16 @@ async function start(): Promise<void> {
     create: options => new Notification(options),
     onActivate: showMainWindow,
   })
+  const offlineFollowingSources: FollowingSourceSummary[] = []
+  const offlineFollowingLists = new Map<FollowingPlatform, FollowingListResult>()
+  const followingOfflineFixture = !app.isPackaged && offlineE2e ? {
+    listSources: () => structuredClone(offlineFollowingSources),
+    read: async (request: { platform: FollowingPlatform }) => {
+      const fixture = offlineFollowingLists.get(request.platform)
+      if (!fixture) throw new FeatureApiError('following-login-required')
+      return structuredClone(fixture)
+    },
+  } : undefined
   backend = createBackendRuntime({
     userDataDir, bundledLogoDir, proxy, acquisition, relay, danmaku: danmakuFeatures, accounts: douyuAccounts, tasks: douyuTasks,
     sender: douyuMessageSender, resolveRoom: roomResolver.resolve, activityPreferences, ...backendConfig,
@@ -1178,6 +1197,16 @@ async function start(): Promise<void> {
     },
     bilibiliCookieHeader,
     liveSearchRunner: offlineE2e ? async () => [] : undefined,
+    followingAuth: {
+      localLoginStatus: () => logins.localLoginStatus(),
+      loginInProgress: platform => logins.loginInProgress(platform),
+      readRevision: platform => logins.readRevision(platform),
+      cookieHeader: (platform, url) => logins.cookieHeader(platform, url),
+      readHuyaSendCredentials: () => logins.readHuyaSendCredentials(),
+      twitchAuthorization: url => logins.twitchAuthorization(url),
+      withYoutubeReadOnlyCookies: (cb, signal) => logins.withYoutubeReadOnlyCookies(cb, signal),
+    },
+    followingOfflineFixture,
     ffmpegPath: () => locateTool('ffmpeg', toolSettings, process.env, toolContext),
     ffprobePath: () => locateTool('ffprobe', toolSettings, process.env, toolContext),
     buffer,
@@ -1941,6 +1970,7 @@ async function start(): Promise<void> {
     windowForContents: sender => BrowserWindow.fromWebContents(sender),
     onWindowReleased: id => {
       backend?.watch.releaseSender(id)
+      backend?.releaseSender(id)
       platformRooms?.releaseSender(id)
       void backend?.capture.releaseSender(id).catch(() => {})
     },
@@ -2369,6 +2399,15 @@ async function start(): Promise<void> {
     setSavedRoomFixture(input: string, value: SavedRoomMetadata | null) {
       if (!offlineE2e || app.isPackaged || typeof input !== 'string' || input.length > 500) throw new Error('Metadata fixture is offline-only')
       savedRoomFixtures.set(input, structuredClone(value))
+    },
+    setFollowingFixtures(sources: FollowingSourceSummary[], lists: Partial<Record<FollowingPlatform, FollowingListResult>>) {
+      if (!offlineE2e || app.isPackaged || !Array.isArray(sources)) throw new Error('Following fixture is offline-only')
+      offlineFollowingSources.splice(0, offlineFollowingSources.length, ...structuredClone(sources))
+      offlineFollowingLists.clear()
+      for (const [platform, list] of Object.entries(lists)) {
+        if (list) offlineFollowingLists.set(platform as FollowingPlatform, structuredClone(list))
+      }
+      backend?.following.invalidate()
     },
     getWindowState: () => {
       const target = resolveOwnerWindow()

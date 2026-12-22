@@ -163,6 +163,14 @@ function scopedCookies<T extends BrowserCookie>(cookies: T[], target: URL): T[] 
   })
 }
 
+export function selectCookiesForUrl<T extends BrowserCookie>(cookies: readonly T[], target: URL, now = Date.now() / 1000): T[] {
+  const eligible = cookies.filter(cookie => cookie && typeof cookie.domain === 'string'
+    && typeof cookie.name === 'string' && typeof cookie.value === 'string'
+    && (cookie.path === undefined || typeof cookie.path === 'string')
+    && (cookie.session || cookie.expirationDate === undefined || (Number.isFinite(cookie.expirationDate) && cookie.expirationDate > now)))
+  return selectedCookies(eligible, target)
+}
+
 function selectedCookies<T extends BrowserCookie>(cookies: T[], target: URL): T[] {
   const selected = new Map<string, T>()
   for (const cookie of scopedCookies(cookies, target)
@@ -1557,7 +1565,8 @@ export class CookieStore {
       || !HEADER_HOSTS[platform].includes(target.hostname)) throw storageFailure()
     if (platform === 'douyin' && (target.hash || !(target.pathname === '/' || /^\/[1-9][0-9]{0,19}\/?$/.test(target.pathname)
       || target.pathname === '/webcast/room/web/enter/' || target.pathname === '/webcast/im/fetch/'
-      || target.pathname === '/webcast/user/me/' || target.pathname === '/webcast/room/chat/'))) throw storageFailure()
+      || target.pathname === '/webcast/user/me/' || target.pathname === '/webcast/room/chat/'
+      || target.pathname === '/webcast/web/feed/follow/'))) throw storageFailure()
     const revision = this.revisions[platform]
     const loaded = await this.read(platform)
     if (revision !== this.revisions[platform]) throw storageFailure()
@@ -1579,6 +1588,52 @@ export class CookieStore {
     if (revision !== this.revisions.twitch) throw storageFailure()
     const token = twitchAuthToken(loaded?.cookies ?? [], this.now())
     return token ? `OAuth ${token}` : ''
+  }
+
+  /**
+   * Serialized read-only YouTube cookie snapshot for in-memory HTTP reads (e.g. subscriptions import).
+   * Shares the exact same queue as yt-dlp extraction and rotation, never writes back to disk,
+   * never mutates stored auth cookies, and exposes waiter depth so readers can yield to playback.
+   */
+  async withYoutubeReadOnlyCookies<T>(
+    callback: (
+      cookies: BrowserCookie[],
+      controls: { hasPendingWaiters(): boolean; signal?: AbortSignal },
+    ) => Promise<T>,
+    current: () => boolean = () => true,
+    signal?: AbortSignal,
+  ): Promise<T> {
+    if (signal?.aborted) throw new DOMException('Aborted', 'AbortError')
+    if (!current()) throw storageFailure()
+    const releaseLock = await this.acquireYoutubeCookieQueue(signal)
+    try {
+      if (signal?.aborted) throw new DOMException('Aborted', 'AbortError')
+      if (!current()) throw storageFailure()
+      const revision = this.revisions.youtube
+      const loaded = await this.read('youtube')
+      if (signal?.aborted) throw new DOMException('Aborted', 'AbortError')
+      if (!current() || revision !== this.revisions.youtube) throw storageFailure()
+      const now = this.now()
+      const snapshot = loaded && hasAuthenticationCookies(loaded.cookies, 'youtube', now)
+        ? loaded.cookies.map(cookie => ({
+            domain: cookie.subdomains ? `.${cookie.domain}` : cookie.domain,
+            hostOnly: !cookie.subdomains,
+            path: cookie.path,
+            secure: cookie.secure,
+            httpOnly: cookie.httpOnly,
+            ...(cookie.expires > 0 ? { expirationDate: cookie.expires } : { session: true }),
+            ...(cookie.sameSite !== undefined ? { sameSite: cookie.sameSite } : {}),
+            name: cookie.name,
+            value: cookie.value,
+          }))
+        : []
+      return await callback(snapshot, {
+        hasPendingWaiters: () => this.youtubeCookieQueueDepth > 1,
+        ...(signal ? { signal } : {}),
+      })
+    } finally {
+      releaseLock()
+    }
   }
 
   private async acquireYoutubeCookieQueue(signal?: AbortSignal): Promise<() => void> {

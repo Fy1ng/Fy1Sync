@@ -611,15 +611,19 @@ function isFocusableTrigger(el: HTMLElement | null): el is HTMLElement {
   return true
 }
 
-export function Sheet({ title, onClose, children, wide = false }: {
+export function Sheet({ title, onClose, onEscape, children, wide = false }: {
   title: string
   onClose: () => void
+  /** Return true to consume Escape internally (e.g. step back from a sub-view) without closing the sheet. */
+  onEscape?: () => boolean | void
   children: React.ReactNode
   wide?: boolean
 }): React.ReactNode {
   const ref = useRef<HTMLDialogElement | null>(null)
   const closeRef = useRef(onClose)
   closeRef.current = onClose
+  const escapeRef = useRef(onEscape)
+  escapeRef.current = onEscape
   const wideRef = useRef(wide)
   wideRef.current = wide
   const lastRectRef = useRef<{ left: number; top: number; width: number; height: number } | null>(null)
@@ -757,6 +761,7 @@ export function Sheet({ title, onClose, children, wide = false }: {
         // Keep `<dialog>` open during React's synchronous unmount so Escape plays the exact same
         // zero-flash exit animation as clicking the close button.
         event.preventDefault()
+        if (escapeRef.current?.() === true) return
         closeRef.current()
       }}
       onPointerDown={(event) => {
@@ -819,7 +824,11 @@ export function Sheet({ title, onClose, children, wide = false }: {
         if (event.key !== 'Escape') return
         // The browser closes the dialog; the page behind must not also act on this Escape.
         event.stopPropagation()
-        if (typeof ref.current?.showModal !== 'function') onClose()
+        if (typeof ref.current?.showModal !== 'function') {
+          if (event.repeat) return
+          if (escapeRef.current?.() === true) return
+          onClose()
+        }
       }}
     >
       <header className="sheet-head">

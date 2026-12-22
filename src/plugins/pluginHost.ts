@@ -29,6 +29,7 @@ import type {
   PluginDockActionContribution,
   PluginDockSlotState,
   PluginEventPayload,
+  PluginFollowingProviderContribution,
   PluginFrontendContext,
   PluginFrontendModule,
   PluginRuntimeSnapshot,
@@ -65,6 +66,13 @@ export interface RegisteredSimpleSlot {
   readonly contribution: PluginSimpleSlotContribution
 }
 
+export interface RegisteredFollowingProvider {
+  readonly pluginId: string
+  readonly generation: number
+  readonly key: string
+  readonly contribution: PluginFollowingProviderContribution
+}
+
 export interface PluginHostViewSnapshot {
   readonly runtime: PluginRuntimeSnapshot
   readonly frontendErrors: Readonly<Record<string, string>>
@@ -74,6 +82,7 @@ export interface PluginHostViewSnapshot {
   readonly playerDockActions: readonly RegisteredPlayerDockAction[]
   readonly chatHeaderActions: readonly RegisteredSimpleSlot[]
   readonly playerOverlays: readonly RegisteredSimpleSlot[]
+  readonly followingProviders: readonly RegisteredFollowingProvider[]
   readonly version: number
 }
 
@@ -110,6 +119,7 @@ export class RendererPluginHost {
   private playerDockActions: RegisteredPlayerDockAction[] = []
   private chatHeaderActions: RegisteredSimpleSlot[] = []
   private playerOverlays: RegisteredSimpleSlot[] = []
+  private followingProviders: RegisteredFollowingProvider[] = []
 
   private version = 0
   private cachedSnapshot: PluginHostViewSnapshot | null = null
@@ -169,6 +179,7 @@ export class RendererPluginHost {
         playerDockActions: [...this.playerDockActions].sort((a, b) => (a.contribution.order ?? 100) - (b.contribution.order ?? 100)),
         chatHeaderActions: [...this.chatHeaderActions].sort((a, b) => (a.contribution.order ?? 100) - (b.contribution.order ?? 100)),
         playerOverlays: [...this.playerOverlays].sort((a, b) => (a.contribution.order ?? 100) - (b.contribution.order ?? 100)),
+        followingProviders: [...this.followingProviders].sort((a, b) => (a.contribution.order ?? 100) - (b.contribution.order ?? 100)),
         version: this.version,
       }
     }
@@ -183,6 +194,15 @@ export class RendererPluginHost {
         if (plugin.enabled && plugin.status !== 'error' && (plugin.hasFrontend || plugin.styles.length > 0)) {
           desired.set(plugin.id, plugin)
         }
+      }
+    }
+
+    // Revoke in-flight loads for disabled, removed, or superseded plugins before checking mounted ones.
+    for (const [id, gen] of [...this.loadingGen.entries()]) {
+      const target = desired.get(id)
+      if (!target || target.generation !== gen) {
+        this.loadingGen.delete(id)
+        if (!target) this.reloading.delete(id)
       }
     }
 
@@ -235,6 +255,8 @@ export class RendererPluginHost {
 
     const styleLinks: HTMLLinkElement[] = []
     const disposers: Array<() => void> = []
+    const stagedCommits: Array<() => void> = []
+    const activationState = { active: true, committed: false }
 
     const mountStyles = () => {
       if (typeof document === 'undefined' || !document.head) return
@@ -250,6 +272,8 @@ export class RendererPluginHost {
     }
 
     const cleanupPartial = () => {
+      activationState.active = false
+      stagedCommits.length = 0
       for (const dispose of disposers.splice(0)) {
         try { dispose() } catch { /* Ignore cleanup errors. */ }
       }
@@ -281,7 +305,7 @@ export class RendererPluginHost {
       }
 
       mountStyles()
-      const ctx = this.createFrontendContext(plugin, disposers)
+      const ctx = this.createFrontendContext(plugin, disposers, stagedCommits, activationState)
       await mod.activate(ctx)
 
       if (this.loadingGen.get(id) !== generation || this.runtime.safeMode) {
@@ -291,11 +315,14 @@ export class RendererPluginHost {
       }
 
       this.mounted.set(id, { pluginId: id, generation, module: mod, disposers, styleLinks })
+      activationState.committed = true
+      for (const commit of stagedCommits.splice(0)) commit()
       this.reloading.delete(id)
       this.notify()
     } catch (error) {
       cleanupPartial()
       if (this.loadingGen.get(id) === generation) {
+        this.loadingGen.delete(id)
         this.frontendErrors.set(id, error instanceof Error ? error.message : String(error))
         this.reloading.delete(id)
         this.notify()
@@ -320,24 +347,54 @@ export class RendererPluginHost {
     this.eventListeners.delete(pluginId)
   }
 
-  private createFrontendContext(plugin: PluginSummary, disposers: Array<() => void>): PluginFrontendContext {
+  private isGenerationLive(pluginId: string, generation: number, committed: boolean): boolean {
+    if (this.runtime.safeMode) return false
+    if (committed) return this.mounted.get(pluginId)?.generation === generation
+    return this.loadingGen.get(pluginId) === generation
+  }
+
+  private createFrontendContext(
+    plugin: PluginSummary,
+    disposers: Array<() => void>,
+    stagedCommits: Array<() => void>,
+    activationState: { active: boolean; committed: boolean },
+  ): PluginFrontendContext {
     const { id: pluginId, version, generation } = plugin
 
     const register = <T extends { pluginId: string; key: string }>(
       getList: () => T[],
       setList: (next: T[]) => void,
       item: T,
+      stageUntilCommitted = false,
     ): (() => void) => {
-      const next = getList().filter(existing => existing.key !== item.key)
-      next.push(item)
-      setList(next)
-      this.notify()
+      if (!activationState.active || !this.isGenerationLive(pluginId, generation, activationState.committed)) {
+        return () => {}
+      }
       let active = true
+      let inserted = false
+      const commit = () => {
+        if (!active || !activationState.active || !this.isGenerationLive(pluginId, generation, activationState.committed)) {
+          return
+        }
+        const next = getList().filter(existing => existing.key !== item.key)
+        next.push(item)
+        setList(next)
+        inserted = true
+      }
+      if (stageUntilCommitted && !activationState.committed) {
+        stagedCommits.push(commit)
+      } else {
+        commit()
+        if (inserted) this.notify()
+      }
       const release = () => {
         if (!active) return
         active = false
-        setList(getList().filter(existing => existing !== item))
-        this.notify()
+        if (inserted) {
+          inserted = false
+          setList(getList().filter(existing => existing !== item))
+          this.notify()
+        }
       }
       disposers.push(release)
       return release
@@ -443,6 +500,12 @@ export class RendererPluginHost {
           () => this.playerOverlays,
           (next) => { this.playerOverlays = next },
           { pluginId, generation, key: `${pluginId}:${contribution.id}`, contribution },
+        ),
+        registerFollowingProvider: (contribution) => register(
+          () => this.followingProviders,
+          (next) => { this.followingProviders = next },
+          { pluginId, generation, key: `${pluginId}:${contribution.id}`, contribution },
+          true,
         ),
       },
       ui,

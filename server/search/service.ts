@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto'
-import type { NetworkContext } from '../networkPolicy'
+import { networkContext, type NetworkContext } from '../networkPolicy'
 import type { Resolver } from '../safeFetch'
 import { SearchImageStore } from './imageStore'
 import {
@@ -101,7 +101,9 @@ export class LiveSearchService {
     this.images = options.images ?? new SearchImageStore({
       fetchImpl: options.fetchImpl,
       resolve: options.resolve,
-      networkFor: options.networkFor,
+      networkFor: options.networkFor
+        ? platform => (platform === 'douyin' ? networkContext('douyin') : options.networkFor!(platform))
+        : undefined,
     })
     this.now = options.now ?? Date.now
     this.cacheTtlMs = options.cacheTtlMs ?? CACHE_TTL_MS

@@ -29,6 +29,11 @@ export const ERROR_TEXT = {
   'plugin-error': '插件执行失败，请查看插件日志',
   'invalid-manifest': '插件清单 plugin.json 无效或版本不兼容',
   'invalid-archive': '插件包格式无效或已损坏',
+  'following-login-required': '请先登录该平台账号后再读取关注列表',
+  'following-scope-untrusted': '当前虎牙账号缺少 Cookie 作用域信息，请使用应用内登录，或通过浏览器数据库及包含完整作用域的 Cookie 文件重新导入',
+  'following-unavailable': '暂时无法读取该平台的关注列表，请稍后重试',
+  'following-invalid-data': '平台返回的关注列表格式异常或暂不可用',
+  'following-rate-limited': '平台请求过于频繁，请稍后再试',
 } as const
 
 export type FeatureErrorCode = keyof typeof ERROR_TEXT

@@ -1343,7 +1343,10 @@ export class LoginManager {
     if (this.operations.has(platform) || this.loggingOut.has(platform)) return Promise.reject(new LoginError('login-busy'))
     this.revisions[platform]++
     this.identityRetryAt.delete(platform)
-    if (platform === 'youtube') this.options.youtubeRotator?.abortAndReset()
+    if (platform === 'youtube') {
+      this.cancelYoutubeCookieWaiters()
+      this.options.youtubeRotator?.abortAndReset()
+    }
     const revision = this.revisions[platform]
     const controller = new AbortController()
     const promise = (async () => {
@@ -1460,16 +1463,19 @@ export class LoginManager {
     return promise
   }
 
-  async loginStatus(): Promise<LoginStatus> {
-    await this.backfillIdentities()
+  async localLoginStatus(): Promise<LoginStatus> {
     try {
       const status = await this.store.status()
-      // Legacy YouTube files predate Fy1Sync-Login-Source: only browser imports recorded an account header.
       if (status.youtube.loggedIn && !status.youtube.loginSource) {
         status.youtube = { ...status.youtube, loginSource: status.youtube.nickname ? 'browser-import' : 'official' }
       }
       return status
     } catch (error) { throw new LoginError('cookie-storage-failed', undefined, error) }
+  }
+
+  async loginStatus(): Promise<LoginStatus> {
+    await this.backfillIdentities()
+    return this.localLoginStatus()
   }
 
   private seconds(): number { return this.options.now?.() ?? Date.now() / 1000 }
@@ -1538,7 +1544,10 @@ export class LoginManager {
     this.identityRetryAt.set(platform, this.isIdentityComplete(platform, safeIdentity) ? Infinity : this.seconds() + IDENTITY_RETRY_SECONDS)
     const revision = ++this.revisions[platform]
     const persistKeepalive = platform === 'youtube' && youtubeKeepalive === true ? true : undefined
-    if (platform === 'youtube') this.options.youtubeRotator?.abortAndReset()
+    if (platform === 'youtube') {
+      this.cancelYoutubeCookieWaiters()
+      this.options.youtubeRotator?.abortAndReset()
+    }
     const controller = new AbortController()
     const abort = () => controller.abort()
     signal?.addEventListener('abort', abort, { once: true })
@@ -1582,6 +1591,7 @@ export class LoginManager {
           if (persistKeepalive) this.options.youtubeRotator?.resetState(true)
           else this.options.youtubeRotator?.abortAndReset()
         }
+        this.revisions[platform]++
         return result
       } catch (error) {
         throw new LoginError(controller.signal.aborted || !current() ? 'login-cancelled' : 'cookie-storage-failed', platform, error)
@@ -1598,6 +1608,11 @@ export class LoginManager {
   savedUserId(platform: CookieHeaderPlatform): Promise<string | undefined> { return this.store.savedUserId(platform) }
 
   credentialRevision(platform: LoginPlatform): number { return this.store.credentialRevision(platform) }
+
+  /** Combined revision reflecting login/import/logout transitions and persisted credential writes. */
+  readRevision(platform: LoginPlatform): string {
+    return `${this.revisions[platform]}:${this.store.credentialRevision(platform)}`
+  }
 
   async readHuyaSendCredentials(): Promise<import('./cookies').HuyaSendCredentialSnapshot> {
     if (this.disposed || this.loggingOut.has('huya')) {
@@ -1722,6 +1737,29 @@ export class LoginManager {
     )
   }
 
+  async withYoutubeReadOnlyCookies<T>(
+    callback: (
+      cookies: BrowserCookie[],
+      controls: { hasPendingWaiters(): boolean; signal: AbortSignal },
+    ) => Promise<T>,
+    signal?: AbortSignal,
+  ): Promise<T> {
+    if (this.disposed || this.loginInProgress('youtube')) throw new LoginError('login-cancelled')
+    const revision = this.revisions.youtube
+    const lifecycleSignal = this.youtubeWaitAbort.signal
+    const current = () => !this.disposed && !this.loginInProgress('youtube') && revision === this.revisions.youtube
+    const combinedSignal = signal ? AbortSignal.any([signal, lifecycleSignal]) : lifecycleSignal
+    try {
+      return await this.store.withYoutubeReadOnlyCookies(async (cookies, controls) => {
+        if (!current()) throw new LoginError('login-cancelled')
+        return callback(cookies, { hasPendingWaiters: controls.hasPendingWaiters, signal: combinedSignal })
+      }, current, combinedSignal)
+    } catch (error) {
+      if (!current()) throw new LoginError('login-cancelled')
+      throw error
+    }
+  }
+
   async withTemporaryCookies<T>(platform: 'youtube', callback: (file?: string, controls?: TemporaryCookieControls) => Promise<T>, signal?: AbortSignal): Promise<T> {
     if (this.disposed || this.loggingOut.has(platform)) throw new LoginError('login-cancelled')
     const revision = this.revisions[platform]
@@ -1781,7 +1819,10 @@ export class LoginManager {
       }
       try { this.store.logout(platform) } catch (error) { throw new LoginError('cookie-storage-failed', platform, error) }
       if (signingError) throw new LoginError('cookie-storage-failed',platform,signingError)
-    } finally { this.loggingOut.delete(platform) }
+    } finally {
+      this.loggingOut.delete(platform)
+      this.revisions[platform]++
+    }
   }
 
   async dispose(): Promise<void> {

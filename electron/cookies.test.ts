@@ -1872,4 +1872,66 @@ describe('display identity of a saved login', () => {
     fs.writeFileSync(filePath, '# Netscape HTTP Cookie File\n# Fy1Sync-Youtube-Keepalive\t2\n.youtube.com\tTRUE\t/\tTRUE\t0\tSAPISID\tx\n', 'utf8')
     await expect(manager.status()).rejects.toThrow('账号数据读写失败，未返回任何 cookie 数据')
   })
+
+  it('allows Douyin cookieHeader strictly on /webcast/web/feed/follow/ and rejects other webcast paths', async () => {
+    const manager = store()
+    manager.write('douyin', [
+      cookie({ domain: '.douyin.com', name: 'sessionid', value: 'dy-sess-ok' }),
+      cookie({ domain: '.douyin.com', name: 'ttwid', value: 'dy-ttwid' }),
+    ])
+    const allowed = await manager.cookieHeader('douyin', 'https://live.douyin.com/webcast/web/feed/follow/?aid=6383')
+    expect(allowed).toContain('sessionid=dy-sess-ok')
+    await expect(manager.cookieHeader('douyin', 'https://live.douyin.com/webcast/web/feed/other/'))
+      .rejects.toThrow('账号数据读写失败')
+  })
+
+  it('serializes withYoutubeReadOnlyCookies on the YouTube queue, reports pending waiters, supports abort, and never writes disk', async () => {
+    const manager = store()
+    manager.write('youtube', [
+      cookie({ name: 'LOGIN_INFO', value: 'ro-login', httpOnly: true, expirationDate: now + 600 }),
+      cookie({ name: 'SAPISID', value: 'ro-sapisid', expirationDate: now + 600 }),
+    ], undefined, 'official')
+    const filePath = path.join(root, LOGIN_COOKIES_DIR, 'youtube.txt')
+    const beforeDisk = fs.readFileSync(filePath, 'utf8')
+
+    let releaseReadOnly!: () => void
+    const hold = new Promise<void>(resolve => { releaseReadOnly = resolve })
+    const events: string[] = []
+    let sawWaiterBefore = false
+    let sawWaiterAfter = false
+
+    const readOnly = manager.withYoutubeReadOnlyCookies(async (cookies, controls) => {
+      events.push('ro:start')
+      sawWaiterBefore = controls.hasPendingWaiters()
+      // Mutating the in-memory copy must never affect disk.
+      cookies.splice(0, cookies.length)
+      await hold
+      sawWaiterAfter = controls.hasPendingWaiters()
+      events.push('ro:end')
+      return 'done'
+    })
+    await vi.waitFor(() => expect(events).toEqual(['ro:start']))
+    expect(sawWaiterBefore).toBe(false)
+
+    // Queue a playback temporary cookie consumer AND an aborted read-only waiter behind it.
+    const abortCtrl = new AbortController()
+    const abortedWaiter = manager.withYoutubeReadOnlyCookies(async () => 'never', () => true, abortCtrl.signal)
+    const abortedExpect = expect(abortedWaiter).rejects.toMatchObject({ name: 'AbortError' })
+    abortCtrl.abort()
+    await abortedExpect
+
+    const playback = manager.withTemporaryCookies('youtube', async file => {
+      events.push('playback:start')
+      expect(fs.readFileSync(file!, 'utf8')).toContain('ro-login')
+      return 'played'
+    })
+    // Yield a microtask so playback increments youtubeCookieQueueDepth.
+    await Promise.resolve()
+    releaseReadOnly()
+
+    expect(await Promise.all([readOnly, playback])).toEqual(['done', 'played'])
+    expect(sawWaiterAfter).toBe(true)
+    expect(events).toEqual(['ro:start', 'ro:end', 'playback:start'])
+    expect(fs.readFileSync(filePath, 'utf8')).toBe(beforeDisk)
+  })
 })

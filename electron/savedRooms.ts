@@ -4,7 +4,8 @@ import { hasExplicitDirectHeaders, validateDirectHeaders } from '../src/core/dir
 import { parseSourceInput } from '../src/core/mediaSources'
 import { parseDouyinInput } from '../src/core/douyinInput'
 import { isRtmpScheme } from '../src/core/rtmpUrl'
-import type { SavedRoom, SavedRoomMetadata, SaveRoomInput } from './featureContracts'
+import type { ImportSavedRoomsResult, SavedRoom, SavedRoomMetadata, SaveRoomInput } from './featureContracts'
+import { isFollowingPlatform, type FollowingPlatform } from '../server/following/types'
 import { savedRoomCanonicalKey, savedRoomInput, savedRoomKey } from '../src/core/savedRoomIdentity'
 import { PrivateJsonStore } from './privateJsonStore'
 
@@ -57,6 +58,65 @@ function fields(raw: unknown, allowed: readonly string[]): Record<string, unknow
     }
     return result
   } catch { throw new SavedRoomsError('invalid-arguments') }
+}
+
+const MAX_IMPORT_ITEMS = 200
+const YOUTUBE_CHANNEL_PATH_RE = /^\/channel\/(UC[A-Za-z0-9_-]{22})(?:\/live)?$/
+const YOUTUBE_HANDLE_PATH_RE = /^\/(@[^/?#\s]{1,100})(?:\/live)?$/
+
+function canonicalImportSource(platform: FollowingPlatform, rawInput: string): string | null {
+  const trimmed = rawInput.trim()
+  if (!trimmed || trimmed.length > 500 || /[\x00-\x1f\x7f-\x9f\u2028\u2029]/.test(trimmed)) return null
+  if (/^(?:[\\/]|\.{1,2}[\\/]|~[\\/]|[a-z]:[\\/])/i.test(trimmed)) return null
+  if (/^[a-z][a-z0-9+.-]*:/i.test(trimmed)) {
+    if (!/^https:\/\//i.test(trimmed)) return null
+    let parsedUrl: URL
+    try { parsedUrl = new URL(trimmed) } catch { return null }
+    if (parsedUrl.protocol !== 'https:' || parsedUrl.username || parsedUrl.password || parsedUrl.port
+      || parsedUrl.search || parsedUrl.hash) {
+      return null
+    }
+  }
+  if (platform === 'douyin') {
+    const selected = parseDouyinInput(trimmed.replace(/^(?:douyin|抖音)\s*[:：]?\s*/i, ''))
+    if (!selected) return null
+    const parsed = parseSourceInput(selected.url)
+    return parsed.ok && parsed.platform === 'douyin' ? selected.url : null
+  }
+  if (platform === 'youtube') {
+    let url: URL
+    try { url = new URL(trimmed) } catch { return null }
+    const host = url.hostname.toLowerCase()
+    if (url.protocol !== 'https:' || !['www.youtube.com', 'youtube.com'].includes(host)
+      || url.username || url.password || url.port || url.search || url.hash) {
+      return null
+    }
+    const cleanPath = url.pathname.replace(/\/+$/, '')
+    const channelMatch = YOUTUBE_CHANNEL_PATH_RE.exec(cleanPath)
+    const handleMatch = channelMatch ? null : YOUTUBE_HANDLE_PATH_RE.exec(cleanPath)
+    const canonical = channelMatch
+      ? `https://www.youtube.com/channel/${channelMatch[1]}/live`
+      : handleMatch
+        ? `https://www.youtube.com/${handleMatch[1]}/live`
+        : null
+    if (!canonical) return null
+    const parsed = parseSourceInput(canonical)
+    return parsed.ok && parsed.platform === 'youtube' ? canonical : null
+  }
+  const normalized = savedRoomInput(platform, trimmed)
+  const parsed = parseSourceInput(normalized)
+  if (!parsed.ok || parsed.platform !== platform || !parsed.channel) return null
+  if (platform === 'douyu' && /^[1-9]\d{0,11}$/.test(parsed.channel)) return `https://www.douyu.com/${parsed.channel}`
+  if (platform === 'bilibili' && /^[1-9]\d{0,11}$/.test(parsed.channel)) return `https://live.bilibili.com/${parsed.channel}`
+  if (platform === 'huya' && /^[A-Za-z0-9_-]{1,64}$/.test(parsed.channel)) return `https://www.huya.com/${parsed.channel}`
+  if (platform === 'twitch' && /^[a-zA-Z0-9_]{3,25}$/.test(parsed.channel)) return `https://www.twitch.tv/${parsed.channel.toLowerCase()}`
+  return null
+}
+
+function cleanImportLabel(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null
+  const cleaned = raw.replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029]/g, '').trim().slice(0, 100)
+  return cleaned || null
 }
 
 function content(raw: unknown, options: { stripLegacyRtmpHeaders?: boolean } = {}): SaveRoomInput {
@@ -297,6 +357,115 @@ export class SavedRoomsStore {
     // Newly saved rooms appear at the top while preserving any custom order for existing entries.
     this.persist([room, ...this.rooms], this.customOrder)
     return { ...room }
+  }
+
+  /**
+   * Batch-import canonical platform rooms for one target role in a single persistence step.
+   * Deduplicates strictly per `(role, platform, key/canonicalKey)` matching `save()` and `recordAttempt()`,
+   * validates and deduplicates before allocating remaining `MAX_SAVED_ROOMS` capacity, and skips disk I/O
+   * when nothing new is added.
+   */
+  saveMany(raw: unknown): ImportSavedRoomsResult {
+    const envelope = fields(raw, ['role', 'notify', 'items'])
+    if ((envelope.role !== 'official' && envelope.role !== 'commentary')
+      || (envelope.notify !== undefined && typeof envelope.notify !== 'boolean')
+      || utilTypes.isProxy(envelope.items)
+      || !Array.isArray(envelope.items)
+      || envelope.items.length === 0
+      || envelope.items.length > MAX_IMPORT_ITEMS
+      || Object.getPrototypeOf(envelope.items) !== Array.prototype
+      || Reflect.ownKeys(envelope.items).length !== envelope.items.length + 1) {
+      throw new SavedRoomsError('invalid-arguments')
+    }
+    const role = envelope.role
+    const enableNotify = envelope.notify === true
+
+    const existingKeys = new Set<string>()
+    for (const room of this.rooms) {
+      if (room.role !== role) continue
+      existingKeys.add(`${room.platform}\0${savedRoomKey(room.platform, room.input)}`)
+      existingKeys.add(`${room.platform}\0${savedRoomCanonicalKey(room)}`)
+    }
+
+    const validCandidates: Array<{ platform: FollowingPlatform; input: string; label: string }> = []
+    let skippedExistingCount = 0
+    let invalidCount = 0
+    for (let index = 0; index < envelope.items.length; index++) {
+      const descriptor = Object.getOwnPropertyDescriptor(envelope.items, String(index))
+      if (!descriptor || !('value' in descriptor)) {
+        throw new SavedRoomsError('invalid-arguments')
+      }
+      let item: Record<string, unknown>
+      try {
+        item = fields(descriptor.value, ['platform', 'input', 'label'])
+      } catch {
+        invalidCount++
+        continue
+      }
+      if (!isFollowingPlatform(item.platform) || typeof item.input !== 'string') {
+        invalidCount++
+        continue
+      }
+      const canonical = canonicalImportSource(item.platform, item.input)
+      const label = cleanImportLabel(item.label)
+      if (!canonical || !label) {
+        invalidCount++
+        continue
+      }
+      const key = `${item.platform}\0${savedRoomKey(item.platform, canonical)}`
+      if (existingKeys.has(key)) {
+        skippedExistingCount++
+        continue
+      }
+      existingKeys.add(key)
+      validCandidates.push({ platform: item.platform, input: canonical, label })
+    }
+
+    const remainingCapacity = Math.max(0, MAX_SAVED_ROOMS - this.rooms.length)
+    const toAdd = validCandidates.slice(0, remainingCapacity)
+    const skippedLimitCount = Math.max(0, validCandidates.length - toAdd.length)
+
+    if (toAdd.length === 0) {
+      return {
+        addedCount: 0,
+        skippedExistingCount,
+        skippedLimitCount,
+        invalidCount,
+      }
+    }
+
+    const savedAt = this.now()
+    if (!Number.isSafeInteger(savedAt) || savedAt < 0) {
+      throw new SavedRoomsError('invalid-arguments')
+    }
+    const usedIds = new Set(this.rooms.map(room => room.id))
+    const addedRooms: SavedRoom[] = []
+    for (const candidate of toAdd) {
+      const id = this.id()
+      if (!text(id, 160) || usedIds.has(id)) {
+        throw new SavedRoomsError('invalid-arguments')
+      }
+      usedIds.add(id)
+      const room: SavedRoom = {
+        role,
+        platform: candidate.platform,
+        input: candidate.input,
+        label: candidate.label,
+        id,
+        savedAt,
+        ...(enableNotify ? { notify: true } : {}),
+      }
+      addedRooms.push(room)
+    }
+
+    // Prepend the newly imported batch in input order while preserving existing custom order.
+    this.persist([...addedRooms, ...this.rooms], this.customOrder)
+    return {
+      addedCount: addedRooms.length,
+      skippedExistingCount,
+      skippedLimitCount,
+      invalidCount,
+    }
   }
 
   setNotify(input: unknown): SavedRoom {

@@ -333,6 +333,60 @@ export interface PluginSimpleSlotContribution {
   render(props: { readonly player: PluginPlayerContext }): unknown
 }
 
+export type PluginFollowedChannelStatus = 'live' | 'offline' | 'replay' | 'unknown'
+export type PluginFollowingCoverage = 'all-pages' | 'partial'
+export type PluginFollowingFeedScope = 'all' | 'live-only'
+
+export interface PluginFollowedChannel {
+  readonly id: string
+  readonly platform: string
+  readonly input: string
+  readonly roomId: string
+  readonly nickname: string
+  readonly title: string
+  readonly avatarUrl?: string | null
+  readonly status: PluginFollowedChannelStatus
+  readonly startedAt?: number | null
+  readonly popularity?: number | null
+  readonly area?: string
+  readonly url?: string
+}
+
+export interface PluginFollowingAccountOption {
+  readonly id: string
+  readonly label: string
+  readonly loggedIn: boolean
+  readonly active?: boolean
+}
+
+export interface PluginFollowedListResult {
+  readonly providerId: string
+  readonly platform: string
+  readonly accountId?: string
+  readonly checkedAt: number
+  readonly coverage: PluginFollowingCoverage
+  readonly feedScope?: PluginFollowingFeedScope
+  readonly channels: readonly PluginFollowedChannel[]
+  readonly notice?: string | null
+}
+
+export interface PluginFollowingProviderContribution {
+  readonly id: string
+  readonly platform: string
+  readonly label: string
+  readonly order?: number
+  /** When true, explicitly requests taking over the built-in following source for this platform. */
+  readonly replacesBuiltin?: boolean
+  readonly loginTarget?: PluginSettingsOpenTarget
+  getAccounts?(): Promise<readonly PluginFollowingAccountOption[]> | readonly PluginFollowingAccountOption[]
+  isLoggedIn?(): Promise<boolean> | boolean
+  readFollowing(options: {
+    readonly accountId?: string
+    readonly refresh?: boolean
+    readonly signal?: AbortSignal
+  }): Promise<PluginFollowedListResult>
+}
+
 export interface PluginFrontendContext {
   readonly pluginId: string
   readonly version: string
@@ -345,6 +399,7 @@ export interface PluginFrontendContext {
     registerPlayerDockAction(contrib: PluginDockActionContribution): () => void
     registerChatHeaderAction(contrib: PluginSimpleSlotContribution): () => void
     registerPlayerOverlay(contrib: PluginSimpleSlotContribution): () => void
+    registerFollowingProvider(contrib: PluginFollowingProviderContribution): () => void
   }
   /** Shared native host UI primitives and hooks so plugins look and feel 100% native. */
   readonly ui: Record<string, unknown>

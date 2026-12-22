@@ -5,8 +5,8 @@
  */
 
 import { useEffect, useState } from 'react'
-import { apiClient } from '../app/apiClient'
-import type { SavedRoom, SavedRoomLiveEvent } from '../../electron/featureContracts'
+import { apiClient, type ApiResult } from '../app/apiClient'
+import type { ImportSavedRoomsInput, ImportSavedRoomsResult, SavedRoom, SavedRoomLiveEvent } from '../../electron/featureContracts'
 import type { MediaDescriptor, SourceRole } from '../core/types'
 import { sourceTitle } from './sources'
 import { savedRoomCanonicalKey, savedRoomKey } from '../core/savedRoomIdentity'
@@ -181,6 +181,16 @@ export async function addSavedRoom(input: import('../../electron/featureContract
   pendingOrder = null
   publish(upsertRoom(rooms, result.value))
   return null
+}
+
+export async function importSavedRooms(input: ImportSavedRoomsInput): Promise<ApiResult<ImportSavedRoomsResult>> {
+  const result = await apiClient.feature('importSavedRooms', input)
+  if (result.ok && result.value.addedCount > 0) {
+    orderGeneration++
+    pendingOrder = null
+    if (rooms === null) void load()
+  }
+  return result
 }
 
 export async function refreshSavedRooms(id?: string): Promise<string | null> {

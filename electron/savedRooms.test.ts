@@ -175,7 +175,8 @@ describe('saved room storage', () => {
 
   it('registers all public methods in the IPC whitelist', () => {
     expect(FEATURE_METHODS).toEqual(expect.arrayContaining([
-      'listSavedRooms', 'saveRoom', 'setSavedRoomNotify', 'setSavedRoomSystemNotice', 'setSavedRoomsPanelOpen', 'removeSavedRoom', 'reorderSavedRooms', 'refreshSavedRooms',
+      'listSavedRooms', 'saveRoom', 'importSavedRooms', 'listFollowingSources', 'readFollowingChannels', 'cancelFollowingRead',
+      'setSavedRoomNotify', 'setSavedRoomSystemNotice', 'setSavedRoomsPanelOpen', 'removeSavedRoom', 'reorderSavedRooms', 'refreshSavedRooms',
     ]))
   })
 
@@ -708,5 +709,113 @@ describe('saved room validation', () => {
     expect(loaded).toHaveLength(2)
     expect(loaded.find(room => room.id === 'rtmp-legacy')?.headers).toBeUndefined()
     expect(loaded.find(room => room.id === 'http-direct')?.headers).toEqual({ Referer: 'https://cdn.example.com/' })
+  })
+})
+
+describe('batch following import (saveMany)', () => {
+  it('deduplicates per role and canonical alias, allows cross-role imports, and preserves input and custom order across restarts', () => {
+    let time = 5000
+    const f = fixture({ now: () => time })
+    const existing = f.store.save({ role: 'official', platform: 'douyu', input: '6657', label: '老收藏' })
+    f.store.recordAttempt(existing.id, 5001, {
+      roomId: '6979222', url: 'https://www.douyu.com/6979222', nickname: '主播', title: '标题',
+      avatarUrl: null, coverUrl: null, status: 'offline', lastStartedAt: null, startTimeSource: null, collectedAt: 5001,
+    })
+    const second = f.store.save({ role: 'official', platform: 'bilibili', input: 'https://live.bilibili.com/100', label: 'B站老收藏' })
+    f.store.reorder({ ids: [existing.id, second.id] })
+
+    time = 6000
+    const res = f.store.saveMany({
+      role: 'official',
+      notify: true,
+      items: [
+        { platform: 'douyu', input: 'https://www.douyu.com/6979222', label: '别名重复' },
+        { platform: 'huya', input: 'https://www.huya.com/9901', label: '虎牙甲' },
+        { platform: 'huya', input: 'https://www.huya.com/9901', label: '批内重复' },
+        { platform: 'twitch', input: 'https://www.twitch.tv/ESL_CS', label: 'ESL' },
+        { platform: 'youtube', input: 'https://www.youtube.com/channel/UC1234567890123456789012/live', label: 'YT频道' },
+        { platform: 'douyin', input: 'https://live.douyin.com/778899?bad=1', label: '带查询串无效' },
+        { platform: 'direct' as never, input: 'https://cdn.example.com/a.m3u8', label: '禁止直链' },
+      ],
+    })
+    expect(res).toEqual({ addedCount: 3, skippedExistingCount: 2, skippedLimitCount: 0, invalidCount: 2 })
+    expect(res.addedCount + res.skippedExistingCount + res.skippedLimitCount + res.invalidCount).toBe(7)
+
+    const listed = f.store.list()
+    expect(listed.map(r => r.label)).toEqual(['虎牙甲', 'ESL', 'YT频道', '老收藏', 'B站老收藏'])
+    // Existing room keeps its original label and notify flag; newly added batch shares single savedAt and notify=true.
+    expect(listed[0]).toMatchObject({ savedAt: 6000, notify: true, input: 'https://www.huya.com/9901' })
+    expect(listed[1]).toMatchObject({ savedAt: 6000, notify: true, input: 'https://www.twitch.tv/esl_cs' })
+    expect(listed[2]).toMatchObject({ savedAt: 6000, notify: true, input: 'https://www.youtube.com/channel/UC1234567890123456789012/live' })
+    expect(listed[3]).toMatchObject({ id: existing.id, label: '老收藏' })
+    expect(listed[3]!.notify).toBeUndefined()
+
+    // Restart preserves exact prepended batch order + prior custom order + notifications.
+    expect(f.create().list().map(r => [r.label, r.notify ?? false])).toEqual([
+      ['虎牙甲', true], ['ESL', true], ['YT频道', true], ['老收藏', false], ['B站老收藏', false],
+    ])
+
+    // Cross-role import for the same Douyu room is allowed independently.
+    const crossRole = f.store.saveMany({
+      role: 'commentary',
+      notify: false,
+      items: [{ platform: 'douyu', input: 'https://www.douyu.com/6979222', label: '解说版' }],
+    })
+    expect(crossRole).toEqual({ addedCount: 1, skippedExistingCount: 0, skippedLimitCount: 0, invalidCount: 0 })
+  })
+
+  it('validates and deduplicates before enforcing the 100-room cap, skips disk writes on zero additions, and rolls back on failure', () => {
+    let persisted: SavedRoomsStorage | undefined
+    const save = vi.fn((next: SavedRoomsStorage) => { persisted = structuredClone(next) })
+    const f = fixture({ store: { load: () => structuredClone(persisted), save } })
+    for (let i = 1; i <= 99; i++) {
+      f.store.save({ role: 'official', platform: 'douyu', input: String(i), label: `房间${i}` })
+    }
+    save.mockClear()
+
+    // 1 existing + 1 invalid + 2 new valid -> only 1 slot left -> 1 added, 1 limit skipped, 1 existing, 1 invalid.
+    const res = f.store.saveMany({
+      role: 'official',
+      items: [
+        { platform: 'douyu', input: 'https://www.douyu.com/1', label: '已存在' },
+        { platform: 'douyu', input: 'https://user@www.douyu.com/200', label: '含凭据无效' },
+        { platform: 'douyu', input: 'https://www.douyu.com/100', label: '第100个' },
+        { platform: 'douyu', input: 'https://www.douyu.com/101', label: '超上限' },
+      ],
+    })
+    expect(res).toEqual({ addedCount: 1, skippedExistingCount: 1, skippedLimitCount: 1, invalidCount: 1 })
+    expect(save).toHaveBeenCalledTimes(1)
+    expect(f.store.list()).toHaveLength(100)
+
+    // Zero new additions must perform ZERO disk writes.
+    save.mockClear()
+    const noOp = f.store.saveMany({
+      role: 'official',
+      items: [
+        { platform: 'douyu', input: 'https://www.douyu.com/100', label: '重复' },
+        { platform: 'douyu', input: 'https://www.douyu.com/102', label: '超上限' },
+      ],
+    })
+    expect(noOp).toEqual({ addedCount: 0, skippedExistingCount: 1, skippedLimitCount: 1, invalidCount: 0 })
+    expect(save).not.toHaveBeenCalled()
+
+    // Storage failure rolls back cleanly.
+    const f2 = fixture({ store: { load: () => undefined, save: () => { throw new Error('disk full') } } })
+    expect(() => f2.store.saveMany({
+      role: 'official',
+      items: [{ platform: 'bilibili', input: 'https://live.bilibili.com/55', label: '失败回滚' }],
+    })).toThrow('直播间收藏保存失败')
+    expect(f2.store.list()).toEqual([])
+
+    // Rejects malformed top-level envelopes, sparse arrays, and accessors.
+    const sparse = new Array(2)
+    sparse[0] = { platform: 'douyu', input: 'https://www.douyu.com/1', label: 'a' }
+    const getterItems = [{ platform: 'douyu', input: 'https://www.douyu.com/1', label: 'a' }]
+    const getterSpy = vi.fn(() => ({ platform: 'douyu', input: 'https://www.douyu.com/2', label: 'b' }))
+    Object.defineProperty(getterItems, '1', { enumerable: true, get: getterSpy })
+    for (const bad of [null, {}, { role: 'official', items: [] }, { role: 'official', items: sparse }, { role: 'official', items: getterItems }]) {
+      expect(() => f2.store.saveMany(bad)).toThrow('收藏信息无效')
+    }
+    expect(getterSpy).not.toHaveBeenCalled()
   })
 })

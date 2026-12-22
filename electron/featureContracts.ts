@@ -30,7 +30,29 @@ import type {
   OpenFeedbackLogFolderResult,
 } from './feedbackContracts'
 import type { LiveSearchRequest, LiveSearchResponse } from '../server/search/types'
+import type {
+  FollowingListResult,
+  FollowingReadRequest,
+  FollowingSourceSummary,
+  ImportSavedRoomsInput,
+  ImportSavedRoomsResult,
+} from '../server/following/types'
 export type { Cs2Schedule, Cs2Match, Cs2Team, Cs2Stream, HuyaOfficialLookupInput, HuyaOfficialMatch, StreamTitle, StreamTitleInput } from '../server/esports/types'
+export type {
+  FollowedChannelItem,
+  FollowingAccountSummary,
+  FollowingChannelStatus,
+  FollowingCoverage,
+  FollowingFeedScope,
+  FollowingListResult,
+  FollowingPlatform,
+  FollowingReadRequest,
+  FollowingSourceSummary,
+  ImportSavedRoomCandidate,
+  ImportSavedRoomsInput,
+  ImportSavedRoomsResult,
+} from '../server/following/types'
+export { FOLLOWING_PLATFORMS, isFollowingPlatform } from '../server/following/types'
 export type {
   LiveSearchItem,
   LiveSearchPlatform,
@@ -97,6 +119,10 @@ export interface FeatureMethods extends BackendMethods, BilibiliLotteryMethods, 
   searchLiveRooms: { args: LiveSearchRequest; result: LiveSearchResponse }
   listSavedRooms: { args: undefined; result: SavedRoom[] }
   saveRoom: { args: SaveRoomInput; result: SavedRoom }
+  importSavedRooms: { args: ImportSavedRoomsInput; result: ImportSavedRoomsResult }
+  listFollowingSources: { args: undefined; result: FollowingSourceSummary[] }
+  readFollowingChannels: { args: FollowingReadRequest; result: FollowingListResult }
+  cancelFollowingRead: { args: { requestId: string }; result: { cancelled: boolean } }
   setSavedRoomNotify: { args: { id: string; notify: boolean }; result: SavedRoom }
   /** Whether a favourite going live also raises a system notification. The window keeps the choice and sends it on start. */
   setSavedRoomSystemNotice: { args: { enabled: boolean }; result: { enabled: boolean } }
@@ -174,7 +200,8 @@ export type FeatureMethod = keyof FeatureMethods
 export const FEATURE_METHODS = [
   ...BACKEND_METHODS,
   'getCs2Schedule', 'openLiquipediaVerification', 'refreshCs2ScheduleAfterVerification', 'getStreamTitles', 'setCs2ScheduleFocus', 'findHuyaOfficialStream', 'searchLiveRooms',
-  'listSavedRooms', 'saveRoom', 'setSavedRoomNotify', 'setSavedRoomSystemNotice', 'setSavedRoomsPanelOpen', 'removeSavedRoom', 'reorderSavedRooms', 'refreshSavedRooms',
+  'listSavedRooms', 'saveRoom', 'importSavedRooms', 'listFollowingSources', 'readFollowingChannels', 'cancelFollowingRead',
+  'setSavedRoomNotify', 'setSavedRoomSystemNotice', 'setSavedRoomsPanelOpen', 'removeSavedRoom', 'reorderSavedRooms', 'refreshSavedRooms',
   'activateDouyuRoom', 'getDanmakuFeatures', 'setDanmakuPreferences', 'setMessageAffixes',
   'queryDanmakuHistory', 'queryDanmakuFavorites', 'addDanmakuFavorite', 'updateDanmakuFavorite', 'removeDanmakuFavorite',
   'getDanmakuRate', 'getDanmakuUserDetails', 'openDanmakuHistory', 'getDouyuDelivery', 'getDouyuDanmakuColors', 'sendComposedDouyuMessage',

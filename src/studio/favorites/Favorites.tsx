@@ -22,6 +22,8 @@ import type { PlatformId, SourceRole } from '../../core/types'
 import { savedRoomTarget } from '../../core/savedRoomIdentity'
 import { DirectStreamFields } from '../DirectStreamFields'
 import { ReadError } from '../ReadError'
+import type { SettingsTarget } from '../SettingsSheet'
+import { ImportFollowingView } from './ImportFollowingView'
 import { canAnimateElement, EASE_EXIT, EASE_OUT, prefersReducedMotion, sanitizeExitGhostClone, supportsMotion } from '../motion'
 import './favorites.css'
 
@@ -141,7 +143,13 @@ export function RoomSummary({ room, showTimes = true }: { room: SavedRoom; showT
   </span>
 }
 
-export function Favorites({ onClose }: { onClose: () => void }): React.ReactNode {
+export function Favorites({
+  onClose,
+  onOpenSettings,
+}: {
+  onClose: () => void
+  onOpenSettings?: (target: SettingsTarget) => void
+}): React.ReactNode {
   const { rooms, error: loadError, loading, retry } = useSavedRoomsState()
   const loader = useSourceLoader()
   const session = useSession()
@@ -151,6 +159,7 @@ export function Favorites({ onClose }: { onClose: () => void }): React.ReactNode
     return () => setSavedRoomsPanelOpen(false)
   }, [])
 
+  const [view, setView] = useState<'list' | 'import'>('list')
   const [query, setQuery] = useState('')
   const [filter, setFilter] = useState('all')
   const [platform, setPlatform] = useState<FavoritePlatform>('douyu')
@@ -906,7 +915,18 @@ export function Favorites({ onClose }: { onClose: () => void }): React.ReactNode
     })
   }
 
-  return <Sheet title="收藏直播间" onClose={onClose} wide>
+  const handleSheetEscape = useCallback((): boolean => {
+    if (dragRef.current?.active) return true
+    if (view === 'import') {
+      const dialogEl = bodyRef.current?.closest('dialog') ?? null
+      setView('list')
+      armEscapeRepeatGuard(dialogEl)
+      return true
+    }
+    return false
+  }, [view, armEscapeRepeatGuard])
+
+  return <Sheet title={view === 'import' ? '导入关注直播间' : '收藏直播间'} onClose={onClose} onEscape={handleSheetEscape} wide>
     <div
       className="favorites-body"
       ref={bodyRef}
@@ -914,6 +934,17 @@ export function Favorites({ onClose }: { onClose: () => void }): React.ReactNode
         if (!dragRef.current?.active) captureVisibleCardBoxes()
       }}
     >
+      {view === 'import' ? (
+        <ImportFollowingView
+          rooms={rooms ?? []}
+          onBack={() => setView('list')}
+          onOpenSettings={onOpenSettings ? target => {
+            onClose()
+            onOpenSettings(target)
+          } : undefined}
+        />
+      ) : (
+        <>
       <form className="favorites-add" aria-label="收藏新直播间" onSubmit={event => {
         event.preventDefault()
         void run('add', async () => {
@@ -976,8 +1007,12 @@ export function Favorites({ onClose }: { onClose: () => void }): React.ReactNode
           {PLATFORMS.map(value => <option key={value} value={value}>{PLATFORM_LABEL[value]}</option>)}
         </select>
         <input aria-label="搜索收藏直播间" type="search" value={query} onChange={event => setQuery(event.target.value)} placeholder="搜索主播，标题或房间号" />
-        <button type="button" className="btn-quiet" disabled={!rooms?.some(item => item.platform !== 'direct') || working.size > 0} onClick={() => void run('all', () => refreshSavedRooms())}>
-          <Icon name="refresh" />{working.has('all') ? '刷新中' : '全部刷新'}</button>
+        <div className="favorites-tools-actions">
+          <button type="button" className="btn-quiet" disabled={working.size > 0} onClick={() => setView('import')}>
+            <Icon name="users" />导入关注</button>
+          <button type="button" className="btn-quiet" disabled={!rooms?.some(item => item.platform !== 'direct') || working.size > 0} onClick={() => void run('all', () => refreshSavedRooms())}>
+            <Icon name="refresh" />{working.has('all') ? '刷新中' : '全部刷新'}</button>
+        </div>
         <Switch label="开播时发送系统通知" detail="应用内的开播提醒卡片不受此开关影响" checked={settings.savedRoomSystemNotice}
           onChange={enabled => session.updateSettings({ savedRoomSystemNotice: enabled })} />
       </div>
@@ -1046,6 +1081,8 @@ export function Favorites({ onClose }: { onClose: () => void }): React.ReactNode
             </div>
           </li>
         })}</ul>}
+        </>
+      )}
     </div>
   </Sheet>
 }

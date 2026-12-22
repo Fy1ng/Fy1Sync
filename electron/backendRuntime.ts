@@ -25,6 +25,8 @@ import appPackage from '../package.json'
 import { HuyaOfficialStreamMatcher } from '../server/esports/huyaOfficialMatch'
 import { RelayScheduleService } from '../server/esports/relaySchedule'
 import { LiveSearchService, type PlatformSearchRunner } from '../server/search/service'
+import { FollowingService, type FollowingServiceAuthDeps, type FollowingServiceOptions } from '../server/following/service'
+import type { FollowingReadRequest } from '../server/following/types'
 import type { Resolver } from '../server/safeFetch'
 import { DouyuReadCache } from '../server/douyu/readCache'
 import { SavedRoomsStore } from './savedRooms'
@@ -83,6 +85,8 @@ export interface BackendRuntimeOptions {
   allowPrivate?: () => boolean
   bilibiliCookieHeader?: (url: string) => Promise<string>
   liveSearchRunner?: PlatformSearchRunner
+  followingAuth?: FollowingServiceAuthDeps
+  followingOfflineFixture?: FollowingServiceOptions['offlineFixture']
   onboardingBootstrap?: OnboardingBootstrap
   onDiagnostic?: (event: string, error?: unknown, fields?: Record<string, unknown>) => void
 }
@@ -247,6 +251,28 @@ export function createBackendRuntime(options: BackendRuntimeOptions) {
   const update = new AppUpdateService({ currentVersion: appPackage.version, source: options.updateSource ?? null })
   const insightsGateway = new DouyuInsightsGateway({ proxy: options.proxy, cookieHeader })
   const insights = new DouyuInsightsService({ gateway: insightsGateway, onNotification: options.notifyLive })
+  const following = new FollowingService({
+    auth: options.followingAuth,
+    douyu: options.accounts
+      ? {
+          listAccounts: () => options.accounts!.snapshot(),
+          readFollowedRooms: (accountId, refresh, callerSignal) =>
+            new Promise((resolve, reject) => {
+              if (callerSignal.aborted) { reject(new FeatureApiError('cancelled')); return }
+              const onAbort = () => reject(new FeatureApiError('cancelled'))
+              callerSignal.addEventListener('abort', onAbort, { once: true })
+              withAccount(accountId, accountSignal =>
+                readCache.read('followed', accountId, '', refresh, () => insightsGateway.readFollowedRooms(accountId, accountSignal)),
+              ).then(
+                value => { callerSignal.removeEventListener('abort', onAbort); resolve(value) },
+                error => { callerSignal.removeEventListener('abort', onAbort); reject(error) },
+              )
+            }),
+        }
+      : undefined,
+    images: liveSearch.images,
+    offlineFixture: options.followingOfflineFixture,
+  })
   const gatewayCoordinator = options.gatewayCoordinator ?? new DouyuGatewayCoordinator()
   const watchGateway = options.watchGateway ?? (options.networkRuntimePath && options.watchEnabled !== false
     ? new DouyuWatchGateway({ proxy: options.proxy, cookieHeader, networkRuntimePath: options.networkRuntimePath }) : undefined)
@@ -367,6 +393,20 @@ export function createBackendRuntime(options: BackendRuntimeOptions) {
     listSavedRooms: args => { noArgs(args); return savedRooms.list() },
     getOnboardingBootstrap: args => { noArgs(args); return options.onboardingBootstrap ?? { firstLaunchEligible: false } },
     saveRoom: args => { const result = savedRooms.save(args); savedRoomsMonitor.changed(); return result },
+    importSavedRooms: args => {
+      const result = savedRooms.saveMany(args)
+      if (result.addedCount > 0) savedRoomsMonitor.changed()
+      return result
+    },
+    listFollowingSources: args => { noArgs(args); return following.listSources() },
+    readFollowingChannels: (args, context) => {
+      const value = fields(args, ['platform'], ['accountId', 'refresh', 'requestId'])
+      return following.read(value as unknown as FollowingReadRequest, context.senderId ?? 0)
+    },
+    cancelFollowingRead: (args, context) => {
+      const value = fields(args, ['requestId'])
+      return following.cancel(string(value.requestId, 96), context.senderId ?? 0)
+    },
     setSavedRoomNotify: args => { const result = savedRooms.setNotify(args); savedRoomsMonitor.changed(); return result },
     setSavedRoomSystemNotice: args => {
       const value = fields(args, ['enabled'])
@@ -659,7 +699,13 @@ export function createBackendRuntime(options: BackendRuntimeOptions) {
     }))
   }
   return {
-    api, streams, pip, capture, insights, insightsGateway, watch, roomImages, searchImages: liveSearch.images,
+    api, streams, pip, capture, insights, insightsGateway, watch, roomImages, searchImages: liveSearch.images, following,
+    releaseSender: (senderId: number): void => {
+      if (openSavedRoomPanels.delete(senderId)) {
+        savedRoomsMonitor.setPanelOpen(openSavedRoomPanels.size > 0)
+      }
+      following.releaseSender(senderId)
+    },
     stopCasting: (): Promise<void> => cast ? cast.stop().then(() => undefined) : Promise.resolve(),
     observeFixtureLotteryConnection: (target: string, connected: boolean) => lottery.connection(target, connected),
     observeFixture: (message: Parameters<DanmakuFeatures['observe']>[0]) => {
@@ -672,6 +718,7 @@ export function createBackendRuntime(options: BackendRuntimeOptions) {
       pendingSystemNotices.length = 0
       lottery.dispose()
       liveSearch.dispose()
+      following.dispose()
       savedRoomsMonitor.dispose()
       await watch.dispose()
       if (!options.gatewayCoordinator) gatewayCoordinator.dispose()

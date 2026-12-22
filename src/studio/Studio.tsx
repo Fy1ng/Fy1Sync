@@ -2210,7 +2210,15 @@ function StudioView({ settingsAt, setSettingsAt, pluginDockGuardRef, windowMode 
           onDropNotice={(message) => session.notice('info', message)}
           onDropError={(message) => session.notice('warn', message)}
         />
-        {favorites && <Favorites onClose={() => setFavorites(false)} />}
+        {favorites && (
+          <Favorites
+            onClose={() => setFavorites(false)}
+            onOpenSettings={(target) => {
+              setFavorites(false)
+              setSettingsAt(target)
+            }}
+          />
+        )}
         {searchTarget !== undefined && (
           <LiveSearchSheet
             targetRole={searchTarget}

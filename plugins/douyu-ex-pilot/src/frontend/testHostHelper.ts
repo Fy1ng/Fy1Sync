@@ -51,6 +51,7 @@ export function installTestPluginContext(): () => void {
       registerPlayerDockAction: () => () => {},
       registerChatHeaderAction: () => () => {},
       registerPlayerOverlay: () => () => {},
+      registerFollowingProvider: () => () => {},
     },
     ui: {
       Icon,
