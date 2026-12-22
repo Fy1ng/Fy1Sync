@@ -1653,6 +1653,8 @@ async function start(): Promise<void> {
     insightsGateway: backend.insightsGateway,
     insights: backend.insights,
     resolveRoom: roomResolver.resolve,
+    platformHost,
+    builtinPlatformsEnabled,
     emitHostEvent: (topic, data) => pluginManager?.emitHostEvent(topic, data),
     ...(offlineE2e ? {
       offlineNetHandler: async (input, signal) => {
@@ -2046,7 +2048,7 @@ async function start(): Promise<void> {
   const service = createDesktopService({
     dataDir: process.env.STREAM_SYNC_DATA_DIR || userDataDir, proxy, relay, resolveDouyuRoom: roomResolver.resolve, resolveHuyaRoom,
     registerMedia: (url, access, headers) => media.register(url, headers, undefined, access), acquisition, decoderPreferences: effectiveDecoderPreferences, hardwareAcceleration, networkPreferences: preferences, tools, diagnostics, douyuAccounts, douyuTasks,
-    features, douyinMessages, huyaMessages, bilibiliMessages, platformHost,
+    features, douyinMessages, huyaMessages, bilibiliMessages, platformHost, builtinPlatformsEnabled,
   })
   session.defaultSession.setPermissionRequestHandler((contents, permission, callback, details) => {
     callback(allowsAppPermission(permission, {

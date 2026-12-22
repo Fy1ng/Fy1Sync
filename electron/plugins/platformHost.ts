@@ -231,6 +231,8 @@ interface PlatformOwnership {
   readonly waiters: Set<ReadyWaiter>
 }
 
+type DanmakuSessionLifecycle = 'waiting-ready' | 'opening' | 'open' | 'reconnecting' | 'closed'
+
 interface ActiveDanmakuSession {
   readonly sessionId: string
   readonly platformId: string
@@ -239,6 +241,7 @@ interface ActiveDanmakuSession {
   generation: number | null
   readonly events: DanmakuClientEvents
   readonly client: PluginDanmakuClient
+  lifecycle: DanmakuSessionLifecycle
   closed: boolean
 }
 
@@ -389,6 +392,7 @@ export class PluginDanmakuClient implements DanmakuClient {
       generation: null,
       events: this.events,
       client: this,
+      lifecycle: 'waiting-ready',
       closed: false,
     }
     this.session = record
@@ -436,6 +440,7 @@ export class PlatformHostRouter {
   readonly builtinPlatformsEnabled: boolean
   private readonly readyTimeoutMs: number
   private readonly ownership = new Map<string, PlatformOwnership>()
+  private readonly terminatedGenerations = new Set<string>()
   private readonly changeListeners = new Set<(event: PlatformOwnerChangeEvent) => void>()
   private readonly danmakuSessions = new Map<string, ActiveDanmakuSession>()
   private readonly stats = new Map<string, Map<string, PlatformCapabilityStats>>()
@@ -538,9 +543,19 @@ export class PlatformHostRouter {
     }
   }
 
+  /** Mark `(pluginId, generation)` terminated/failed so late `platform-register` messages can never resurrect it. */
+  markGenerationTerminated(pluginId: string, generation: number): void {
+    const key = `${pluginId}:${generation}`
+    if (this.terminatedGenerations.size >= 2048) {
+      const oldest = this.terminatedGenerations.values().next().value
+      if (oldest !== undefined) this.terminatedGenerations.delete(oldest)
+    }
+    this.terminatedGenerations.add(key)
+  }
+
   /**
    * Record a provider descriptor emitted by worker `(pluginId, generation)` via `platform-register`.
-   * Rejects cross-plugin conflict deterministically; ignores stale generations.
+   * Rejects cross-plugin conflict deterministically; ignores stale or failed/terminated generations.
    */
   registerPlatformDescriptor(
     pluginId: string,
@@ -550,6 +565,9 @@ export class PlatformHostRouter {
   ): { ok: true } | { ok: false; code: string; message: string } {
     if (!isValidPluginPlatformId(descriptor.id)) {
       return { ok: false, code: 'invalid-manifest', message: `无效的平台 ID: ${descriptor.id}` }
+    }
+    if (this.terminatedGenerations.has(`${pluginId}:${generation}`)) {
+      return { ok: false, code: 'generation-terminated', message: '忽略已失败或已终止插件代次的平台注册' }
     }
     const existing = this.ownership.get(descriptor.id)
     if (existing && existing.pluginId !== pluginId) {
@@ -561,6 +579,9 @@ export class PlatformHostRouter {
     }
     if (existing && existing.generation > generation) {
       return { ok: false, code: 'stale-generation', message: '忽略过期插件代次的平台注册' }
+    }
+    if (existing && existing.generation === generation && existing.state === 'failed') {
+      return { ok: false, code: 'generation-terminated', message: '忽略已失败插件代次的延迟平台注册' }
     }
     const merged: PluginPlatformDescriptor = existing?.manifestPlatform
       ? {
@@ -620,6 +641,9 @@ export class PlatformHostRouter {
    * after `activate()` settles, or roll back partial registrations to `'failed'` on activation error.
    */
   completePluginActivation(pluginId: string, generation: number, ok: boolean, errorMessage?: string): void {
+    if (!ok) {
+      this.markGenerationTerminated(pluginId, generation)
+    }
     const owned = [...this.ownership.values()].filter(o => o.pluginId === pluginId && o.generation === generation)
     for (const owner of owned) {
       if (ok && owner.descriptor) {
@@ -627,22 +651,32 @@ export class PlatformHostRouter {
         owner.error = undefined
         this.settleWaiters(owner)
         this.emitOwnerChanged({ platformId: owner.platformId, pluginId, generation, state: 'ready' })
-        // Re-open any surviving reconnecting danmaku sessions for this platform on the new generation.
+        // Re-open ONLY sessions explicitly in `'reconnecting'` state (never `'waiting-ready'` or `'opening'`).
         for (const session of [...this.danmakuSessions.values()]) {
           if (session.closed || session.platformId !== owner.platformId) continue
-          if (session.pluginId === pluginId && session.generation === generation) continue
+          if (session.lifecycle !== 'reconnecting') continue
           if (owner.descriptor.methods.danmaku && this.transport) {
+            session.lifecycle = 'opening'
             session.pluginId = pluginId
             session.generation = generation
             void this.transport.openDanmakuSession(pluginId, generation, session.platformId, session.sessionId, session.room).then(res => {
-              if (!res.ok && this.danmakuSessions.get(session.sessionId) === session && !session.closed) {
+              if (session.closed || this.danmakuSessions.get(session.sessionId) !== session || session.generation !== generation) {
+                void this.transport?.closeDanmakuSession(pluginId, generation, session.platformId, session.sessionId)
+                return
+              }
+              if (!res.ok) {
+                void this.transport?.closeDanmakuSession(pluginId, generation, session.platformId, session.sessionId)
                 this.danmakuSessions.delete(session.sessionId)
+                session.lifecycle = 'closed'
                 session.closed = true
                 session.client._setState('closed', res.message || '弹幕会话恢复失败')
+                return
               }
+              session.lifecycle = 'open'
             })
           } else {
             this.danmakuSessions.delete(session.sessionId)
+            session.lifecycle = 'closed'
             session.closed = true
             session.client._setState('closed', '该平台插件未提供弹幕接收能力')
           }
@@ -654,6 +688,7 @@ export class PlatformHostRouter {
         for (const session of [...this.danmakuSessions.values()]) {
           if (session.closed || session.platformId !== owner.platformId) continue
           this.danmakuSessions.delete(session.sessionId)
+          session.lifecycle = 'closed'
           session.closed = true
           session.client._setState('closed', errorMessage ?? '平台插件激活失败')
         }
@@ -669,6 +704,7 @@ export class PlatformHostRouter {
         }
       } else {
         // Activation succeeded but plugin failed to register one of its declared platforms.
+        this.markGenerationTerminated(pluginId, generation)
         owner.state = 'failed'
         owner.error = '插件未在 activate() 中注册该平台的提供者'
         this.settleWaiters(owner)
@@ -683,13 +719,18 @@ export class PlatformHostRouter {
     generation: number,
     options: { readonly intentional?: boolean; readonly restarting?: boolean; readonly faulted?: boolean; readonly reason?: string } = {},
   ): void {
+    if (!options.restarting && (options.faulted || !options.intentional)) {
+      this.markGenerationTerminated(pluginId, generation)
+    }
     // 1. Clean up ONLY danmaku sessions bound to this exact (pluginId, generation).
     for (const session of [...this.danmakuSessions.values()]) {
       if (session.pluginId !== pluginId || session.generation !== generation) continue
       if (options.restarting) {
+        session.lifecycle = 'reconnecting'
         session.client._setState('reconnecting', options.reason ?? '平台插件正在恢复连接…')
       } else {
         this.danmakuSessions.delete(session.sessionId)
+        session.lifecycle = 'closed'
         session.closed = true
         session.client._setState('closed', options.reason ?? '平台插件已停止')
       }
@@ -1280,6 +1321,7 @@ export class PlatformHostRouter {
     platformId: string,
     input: string,
     signal?: AbortSignal,
+    options?: { readonly requireExplicitMethod?: boolean },
   ): Promise<{ handled: false } | { handled: true; ok: true; resolution: PluginRoomResolution } | { handled: true; ok: false; code: string; message: string }> {
     const initialOwner = this.ownership.get(platformId)
     if (!initialOwner) {
@@ -1294,6 +1336,9 @@ export class PlatformHostRouter {
       return { handled: true, ok: false, code: 'plugin-host-unavailable', message: owner?.error ?? '平台插件当前未就绪' }
     }
     if (!owner.descriptor.methods.resolveRoom) {
+      if (options?.requireExplicitMethod) {
+        return { handled: true, ok: false, code: 'not-available', message: '该平台插件未提供直播间身份解析能力' }
+      }
       // Plugin owns platform without custom room alias resolution -> pass through canonical prefix.
       const bare = input.startsWith(`${platformId}:`) ? input.slice(platformId.length + 1) : input
       const canonicalRoom = platformId === 'douyu' ? bare : `${platformId}:${bare}`
@@ -1331,23 +1376,30 @@ export class PlatformHostRouter {
   async _startDanmakuSession(session: ActiveDanmakuSession, signal: AbortSignal): Promise<void> {
     this.danmakuSessions.set(session.sessionId, session)
     const owner = await this.whenPlatformReady(session.platformId, signal)
-    if (signal.aborted || session.closed || this.danmakuSessions.get(session.sessionId) !== session) {
-      this.danmakuSessions.delete(session.sessionId)
+    if (signal.aborted || session.closed || session.lifecycle !== 'waiting-ready' || this.danmakuSessions.get(session.sessionId) !== session) {
+      if (this.danmakuSessions.get(session.sessionId) === session && (signal.aborted || session.closed)) {
+        this.danmakuSessions.delete(session.sessionId)
+        session.lifecycle = 'closed'
+        session.closed = true
+      }
       return
     }
     this.recordPluginCall(session.platformId, 'danmaku')
     if (!owner || owner.state !== 'ready' || !owner.descriptor || !this.transport) {
       this.danmakuSessions.delete(session.sessionId)
+      session.lifecycle = 'closed'
       session.closed = true
       session.client._setState('closed', owner?.error ?? '平台插件当前未就绪')
       return
     }
     if (!owner.descriptor.methods.danmaku) {
       this.danmakuSessions.delete(session.sessionId)
+      session.lifecycle = 'closed'
       session.closed = true
       session.client._setState('closed', '该平台插件未提供弹幕接收能力')
       return
     }
+    session.lifecycle = 'opening'
     session.pluginId = owner.pluginId
     session.generation = owner.generation
     const res = await this.transport.openDanmakuSession(
@@ -1362,16 +1414,22 @@ export class PlatformHostRouter {
       return
     }
     if (!res.ok) {
+      // Always notify worker to close on open failure or open timeout so worker sessions never leak!
+      void this.transport.closeDanmakuSession(owner.pluginId, owner.generation, session.platformId, session.sessionId)
       this.danmakuSessions.delete(session.sessionId)
+      session.lifecycle = 'closed'
       session.closed = true
       session.client._setState('closed', res.message || '弹幕会话启动失败')
+      return
     }
+    session.lifecycle = 'open'
   }
 
   _detachDanmakuSession(sessionId: string, notifyWorker: boolean): void {
     const session = this.danmakuSessions.get(sessionId)
     if (!session) return
     this.danmakuSessions.delete(sessionId)
+    session.lifecycle = 'closed'
     session.closed = true
     if (notifyWorker && session.pluginId && session.generation !== null && this.transport) {
       void this.transport.closeDanmakuSession(session.pluginId, session.generation, session.platformId, sessionId)

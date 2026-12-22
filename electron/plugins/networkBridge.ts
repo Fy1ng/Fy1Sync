@@ -166,6 +166,7 @@ function toUint8Array(value: unknown): Uint8Array | undefined {
 export class PluginNetworkBridge {
   private readonly now: () => number
   private readonly pendingAborts = new Map<string, { ownerKey: string; controller: AbortController }>()
+  private readonly pendingStreamOpens = new Map<string, { ownerKey: string; controller: AbortController }>()
   private readonly mediaScopes = new Map<string, StoredMediaScope>()
   private readonly activeStreams = new Map<string, ActivePullStream>()
   private offlineNetHandler?: PluginOfflineNetHandler
@@ -404,10 +405,20 @@ export class PluginNetworkBridge {
     }
   }
 
+  /** Abort an in-flight `openStream` before response headers settle so no stream handle leaks. */
+  abortStreamOpen(ownerKey: string, requestId: string): void {
+    const openKey = `${ownerKey}:${requestId}`
+    const pending = this.pendingStreamOpens.get(openKey)
+    if (!pending) return
+    this.pendingStreamOpens.delete(openKey)
+    pending.controller.abort()
+  }
+
   /** Opens a pull-credited HTTP stream; Main never pushes chunks without an explicit worker pull. */
   async openStream(
     ownerKey: string,
     input: PluginNetStreamRequest,
+    requestId?: string,
   ): Promise<{ streamId: string; status: number; ok: boolean; url: string; headers: Record<string, string> }> {
     if (this.disposed) throw new Error('插件网络桥接已关闭')
     let ownerStreamCount = 0
@@ -423,131 +434,157 @@ export class PluginNetworkBridge {
       throw new Error('插件流式请求仅支持 HTTP/HTTPS 协议')
     }
 
-    const headers = await this.prepareHeadersAndAuth(
-      input.headers,
-      parsedUrl,
-      input.authPlatform,
-      input.authEpoch,
-      undefined,
-    )
-    const bodyBytesInput = toUint8Array(input.body)
-    const normalizedInput: PluginNetStreamRequest = {
-      ...input,
-      headers,
-      ...(bodyBytesInput !== undefined ? { body: new Uint8Array(bodyBytesInput) } : {}),
-    }
-
     const controller = new AbortController()
-    const streamId = randomUUID()
+    const openKey = requestId ? `${ownerKey}:${requestId}` : null
+    if (openKey) {
+      this.pendingStreamOpens.set(openKey, { ownerKey, controller })
+    }
+    const throwAborted = (): never => {
+      throw Object.assign(new Error('流式请求已取消'), { code: 'aborted' })
+    }
 
-    if (this.offlineStreamHandler) {
-      const mocked = await this.offlineStreamHandler(normalizedInput, controller.signal)
-      if (mocked) {
-        let nextSourceChunk: () => Promise<Uint8Array | null>
-        let cancelSource: () => Promise<void>
-        if (Array.isArray(mocked.chunks)) {
-          let idx = 0
-          const list = mocked.chunks
-          nextSourceChunk = async () => {
-            if (controller.signal.aborted || idx >= list.length) return null
-            const item = list[idx++]!
-            return new Uint8Array(item)
-          }
-          cancelSource = async () => { idx = list.length }
-        } else if (mocked.chunks instanceof ReadableStream) {
-          const reader = mocked.chunks.getReader()
-          nextSourceChunk = async () => {
-            if (controller.signal.aborted) return null
-            const res = await reader.read()
-            return res.done ? null : new Uint8Array(res.value)
-          }
-          cancelSource = async () => {
-            try { await reader.cancel() } catch { /* Ignore cancel errors. */ }
-            try { reader.releaseLock() } catch { /* Ignore lock release errors. */ }
-          }
-        } else {
-          const iter = (mocked.chunks as AsyncIterable<Uint8Array>)[Symbol.asyncIterator]()
-          nextSourceChunk = async () => {
-            if (controller.signal.aborted) return null
-            const res = await iter.next()
-            return res.done ? null : new Uint8Array(res.value)
-          }
-          cancelSource = async () => {
-            try { await iter.return?.() } catch { /* Ignore iterator return errors. */ }
-          }
-        }
-
-        this.activeStreams.set(streamId, {
-          streamId,
-          ownerKey,
-          controller,
-          nextSourceChunk,
-          cancelSource,
-          pendingTail: null,
-          closed: false,
-        })
-        return {
-          streamId,
-          status: mocked.status,
-          ok: mocked.ok,
-          url: mocked.url,
-          headers: { ...mocked.headers },
-        }
+    try {
+      const headers = await this.prepareHeadersAndAuth(
+        input.headers,
+        parsedUrl,
+        input.authPlatform,
+        input.authEpoch,
+        undefined,
+      )
+      if (controller.signal.aborted || this.disposed) throwAborted()
+      const bodyBytesInput = toUint8Array(input.body)
+      const normalizedInput: PluginNetStreamRequest = {
+        ...input,
+        headers,
+        ...(bodyBytesInput !== undefined ? { body: new Uint8Array(bodyBytesInput) } : {}),
       }
-    }
 
-    const timeoutMs = typeof input.timeoutMs === 'number' && Number.isFinite(input.timeoutMs) && input.timeoutMs > 0
-      ? Math.min(input.timeoutMs, 120_000)
-      : this.deps.proxy.requestTimeoutMs
-    const policy: RequestPolicy = input.networkPurpose === 'media'
-      ? { ...mediaRequestPolicy(this.deps.proxy), requestTimeoutMs: timeoutMs }
-      : {
-          ...this.deps.proxy,
-          enabled: true,
-          hosts: [...new Set([...this.deps.proxy.hosts, parsedUrl.hostname.toLowerCase()])],
-          requestTimeoutMs: timeoutMs,
+      const streamId = randomUUID()
+
+      if (this.offlineStreamHandler) {
+        const mocked = await this.offlineStreamHandler(normalizedInput, controller.signal)
+        if (mocked) {
+          let nextSourceChunk: () => Promise<Uint8Array | null>
+          let cancelSource: () => Promise<void>
+          if (Array.isArray(mocked.chunks)) {
+            let idx = 0
+            const list = mocked.chunks
+            nextSourceChunk = async () => {
+              if (controller.signal.aborted || idx >= list.length) return null
+              const item = list[idx++]!
+              return new Uint8Array(item)
+            }
+            cancelSource = async () => { idx = list.length }
+          } else if (mocked.chunks instanceof ReadableStream) {
+            const reader = mocked.chunks.getReader()
+            nextSourceChunk = async () => {
+              if (controller.signal.aborted) return null
+              const res = await reader.read()
+              return res.done ? null : new Uint8Array(res.value)
+            }
+            cancelSource = async () => {
+              try { await reader.cancel() } catch { /* Ignore cancel errors. */ }
+              try { reader.releaseLock() } catch { /* Ignore lock release errors. */ }
+            }
+          } else {
+            const iter = (mocked.chunks as AsyncIterable<Uint8Array>)[Symbol.asyncIterator]()
+            nextSourceChunk = async () => {
+              if (controller.signal.aborted) return null
+              const res = await iter.next()
+              return res.done ? null : new Uint8Array(res.value)
+            }
+            cancelSource = async () => {
+              try { await iter.return?.() } catch { /* Ignore iterator return errors. */ }
+            }
+          }
+
+          if (controller.signal.aborted || this.disposed) {
+            await cancelSource()
+            throwAborted()
+          }
+
+          this.activeStreams.set(streamId, {
+            streamId,
+            ownerKey,
+            controller,
+            nextSourceChunk,
+            cancelSource,
+            pendingTail: null,
+            closed: false,
+          })
+          return {
+            streamId,
+            status: mocked.status,
+            ok: mocked.ok,
+            url: mocked.url,
+            headers: { ...mocked.headers },
+          }
         }
-    const network = this.selectNetwork(input.platform, input.networkPurpose)
-    const requestBody = bodyBytesInput !== undefined ? new Uint8Array(bodyBytesInput) : (typeof input.body === 'string' ? input.body : undefined)
-    const mediaAccess = input.networkPurpose === 'media' ? mediaEntry(parsedUrl.href) : undefined
+        if (controller.signal.aborted || this.disposed) throwAborted()
+      }
 
-    const { response, finalUrl } = await safeFetch(parsedUrl.href, policy, {
-      method: input.method ?? 'GET',
-      headers,
-      ...(requestBody !== undefined ? { body: requestBody } : {}),
-      signal: controller.signal,
-      network,
-      ...(mediaAccess ? { mediaAccess } : {}),
-      ...(this.deps.fetchImpl ? { fetchImpl: this.deps.fetchImpl } : {}),
-      ...(this.deps.resolve ? { resolve: this.deps.resolve } : {}),
-    })
+      const timeoutMs = typeof input.timeoutMs === 'number' && Number.isFinite(input.timeoutMs) && input.timeoutMs > 0
+        ? Math.min(input.timeoutMs, 120_000)
+        : this.deps.proxy.requestTimeoutMs
+      const policy: RequestPolicy = input.networkPurpose === 'media'
+        ? { ...mediaRequestPolicy(this.deps.proxy), requestTimeoutMs: timeoutMs }
+        : {
+            ...this.deps.proxy,
+            enabled: true,
+            hosts: [...new Set([...this.deps.proxy.hosts, parsedUrl.hostname.toLowerCase()])],
+            requestTimeoutMs: timeoutMs,
+          }
+      const network = this.selectNetwork(input.platform, input.networkPurpose)
+      const requestBody = bodyBytesInput !== undefined ? new Uint8Array(bodyBytesInput) : (typeof input.body === 'string' ? input.body : undefined)
+      const mediaAccess = input.networkPurpose === 'media' ? mediaEntry(parsedUrl.href) : undefined
 
-    const { headers: outHeaders } = normalizeHeaders(response)
-    const reader = response.body?.getReader()
-    const streamRecord: ActivePullStream = {
-      streamId,
-      ownerKey,
-      controller,
-      nextSourceChunk: async () => {
-        if (!reader || controller.signal.aborted) return null
-        const res = await reader.read()
-        return res.done ? null : new Uint8Array(res.value)
-      },
-      cancelSource: async () => {
-        if (!reader) return
-        try { await reader.cancel() } catch { /* Ignore cancel errors. */ }
-        try { reader.releaseLock() } catch { /* Ignore lock errors. */ }
-      },
-      pendingTail: null,
-      closed: false,
-    }
-    this.activeStreams.set(streamId, streamRecord)
-    return {
-      streamId,
-      status: response.status,
-      ok: response.ok,
-      url: finalUrl.href,
-      headers: outHeaders,
+      const { response, finalUrl } = await safeFetch(parsedUrl.href, policy, {
+        method: input.method ?? 'GET',
+        headers,
+        ...(requestBody !== undefined ? { body: requestBody } : {}),
+        signal: controller.signal,
+        network,
+        ...(mediaAccess ? { mediaAccess } : {}),
+        ...(this.deps.fetchImpl ? { fetchImpl: this.deps.fetchImpl } : {}),
+        ...(this.deps.resolve ? { resolve: this.deps.resolve } : {}),
+      })
+
+      if (controller.signal.aborted || this.disposed) {
+        try { await response.body?.cancel() } catch { /* Ignore cancel errors. */ }
+        throwAborted()
+      }
+
+      const { headers: outHeaders } = normalizeHeaders(response)
+      const reader = response.body?.getReader()
+      const streamRecord: ActivePullStream = {
+        streamId,
+        ownerKey,
+        controller,
+        nextSourceChunk: async () => {
+          if (!reader || controller.signal.aborted) return null
+          const res = await reader.read()
+          return res.done ? null : new Uint8Array(res.value)
+        },
+        cancelSource: async () => {
+          if (!reader) return
+          try { await reader.cancel() } catch { /* Ignore cancel errors. */ }
+          try { reader.releaseLock() } catch { /* Ignore lock errors. */ }
+        },
+        pendingTail: null,
+        closed: false,
+      }
+      this.activeStreams.set(streamId, streamRecord)
+      return {
+        streamId,
+        status: response.status,
+        ok: response.ok,
+        url: finalUrl.href,
+        headers: outHeaders,
+      }
+    } finally {
+      if (openKey && this.pendingStreamOpens.get(openKey)?.controller === controller) {
+        this.pendingStreamOpens.delete(openKey)
+      }
     }
   }
 
@@ -601,6 +638,11 @@ export class PluginNetworkBridge {
       this.pendingAborts.delete(key)
       entry.controller.abort()
     }
+    for (const [key, entry] of [...this.pendingStreamOpens.entries()]) {
+      if (entry.ownerKey !== ownerKey) continue
+      this.pendingStreamOpens.delete(key)
+      entry.controller.abort()
+    }
     for (const [streamId, stream] of [...this.activeStreams.entries()]) {
       if (stream.ownerKey !== ownerKey) continue
       void this.closeStream(ownerKey, streamId)
@@ -624,6 +666,8 @@ export class PluginNetworkBridge {
     this.disposed = true
     for (const entry of this.pendingAborts.values()) entry.controller.abort()
     this.pendingAborts.clear()
+    for (const entry of this.pendingStreamOpens.values()) entry.controller.abort()
+    this.pendingStreamOpens.clear()
     for (const stream of [...this.activeStreams.values()]) {
       void this.closeStream(stream.ownerKey, stream.streamId)
     }

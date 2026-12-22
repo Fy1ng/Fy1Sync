@@ -146,8 +146,10 @@ export class LiveSearchService {
   private readonly lifetime = new AbortController()
   private readonly bilibiliSession = new BilibiliSearchSession()
   private readonly cache = new Map<string, CacheEntry>()
-  private readonly inflight = new Map<string, Promise<LiveSearchItem[]>>()
+  private readonly inflight = new Map<string, { epoch: number; promise: Promise<LiveSearchItem[]> }>()
   private readonly activeKeys = new Map<string, { latestGen: number; count: number }>()
+  private readonly platformEpochs = new Map<string, number>()
+  private readonly flightControllers = new Map<string, Set<AbortController>>()
   private nextGen = 0
   private readonly douyuDeviceId = randomBytes(16).toString('hex')
   private readonly now: () => number
@@ -202,12 +204,33 @@ export class LiveSearchService {
 
   invalidatePlatform(platform?: LiveSearchPlatform): void {
     if (!platform) {
+      for (const p of [...new Set([...this.platformEpochs.keys(), ...this.flightControllers.keys()])]) {
+        this.platformEpochs.set(p, (this.platformEpochs.get(p) ?? 0) + 1)
+      }
       this.cache.clear()
+      this.inflight.clear()
+      this.activeKeys.clear()
+      for (const controllers of this.flightControllers.values()) {
+        for (const controller of controllers) controller.abort()
+      }
+      this.flightControllers.clear()
       return
     }
+    this.platformEpochs.set(platform, (this.platformEpochs.get(platform) ?? 0) + 1)
     const prefix = `${platform}\0`
     for (const key of [...this.cache.keys()]) {
       if (key.startsWith(prefix)) this.cache.delete(key)
+    }
+    for (const key of [...this.inflight.keys()]) {
+      if (key.startsWith(prefix)) this.inflight.delete(key)
+    }
+    for (const key of [...this.activeKeys.keys()]) {
+      if (key.startsWith(prefix)) this.activeKeys.delete(key)
+    }
+    const controllers = this.flightControllers.get(platform)
+    if (controllers) {
+      this.flightControllers.delete(platform)
+      for (const controller of controllers) controller.abort()
     }
   }
 
@@ -272,6 +295,10 @@ export class LiveSearchService {
   dispose(): void {
     this.releaseOwnerWatcher?.()
     this.lifetime.abort()
+    for (const controllers of this.flightControllers.values()) {
+      for (const controller of controllers) controller.abort()
+    }
+    this.flightControllers.clear()
     this.cache.clear()
     this.inflight.clear()
     this.activeKeys.clear()
@@ -316,29 +343,47 @@ export class LiveSearchService {
     key: string,
     refresh: boolean,
   ): Promise<LiveSearchItem[]> {
+    const ownerEpoch = this.platformEpochs.get(platform) ?? 0
     if (!refresh) {
       const shared = this.inflight.get(key)
-      if (shared) return shared
+      if (shared && shared.epoch === ownerEpoch) return shared.promise
     }
     const gen = ++this.nextGen
     const active = this.activeKeys.get(key)
     this.activeKeys.set(key, { latestGen: gen, count: (active?.count ?? 0) + 1 })
-    const work = this.executePlatform(platform, query, refresh, this.lifetime.signal)
+    const flightController = new AbortController()
+    let controllers = this.flightControllers.get(platform)
+    if (!controllers) {
+      controllers = new Set()
+      this.flightControllers.set(platform, controllers)
+    }
+    controllers.add(flightController)
+    const signal = AbortSignal.any([this.lifetime.signal, flightController.signal])
+    const work = this.executePlatform(platform, query, refresh, signal)
       .then(items => {
-        if (!this.lifetime.signal.aborted && this.activeKeys.get(key)?.latestGen === gen) {
+        const currentEpoch = this.platformEpochs.get(platform) ?? 0
+        if (this.lifetime.signal.aborted || flightController.signal.aborted || currentEpoch !== ownerEpoch) {
+          throw new SearchProviderError('unavailable', '平台来源已切换，请重新搜索')
+        }
+        if (this.activeKeys.get(key)?.latestGen === gen) {
           this.writeCache(key, items)
         }
         return items
       })
       .finally(() => {
-        if (this.inflight.get(key) === work) this.inflight.delete(key)
+        const set = this.flightControllers.get(platform)
+        if (set) {
+          set.delete(flightController)
+          if (set.size === 0) this.flightControllers.delete(platform)
+        }
+        if (this.inflight.get(key)?.promise === work) this.inflight.delete(key)
         const current = this.activeKeys.get(key)
         if (current) {
           if (current.count <= 1) this.activeKeys.delete(key)
           else this.activeKeys.set(key, { latestGen: current.latestGen, count: current.count - 1 })
         }
       })
-    this.inflight.set(key, work)
+    this.inflight.set(key, { epoch: ownerEpoch, promise: work })
     return work
   }
 

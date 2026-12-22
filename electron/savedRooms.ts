@@ -70,6 +70,15 @@ function canonicalImportSource(platform: string, rawInput: string): string | nul
   const trimmed = rawInput.trim()
   if (!trimmed || trimmed.length > 500 || /[\x00-\x1f\x7f-\x9f\u2028\u2029]/.test(trimmed)) return null
   if (/^(?:[\\/]|\.{1,2}[\\/]|~[\\/]|[a-z]:[\\/])/i.test(trimmed)) return null
+  if (!isFollowingPlatform(platform)) {
+    if (!isValidPluginPlatformId(platform) || !/^https:\/\//i.test(trimmed)) return null
+    try {
+      const parsed = new URL(trimmed)
+      return parsed.protocol === 'https:' && !parsed.username && !parsed.password && !parsed.port && !parsed.hash
+        ? parsed.href
+        : null
+    } catch { return null }
+  }
   if (/^[a-z][a-z0-9+.-]*:/i.test(trimmed)) {
     if (!/^https:\/\//i.test(trimmed)) return null
     let parsedUrl: URL
@@ -78,13 +87,6 @@ function canonicalImportSource(platform: string, rawInput: string): string | nul
       || parsedUrl.search || parsedUrl.hash) {
       return null
     }
-  }
-  if (!isFollowingPlatform(platform)) {
-    if (!isValidPluginPlatformId(platform) || !/^https:\/\//i.test(trimmed)) return null
-    try {
-      const parsed = new URL(trimmed)
-      return parsed.protocol === 'https:' && !parsed.username && !parsed.password && !parsed.port ? parsed.href : null
-    } catch { return null }
   }
   if (platform === 'douyin') {
     const selected = parseDouyinInput(trimmed.replace(/^(?:douyin|抖音)\s*[:：]?\s*/i, ''))

@@ -294,18 +294,54 @@ export class FollowingService {
       const builtinEnabled = this.options.builtinPlatformsEnabled ?? platformHost?.builtinPlatformsEnabled ?? true
 
       if (platformHost && (platformHost.isPluginOwned(platform) || !builtinEnabled)) {
+        const hasManagedLogin = Boolean(this.options.auth && isFollowingPlatform(platform) && platform !== 'douyu')
+        if (hasManagedLogin && this.options.auth!.loginInProgress(platform)) {
+          throw new FeatureApiError('account-busy')
+        }
+        const authRevision = hasManagedLogin
+          ? this.options.auth!.readRevision(platform)
+          : 'plugin'
         const cacheKey = `${platform}:${rawRequest.accountId ?? 'default'}`
         const currentGen = this.generations.get(platform) ?? 0
         if (!refresh) {
           const cached = this.cache.get(cacheKey)
-          if (cached && cached.generation === currentGen && cached.expiresAt > this.now()) {
+          if (cached && cached.generation === currentGen && cached.revision === authRevision && cached.expiresAt > this.now()) {
             return this.materializeResult(cached.value)
           }
         }
-        const delegated = await platformHost.readFollowing(platform, {
-          ...(rawRequest.accountId ? { accountId: rawRequest.accountId } : {}),
-          refresh,
-        }, callerSignal)
+        const flightController = new AbortController()
+        const trackedFlight: SharedFlight = {
+          key: platform,
+          revision: authRevision,
+          generation: currentGen,
+          controller: flightController,
+          waiters: new Set(),
+          promise: Promise.resolve({} as RawFollowingReadResult),
+        }
+        this.liveFlights.add(trackedFlight)
+        const combinedSignal = AbortSignal.any([callerSignal, flightController.signal])
+        let delegated: Awaited<ReturnType<PlatformHostRouter['readFollowing']>>
+        try {
+          delegated = await platformHost.readFollowing(platform, {
+            ...(rawRequest.accountId ? { accountId: rawRequest.accountId } : {}),
+            refresh,
+          }, combinedSignal)
+        } catch (error) {
+          if (!callerSignal.aborted && (flightController.signal.aborted || (this.generations.get(platform) ?? 0) !== currentGen)) {
+            throw new FeatureApiError('account-changed')
+          }
+          throw error
+        } finally {
+          this.liveFlights.delete(trackedFlight)
+        }
+        if (callerSignal.aborted) throw new FeatureApiError('cancelled')
+        if (flightController.signal.aborted || (this.generations.get(platform) ?? 0) !== currentGen) {
+          throw new FeatureApiError('account-changed')
+        }
+        if (hasManagedLogin) {
+          if (this.options.auth!.loginInProgress(platform)) throw new FeatureApiError('account-busy')
+          if (this.options.auth!.readRevision(platform) !== authRevision) throw new FeatureApiError('account-changed')
+        }
         if (delegated.handled) {
           const r = delegated.result
           const adapted: RawFollowingReadResult = {
@@ -333,7 +369,7 @@ export class FollowingService {
           }
           if ((this.generations.get(platform) ?? 0) === currentGen) {
             this.cache.set(cacheKey, {
-              revision: `plugin:${currentGen}`,
+              revision: authRevision,
               expiresAt: this.now() + CACHE_TTL_MS,
               generation: currentGen,
               value: adapted,
@@ -410,6 +446,10 @@ export class FollowingService {
   invalidate(platform?: FollowingPlatform): void {
     if (platform) {
       this.cache.delete(platform)
+      const prefix = `${platform}:`
+      for (const key of [...this.cache.keys()]) {
+        if (key.startsWith(prefix)) this.cache.delete(key)
+      }
       this.generations.set(platform, (this.generations.get(platform) ?? 0) + 1)
       this.sharedFlights.delete(platform)
       for (const flight of [...this.liveFlights]) {
@@ -420,7 +460,7 @@ export class FollowingService {
       return
     }
     this.cache.clear()
-    for (const p of FOLLOWING_PLATFORMS) {
+    for (const p of new Set<string>([...FOLLOWING_PLATFORMS, ...this.generations.keys()])) {
       this.generations.set(p, (this.generations.get(p) ?? 0) + 1)
     }
     this.sharedFlights.clear()

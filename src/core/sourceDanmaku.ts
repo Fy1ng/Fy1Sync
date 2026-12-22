@@ -87,15 +87,6 @@ export function parseDanmakuRoomInput(
   const value = raw.trim()
   if (!value || value.length > 4096 || /[\x00-\x1f\x7f]/.test(value)) return null
 
-  const genericPrefixed = /^([a-z][a-z0-9_-]{1,31}):([A-Za-z0-9_.-]{1,128})$/.exec(value)
-  if (genericPrefixed) {
-    const prefix = genericPrefixed[1]!
-    const room = genericPrefixed[2]!
-    if (!['http', 'https', 'direct', 'file', 'test', 'douyu', 'bilibili', 'huya', 'douyin'].includes(prefix)) {
-      return { key: `${prefix}:${room}`, name: room, platform: prefix }
-    }
-  }
-
   const typed = parseRoomInput(value)
   if (typed) {
     const platform = typed.platform ?? fallbackPlatform
@@ -111,6 +102,15 @@ export function parseDanmakuRoomInput(
     }
     if (platform === 'douyin') {
       return /^[1-9]\d{0,19}$/.test(typed.room) ? { key: `douyin:${typed.room}`, name: typed.room, platform: 'douyin' } : null
+    }
+  }
+
+  const genericPrefixed = /^([a-z][a-z0-9_-]{1,31}):([A-Za-z0-9_.-]{1,128})$/.exec(value)
+  if (genericPrefixed) {
+    const prefix = genericPrefixed[1]!
+    const room = genericPrefixed[2]!
+    if (!['http', 'https', 'direct', 'file', 'test', 'douyu', 'dy', 'bilibili', 'bili', 'b', 'huya', 'hy', 'douyin'].includes(prefix)) {
+      return { key: `${prefix}:${room}`, name: room, platform: prefix }
     }
   }
 

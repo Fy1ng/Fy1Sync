@@ -145,6 +145,7 @@ interface PluginWorkerInstance {
   readonly exitPromise: Promise<void>
   intentionalStop: boolean
   activationSettled: boolean
+  activationFailed: boolean
   activationConflictError?: string
   exited: boolean
   readonly pendingCalls: Map<string, PendingWorkerCall>
@@ -182,6 +183,8 @@ export interface PluginManagerOptions {
   authBridge?: PluginAuthBridge
   toolsBridge?: PluginToolsBridge
   forkWorker?: (entryPath: string, pluginId?: string) => PluginWorkerProcessLike
+  workerLoadTimeoutMs?: number
+  danmakuOpenTimeoutMs?: number
   onStateChanged?: (snapshot: PluginRuntimeSnapshot) => void
   onPluginEvent?: (event: PluginEventPayload) => void
   onDiagnostic?: (event: PluginDiagnosticEvent) => void
@@ -243,7 +246,13 @@ export class PluginManager {
       callPlatform: (pluginId, generation, platformId, operation, args, signal, timeoutMs) =>
         this.callPlatformWorker(pluginId, generation, platformId, operation, args, signal, timeoutMs),
       openDanmakuSession: (pluginId, generation, platformId, sessionId, room) =>
-        this.sendPlatformControl(pluginId, generation, 'platform-danmaku-open', { platformId, sessionId, room }),
+        this.sendPlatformControl(
+          pluginId,
+          generation,
+          'platform-danmaku-open',
+          { platformId, sessionId, room },
+          this.options.danmakuOpenTimeoutMs ?? 15_000,
+        ),
       closeDanmakuSession: async (pluginId, generation, platformId, sessionId) => {
         await this.sendPlatformControl(pluginId, generation, 'platform-danmaku-close', { platformId, sessionId }, 3_000)
       },
@@ -278,7 +287,23 @@ export class PluginManager {
         installedAt: typeof item.installedAt === 'number' ? item.installedAt : this.now(),
         updatedAt: typeof item.updatedAt === 'number' ? item.updatedAt : this.now(),
       }
-      this.plugins.set(record.id, this.inspectPluginEntry(record, rootDir, 1))
+      const entry = this.inspectPluginEntry(record, rootDir, 1)
+      this.plugins.set(record.id, entry)
+      // Reserve declared platforms synchronously at boot BEFORE start() / worker ready!
+      if (!this.safeMode && entry.record.enabled && entry.manifest?.platforms?.length && entry.status !== 'error') {
+        try {
+          this.platformHost.beginPluginActivation(entry.record.id, 0, entry.manifest.platforms)
+        } catch (error) {
+          if (error instanceof PlatformConflictError) {
+            entry.record.enabled = false
+            entry.status = 'error'
+            entry.lastError = error.message
+            this.appendLog(entry.record.id, 'error', `启动时平台声明冲突: ${error.message}`)
+          } else {
+            throw error
+          }
+        }
+      }
     }
   }
 
@@ -517,15 +542,16 @@ export class PluginManager {
       if (this.plugins.has(record.id) && this.options.douyuBridge?.hasActiveWrites()) {
         throw new PluginManagerError('plugin-write-busy', '当前有正在进行的写入操作，请等待完成后再重载或替换插件')
       }
+      let reservedGeneration: number | undefined
       if (record.enabled && !this.safeMode) {
-        this.assertPlatformNoConflict(record.id, manifest.platforms)
+        reservedGeneration = this.reservePlatformsAtomically(record.id, manifest.platforms)
       }
       inspected.crashTimestamps = []
       inspected.hostError = undefined
       this.plugins.set(record.id, inspected)
       this.saveRegistry()
       if (!this.safeMode && record.enabled && manifest.backend) {
-        await this.ensurePluginWorkerRunning(inspected, true)
+        await this.ensurePluginWorkerRunning(inspected, true, reservedGeneration)
       } else {
         await this.stopPluginWorker(record.id, true)
         if (!record.enabled) this.platformHost.releasePlugin(record.id)
@@ -538,6 +564,24 @@ export class PluginManager {
   private assertPlatformNoConflict(pluginId: string, platforms?: PluginManifest['platforms']): void {
     try {
       this.platformHost.assertNoManifestConflict(pluginId, platforms)
+    } catch (error) {
+      if (error instanceof PlatformConflictError) {
+        throw new PluginManagerError('platform-conflict', error.message)
+      }
+      throw error
+    }
+  }
+
+  /**
+   * Synchronously check & atomically reserve all declared platforms as `'activating'` BEFORE
+   * mutating registry or persisting `enabled: true` to disk.
+   */
+  private reservePlatformsAtomically(pluginId: string, platforms?: PluginManifest['platforms']): number {
+    this.assertPlatformNoConflict(pluginId, platforms)
+    const generation = ++this.workerGeneration
+    try {
+      this.platformHost.beginPluginActivation(pluginId, generation, platforms)
+      return generation
     } catch (error) {
       if (error instanceof PlatformConflictError) {
         throw new PluginManagerError('platform-conflict', error.message)
@@ -716,8 +760,9 @@ export class PluginManager {
           installedAt: existing?.record.installedAt ?? now,
           updatedAt: now,
         }
+        let reservedGeneration: number | undefined
         if (commitRecord.enabled && !this.safeMode) {
-          this.assertPlatformNoConflict(manifest.id, manifest.platforms)
+          reservedGeneration = this.reservePlatformsAtomically(manifest.id, manifest.platforms)
         }
         // Stop ONLY THIS plugin's worker before replacing files on Windows so sibling plugins stay untouched!
         const needBackendSwap = Boolean(existing?.manifest?.backend || manifest.backend)
@@ -735,6 +780,9 @@ export class PluginManager {
           if (hadBackup && !fs.existsSync(finalDir) && fs.existsSync(backupDir)) {
             try { fs.renameSync(backupDir, finalDir) } catch { /* Best-effort rollback. */ }
           }
+          if (!existing && reservedGeneration !== undefined) {
+            this.platformHost.releasePlugin(manifest.id)
+          }
           throw error
         }
         if (hadBackup) {
@@ -747,7 +795,7 @@ export class PluginManager {
         this.plugins.set(commitRecord.id, installedEntry)
         this.saveRegistry()
         if (!this.safeMode && installedEntry.record.enabled && installedEntry.manifest?.backend) {
-          await this.ensurePluginWorkerRunning(installedEntry, true)
+          await this.ensurePluginWorkerRunning(installedEntry, true, reservedGeneration)
         } else {
           if (!installedEntry.record.enabled) this.platformHost.releasePlugin(commitRecord.id)
           this.publishState()
@@ -789,8 +837,9 @@ export class PluginManager {
         updatedAt: this.now(),
       }
       const refreshed = this.inspectPluginEntry(nextRecord, current.rootDir, current.generation + 1, current)
+      let reservedGeneration: number | undefined
       if (enabled && !this.safeMode) {
-        this.assertPlatformNoConflict(pluginId, refreshed.manifest?.platforms)
+        reservedGeneration = this.reservePlatformsAtomically(pluginId, refreshed.manifest?.platforms)
       }
       refreshed.crashTimestamps = []
       refreshed.hostError = undefined
@@ -807,7 +856,7 @@ export class PluginManager {
         refreshed.hostState = 'idle'
         this.publishState()
       } else if (refreshed.manifest?.backend && refreshed.status !== 'error') {
-        await this.ensurePluginWorkerRunning(refreshed, true)
+        await this.ensurePluginWorkerRunning(refreshed, true, reservedGeneration)
       } else {
         this.publishState()
       }
@@ -831,8 +880,9 @@ export class PluginManager {
       }
       current.record.updatedAt = this.now()
       const refreshed = this.inspectPluginEntry(current.record, current.rootDir, current.generation + 1, current)
+      let reservedGeneration: number | undefined
       if (refreshed.record.enabled && !this.safeMode) {
-        this.assertPlatformNoConflict(pluginId, refreshed.manifest?.platforms)
+        reservedGeneration = this.reservePlatformsAtomically(pluginId, refreshed.manifest?.platforms)
       }
       refreshed.crashTimestamps = []
       refreshed.hostError = undefined
@@ -842,7 +892,7 @@ export class PluginManager {
 
       if (!this.safeMode && refreshed.record.enabled && refreshed.manifest?.backend && refreshed.status !== 'error') {
         // Restart ONLY this plugin's isolated worker; sibling plugins remain undisturbed.
-        await this.ensurePluginWorkerRunning(refreshed, true)
+        await this.ensurePluginWorkerRunning(refreshed, true, reservedGeneration)
       } else {
         await this.stopPluginWorker(pluginId, true)
         if (!refreshed.record.enabled) this.platformHost.releasePlugin(pluginId)
@@ -1037,7 +1087,7 @@ export class PluginManager {
     )
   }
 
-  private async ensurePluginWorkerRunning(entry: ManagedPlugin, forceRestart: boolean): Promise<void> {
+  private async ensurePluginWorkerRunning(entry: ManagedPlugin, forceRestart: boolean, preReservedGeneration?: number): Promise<void> {
     if (this.disposed || this.safeMode || !entry.record.enabled || !entry.manifest?.backend) return
     const pluginId = entry.record.id
     if (entry.restartTimer) {
@@ -1054,16 +1104,28 @@ export class PluginManager {
       await this.stopPluginWorker(pluginId, true)
     }
     if (this.disposed || this.safeMode || this.plugins.get(pluginId) !== entry || !entry.record.enabled) return
-    await this.spawnAndLoadPluginWorker(entry)
+    await this.spawnAndLoadPluginWorker(entry, preReservedGeneration)
     this.publishState()
   }
 
-  private async spawnAndLoadPluginWorker(entry: ManagedPlugin): Promise<void> {
+  private async spawnAndLoadPluginWorker(entry: ManagedPlugin, preReservedGeneration?: number): Promise<void> {
     const pluginId = entry.record.id
     entry.hostState = 'starting'
     entry.hostError = undefined
-    const generation = ++this.workerGeneration
+    const generation = preReservedGeneration ?? ++this.workerGeneration
     const ownerKey = `${pluginId}:${generation}`
+
+    // Always bind manifest platforms to this generation BEFORE forking so cold-start requests wait on `whenPlatformReady`.
+    try {
+      this.platformHost.beginPluginActivation(pluginId, generation, entry.manifest?.platforms)
+    } catch (error) {
+      entry.status = 'error'
+      entry.hostState = 'faulted'
+      entry.lastError = error instanceof Error ? error.message : '平台冲突'
+      entry.hostError = entry.lastError
+      this.appendLog(pluginId, 'error', `平台声明冲突: ${entry.lastError}`)
+      return
+    }
 
     let child: PluginWorkerProcessLike
     try {
@@ -1081,7 +1143,6 @@ export class PluginManager {
       entry.hostError = error instanceof Error ? error.message : '无法启动插件后端子进程'
       entry.lastError = entry.hostError
       this.appendLog(pluginId, 'error', entry.hostError)
-      this.platformHost.beginPluginActivation(pluginId, generation, entry.manifest?.platforms)
       this.platformHost.completePluginActivation(pluginId, generation, false, entry.hostError)
       return
     }
@@ -1102,6 +1163,7 @@ export class PluginManager {
       exitPromise,
       intentionalStop: false,
       activationSettled: false,
+      activationFailed: false,
       exited: false,
       pendingCalls: new Map(),
       pendingPlatformCalls: new Map(),
@@ -1173,6 +1235,10 @@ export class PluginManager {
         return
       }
       if (msg.type === 'platform-register' && msg.descriptor && typeof msg.descriptor === 'object') {
+        if (instance.activationFailed) {
+          this.appendLog(pluginId, 'warn', '忽略已失败插件代次的延迟平台注册')
+          return
+        }
         const res = this.platformHost.registerPlatformDescriptor(
           pluginId,
           generation,
@@ -1206,6 +1272,10 @@ export class PluginManager {
       }
       if (msg.type === 'host-stream-open' && typeof msg.requestId === 'string' && msg.input && typeof msg.input === 'object') {
         void this.handleHostStreamOpen(instance, msg.requestId, msg.input as PluginNetStreamRequest)
+        return
+      }
+      if (msg.type === 'host-stream-open-abort' && typeof msg.requestId === 'string') {
+        this.options.networkBridge?.abortStreamOpen(instance.ownerKey, msg.requestId)
         return
       }
       if (msg.type === 'host-stream-pull' && typeof msg.requestId === 'string' && typeof msg.streamId === 'string') {
@@ -1288,16 +1358,17 @@ export class PluginManager {
       await readyPromise
       if (this.workers.get(pluginId) !== instance || this.disposed) return
       await this.loadPluginIntoWorkerInstance(entry, instance)
-      if (this.workers.get(pluginId) !== instance || this.disposed) return
+      if (this.workers.get(pluginId) !== instance || this.disposed || instance.activationFailed || instance.exited) return
       entry.hostState = 'running'
       entry.hostError = undefined
     } catch (error) {
       if (this.workers.get(pluginId) === instance) {
+        instance.activationFailed = true
         entry.hostError = error instanceof Error ? error.message : '插件后端启动失败'
         entry.hostState = 'faulted'
         entry.lastError = entry.hostError
         this.appendLog(pluginId, 'error', entry.hostError, stderrTail || undefined)
-        this.platformHost.onPluginWorkerExit(pluginId, generation, { faulted: true, reason: entry.hostError })
+        this.platformHost.completePluginActivation(pluginId, generation, false, entry.hostError)
         await this.stopPluginWorker(pluginId, true)
       }
     }
@@ -1342,7 +1413,7 @@ export class PluginManager {
     }, backoffMs)
   }
 
-  private async stopPluginWorker(pluginId: string, intentional: boolean): Promise<void> {
+  private async stopPluginWorker(pluginId: string, intentional: boolean, forceKill = false): Promise<void> {
     const entry = this.plugins.get(pluginId)
     if (entry?.restartTimer) {
       clearTimeout(entry.restartTimer)
@@ -1353,10 +1424,12 @@ export class PluginManager {
 
     instance.intentionalStop = intentional
     if (!instance.exited) {
-      await Promise.race([
-        this.callWorkerInstance(instance, 'shutdown', {}, 1_500),
-        new Promise<void>(resolve => setTimeout(resolve, 1_500)),
-      ])
+      if (!forceKill) {
+        await Promise.race([
+          this.callWorkerInstance(instance, 'shutdown', {}, 1_500),
+          new Promise<void>(resolve => setTimeout(resolve, 1_500)),
+        ])
+      }
       if (this.workers.get(pluginId) === instance && !instance.exited) {
         try { instance.child.kill() } catch { /* Already exited. */ }
       }
@@ -1376,26 +1449,27 @@ export class PluginManager {
     if (!entry.manifest?.backend) return
     const entryAbs = resolveInsidePluginRoot(entry.rootDir, entry.manifest.backend)
     if (!entryAbs) {
+      instance.activationFailed = true
       entry.status = 'error'
+      entry.hostState = 'faulted'
       entry.lastError = '后端入口路径无效'
-      return
-    }
-    try {
-      this.platformHost.beginPluginActivation(pluginId, instance.generation, entry.manifest.platforms)
-    } catch (error) {
-      entry.status = 'error'
-      entry.lastError = error instanceof Error ? error.message : '平台冲突'
-      this.appendLog(pluginId, 'error', `平台声明冲突: ${entry.lastError}`)
+      entry.hostError = entry.lastError
+      this.platformHost.completePluginActivation(pluginId, instance.generation, false, entry.lastError)
       return
     }
 
     const dataDir = path.join(this.dataRoot, pluginId)
-    const result = await this.callWorkerInstance(instance, 'load', {
-      pluginId,
-      entryPath: entryAbs,
-      dataDir,
-      manifest: entry.manifest,
-    })
+    const result = await this.callWorkerInstance(
+      instance,
+      'load',
+      {
+        pluginId,
+        entryPath: entryAbs,
+        dataDir,
+        manifest: entry.manifest,
+      },
+      this.options.workerLoadTimeoutMs ?? WORKER_INVOKE_TIMEOUT_MS,
+    )
     instance.activationSettled = true
 
     if (result.ok && !instance.activationConflictError) {
@@ -1403,11 +1477,18 @@ export class PluginManager {
       entry.lastError = undefined
       this.platformHost.completePluginActivation(pluginId, instance.generation, true)
     } else {
+      instance.activationFailed = true
       const errorMessage = instance.activationConflictError ?? (result.ok ? '平台激活失败' : result.message)
       entry.status = 'error'
       entry.lastError = errorMessage
+      entry.hostState = 'faulted'
+      entry.hostError = errorMessage
       this.appendLog(pluginId, 'error', `后端加载失败: ${errorMessage}`)
       this.platformHost.completePluginActivation(pluginId, instance.generation, false, errorMessage)
+      // Immediately terminate the failed/timed-out worker generation so late registrations cannot resurrect it.
+      if (this.workers.get(pluginId) === instance) {
+        await this.stopPluginWorker(pluginId, true, true)
+      }
     }
   }
 
@@ -1558,7 +1639,7 @@ export class PluginManager {
       return
     }
     try {
-      const opened = await this.options.networkBridge.openStream(instance.ownerKey, input)
+      const opened = await this.options.networkBridge.openStream(instance.ownerKey, input, requestId)
       if (this.workers.get(instance.pluginId) !== instance || instance.exited) {
         void this.options.networkBridge.closeStream(instance.ownerKey, opened.streamId)
         return

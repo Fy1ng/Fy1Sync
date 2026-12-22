@@ -118,6 +118,9 @@ const pendingSocketOpens = new Map<string, {
 
 const activeSockets = new Map<string, WorkerSocketRecord>()
 const activeStreamIds = new Set<string>()
+const abortedStreamOpenIds = new Set<string>()
+const openingDanmakuSessions = new Set<string>()
+const cancelledDanmakuSessions = new Set<string>()
 const leaseSignalCleanups = new Map<string, () => void>()
 
 function post(message: unknown): void {
@@ -146,6 +149,10 @@ function sendStreamRpc(
   return new Promise((resolve, reject) => {
     const onAbort = () => {
       pendingStreamRequests.delete(requestId)
+      if (payload.type === 'host-stream-open') {
+        abortedStreamOpenIds.add(requestId)
+        post({ type: 'host-stream-open-abort', requestId })
+      }
       reject(Object.assign(new Error('流式请求已取消'), { code: 'aborted' }))
     }
     signal?.addEventListener('abort', onAbort, { once: true })
@@ -718,11 +725,37 @@ async function handleDanmakuOpen(msg: Extract<MainToWorkerMessage, { type: 'plat
       post({ type: 'platform-danmaku-event', sessionId: msg.sessionId, kind: 'extra', payload: { event, data } })
     },
   }
+  if (cancelledDanmakuSessions.delete(msg.sessionId)) {
+    post({
+      type: 'platform-reply',
+      requestId: msg.requestId,
+      ok: false,
+      code: 'cancelled',
+      message: '弹幕会话已取消',
+    })
+    return
+  }
   loaded.danmakuSessions.set(msg.sessionId, { platformId: msg.platformId, provider: bound.provider })
+  openingDanmakuSessions.add(msg.sessionId)
   try {
     await bound.provider.danmaku.openSession({ sessionId: msg.sessionId, platform: msg.platformId, room: msg.room }, emit)
+    if (cancelledDanmakuSessions.delete(msg.sessionId) || !loaded.danmakuSessions.has(msg.sessionId)) {
+      loaded.danmakuSessions.delete(msg.sessionId)
+      try {
+        await bound.provider.danmaku.closeSession(msg.sessionId)
+      } catch { /* Teardown is idempotent. */ }
+      post({
+        type: 'platform-reply',
+        requestId: msg.requestId,
+        ok: false,
+        code: 'cancelled',
+        message: '弹幕会话在打开期间已取消',
+      })
+      return
+    }
     post({ type: 'platform-reply', requestId: msg.requestId, ok: true, value: { opened: true } })
   } catch (error) {
+    cancelledDanmakuSessions.delete(msg.sessionId)
     loaded.danmakuSessions.delete(msg.sessionId)
     post({
       type: 'platform-reply',
@@ -731,16 +764,23 @@ async function handleDanmakuOpen(msg: Extract<MainToWorkerMessage, { type: 'plat
       code: 'danmaku-open-failed',
       message: error instanceof Error ? error.message : String(error),
     })
+  } finally {
+    openingDanmakuSessions.delete(msg.sessionId)
   }
 }
 
 async function handleDanmakuClose(msg: Extract<MainToWorkerMessage, { type: 'platform-danmaku-close' }>): Promise<void> {
   const bound = platformsById.get(msg.platformId)
   const loaded = bound ? plugins.get(bound.pluginId) : undefined
-  loaded?.danmakuSessions.delete(msg.sessionId)
-  try {
-    await bound?.provider.danmaku?.closeSession(msg.sessionId)
-  } catch { /* Teardown is idempotent. */ }
+  if (openingDanmakuSessions.has(msg.sessionId)) {
+    cancelledDanmakuSessions.add(msg.sessionId)
+  }
+  const existed = Boolean(loaded?.danmakuSessions.delete(msg.sessionId))
+  if (existed || !openingDanmakuSessions.has(msg.sessionId)) {
+    try {
+      await bound?.provider.danmaku?.closeSession(msg.sessionId)
+    } catch { /* Teardown is idempotent. */ }
+  }
   post({ type: 'platform-reply', requestId: msg.requestId, ok: true, value: { closed: true } })
 }
 
@@ -868,7 +908,14 @@ port.on('message', (event) => {
 
   if (msg.type === 'host-stream-chunk') {
     const pending = pendingStreamRequests.get(msg.requestId)
-    if (!pending) return
+    if (!pending) {
+      abortedStreamOpenIds.delete(msg.requestId)
+      // Late open reply after worker-side abort -> immediately close on Main so no handle leaks!
+      if (msg.opened?.streamId) {
+        post({ type: 'host-stream-close', streamId: msg.opened.streamId })
+      }
+      return
+    }
     pendingStreamRequests.delete(msg.requestId)
     pending.resolve(msg)
     return

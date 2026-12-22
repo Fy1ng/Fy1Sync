@@ -44,7 +44,11 @@ export function savedRoomKey(platform: string, input: string): string {
     try {
       const url = new URL(/^https?:\/\//i.test(normalized) ? normalized : `https://${normalized}`)
       const cleanPath = url.pathname.replace(/\/+$/, '')
-      return `${platform}:${url.hostname.toLowerCase()}${cleanPath}`
+      const sortedParams = [...url.searchParams.entries()].sort(
+        ([ak, av], [bk, bv]) => ak.localeCompare(bk) || av.localeCompare(bv),
+      )
+      const search = sortedParams.length > 0 ? `?${new URLSearchParams(sortedParams).toString()}` : ''
+      return `${platform}:${url.hostname.toLowerCase()}${cleanPath}${search}`
     } catch {
       return `${platform}:${normalized.toLowerCase()}`
     }
@@ -67,6 +71,17 @@ export function savedRoomTarget(room: { platform: string; input: string; metadat
       return metadataKey === inputKey ? savedRoomInput('youtube', metadataUrl) : input
     }
     if (isYouTubeVideoKey(metadataKey)) return input
+  }
+  if (!['douyu', 'bilibili', 'huya', 'douyin', 'twitch', 'youtube', 'direct'].includes(room.platform)) {
+    try {
+      const inUrl = new URL(/^https?:\/\//i.test(input) ? input : `https://${input}`)
+      const metaUrl = new URL(/^https?:\/\//i.test(metadataUrl) ? metadataUrl : `https://${metadataUrl}`)
+      if (inUrl.search && !metaUrl.search
+        && inUrl.hostname.toLowerCase() === metaUrl.hostname.toLowerCase()
+        && inUrl.pathname.replace(/\/+$/, '') === metaUrl.pathname.replace(/\/+$/, '')) {
+        return input
+      }
+    } catch { /* Fall through to metadataUrl. */ }
   }
   return savedRoomInput(room.platform, metadataUrl)
 }

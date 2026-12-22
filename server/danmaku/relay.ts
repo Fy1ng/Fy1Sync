@@ -50,6 +50,9 @@ type LiveDeliveryRecord = {
 
 type Room = {
   key: string
+  identity: ReturnType<typeof danmakuRoom>
+  ownerSignature: string
+  clientGen: number
   client: DanmakuClient
   subscribers: Map<number, Subscriber>
   recent: ChatMessage[]
@@ -69,8 +72,20 @@ export class DanmakuRelay {
   private nextSubscriberId = 1
   private readonly observers = new Set<(event: RawDanmakuEvent) => void>()
   private readonly bilibiliMetrics = new BilibiliRoomMetrics()
+  private readonly releaseOwnerWatcher?: () => void
 
-  constructor(private readonly deps: DanmakuRelayDeps = {}) {}
+  constructor(private readonly deps: DanmakuRelayDeps = {}) {
+    if (deps.platformHost) {
+      this.releaseOwnerWatcher = deps.platformHost.onPlatformOwnerChanged(({ platformId }) => {
+        const nextSig = this.ownerSignature(platformId)
+        for (const room of [...this.rooms.values()]) {
+          if (room.identity.platform !== platformId) continue
+          if (room.ownerSignature === nextSig) continue
+          this.rebuildRoomClient(room, nextSig)
+        }
+      })
+    }
+  }
 
   observe(listener: (event: RawDanmakuEvent) => void): () => void {
     this.observers.add(listener)
@@ -170,9 +185,11 @@ export class DanmakuRelay {
   }
 
   closeAll(): void {
+    this.releaseOwnerWatcher?.()
     const rooms = [...this.rooms.values()]
     this.rooms.clear()
     for (const room of rooms) {
+      room.clientGen += 1
       if (room.idleTimer !== null) this.clearTimer(room.idleTimer)
       room.idleTimer = null
       room.liveDeliveries.clear()
@@ -184,10 +201,24 @@ export class DanmakuRelay {
     }
   }
 
+  /** Migrate all active rooms for `platform` to its current platform owner while preserving subscribers. */
+  migratePlatform(platform: DanmakuPlatform): void {
+    const nextSig = this.ownerSignature(platform)
+    for (const room of [...this.rooms.values()]) {
+      if (room.identity.platform !== platform) continue
+      this.rebuildRoomClient(room, nextSig)
+    }
+  }
+
   /** Refresh live receive sessions after a login change without dropping subscribers. */
   refreshPlatform(platform: DanmakuPlatform): void {
-    for (const room of this.rooms.values()) {
+    const nextSig = this.ownerSignature(platform)
+    for (const room of [...this.rooms.values()]) {
       if (!room.key.startsWith(`${platform}:`)) continue
+      if (room.ownerSignature !== nextSig) {
+        this.rebuildRoomClient(room, nextSig)
+        continue
+      }
       room.recent = []
       room.liveDeliveries.clear()
       room.bilibiliObserved = []
@@ -202,6 +233,11 @@ export class DanmakuRelay {
   reconnectRoom(roomId: string): boolean {
     const room = this.rooms.get(danmakuRoom(roomId).key)
     if (!room || room.subscribers.size === 0) return false
+    const nextSig = this.ownerSignature(room.identity.platform)
+    if (room.ownerSignature !== nextSig) {
+      this.rebuildRoomClient(room, nextSig)
+      return true
+    }
     room.recent = []
     room.liveDeliveries.clear()
     room.client.close()
@@ -209,21 +245,46 @@ export class DanmakuRelay {
     return true
   }
 
-  private openRoom(roomId: string): Room {
-    const identity = danmakuRoom(roomId)
-    const room: Room = {
-      key: identity.key,
-      subscribers: new Map(),
-      recent: [],
-      liveDeliveries: new Map(),
-      state: 'connecting',
-      idleTimer: null,
-      bilibiliObserved: [],
-      bilibiliSuperChats: [],
-      bilibiliTruncated: false,
-      removedSuperChats: new Set(),
-      client: null as unknown as DanmakuClient,
+  private ownerSignature(platform: DanmakuPlatform): string {
+    const host = this.deps.platformHost
+    if (!host) return 'builtin'
+    const entry = host.getPlatformCatalog().find(p => p.id === platform)
+    if (entry && entry.source === 'plugin') {
+      return `plugin:${entry.ownerPluginId ?? ''}:${entry.ownerGeneration ?? ''}`
     }
+    return host.builtinPlatformsEnabled ? 'builtin' : 'pure-core-missing'
+  }
+
+  private rebuildRoomClient(room: Room, nextSig: string): void {
+    if (this.rooms.get(room.key) !== room) return
+    room.clientGen += 1
+    const oldClient = room.client
+    room.recent = []
+    room.liveDeliveries.clear()
+    room.bilibiliObserved = []
+    room.bilibiliSuperChats = []
+    room.bilibiliTruncated = false
+    room.removedSuperChats.clear()
+    room.huyaOnTv = undefined
+    oldClient.close()
+    if (room.subscribers.size === 0) {
+      if (room.idleTimer !== null) {
+        this.clearTimer(room.idleTimer)
+        room.idleTimer = null
+      }
+      this.rooms.delete(room.key)
+      return
+    }
+    room.ownerSignature = nextSig
+    room.state = 'connecting'
+    room.detail = undefined
+    room.client = this.createClientForRoom(room, room.clientGen)
+    room.client.connect()
+  }
+
+  private createClientForRoom(room: Room, clientGen: number): DanmakuClient {
+    const identity = room.identity
+    const isCurrent = () => this.rooms.get(room.key) === room && room.clientGen === clientGen
     const normalize = (message: ChatMessage): ChatMessage => ({
       ...message,
       platform: identity.platform as ChatMessage['platform'],
@@ -231,6 +292,7 @@ export class DanmakuRelay {
     })
     const events: DanmakuClientEvents = {
       onMessage: (message, meta) => {
+        if (!isCurrent()) return
         if (identity.platform === 'bilibili' && (message.room !== identity.external
           || (message.superChat && room.removedSuperChats.has(message.superChat.id)))) return
         const clean = normalize(message)
@@ -250,6 +312,7 @@ export class DanmakuRelay {
         this.broadcast(room, 'danmaku', clean)
       },
       onMessageMeta: meta => {
+        if (!isCurrent()) return
         if (identity.platform !== 'huya' || meta.room !== identity.room) return
         const delivery = room.liveDeliveries.get(meta.deliveryToken)
         if (!delivery || delivery.accountEpoch !== meta.accountEpoch) return
@@ -272,6 +335,7 @@ export class DanmakuRelay {
         if (dropped && room.subscribers.size === 0) this.scheduleIdleClose(room)
       },
       onObservedMessage: message => {
+        if (!isCurrent()) return
         if (identity.platform === 'bilibili' && message.platform === 'bilibili' && message.room === identity.external) {
           const bilibiliMessage = message as BilibiliChatMessage
           if (bilibiliMessage.superChat && !room.removedSuperChats.has(bilibiliMessage.superChat.id)) {
@@ -286,6 +350,7 @@ export class DanmakuRelay {
         this.observeRaw({ platform: identity.platform, type: 'message', message: normalize(message) })
       },
       onSignal: signal => {
+        if (!isCurrent()) return
         if (identity.platform === 'bilibili' && signal.room !== identity.external) return
         signal = { ...signal, platform: identity.platform, room: identity.external } as RoomSignal
         if (signal.platform === 'bilibili') {
@@ -303,6 +368,7 @@ export class DanmakuRelay {
         this.broadcast(room, 'room-signal', signal)
       },
       onState: (state, detail) => {
+        if (!isCurrent()) return
         if (state !== 'connected') room.huyaOnTv = undefined
         room.state = state
         room.detail = detail
@@ -310,6 +376,7 @@ export class DanmakuRelay {
         this.broadcast(room, 'state', { room: identity.external, state, detail })
       },
       onExtra: (event, data) => {
+        if (!isCurrent()) return
         if (event === 'huya-on-tv' && identity.platform === 'huya') {
           const snapshot = data as HuyaOnTvSnapshot | undefined
           if (!snapshot || snapshot.room !== identity.external || room.state !== 'connected') return
@@ -319,42 +386,60 @@ export class DanmakuRelay {
         this.broadcast(room, event, data)
       },
     }
+    const pluginClient = this.deps.platformHost?.createDanmakuClient(identity.platform, identity.room, events) ?? null
+    if (pluginClient) return pluginClient
     const customClient = this.deps.createClient?.(identity.platform, identity.room, events)
-    const pluginClient = customClient
-      ? null
-      : this.deps.platformHost?.createDanmakuClient(identity.platform, identity.room, events) ?? null
     if (customClient) {
-      room.client = customClient
-    } else if (pluginClient) {
-      room.client = pluginClient
-    } else {
       this.deps.platformHost?.recordBuiltinCall(identity.platform, 'danmaku')
-      room.client = identity.platform === 'douyin'
-        ? new DouyinDanmakuClient(identity.room, events, this.deps.douyin ?? {
-          resolveRoom: async () => { throw new Error('抖音弹幕服务尚未配置') },
-          createSocket: () => { throw new Error('抖音弹幕服务尚未配置') },
-        })
-        : identity.platform === 'huya'
-          ? new HuyaRoomClient(identity.room, events, { ...this.deps, ...this.deps.huya,
-            onTv: this.deps.huya?.onTv && { ...this.deps.huya.onTv, onSnapshot: snapshot => {
-              if (snapshot.room !== identity.external || room.state !== 'connected') return
-              room.huyaOnTv = snapshot
-              this.deps.huya?.onTv?.onSnapshot(snapshot)
-              this.broadcast(room, 'huya-on-tv', snapshot)
-            } } })
-          : identity.platform === 'bilibili'
-            ? new BilibiliDanmakuClient(identity.room, events, this.deps.bilibili ?? {
-              resolveRoom: async () => { throw new Error('哔哩哔哩弹幕暂不可用') },
-              createSocket: () => { throw new Error('哔哩哔哩弹幕暂不可用') },
-            })
-            : identity.platform === 'douyu'
-              ? new DouyuDanmakuClient(identity.room, events, this.deps)
-              : {
-                  get state(): DanmakuState { return 'closed' },
-                  connect() { events.onState('closed', '该平台暂未安装弹幕插件') },
-                  close() {},
-                }
+      return customClient
     }
+    this.deps.platformHost?.recordBuiltinCall(identity.platform, 'danmaku')
+    return identity.platform === 'douyin'
+      ? new DouyinDanmakuClient(identity.room, events, this.deps.douyin ?? {
+        resolveRoom: async () => { throw new Error('抖音弹幕服务尚未配置') },
+        createSocket: () => { throw new Error('抖音弹幕服务尚未配置') },
+      })
+      : identity.platform === 'huya'
+        ? new HuyaRoomClient(identity.room, events, { ...this.deps, ...this.deps.huya,
+          onTv: this.deps.huya?.onTv && { ...this.deps.huya.onTv, onSnapshot: snapshot => {
+            if (!isCurrent() || snapshot.room !== identity.external || room.state !== 'connected') return
+            room.huyaOnTv = snapshot
+            this.deps.huya?.onTv?.onSnapshot(snapshot)
+            this.broadcast(room, 'huya-on-tv', snapshot)
+          } } })
+        : identity.platform === 'bilibili'
+          ? new BilibiliDanmakuClient(identity.room, events, this.deps.bilibili ?? {
+            resolveRoom: async () => { throw new Error('哔哩哔哩弹幕暂不可用') },
+            createSocket: () => { throw new Error('哔哩哔哩弹幕暂不可用') },
+          })
+          : identity.platform === 'douyu'
+            ? new DouyuDanmakuClient(identity.room, events, this.deps)
+            : {
+                get state(): DanmakuState { return 'closed' },
+                connect() { events.onState('closed', '该平台暂未安装弹幕插件') },
+                close() {},
+              }
+  }
+
+  private openRoom(roomId: string): Room {
+    const identity = danmakuRoom(roomId)
+    const room: Room = {
+      key: identity.key,
+      identity,
+      ownerSignature: this.ownerSignature(identity.platform),
+      clientGen: 1,
+      subscribers: new Map(),
+      recent: [],
+      liveDeliveries: new Map(),
+      state: 'connecting',
+      idleTimer: null,
+      bilibiliObserved: [],
+      bilibiliSuperChats: [],
+      bilibiliTruncated: false,
+      removedSuperChats: new Set(),
+      client: null as unknown as DanmakuClient,
+    }
+    room.client = this.createClientForRoom(room, room.clientGen)
     this.rooms.set(identity.key, room)
     room.client.connect()
     return room

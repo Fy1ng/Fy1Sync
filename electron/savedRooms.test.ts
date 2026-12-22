@@ -818,4 +818,63 @@ describe('batch following import (saveMany)', () => {
     }
     expect(getterSpy).not.toHaveBeenCalled()
   })
+
+  it('keeps distinct query-parameterized plugin URLs separate across save, metadata refresh, and disk reload (B8)', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fy1-saved-query-'))
+    try {
+      const store1 = new SavedRoomsStore(dir, { isPluginPlatform: p => p === 'mocktv' })
+      const room1 = store1.save({
+        role: 'official',
+        platform: 'mocktv',
+        input: 'https://mock.example/live?id=1',
+        label: '房间 1',
+      })
+      const room2 = store1.save({
+        role: 'official',
+        platform: 'mocktv',
+        input: 'https://mock.example/live?id=2',
+        label: '房间 2',
+      })
+      expect(room1.id).not.toBe(room2.id)
+      expect(store1.list()).toHaveLength(2)
+
+      // Metadata refresh with query-preserving or query-dropping metadata URL must NEVER merge/delete either room.
+      const now = Date.now()
+      store1.recordAttempt(room1.id, now, {
+        roomId: '1',
+        url: 'https://mock.example/live',
+        nickname: '主播1',
+        title: '标题1',
+        avatarUrl: null,
+        coverUrl: null,
+        status: 'live',
+        lastStartedAt: null,
+        collectedAt: now,
+        startTimeSource: null,
+      })
+      store1.recordAttempt(room2.id, now + 1, {
+        roomId: '2',
+        url: 'https://mock.example/live',
+        nickname: '主播2',
+        title: '标题2',
+        avatarUrl: null,
+        coverUrl: null,
+        status: 'live',
+        lastStartedAt: null,
+        collectedAt: now + 1,
+        startTimeSource: null,
+      })
+      expect(store1.list()).toHaveLength(2)
+
+      const reloaded = new SavedRoomsStore(dir, { isPluginPlatform: p => p === 'mocktv' })
+      const rooms = reloaded.list()
+      expect(rooms).toHaveLength(2)
+      expect(rooms.map(r => r.input).sort()).toEqual([
+        'https://mock.example/live?id=1',
+        'https://mock.example/live?id=2',
+      ])
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+  })
 })

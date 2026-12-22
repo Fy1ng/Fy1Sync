@@ -7,11 +7,12 @@ import { MAX_MEDIA_INPUT_LENGTH } from '../src/core/mediaInput'
 import { isRtmpScheme } from '../src/core/rtmpUrl'
 import { types as utilTypes } from 'node:util'
 import { diagnosticDetails } from './errorDetails'
+import { ERROR_TEXT } from './featureApiError'
 import { httpErrorDetails } from './httpError'
 import { type NetworkContext } from './networkPolicy'
 import { StreamFailureError, classifyNetworkFailure, httpFailure, sanitizeRefusalDetail, streamFailureForCode, streamFailureHint, type StreamFailure } from './networkFailure'
 import appPackage from '../package.json'
-import { createDouyuRoomResolver, type ResolveDouyuRoom } from './platforms/douyuRoom'
+import { createDouyuRoomResolver, parseDouyuRoom, validDouyuRoom, type DouyuRoomResult, type ResolveDouyuRoom } from './platforms/douyuRoom'
 import { resolveHuyaDanmakuRoom, type HuyaDanmakuRoom } from './platforms/huyaDanmaku'
 import { resolveDouyinDanmakuRoom } from './platforms/douyinDanmaku'
 import { createNetworkSocket } from './danmaku/networkSocket'
@@ -81,6 +82,7 @@ export type DesktopServiceDeps = {
   bilibiliMessages?: Pick<BilibiliMessageSender, 'state' | 'send'> & Partial<Pick<BilibiliMessageSender, 'getDanmakuColors' | 'setDanmakuColor'>>
   features?: FeatureApi
   platformHost?: PlatformHostRouter
+  builtinPlatformsEnabled?: boolean
 }
 
 export type DesktopService = {
@@ -280,7 +282,70 @@ export function createDesktopService(deps: DesktopServiceDeps): DesktopService {
     },
   })
   let disposed = false
-  const resolveRoom = deps.resolveDouyuRoom ?? createDouyuRoomResolver(deps.proxy, deps.fetchImpl).resolve
+  const builtinResolveRoom = deps.resolveDouyuRoom ?? createDouyuRoomResolver(deps.proxy, deps.fetchImpl).resolve
+  const resolveRoom: ResolveDouyuRoom = async (input: string): Promise<DouyuRoomResult> => {
+    const platformHost = deps.platformHost
+    const builtinEnabled = deps.builtinPlatformsEnabled ?? platformHost?.builtinPlatformsEnabled ?? true
+    if (platformHost && (platformHost.isPluginOwned('douyu') || !builtinEnabled)) {
+      const delegated = await platformHost.resolveRoom('douyu', input, undefined, { requireExplicitMethod: true })
+      if (delegated.handled) {
+        if (!delegated.ok) {
+          const code = delegated.code === 'plugin-required'
+            || delegated.code === 'room-not-found'
+            || delegated.code === 'unsupported-url'
+            || delegated.code === 'not-live'
+            || delegated.code === 'login-required'
+            || delegated.code === 'restricted'
+            || delegated.code === 'needs-manual-url'
+            ? delegated.code
+            : 'upstream-error'
+          return {
+            ok: false,
+            failure: {
+              code,
+              message: delegated.message,
+              ...(code === 'plugin-required'
+                ? {
+                    requiredPlatform: 'douyu',
+                    hint: '请在「设置 > 插件」导入或启用对应平台的 .fy 插件包，也可粘贴视频直链',
+                  }
+                : {}),
+            },
+          }
+        }
+        const roomId = validDouyuRoom(delegated.resolution.roomId)
+        if (!roomId) {
+          return {
+            ok: false,
+            failure: { code: 'upstream-error', message: '斗鱼平台插件返回的房间身份无效' },
+          }
+        }
+        const displayRoom = delegated.resolution.displayRoom ? validDouyuRoom(delegated.resolution.displayRoom) ?? undefined : undefined
+        return {
+          ok: true,
+          identity: {
+            room: roomId,
+            inputRoom: parseDouyuRoom(input) ?? input.trim(),
+            ...(displayRoom ? { displayRoom } : {}),
+            ...(delegated.resolution.streamerName ? { streamerName: delegated.resolution.streamerName } : {}),
+          },
+        }
+      }
+    }
+    if (!builtinEnabled) {
+      return {
+        ok: false,
+        failure: {
+          code: 'plugin-required',
+          requiredPlatform: 'douyu',
+          message: ERROR_TEXT['plugin-required'],
+          hint: '请在「设置 > 插件」导入或启用对应平台的 .fy 插件包，也可粘贴视频直链',
+        },
+      }
+    }
+    platformHost?.recordBuiltinCall('douyu', 'resolve-room')
+    return builtinResolveRoom(input)
+  }
   const fetchBilibiliAnchor = createBilibiliAnchorNameFetcher(deps.proxy, deps.fetchImpl)
 
   return {
