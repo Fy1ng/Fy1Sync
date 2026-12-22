@@ -143,6 +143,83 @@ describe('complete inventory metadata without invented precision or currency', (
     expect(absolutePcIcon?.iconUrl).toBe('https://sta-op.douyucdn.cn/dygift/card.webp')
     expect(evil?.iconUrl).toBeNull()
   })
+
+  it('parses live Douyu v5 backpack 粉丝荧光棒 (media-array propPic, numeric priceType=2, isValuable=0, price=10) as verified-free with native icon', () => {
+    const [glowstick, emptyItemPrefix, sendPicOnly, chatPicOnly, focusPicOnly] = parseDouyuInventory({
+      picUrlPrefix: 'https://gfs-op.douyucdn.cn/dygift',
+      list: [
+        prop({
+          id: 268,
+          name: '粉丝荧光棒',
+          propType: 2,
+          isClick: 1,
+          isValuable: 0,
+          priceType: 2,
+          price: 10,
+          expiry: 1,
+          picUrlPrefix: 'https://gfs-op.douyucdn.cn/dygift',
+          propPic: [
+            { type: 'image/webp', src: '/1705/b63e879f49db157a4f17e6a3ab5c9e19.png/fmtwebp_rs144' },
+            { type: 'image/png', src: '/1705/b63e879f49db157a4f17e6a3ab5c9e19.png/rs144' },
+          ],
+          chatPic: [
+            { type: 'image/webp', src: '/1705/b63e879f49db157a4f17e6a3ab5c9e19.png/fmtwebp_rs144' },
+          ],
+          sendPic: '/1705/b63e879f49db157a4f17e6a3ab5c9e19.png',
+        }),
+        prop({
+          id: 2358,
+          name: '钻粉荧光棒',
+          propType: 2,
+          isValuable: 0,
+          priceType: 0,
+          price: 0,
+          picUrlPrefix: '',
+          propPic: [{ type: 'image/png', src: '/2026/diamond-stick.png' }],
+        }),
+        prop({ id: 269, isValuable: 0, priceType: 2, price: 0, sendPic: '/1705/send-only.png' }),
+        prop({ id: 270, isValuable: 0, priceType: 2, price: 0, chatPic: [{ type: 'image/png', src: '/1705/chat-only.png' }] }),
+        prop({ id: 271, isValuable: 0, priceType: 2, price: 0, focusPic: [{ type: 'image/gif', src: '/1808/focus-only.gif' }] }),
+      ],
+    }, NOW)
+
+    expect(glowstick).toMatchObject({
+      propId: '268',
+      valueClass: 'verified-free',
+      canGift: true,
+      iconUrl: 'https://gfs-op.douyucdn.cn/dygift/1705/b63e879f49db157a4f17e6a3ab5c9e19.png/fmtwebp_rs144',
+    })
+    expect(emptyItemPrefix).toMatchObject({
+      propId: '2358',
+      valueClass: 'verified-free',
+      iconUrl: 'https://gfs-op.douyucdn.cn/dygift/2026/diamond-stick.png',
+    })
+    expect(sendPicOnly?.iconUrl).toBe('https://gfs-op.douyucdn.cn/dygift/1705/send-only.png')
+    expect(chatPicOnly?.iconUrl).toBe('https://gfs-op.douyucdn.cn/dygift/1705/chat-only.png')
+    expect(focusPicOnly?.iconUrl).toBe('https://gfs-op.douyucdn.cn/dygift/1808/focus-only.gif')
+
+    // Negative fail-closed controls: unrecognized numeric priceType, valuable flag, missing isValuable, or malformed/null/empty price MUST NOT become verified-free.
+    const [valuableEvenWith2, missingValuableWith2, priceType1, priceType3, padded2, floatPriceWith2, nullPriceWith2, emptyPriceWith2] = parseDouyuInventory({
+      list: [
+        prop({ id: 310, isValuable: 1, priceType: 2, price: 10 }),
+        prop({ id: 311, isValuable: undefined, priceType: 2, price: 10 }),
+        prop({ id: 312, isValuable: 0, priceType: 1, price: 10 }),
+        prop({ id: 313, isValuable: 0, priceType: 3, price: 10 }),
+        prop({ id: 314, isValuable: 0, priceType: '2 ', price: 10 }),
+        prop({ id: 315, isValuable: 0, priceType: 2, price: 0.5 }),
+        prop({ id: 316, isValuable: 0, priceType: 2, price: null }),
+        prop({ id: 317, isValuable: 0, priceType: 2, price: '' }),
+      ],
+    }, NOW)
+    expect(valuableEvenWith2?.valueClass).toBe('valuable')
+    expect(missingValuableWith2?.valueClass).toBe('unknown')
+    expect(priceType1?.valueClass).toBe('unknown')
+    expect(priceType3?.valueClass).toBe('unknown')
+    expect(padded2?.valueClass).toBe('unknown')
+    expect(floatPriceWith2?.valueClass).toBe('unknown')
+    expect(nullPriceWith2?.valueClass).toBe('unknown')
+    expect(emptyPriceWith2?.valueClass).toBe('unknown')
+  })
 })
 
 describe('account-bound inventory reads', () => {

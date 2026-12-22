@@ -511,4 +511,259 @@ describe('NativeGiftPanel', () => {
     expect(giftSessionStore.isBusy()).toBe(false)
     expect(giftSessionStore.getSnapshot().activeOperation).toBeNull()
   })
+
+  it('reopens immediately from display cache without skeleton flash, and isolates same-slot relogin, unverified identity, room switch, and logout', async () => {
+    const verifiedTarget: PluginGiftTargetContext = { ...BASE_TARGET, sessionIdentity: 'uid:42:exp:1900000000' }
+    const p = makeProvider()
+    const first = render(
+      <NativeGiftPanel
+        provider={p.registered}
+        target={verifiedTarget}
+        extensions={[]}
+        onClose={() => {}}
+        onOpenSettings={() => {}}
+      />,
+    )
+    await screen.findByRole('listbox', { name: '背包可赠道具' })
+    expect(p.loadSnapshot).toHaveBeenCalledTimes(1)
+
+    // Close (unmount) and reopen (remount) for the same verified user & room -> ZERO skeleton flash and immediate items/balances.
+    first.unmount()
+    const reopened = render(
+      <NativeGiftPanel
+        provider={p.registered}
+        target={verifiedTarget}
+        extensions={[]}
+        onClose={() => {}}
+        onOpenSettings={() => {}}
+      />,
+    )
+    expect(reopened.container.querySelector('.ngp-skeleton-grid')).toBeNull()
+    expect(screen.getByRole('option', { name: /荧光棒/ })).toBeInTheDocument()
+    expect(screen.getByText('18.5 鱼翅')).toBeInTheDocument()
+    expect(p.loadSnapshot).toHaveBeenCalledTimes(1)
+
+    // Same local account slot (`acc-1`) re-logged into a DIFFERENT user (`uid:99`) while panel was closed -> MUST NOT leak old data!
+    reopened.unmount()
+    let resolveReloggedSlot!: (snap: PluginGiftSnapshot) => void
+    p.loadSnapshot.mockImplementationOnce(() => new Promise<PluginGiftSnapshot>(resolve => { resolveReloggedSlot = resolve }))
+    const sameSlotNewUser: PluginGiftTargetContext = {
+      ...verifiedTarget,
+      accountLabel: '另一位用户',
+      sessionIdentity: 'uid:99:exp:1900009999',
+      contextKey: 'acc-1:99:6657:1',
+    }
+    const reloggedSlotView = render(
+      <NativeGiftPanel
+        provider={p.registered}
+        target={sameSlotNewUser}
+        extensions={[]}
+        onClose={() => {}}
+        onOpenSettings={() => {}}
+      />,
+    )
+    expect(reloggedSlotView.container.querySelector('.ngp-skeleton-grid')).not.toBeNull()
+    expect(screen.queryByRole('option', { name: /荧光棒/ })).toBeNull()
+    expect(screen.queryByText('18.5 鱼翅')).toBeNull()
+    resolveReloggedSlot(BASE_SNAPSHOT)
+    await screen.findByRole('listbox', { name: '背包可赠道具' })
+
+    // Missing/unverified sessionIdentity MUST refuse to reuse display cache across close/reopen.
+    reloggedSlotView.unmount()
+    const unverifiedTarget: PluginGiftTargetContext = { ...BASE_TARGET, sessionIdentity: null }
+    const unverifiedFirst = render(
+      <NativeGiftPanel
+        provider={p.registered}
+        target={unverifiedTarget}
+        extensions={[]}
+        onClose={() => {}}
+        onOpenSettings={() => {}}
+      />,
+    )
+    await screen.findByRole('listbox', { name: '背包可赠道具' })
+    unverifiedFirst.unmount()
+    let resolveUnverified!: (snap: PluginGiftSnapshot) => void
+    p.loadSnapshot.mockImplementationOnce(() => new Promise<PluginGiftSnapshot>(resolve => { resolveUnverified = resolve }))
+    const unverifiedReopen = render(
+      <NativeGiftPanel
+        provider={p.registered}
+        target={unverifiedTarget}
+        extensions={[]}
+        onClose={() => {}}
+        onOpenSettings={() => {}}
+      />,
+    )
+    expect(unverifiedReopen.container.querySelector('.ngp-skeleton-grid')).not.toBeNull()
+    resolveUnverified(BASE_SNAPSHOT)
+    await screen.findByRole('listbox', { name: '背包可赠道具' })
+
+    // Switching to another room MUST NOT show cached items from room 6657.
+    unverifiedReopen.unmount()
+    let resolveOtherRoom!: (snap: PluginGiftSnapshot) => void
+    p.loadSnapshot.mockImplementationOnce(() => new Promise<PluginGiftSnapshot>(resolve => { resolveOtherRoom = resolve }))
+    const otherRoomTarget: PluginGiftTargetContext = { ...verifiedTarget, roomId: '9999', roomLabel: '斗鱼房间 9999', contextKey: 'acc-1:42:9999:1' }
+    const otherRoom = render(
+      <NativeGiftPanel
+        provider={p.registered}
+        target={otherRoomTarget}
+        extensions={[]}
+        onClose={() => {}}
+        onOpenSettings={() => {}}
+      />,
+    )
+    expect(otherRoom.container.querySelector('.ngp-skeleton-grid')).not.toBeNull()
+    expect(screen.queryByRole('option', { name: /荧光棒/ })).toBeNull()
+    resolveOtherRoom(BASE_SNAPSHOT)
+    await screen.findByRole('listbox', { name: '背包可赠道具' })
+
+    // Logging out purges cached entries so a subsequent login re-fetches cleanly.
+    otherRoom.rerender(
+      <NativeGiftPanel
+        provider={p.registered}
+        target={{ ...verifiedTarget, loggedIn: false, ready: false, canGift: false, accountId: null, sessionIdentity: null, contextKey: 'anon:6657:0' }}
+        extensions={[]}
+        onClose={() => {}}
+        onOpenSettings={() => {}}
+      />,
+    )
+    otherRoom.unmount()
+    let resolveAfterLogout!: (snap: PluginGiftSnapshot) => void
+    p.loadSnapshot.mockImplementationOnce(() => new Promise<PluginGiftSnapshot>(resolve => { resolveAfterLogout = resolve }))
+    const relogged = render(
+      <NativeGiftPanel
+        provider={p.registered}
+        target={verifiedTarget}
+        extensions={[]}
+        onClose={() => {}}
+        onOpenSettings={() => {}}
+      />,
+    )
+    expect(relogged.container.querySelector('.ngp-skeleton-grid')).not.toBeNull()
+    resolveAfterLogout(BASE_SNAPSHOT)
+    await screen.findByRole('listbox', { name: '背包可赠道具' })
+  })
+
+  it('decouples backpack, slow balance, and store via granular loaders and preserves store catalog after store purchase', async () => {
+    const verifiedTarget: PluginGiftTargetContext = { ...BASE_TARGET, sessionIdentity: 'uid:42:exp:1900000000' }
+    let balanceAmount = 1850
+    let resolveBalance!: (val: { checkedAt: number; section: PluginGiftSnapshot['balances'] }) => void
+    const loadBackpack = vi.fn(async () => ({
+      checkedAt: 1_800_000_000_000,
+      section: BASE_SNAPSHOT.backpack,
+      message: null,
+    }))
+    const loadBalance = vi.fn()
+      .mockImplementationOnce(
+        () => new Promise<{ checkedAt: number; section: PluginGiftSnapshot['balances'] }>(resolve => { resolveBalance = resolve }),
+      )
+      .mockImplementation(async () => ({
+        checkedAt: 1_800_000_005_000,
+        section: {
+          status: 'ready' as const,
+          items: [
+            { currency: 'YUCHI', label: '鱼翅', amountMinor: balanceAmount, scale: 100, accent: 'gold' as const },
+            { currency: 'YUWAN', label: '鱼丸', amountMinor: 3320, scale: 1, accent: 'muted' as const },
+          ],
+        },
+      }))
+    const loadStore = vi.fn(async () => ({
+      checkedAt: 1_800_000_000_000,
+      section: { status: 'ready' as const, items: [...STORE_ITEMS] },
+    }))
+    const p = makeProvider({ loadBackpack, loadBalance, loadStore })
+
+    const view = render(
+      <NativeGiftPanel
+        provider={p.registered}
+        target={verifiedTarget}
+        extensions={[]}
+        onClose={() => {}}
+        onOpenSettings={() => {}}
+      />,
+    )
+
+    // Backpack MUST render immediately even while balance is still pending!
+    const grid = await screen.findByRole('listbox', { name: '背包可赠道具' })
+    expect(within(grid).getByRole('option', { name: /荧光棒/ })).toBeInTheDocument()
+    expect(screen.getByText('读取余额…')).toBeInTheDocument()
+    expect(loadBackpack).toHaveBeenCalledTimes(1)
+    expect(loadBalance).toHaveBeenCalledTimes(1)
+    expect(loadStore).not.toHaveBeenCalled()
+    expect(p.loadSnapshot).not.toHaveBeenCalled()
+
+    // Switching to 礼物商店 calls ONLY loadStore and NEVER re-invokes loadBackpack!
+    fireEvent.click(screen.getByRole('tab', { name: '礼物商店' }))
+    const storeGrid = await screen.findByRole('listbox', { name: '可购礼物' })
+    expect(within(storeGrid).getByRole('option', { name: /赞/ })).toBeInTheDocument()
+    expect(loadStore).toHaveBeenCalledTimes(1)
+    expect(loadBackpack).toHaveBeenCalledTimes(1)
+
+    // Resolve slow balance independently -> header updates cleanly without blanking store or backpack.
+    await act(async () => {
+      resolveBalance({ checkedAt: 1_800_000_000_000, section: BASE_SNAPSHOT.balances })
+    })
+    expect(await screen.findByText('18.5 鱼翅')).toBeInTheDocument()
+
+    // Execute a store purchase while staying on 礼物商店 -> post-send refresh updates balances WITHOUT blanking store catalog!
+    balanceAmount = 1250
+    fireEvent.click(within(storeGrid).getByRole('option', { name: /赞/ }))
+    fireEvent.click(screen.getByRole('button', { name: '核对并赠送' }))
+    const confirm = await screen.findByRole('region', { name: '赠送确认单' })
+    fireEvent.click(within(confirm).getByRole('button', { name: '确认支付并赠送' }))
+    const receiptOverlay = await screen.findByRole('region', { name: '赠送结果' })
+    await waitFor(() => expect(loadBalance).toHaveBeenCalledTimes(2))
+    fireEvent.click(within(receiptOverlay).getByRole('button', { name: '知道了' }))
+    expect(screen.queryByText('当前直播间暂无可购礼物')).toBeNull()
+    expect(screen.getByRole('option', { name: /赞/ })).toBeInTheDocument()
+    expect(screen.getByRole('option', { name: /办卡/ })).toBeInTheDocument()
+    expect(screen.getByText('12.5 鱼翅')).toBeInTheDocument()
+
+    // Transient `canGift` flip MUST NOT clear snapshot or show skeleton.
+    view.rerender(
+      <NativeGiftPanel
+        provider={p.registered}
+        target={{ ...verifiedTarget, canGift: false, blockReason: '同步中', contextKey: 'acc-1:42:6657:0' }}
+        extensions={[]}
+        onClose={() => {}}
+        onOpenSettings={() => {}}
+      />,
+    )
+    expect(view.container.querySelector('.ngp-skeleton-grid')).toBeNull()
+    expect(screen.getByRole('option', { name: /赞/ })).toBeInTheDocument()
+
+    // Unmount and remount -> BOTH backpack and store reopen immediately from cache with ZERO skeleton and ZERO extra RPC calls.
+    view.unmount()
+    const reopened = render(
+      <NativeGiftPanel
+        provider={p.registered}
+        target={verifiedTarget}
+        extensions={[]}
+        onClose={() => {}}
+        onOpenSettings={() => {}}
+      />,
+    )
+    expect(reopened.container.querySelector('.ngp-skeleton-grid')).toBeNull()
+    expect(screen.getByRole('option', { name: /荧光棒/ })).toBeInTheDocument()
+    expect(screen.getByText('12.5 鱼翅')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('tab', { name: '礼物商店' }))
+    expect(reopened.container.querySelector('.ngp-skeleton-grid')).toBeNull()
+    expect(screen.getByRole('option', { name: /赞/ })).toBeInTheDocument()
+    expect(loadBackpack).toHaveBeenCalledTimes(2)
+    expect(loadBalance).toHaveBeenCalledTimes(2)
+    expect(loadStore).toHaveBeenCalledTimes(1)
+
+    // Plugin hot-reload (generation bump) misses old cache cleanly.
+    reopened.unmount()
+    const reloadedProvider: RegisteredGiftProvider = { ...p.registered, generation: 2 }
+    render(
+      <NativeGiftPanel
+        provider={reloadedProvider}
+        target={verifiedTarget}
+        extensions={[]}
+        onClose={() => {}}
+        onOpenSettings={() => {}}
+      />,
+    )
+    await waitFor(() => expect(loadBackpack).toHaveBeenCalledTimes(3))
+  })
 })

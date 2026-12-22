@@ -401,6 +401,8 @@ export interface PluginGiftTargetContext {
   readonly roomLabel?: string | null
   readonly accountId?: string | null
   readonly accountLabel?: string | null
+  /** Verified signed-in platform user/session identity (e.g. UID + expiry). Required to reuse display cache across reopens. */
+  readonly sessionIdentity?: string | null
   readonly loggedIn: boolean
   readonly ready: boolean
   readonly canGift: boolean
@@ -498,8 +500,36 @@ export interface PluginGiftProviderContribution {
   subscribe?(listener: () => void): () => void
   loadSnapshot(
     target: PluginGiftTargetContext,
-    options?: { readonly refresh?: boolean; readonly includeStore?: boolean; readonly includeBalance?: boolean },
+    options?: {
+      readonly refresh?: boolean
+      readonly includeBackpack?: boolean
+      readonly includeStore?: boolean
+      readonly includeBalance?: boolean
+    },
   ): Promise<PluginGiftSnapshot>
+  /** Optional granular loaders so backpack, balance, and store render and revalidate independently. */
+  loadBackpack?(
+    target: PluginGiftTargetContext,
+    options?: { readonly refresh?: boolean },
+  ): Promise<{
+    readonly checkedAt: number
+    readonly section: PluginGiftSectionState<PluginGiftInventoryItem>
+    readonly message?: string | null
+  }>
+  loadBalance?(
+    target: PluginGiftTargetContext,
+    options?: { readonly refresh?: boolean },
+  ): Promise<{
+    readonly checkedAt: number
+    readonly section: PluginGiftSectionState<PluginGiftBalanceItem>
+  }>
+  loadStore?(
+    target: PluginGiftTargetContext,
+    options?: { readonly refresh?: boolean },
+  ): Promise<{
+    readonly checkedAt: number
+    readonly section: PluginGiftSectionState<PluginGiftStoreItem>
+  }>
   /** Direct one-click send STRICTLY for backend-verified free backpack props (`valueClass === 'verified-free'`). */
   quickSendFree?(input: {
     readonly target: PluginGiftTargetContext

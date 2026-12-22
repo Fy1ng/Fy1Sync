@@ -570,7 +570,27 @@ async function start(): Promise<void> {
   let releaseLoginCardIpc: (() => void) | undefined
   const e2e = process.env.STREAM_SYNC_E2E === '1'
   const offlineE2e = process.env.STREAM_SYNC_OFFLINE_E2E === '1'
-  const giftIcons = new GiftIconProxy({ offline: offlineE2e })
+  const fixtureGiftIconPng = Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAYAAAAf8/9hAAAAGUlEQVR4nGPwutfwnxLMMGrAqAGjBgwXAwCsTqcf4foJkAAAAABJRU5ErkJggg==',
+    'base64',
+  )
+  const giftIcons = !app.isPackaged && offlineE2e
+    ? new GiftIconProxy({
+        offline: () => !(douyuToolsFixture && renewalFixture !== null),
+        resolve: async () => ['93.184.216.34'],
+        fetchImpl: async (_url, init) => {
+          await new Promise<void>((resolve, reject) => {
+            if (init?.signal?.aborted) { reject(new DOMException('Aborted', 'AbortError')); return }
+            const timer = setTimeout(resolve, 15)
+            init?.signal?.addEventListener('abort', () => { clearTimeout(timer); reject(new DOMException('Aborted', 'AbortError')) }, { once: true })
+          })
+          return new Response(new Uint8Array(fixtureGiftIconPng), {
+            status: 200,
+            headers: { 'content-type': 'image/png', 'content-length': String(fixtureGiftIconPng.byteLength) },
+          })
+        },
+      })
+    : new GiftIconProxy({ offline: offlineE2e })
   // Releases are published on GitHub. E2E and offline E2E runs keep the unconfigured state
   // so no scenario reaches the network, even when backend.json points elsewhere.
   const defaultUpdateSource: AppUpdateSource | null = e2e || offlineE2e ? null : { kind: 'github', owner: 'Fy1ng', repository: 'Fy1Sync' }
@@ -1557,11 +1577,18 @@ async function start(): Promise<void> {
                   count: renewalFixture!.stock,
                   met: expiresSoonSec,
                   expiry: 1,
-                  propType: 1,
+                  propType: 2,
                   isClick: 1,
                   isValuable: 0,
-                  price: 0,
+                  priceType: 2,
+                  price: 10,
                   intimate: 1,
+                  picUrlPrefix: 'https://gfs-op.douyucdn.cn/dygift',
+                  propPic: [
+                    { type: 'image/webp', src: '/1705/glowstick.png/fmtwebp_rs144' },
+                    { type: 'image/png', src: '/1705/glowstick.png/rs144' },
+                  ],
+                  sendPic: '/1705/glowstick.png',
                   batchInfo: { '1': { batchNum: 1 }, '10': { batchNum: 10 } },
                 }]
               : []),
@@ -1576,6 +1603,10 @@ async function start(): Promise<void> {
               price: 600,
               priceType: 'YUCHI',
               intimate: 60,
+              picUrlPrefix: 'https://gfs-op.douyucdn.cn/dygift',
+              propPic: [
+                { type: 'image/png', src: '/1705/card.png' },
+              ],
               batchInfo: { '1': { batchNum: 1 } },
             },
           ]
@@ -1589,6 +1620,24 @@ async function start(): Promise<void> {
           }
         }
         if (parsed.pathname === '/api/gift/v5/web/list') {
+          const extraStoreGifts = Array.from({ length: 21 }, (_, idx) => ({
+            id: 20100 + idx,
+            name: `离线商店礼物${idx + 1}`,
+            picUrlPrefix: 'https://gfs-op.douyucdn.cn/dygift',
+            basicInfo: {
+              giftType: 0,
+              guardLevel: 0,
+              giftPic: [{ type: 'image/png', src: `/store/gift-${20100 + idx}.png` }],
+            },
+            priceInfo: { priceType: 'YUCHI', price: 100 * (idx + 1) },
+            donateStatus: 1,
+            defaultSkinId: 0,
+            fansLevel: 0,
+            countLimit: 100,
+            isBatchLimited: 0,
+            startTime: 0,
+            endTime: 0,
+          }))
           return {
             status: 200,
             ok: true,
@@ -1602,7 +1651,8 @@ async function start(): Promise<void> {
                   {
                     id: 20001,
                     name: '赞',
-                    basicInfo: { giftType: 0, guardLevel: 0 },
+                    picUrlPrefix: 'https://gfs-op.douyucdn.cn/dygift',
+                    basicInfo: { giftType: 0, guardLevel: 0, giftPic: [{ type: 'image/png', src: '/store/like.png' }] },
                     priceInfo: { priceType: 'YUWAN', price: 100 },
                     donateStatus: 1,
                     defaultSkinId: 0,
@@ -1617,7 +1667,8 @@ async function start(): Promise<void> {
                   {
                     id: 20002,
                     name: '办卡',
-                    basicInfo: { giftType: 0, guardLevel: 0 },
+                    picUrlPrefix: 'https://gfs-op.douyucdn.cn/dygift',
+                    basicInfo: { giftType: 0, guardLevel: 0, giftPic: [{ type: 'image/png', src: '/store/card.png' }] },
                     priceInfo: { priceType: 'YUCHI', price: 600 },
                     donateStatus: 1,
                     defaultSkinId: 9,
@@ -1630,7 +1681,8 @@ async function start(): Promise<void> {
                   {
                     id: 20003,
                     name: '飞机',
-                    basicInfo: { giftType: 0, guardLevel: 0 },
+                    picUrlPrefix: 'https://gfs-op.douyucdn.cn/dygift',
+                    basicInfo: { giftType: 0, guardLevel: 0, giftPic: [{ type: 'image/png', src: '/store/plane.png' }] },
                     priceInfo: { priceType: 'YUCHI', price: 10000 },
                     donateStatus: 1,
                     defaultSkinId: 0,
@@ -1640,6 +1692,7 @@ async function start(): Promise<void> {
                     startTime: 0,
                     endTime: 0,
                   },
+                  ...extraStoreGifts,
                 ],
               },
             }),
@@ -1679,7 +1732,7 @@ async function start(): Promise<void> {
             ok: true,
             url: input.url,
             headers: { 'content-type': 'application/json; charset=utf-8' },
-            bodyText: JSON.stringify({ error: 0, data: { usedProp: { id: Number(propId), propType: 1 }, list: [], messages: [] } }),
+            bodyText: JSON.stringify({ error: 0, data: { usedProp: { id: Number(propId), propType: propId === '268' ? 2 : 1 }, list: [], messages: [] } }),
             dispatched: true,
           }
         }

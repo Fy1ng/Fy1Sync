@@ -50,7 +50,10 @@ export function GiftPurchase({ accountId, room, gift, locked, ready, canGiftRoom
     const asked = room
     setReading(true); setReadError('')
     try {
-      const response = await pluginInvoke<DouyuGiftCatalog>('getGiftCatalog', { room: asked })
+      const response = await pluginInvoke<DouyuGiftCatalog>(
+        'getGiftCatalog',
+        catalog ? { room: asked, refresh: true } : { room: asked },
+      )
       if (!mounted.current || mine !== generation.current) return
       if (!response.ok) { setReadError(response); return }
       const value = response.value

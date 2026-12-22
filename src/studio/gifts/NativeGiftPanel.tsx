@@ -43,6 +43,13 @@ import {
   EASE_OUT,
   scheduleSlotGhost,
 } from '../motion'
+import {
+  GIFT_BACKPACK_FRESH_MS,
+  GIFT_BALANCE_FRESH_MS,
+  GIFT_STORE_FRESH_MS,
+  giftDisplayCache,
+  giftDisplayCacheKey,
+} from './giftDisplayCache'
 import { resolveGiftIconSrc } from './giftIconSrc'
 import { giftSessionStore, useGiftSession } from './giftSessionStore'
 import './nativeGiftPanel.css'
@@ -83,13 +90,13 @@ function isRpcTimeoutError(err: unknown): boolean {
   return typeof message === 'string' && /(timed?\s*out|超时)/i.test(message)
 }
 
-function GiftArtwork({ iconUrl, size = 36 }: { iconUrl?: string | null; size?: number }): React.ReactNode {
+function GiftArtwork({ iconUrl, size = 36, resetKey = 0 }: { iconUrl?: string | null; size?: number; resetKey?: number }): React.ReactNode {
   const src = useMemo(() => resolveGiftIconSrc(iconUrl), [iconUrl])
   const [broken, setBroken] = useState(false)
 
   useEffect(() => {
     setBroken(false)
-  }, [src])
+  }, [src, resetKey])
 
   if (!src || broken) {
     return (
@@ -136,12 +143,20 @@ export function NativeGiftPanel({
   const busy = activeOp?.status === 'running'
   const showReceipt = Boolean(activeOp && activeOp.status !== 'running' && sessionState.unacknowledgedReceipt)
 
+  const dataKey = target
+    ? (giftDisplayCacheKey(provider, target)
+      ?? `${provider.key}@${provider.generation}:${target.loggedIn ? '1' : '0'}:${target.accountId ?? 'anon'}:${target.sessionIdentity ?? 'unverified'}:${target.roomId}`)
+    : null
+
   const [tab, setTab] = useState<GiftTab>('backpack')
-  const [snapshot, setSnapshot] = useState<PluginGiftSnapshot | null>(null)
+  const [snapshot, setSnapshot] = useState<PluginGiftSnapshot | null>(() => (
+    target && target.loggedIn ? giftDisplayCache.get(provider, target)?.snapshot ?? null : null
+  ))
   const [loadingBackpack, setLoadingBackpack] = useState(false)
   const [loadingStore, setLoadingStore] = useState(false)
   const [loadingBalance, setLoadingBalance] = useState(false)
   const [loadError, setLoadError] = useState<DisplayError | null>(null)
+  const [artResetKey, setArtResetKey] = useState(0)
 
   const [selectedId, setSelectedId] = useState<string>('')
   const [qtyText, setQtyText] = useState<string>('1')
@@ -165,11 +180,17 @@ export function NativeGiftPanel({
 
   const mountedRef = useRef(false)
   const loadGenRef = useRef(0)
+  const backpackGenRef = useRef(0)
+  const balanceGenRef = useRef(0)
   const storeGenRef = useRef(0)
   const previewGenRef = useRef(0)
   const submittingRef = useRef(false)
-  const storeLoadedKeyRef = useRef<string | null>(null)
   const prevContextKeyRef = useRef<string | null>(target?.contextKey ?? null)
+  const prevDataKeyRef = useRef<string | null>(dataKey)
+  const tabRef = useRef<GiftTab>(tab)
+  tabRef.current = tab
+  const snapshotRef = useRef<PluginGiftSnapshot | null>(snapshot)
+  snapshotRef.current = snapshot
   const pendingPlanRef = useRef<PluginGiftPlanSummary | null>(pendingPlan)
   pendingPlanRef.current = pendingPlan
 
@@ -203,6 +224,8 @@ export function NativeGiftPanel({
     return () => {
       mountedRef.current = false
       loadGenRef.current++
+      backpackGenRef.current++
+      balanceGenRef.current++
       storeGenRef.current++
       previewGenRef.current++
       if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current)
@@ -354,86 +377,176 @@ export function NativeGiftPanel({
     }
   }, [activeOp?.clientToken, activeOp?.status, activeOp?.rpcTimedOut, activeOp?.platformLabel, provider, target?.platformLabel])
 
-  // Clear local drafts & retire unexecuted plan when account/room context changes.
+  // Retire unexecuted plan on any context transition; clear view state only when identity (account/room/login/generation) changes.
   useEffect(() => {
-    const nextKey = target?.contextKey ?? null
-    if (prevContextKeyRef.current === nextKey) return
-    prevContextKeyRef.current = nextKey
+    const nextCtxKey = target?.contextKey ?? null
+    if (prevContextKeyRef.current !== nextCtxKey) {
+      prevContextKeyRef.current = nextCtxKey
+      retirePendingPlan()
+    }
+    if (target && !target.loggedIn) {
+      giftDisplayCache.clearProvider(provider)
+    }
+    if (prevDataKeyRef.current === dataKey) return
+    prevDataKeyRef.current = dataKey
     loadGenRef.current++
+    backpackGenRef.current++
+    balanceGenRef.current++
     storeGenRef.current++
-    storeLoadedKeyRef.current = null
     comboRef.current = { itemId: '', count: 0, at: 0 }
-    retirePendingPlan()
     setExtDrawerOpen(false)
     setActionError(null)
     setLoadError(null)
-    setSnapshot(null)
+    setLoadingBackpack(false)
+    setLoadingBalance(false)
+    setLoadingStore(false)
     setSelectedId('')
     setQtyText('1')
-  }, [target?.contextKey, retirePendingPlan])
+    const hydrated = target && target.loggedIn ? giftDisplayCache.get(provider, target)?.snapshot ?? null : null
+    setSnapshot(hydrated)
+  }, [target, dataKey, provider, retirePendingPlan])
 
-  const loadSnapshot = useCallback(async (
-    nextTarget: PluginGiftTargetContext,
-    options: { refresh?: boolean; includeStore?: boolean; includeBalance?: boolean } = {},
-  ): Promise<void> => {
-    if (!nextTarget.loggedIn) return
-    const includeStore = Boolean(options.includeStore)
-    const includeBalance = options.includeBalance !== false
-    const mine = ++loadGenRef.current
+  const hasGranularLoaders = useCallback((p: RegisteredGiftProvider): boolean => (
+    typeof p.contribution.loadBackpack === 'function'
+    && typeof p.contribution.loadBalance === 'function'
+    && typeof p.contribution.loadStore === 'function'
+  ), [])
+
+  const fetchBackpackSection = useCallback(async (nextTarget: PluginGiftTargetContext, refresh = false): Promise<void> => {
+    const loader = providerRef.current.contribution.loadBackpack
+    if (!nextTarget.loggedIn || !loader) return
+    const mine = ++backpackGenRef.current
     setLoadingBackpack(true)
-    if (includeStore) setLoadingStore(true)
-    if (includeBalance) setLoadingBalance(true)
     setLoadError(null)
     try {
-      const next = await providerRef.current.contribution.loadSnapshot(nextTarget, {
-        refresh: options.refresh,
-        includeStore,
-        includeBalance,
+      const res = await loader(nextTarget, { refresh })
+      if (!mountedRef.current || mine !== backpackGenRef.current) return
+      const cached = giftDisplayCache.patch(providerRef.current, nextTarget, {
+        checkedAt: res.checkedAt,
+        backpack: res.section,
+        message: res.message,
+        backpackUpdatedAt: res.section.status === 'ready' ? Date.now() : null,
       })
-      if (!mountedRef.current || mine !== loadGenRef.current) return
-      setSnapshot((prev) => ({
-        checkedAt: next.checkedAt,
-        balances: includeBalance || !prev ? next.balances : prev.balances,
-        backpack: next.backpack,
-        store: includeStore || !prev || next.store.status !== 'idle' ? next.store : prev.store,
-        message: next.message ?? prev?.message ?? null,
-      }))
-      if (includeStore && next.store.status === 'ready') {
-        storeLoadedKeyRef.current = nextTarget.contextKey
+      if (cached) {
+        setSnapshot(cached.snapshot)
+      } else {
+        setSnapshot((prev) => ({
+          checkedAt: Math.max(prev?.checkedAt ?? 0, res.checkedAt),
+          balances: prev?.balances ?? { status: 'idle', items: [] },
+          backpack: res.section,
+          store: prev?.store ?? { status: 'idle', items: [] },
+          message: res.message ?? prev?.message ?? null,
+        }))
       }
     } catch (err) {
-      if (!mountedRef.current || mine !== loadGenRef.current) return
-      setLoadError(displayError(err, '礼物数据读取失败，请重试'))
+      if (!mountedRef.current || mine !== backpackGenRef.current) return
+      const formatted = displayError(err, '背包读取失败，请重试')
+      setSnapshot((prev) => ({
+        checkedAt: prev?.checkedAt ?? Date.now(),
+        balances: prev?.balances ?? { status: 'idle', items: [] },
+        backpack: { status: 'error', items: [], error: formatted.message, errorDetail: formatted.detail },
+        store: prev?.store ?? { status: 'idle', items: [] },
+        message: prev?.message ?? null,
+      }))
     } finally {
-      if (mountedRef.current && mine === loadGenRef.current) {
+      if (mountedRef.current && mine === backpackGenRef.current) {
         setLoadingBackpack(false)
-        setLoadingStore(false)
+      }
+    }
+  }, [])
+
+  const fetchBalanceSection = useCallback(async (nextTarget: PluginGiftTargetContext, refresh = false): Promise<void> => {
+    const loader = providerRef.current.contribution.loadBalance
+    if (!nextTarget.loggedIn || !loader) return
+    const mine = ++balanceGenRef.current
+    setLoadingBalance(true)
+    try {
+      const res = await loader(nextTarget, { refresh })
+      if (!mountedRef.current || mine !== balanceGenRef.current) return
+      const cached = giftDisplayCache.patch(providerRef.current, nextTarget, {
+        checkedAt: res.checkedAt,
+        balances: res.section,
+        balanceUpdatedAt: res.section.status === 'ready' ? Date.now() : null,
+      })
+      if (cached) {
+        setSnapshot(cached.snapshot)
+      } else {
+        setSnapshot((prev) => ({
+          checkedAt: Math.max(prev?.checkedAt ?? 0, res.checkedAt),
+          balances: res.section,
+          backpack: prev?.backpack ?? { status: 'idle', items: [] },
+          store: prev?.store ?? { status: 'idle', items: [] },
+          message: prev?.message ?? null,
+        }))
+      }
+    } catch (err) {
+      if (!mountedRef.current || mine !== balanceGenRef.current) return
+      const formatted = displayError(err, '余额读取失败')
+      setSnapshot((prev) => ({
+        checkedAt: prev?.checkedAt ?? Date.now(),
+        balances: { status: 'error', items: [], error: formatted.message, errorDetail: formatted.detail },
+        backpack: prev?.backpack ?? { status: 'idle', items: [] },
+        store: prev?.store ?? { status: 'idle', items: [] },
+        message: prev?.message ?? null,
+      }))
+    } finally {
+      if (mountedRef.current && mine === balanceGenRef.current) {
         setLoadingBalance(false)
       }
     }
   }, [])
 
-  const loadStoreOnly = useCallback(async (nextTarget: PluginGiftTargetContext, refresh = false): Promise<void> => {
+  const fetchStoreSection = useCallback(async (nextTarget: PluginGiftTargetContext, refresh = false): Promise<void> => {
     if (!nextTarget.loggedIn) return
     const mine = ++storeGenRef.current
     setLoadingStore(true)
     try {
+      const loader = providerRef.current.contribution.loadStore
+      if (loader) {
+        const res = await loader(nextTarget, { refresh })
+        if (!mountedRef.current || mine !== storeGenRef.current) return
+        const cached = giftDisplayCache.patch(providerRef.current, nextTarget, {
+          checkedAt: res.checkedAt,
+          store: res.section,
+          storeUpdatedAt: res.section.status === 'ready' ? Date.now() : null,
+        })
+        if (cached) {
+          setSnapshot(cached.snapshot)
+        } else {
+          setSnapshot((prev) => ({
+            checkedAt: Math.max(prev?.checkedAt ?? 0, res.checkedAt),
+            balances: prev?.balances ?? { status: 'idle', items: [] },
+            backpack: prev?.backpack ?? { status: 'idle', items: [] },
+            store: res.section,
+            message: prev?.message ?? null,
+          }))
+        }
+        return
+      }
+
       const next = await providerRef.current.contribution.loadSnapshot(nextTarget, {
         refresh,
+        includeBackpack: false,
         includeStore: true,
         includeBalance: false,
       })
       if (!mountedRef.current || mine !== storeGenRef.current) return
-      setSnapshot((prev) => {
-        if (!prev) return next
-        return {
-          ...prev,
-          checkedAt: Math.max(prev.checkedAt, next.checkedAt),
-          store: next.store,
-        }
+      const cached = giftDisplayCache.patch(providerRef.current, nextTarget, {
+        checkedAt: next.checkedAt,
+        store: next.store,
+        storeUpdatedAt: next.store.status === 'ready' ? Date.now() : null,
       })
-      if (next.store.status === 'ready') {
-        storeLoadedKeyRef.current = nextTarget.contextKey
+      if (cached) {
+        setSnapshot(cached.snapshot)
+      } else {
+        setSnapshot((prev) => {
+          if (!prev) return next
+          return {
+            ...prev,
+            checkedAt: Math.max(prev.checkedAt, next.checkedAt),
+            store: next.store,
+          }
+        })
       }
     } catch (err) {
       if (!mountedRef.current || mine !== storeGenRef.current) return
@@ -452,23 +565,112 @@ export function NativeGiftPanel({
     }
   }, [])
 
-  // Initial load on open or context change.
+  const loadSnapshot = useCallback(async (
+    nextTarget: PluginGiftTargetContext,
+    options: { refresh?: boolean; includeBackpack?: boolean; includeStore?: boolean; includeBalance?: boolean } = {},
+  ): Promise<void> => {
+    if (!nextTarget.loggedIn) return
+    const refresh = Boolean(options.refresh)
+    const includeBackpack = options.includeBackpack !== false
+    const includeStore = Boolean(options.includeStore)
+    const includeBalance = options.includeBalance !== false
+
+    if (refresh) setArtResetKey(k => k + 1)
+
+    if (hasGranularLoaders(providerRef.current)) {
+      const jobs: Array<Promise<void>> = []
+      if (includeBackpack) jobs.push(fetchBackpackSection(nextTarget, refresh))
+      if (includeBalance) jobs.push(fetchBalanceSection(nextTarget, refresh))
+      if (includeStore) jobs.push(fetchStoreSection(nextTarget, refresh))
+      await Promise.all(jobs)
+      return
+    }
+
+    const mine = ++loadGenRef.current
+    if (includeBackpack) setLoadingBackpack(true)
+    if (includeStore) setLoadingStore(true)
+    if (includeBalance) setLoadingBalance(true)
+    setLoadError(null)
+    try {
+      const next = await providerRef.current.contribution.loadSnapshot(nextTarget, {
+        refresh,
+        ...(includeBackpack ? {} : { includeBackpack: false }),
+        includeStore,
+        includeBalance,
+      })
+      if (!mountedRef.current || mine !== loadGenRef.current) return
+      const nowTs = Date.now()
+      const cached = giftDisplayCache.patch(providerRef.current, nextTarget, {
+        checkedAt: next.checkedAt,
+        ...(includeBackpack ? { backpack: next.backpack, backpackUpdatedAt: next.backpack.status === 'ready' ? nowTs : null } : {}),
+        ...(includeBalance ? { balances: next.balances, balanceUpdatedAt: next.balances.status === 'ready' ? nowTs : null } : {}),
+        ...(includeStore || next.store.status !== 'idle' ? { store: next.store, storeUpdatedAt: next.store.status === 'ready' ? nowTs : null } : {}),
+        ...(next.message !== undefined ? { message: next.message } : {}),
+      })
+      if (cached) {
+        setSnapshot(cached.snapshot)
+      } else {
+        setSnapshot((prev) => ({
+          checkedAt: next.checkedAt,
+          balances: includeBalance || !prev ? next.balances : prev.balances,
+          backpack: includeBackpack || !prev ? next.backpack : prev.backpack,
+          store: includeStore || !prev || next.store.status !== 'idle' ? next.store : prev.store,
+          message: next.message ?? prev?.message ?? null,
+        }))
+      }
+    } catch (err) {
+      if (!mountedRef.current || mine !== loadGenRef.current) return
+      setLoadError(displayError(err, '礼物数据读取失败，请重试'))
+    } finally {
+      if (mountedRef.current && mine === loadGenRef.current) {
+        if (includeBackpack) setLoadingBackpack(false)
+        if (includeStore) setLoadingStore(false)
+        if (includeBalance) setLoadingBalance(false)
+      }
+    }
+  }, [hasGranularLoaders, fetchBackpackSection, fetchBalanceSection, fetchStoreSection])
+
+  // Initial SWR hydration & background revalidation on open or account/room/generation change.
   const targetRef = useRef(target)
   targetRef.current = target
   useEffect(() => {
-    if (!target || !target.loggedIn) return
-    void loadSnapshot(target, { refresh: false, includeStore: tab === 'store', includeBalance: true })
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [target?.contextKey, target?.loggedIn, loadSnapshot])
+    const current = targetRef.current
+    if (!current || !current.loggedIn) return
+    const cached = giftDisplayCache.get(provider, current)
+    if (cached && !snapshotRef.current) {
+      setSnapshot(cached.snapshot)
+    }
+    const nowTs = Date.now()
+    const bpFresh = Boolean(
+      cached && cached.snapshot.backpack.status === 'ready' && cached.backpackUpdatedAt && nowTs - cached.backpackUpdatedAt <= GIFT_BACKPACK_FRESH_MS,
+    )
+    const balFresh = Boolean(
+      cached && cached.snapshot.balances.status === 'ready' && cached.balanceUpdatedAt && nowTs - cached.balanceUpdatedAt <= GIFT_BALANCE_FRESH_MS,
+    )
 
-  // Lazy-load store catalog on switching to 礼物商店 without wiping backpack.
+    if (hasGranularLoaders(provider)) {
+      if (!bpFresh) void fetchBackpackSection(current, false)
+      if (!balFresh) void fetchBalanceSection(current, false)
+      return
+    }
+
+    if (bpFresh && balFresh) return
+    void loadSnapshot(current, { refresh: false, includeStore: false, includeBalance: true })
+  }, [dataKey, provider, hasGranularLoaders, fetchBackpackSection, fetchBalanceSection, loadSnapshot])
+
+  // Lazy-load store catalog on switching to 礼物商店 without touching backpack or flashing skeleton when cached.
   useEffect(() => {
-    if (tab !== 'store' || !target || !target.loggedIn) return
-    if (storeLoadedKeyRef.current === target.contextKey) return
-    void loadStoreOnly(target, false)
-  }, [tab, target, loadStoreOnly])
+    const current = targetRef.current
+    if (tab !== 'store' || !current || !current.loggedIn) return
+    const cached = giftDisplayCache.get(provider, current)
+    const stFresh = Boolean(
+      cached && cached.snapshot.store.status === 'ready' && cached.storeUpdatedAt && Date.now() - cached.storeUpdatedAt <= GIFT_STORE_FRESH_MS,
+    )
+    if (stFresh) return
+    void fetchStoreSection(current, false)
+  }, [tab, dataKey, provider, fetchStoreSection])
 
-  // Auto-refresh backpack & balance after an execution finishes cleanly for this room.
+  // Invalidate account-scoped cache & refresh after an execution settles (preserving store catalog on store purchases).
   const settledRefreshRef = useRef<string | null>(null)
   useEffect(() => {
     if (!activeOp || activeOp.status === 'running') return
@@ -477,14 +679,27 @@ export function NativeGiftPanel({
     setStopping(false)
     const currentTarget = targetRef.current
     if (!currentTarget || !currentTarget.loggedIn || currentTarget.roomId !== activeOp.roomId) return
-    if ((activeOp.result?.submittedQuantity ?? 0) > 0) {
+    const reason = activeOp.result?.reason
+    const priceChanged = reason === 'price-changed'
+    if (priceChanged) {
+      giftDisplayCache.invalidate(providerRef.current, currentTarget)
+    } else {
+      giftDisplayCache.invalidateAccountSections(providerRef.current, currentTarget)
+    }
+    const shouldRefresh = (activeOp.result?.submittedQuantity ?? 0) > 0
+      || (!activeOp.result && Boolean(activeOp.error))
+      || reason === 'inventory-changed'
+      || reason === 'requires-confirm'
+      || reason === 'balance-changed'
+      || priceChanged
+    if (shouldRefresh) {
       void loadSnapshot(currentTarget, {
         refresh: true,
-        includeStore: snapshot?.store.status === 'ready',
+        includeStore: priceChanged || (!hasGranularLoaders(providerRef.current) && snapshotRef.current?.store.status === 'ready'),
         includeBalance: true,
       })
     }
-  }, [activeOp, loadSnapshot, snapshot?.store.status])
+  }, [activeOp, loadSnapshot, hasGranularLoaders])
 
   // Derived lists for backpack and store.
   const backpackGiftable = useMemo(
@@ -695,6 +910,7 @@ export function NativeGiftPanel({
 
     try {
       const result = await quickSend({ target, itemId: item.id, quantity })
+      giftDisplayCache.invalidateAccountSections(providerRef.current, target)
       giftSessionStore.finishOperation(token, { result })
       if (result.status === 'completed') {
         const nowTs = Date.now()
@@ -751,6 +967,7 @@ export function NativeGiftPanel({
 
     try {
       const result = await providerRef.current.contribution.executePlan(plan.planId)
+      giftDisplayCache.invalidateAccountSections(providerRef.current, target)
       giftSessionStore.finishOperation(token, { result, forceReceipt: true })
     } catch (err) {
       const canReconcile = typeof providerRef.current.contribution.getOperationState === 'function'
@@ -891,7 +1108,7 @@ export function NativeGiftPanel({
                   className="ngp-balance-retry"
                   disabled={busy || loadingBalance}
                   title={snapshot.balances.error || '点击重试读取余额'}
-                  onClick={() => target && void loadSnapshot(target, { refresh: true, includeStore: false, includeBalance: true })}
+                  onClick={() => target && void loadSnapshot(target, { refresh: true, includeBackpack: false, includeStore: false, includeBalance: true })}
                 >
                   余额读取失败
                 </button>
@@ -1067,7 +1284,7 @@ export function NativeGiftPanel({
                     onRetry={() => void loadSnapshot(target, { refresh: true, includeStore: false, includeBalance: true })}
                   />
                 </div>
-              ) : loadingBackpack && backpackGiftable.length === 0 ? (
+              ) : loadingBackpack && snapshot?.backpack.status !== 'ready' ? (
                 <div className="ngp-skeleton-grid" aria-label="正在读取背包">
                   {Array.from({ length: 8 }).map((_, i) => (
                     <div key={i} className="ngp-skeleton-card" />
@@ -1117,7 +1334,7 @@ export function NativeGiftPanel({
                             )}
                             <span className="ngp-card-stock">×{item.stock}</span>
                             <div className="ngp-card-art">
-                              <GiftArtwork iconUrl={item.iconUrl} size={36} />
+                              <GiftArtwork iconUrl={item.iconUrl} size={36} resetKey={artResetKey} />
                             </div>
                             <span className="ngp-card-name">{item.name}</span>
                             <span className={`ngp-card-meta is-${item.valueClass}`}>{bottomTag}</span>
@@ -1139,7 +1356,7 @@ export function NativeGiftPanel({
                           >
                             <span className="ngp-card-stock">×{item.stock}</span>
                             <div className="ngp-card-art">
-                              <GiftArtwork iconUrl={item.iconUrl} size={32} />
+                              <GiftArtwork iconUrl={item.iconUrl} size={32} resetKey={artResetKey} />
                             </div>
                             <span className="ngp-card-name">{item.name}</span>
                             <span className="ngp-card-meta is-unknown">{item.unavailableReason || '不可赠'}</span>
@@ -1155,10 +1372,10 @@ export function NativeGiftPanel({
                 <ReadError
                   error={snapshot.store.error || '礼物商店读取失败，请重试'}
                   detail={snapshot.store.errorDetail}
-                  onRetry={() => void loadStoreOnly(target, true)}
+                  onRetry={() => void fetchStoreSection(target, true)}
                 />
               </div>
-            ) : loadingStore && storeAvailable.length === 0 ? (
+            ) : loadingStore && snapshot?.store.status !== 'ready' ? (
               <div className="ngp-skeleton-grid" aria-label="正在读取礼物商店">
                 {Array.from({ length: 8 }).map((_, i) => (
                   <div key={i} className="ngp-skeleton-card" />
@@ -1193,7 +1410,7 @@ export function NativeGiftPanel({
                         }}
                       >
                         <div className="ngp-card-art">
-                          <GiftArtwork iconUrl={item.iconUrl} size={36} />
+                          <GiftArtwork iconUrl={item.iconUrl} size={36} resetKey={artResetKey} />
                         </div>
                         <span className="ngp-card-name">{item.name}</span>
                         <span className={`ngp-card-meta ${item.paid ? 'is-valuable' : 'is-unknown'}`}>{priceText}</span>
@@ -1213,7 +1430,7 @@ export function NativeGiftPanel({
                           title={item.unavailableReason || '暂不可赠'}
                         >
                           <div className="ngp-card-art">
-                            <GiftArtwork iconUrl={item.iconUrl} size={32} />
+                            <GiftArtwork iconUrl={item.iconUrl} size={32} resetKey={artResetKey} />
                           </div>
                           <span className="ngp-card-name">{item.name}</span>
                           <span className="ngp-card-meta is-unknown">{item.unavailableReason || '暂不可赠'}</span>
@@ -1235,6 +1452,7 @@ export function NativeGiftPanel({
                     <GiftArtwork
                       iconUrl={selectedBackpackItem?.iconUrl ?? selectedStoreItem?.iconUrl}
                       size={26}
+                      resetKey={artResetKey}
                     />
                   </div>
                   <div className="ngp-sel-text">

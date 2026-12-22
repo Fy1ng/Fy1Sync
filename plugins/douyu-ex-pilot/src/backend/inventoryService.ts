@@ -140,27 +140,56 @@ export function inventoryTransactionIdentity(item: DouyuInventoryItem): Omit<Dou
   return core
 }
 
-function pickPropPicOriginUrl(raw: unknown, prefix: unknown): string | null {
+function nonEmptyString(raw: unknown): string | undefined {
+  return typeof raw === 'string' && raw.trim() ? raw : undefined
+}
+
+/**
+ * Extracts a trusted Douyu gift/prop icon URL from either a string or a Douyu v5 media array
+ * (`[{ src, type }]`), preferring `image/webp` / `image/png`, then `image/jpeg` / `image/gif`,
+ * then any other valid raster entry.
+ */
+export function pickDouyuMediaUrl(raw: unknown, prefix?: unknown): string | null {
+  if (typeof raw === 'string') return normalizeDouyuIconUrl(raw, prefix)
   if (!Array.isArray(raw)) return null
+  let jpegOrGif: string | null = null
   let fallback: string | null = null
   for (const entry of raw) {
     if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue
     const rec = entry as Record<string, unknown>
-    const resolved = normalizeDouyuIconUrl(rec.src, prefix)
+    const resolved = normalizeDouyuIconUrl(rec.src ?? rec.url, prefix)
     if (!resolved) continue
     const mime = typeof rec.type === 'string' ? rec.type.toLowerCase() : ''
     if (mime === 'image/webp' || mime === 'image/png') return resolved
+    if (mime === 'image/jpeg' || mime === 'image/gif') {
+      jpegOrGif ??= resolved
+      continue
+    }
     fallback ??= resolved
   }
-  return fallback
+  return jpegOrGif ?? fallback
 }
 
 function pickBackpackIconUrl(item: Record<string, unknown>, payloadPrefix: unknown): string | null {
-  const prefix = item.picUrlPrefix ?? payloadPrefix
-  const fromOrigin = pickPropPicOriginUrl(item.propPicOrigin, prefix)
-  if (fromOrigin) return fromOrigin
-  for (const key of ['propPic', 'webIcon', 'himg', 'pic', 'pcIcon', 'pc_icon', 'icon', 'small_pic', 'bimg', 'cimg', 'mimg']) {
-    const resolved = normalizeDouyuIconUrl(item[key], prefix)
+  const prefix = nonEmptyString(item.picUrlPrefix) ?? nonEmptyString(payloadPrefix)
+  for (const key of [
+    'propPicOrigin',
+    'propPic',
+    'sendPic',
+    'chatPic',
+    'focusPic',
+    'webIcon',
+    'himg',
+    'pic',
+    'pcIcon',
+    'pc_icon',
+    'icon',
+    'small_pic',
+    'bimg',
+    'cimg',
+    'mimg',
+  ]) {
+    const resolved = pickDouyuMediaUrl(item[key], prefix)
     if (resolved) return resolved
   }
   return null
@@ -190,10 +219,14 @@ export function parseDouyuInventory(payload: unknown, now: number): DouyuInvento
       expiresAt: seconds === null ? null : seconds * 1000,
       dayBucket: bucket !== null && bucket >= 1 ? bucket : null,
     }
-    const pricePresent = Object.hasOwn(item, 'price') && item.price !== undefined && item.price !== null && item.price !== ''
+    const pricePresent = Object.hasOwn(item, 'price') && item.price !== undefined
     const rawPrice = inventoryInteger(item.price)
     const priceTypePresent = Object.hasOwn(item, 'priceType') && item.priceType !== undefined && item.priceType !== null && item.priceType !== ''
     const currency = item.priceType === 'YUCHI' || item.priceType === 'YUWAN' ? item.priceType : null
+    // Douyu v5 backpack returns numeric priceType 2 (free gift) or 0 (unpriced) on verified-free props
+    // such as 粉丝荧光棒 (id=268, isValuable=0, priceType=2, price=10). All other values stay fail-closed.
+    const verifiedFreePriceType = item.priceType === 0 || item.priceType === '0' || item.priceType === 2 || item.priceType === '2'
+    const hasUnverifiedCurrency = priceTypePresent && !verifiedFreePriceType
     // A bare backpack price can be an intimacy/display value. Do not label it as money.
     const unitValue = currency && rawPrice !== null ? giftMoney(currency, rawPrice) : null
     const intimacyPerUnit = inventoryInteger(item.intimate)
@@ -220,7 +253,7 @@ export function parseDouyuInventory(payload: unknown, now: number): DouyuInvento
     const propId = String(id)
     const name = inventoryName(item.name)
     const iconUrl = pickBackpackIconUrl(item, fields.picUrlPrefix)
-    const valueClass = classifyDouyuInventoryValue({ propId, name, isValuable, rawPrice, pricePresent, hasCurrency: priceTypePresent, unitValue })
+    const valueClass = classifyDouyuInventoryValue({ propId, name, isValuable, rawPrice, pricePresent, hasCurrency: hasUnverifiedCurrency, unitValue })
     return {
       propId, name, iconUrl, quantity, propType, isValuable, valueClass, expiration,
       rawPrice, unitValue, totalValue: unitValue ? multiplyGiftMoney(unitValue, quantity) : null,

@@ -437,6 +437,26 @@ describe('verified-free quickSendFree, iconUrl invariance, context invalidation,
     expect(single).toMatchObject({ status: 'completed', confirmedQuantity: 1 })
   })
 
+  it('allows quickSendFree for live Douyu v5 粉丝荧光棒 (priceType=2, isValuable=0, price=10) and rejects unrecognized priceType=1 or null/empty price', async () => {
+    const h = harness()
+    h.state.items.set('268', prop(268, 5, { name: '粉丝荧光棒', propType: 2, isValuable: 0, priceType: 2, price: 10 }))
+    h.state.items.set('269', prop(269, 5, { name: '未知币种道具', propType: 2, isValuable: 0, priceType: 1, price: 10 }))
+    h.state.items.set('270', prop(270, 5, { name: '空值价格道具', propType: 2, isValuable: 0, priceType: 2, price: null }))
+    h.state.items.set('271', prop(271, 5, { name: '空串价格道具', propType: 2, isValuable: 0, priceType: 2, price: '' }))
+
+    const ok = await h.service.quickSendFree('default', { room: '100', propId: '268', quantity: 2 })
+    expect(ok).toMatchObject({ status: 'completed', confirmedQuantity: 2 })
+    expect(h.state.items.get('268')?.count).toBe(3)
+    expect(h.donateInventory).toHaveBeenCalledTimes(1)
+
+    for (const badId of ['269', '270', '271']) {
+      const blocked = await h.service.quickSendFree('default', { room: '100', propId: badId, quantity: 1 })
+      expect(blocked).toMatchObject({ status: 'failed', reason: 'requires-confirm', submittedQuantity: 0 })
+      expect(h.state.items.get(badId)?.count).toBe(5)
+    }
+    expect(h.donateInventory).toHaveBeenCalledTimes(1)
+  })
+
   it('rejects concurrent quickSendFree double-clicks and active preview plans synchronously', async () => {
     const h = harness()
     h.state.items.set('268', prop(268, 5, { isValuable: 0, price: 0 }))

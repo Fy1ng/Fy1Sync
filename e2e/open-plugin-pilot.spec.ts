@@ -155,10 +155,23 @@ test.describe('open plugin host, unified Plugins tab, dock customization, settin
         await expect(giftPanel.getByText('18.5 鱼翅')).toBeVisible({ timeout: 10_000 })
         await expect(giftPanel.getByText('3,420 鱼丸')).toBeVisible()
         const backpackGrid = giftPanel.getByRole('listbox', { name: '背包可赠道具' })
-        await expect(backpackGrid.getByRole('option', { name: /离线测试荧光棒/ })).toBeVisible()
+        const glowstickCard = backpackGrid.getByRole('option', { name: /离线测试荧光棒/ })
+        await expect(glowstickCard).toBeVisible()
+        await expect(glowstickCard).toContainText('免费')
+        await expect(glowstickCard).not.toContainText('需确认')
         await expect(backpackGrid.getByRole('option', { name: /离线办卡道具/ })).toBeVisible()
         await expect(giftPanel.getByText('有 5 个免费道具今天到期')).toBeVisible()
         await expect(giftPanel.getByRole('button', { name: '赠送 ×1' })).toBeVisible()
+        // Verify ALL backpack card icons really decoded through `app://app/gift-icon` (naturalWidth === 16, zero fallbacks).
+        await expect.poll(async () => backpackGrid.evaluate((grid) => {
+          const imgs = Array.from(grid.querySelectorAll<HTMLImageElement>('img.ngp-art-img'))
+          const fallbacks = grid.querySelectorAll('.ngp-art-fallback').length
+          return {
+            count: imgs.length,
+            decoded: imgs.filter(img => img.complete && img.naturalWidth === 16 && img.naturalHeight === 16).length,
+            fallbacks,
+          }
+        }), { timeout: 10_000 }).toEqual({ count: 2, decoded: 2, fallbacks: 0 })
         await running.page.evaluate(async () => {
           await Promise.all(document.getAnimations().map(anim => anim.finished.catch(() => {})))
         })
@@ -177,16 +190,37 @@ test.describe('open plugin host, unified Plugins tab, dock customization, settin
         await confirmSheet.getByRole('button', { name: '取消', exact: true }).click()
         await expect(confirmSheet).toBeHidden()
 
-        // Switch to 礼物商店: lazy-loads catalog and requires 2-phase confirmation for both 鱼丸 and 鱼翅.
+        // Switch to 礼物商店: lazy-loads 24-gift catalog (>16 burst) and verifies ALL 24 icons decode through bounded GiftIconProxy queue!
         await giftPanel.getByRole('tab', { name: '礼物商店', exact: true }).click()
         const storeGrid = giftPanel.getByRole('listbox', { name: '可购礼物' })
         await expect(storeGrid.getByRole('option', { name: /赞/ })).toBeVisible({ timeout: 10_000 })
         await expect(storeGrid.getByRole('option', { name: /办卡/ })).toBeVisible()
+        await expect(storeGrid.getByRole('option')).toHaveCount(24)
         await expect(giftPanel.getByRole('button', { name: '核对并赠送' })).toBeVisible()
+        await giftPanel.locator('.ngp-body').evaluate((el) => { el.scrollTop = el.scrollHeight })
+        await expect.poll(async () => storeGrid.evaluate((grid) => {
+          const imgs = Array.from(grid.querySelectorAll<HTMLImageElement>('img.ngp-art-img'))
+          const fallbacks = grid.querySelectorAll('.ngp-art-fallback').length
+          return {
+            count: imgs.length,
+            decoded: imgs.filter(img => img.complete && img.naturalWidth === 16 && img.naturalHeight === 16).length,
+            fallbacks,
+          }
+        }), { timeout: 15_000 }).toEqual({ count: 24, decoded: 24, fallbacks: 0 })
+        await giftPanel.locator('.ngp-body').evaluate((el) => { el.scrollTop = 0 })
         await running.page.evaluate(async () => {
           await Promise.all(document.getAnimations().map(anim => anim.finished.catch(() => {})))
         })
         await running.page.screenshot({ path: testInfo.outputPath('player-native-gift-store.png') })
+
+        // Close and immediately reopen NativeGiftPanel -> ZERO skeleton screen flash, cached items & balances appear immediately!
+        await giftPanel.getByRole('button', { name: '关闭礼物面板', exact: true }).click()
+        await expect(giftPanel).toBeHidden()
+        await giftBtn.click()
+        await expect(giftPanel).toBeVisible()
+        await expect(giftPanel.locator('.ngp-skeleton-grid')).toHaveCount(0)
+        await expect(giftPanel.getByRole('option', { name: /离线测试荧光棒/ })).toBeVisible()
+        await expect(giftPanel.getByText('18.5 鱼翅')).toBeVisible()
 
         // Open ⚡ 扩展 drawer inside NativeGiftPanel.
         await giftPanel.getByRole('button', { name: '插件扩展', exact: true }).click()

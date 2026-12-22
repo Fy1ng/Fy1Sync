@@ -257,8 +257,15 @@ export function createDouyuGiftProvider(ctx: PluginFrontendContext): PluginGiftP
       }
 
       const accountLabel = active ? (accountName(active) || active.label) : null
+      const verifiedUid = loggedIn && typeof active?.uid === 'string' && /^[1-9][0-9]{0,19}$/.test(active.uid)
+        ? active.uid
+        : null
+      const sessionIdentity = verifiedUid
+        ? `uid:${verifiedUid}:exp:${active?.login.expiresAt ?? ''}`
+        : null
       const contextKey = [
         accountId ?? 'anon',
+        verifiedUid ?? '',
         active?.login.nickname ?? '',
         String(active?.login.expiresAt ?? ''),
         room,
@@ -273,6 +280,7 @@ export function createDouyuGiftProvider(ctx: PluginFrontendContext): PluginGiftP
         roomLabel: `斗鱼房间 ${room}`,
         accountId,
         accountLabel,
+        sessionIdentity,
         loggedIn,
         ready,
         canGift,
@@ -286,6 +294,93 @@ export function createDouyuGiftProvider(ctx: PluginFrontendContext): PluginGiftP
       return hostUi().douyuLive.subscribe(listener)
     },
 
+    async loadBackpack(target, options) {
+      const accountId = target.accountId
+      if (!accountId || !target.loggedIn) {
+        return { checkedAt: Date.now(), section: { status: 'idle', items: [] }, message: null }
+      }
+      if (options?.refresh) {
+        void hostUi().douyuLive.refresh()
+      }
+      const { displayError } = hostUi()
+      try {
+        const res = await ctx.invoke<DouyuInventorySnapshot>(
+          'getInventory',
+          options?.refresh ? { accountId, room: target.roomId, refresh: true } : { accountId, room: target.roomId },
+        )
+        const now = Date.now()
+        if (res.ok && isInventorySnapshotOk(res.value, accountId, target.roomId)) {
+          return {
+            checkedAt: res.value.checkedAt,
+            section: {
+              status: 'ready',
+              items: res.value.items.map(item => mapInventoryItem(item, now)),
+            },
+            message: res.value.message || null,
+          }
+        }
+        const err = displayError(res, '背包读取失败，请重试')
+        return { checkedAt: now, section: { status: 'error', items: [], error: err.message, errorDetail: err.detail }, message: null }
+      } catch (reason) {
+        const err = displayError(reason, '背包读取失败，请重试')
+        return { checkedAt: Date.now(), section: { status: 'error', items: [], error: err.message, errorDetail: err.detail }, message: null }
+      }
+    },
+
+    async loadBalance(target, options) {
+      const accountId = target.accountId
+      if (!accountId || !target.loggedIn) {
+        return { checkedAt: Date.now(), section: { status: 'idle', items: [] } }
+      }
+      const { displayError } = hostUi()
+      try {
+        const res = await ctx.invoke<DouyuGiftBalanceRead>(
+          'getGiftBalance',
+          options?.refresh ? { accountId, room: target.roomId, refresh: true } : { accountId, room: target.roomId },
+        )
+        if (res.ok && res.value && typeof res.value === 'object' && 'balances' in res.value) {
+          const items = mapBalances(res.value)
+          if (items.length > 0) {
+            return { checkedAt: res.value.checkedAt, section: { status: 'ready', items } }
+          }
+          return { checkedAt: res.value.checkedAt ?? Date.now(), section: { status: 'error', items: [], error: '余额读取失败' } }
+        }
+        const err = displayError(res, '余额读取失败')
+        return { checkedAt: Date.now(), section: { status: 'error', items: [], error: err.message, errorDetail: err.detail } }
+      } catch (reason) {
+        const err = displayError(reason, '余额读取失败')
+        return { checkedAt: Date.now(), section: { status: 'error', items: [], error: err.message, errorDetail: err.detail } }
+      }
+    },
+
+    async loadStore(target, options) {
+      if (!target.loggedIn) {
+        return { checkedAt: Date.now(), section: { status: 'idle', items: [] } }
+      }
+      const { displayError } = hostUi()
+      try {
+        const res = await ctx.invoke<DouyuGiftCatalog>(
+          'getGiftCatalog',
+          options?.refresh ? { room: target.roomId, refresh: true } : { room: target.roomId },
+        )
+        if (res.ok && res.value && res.value.room === target.roomId && Array.isArray(res.value.items)) {
+          const sorted = sortCatalogItems(res.value.items)
+          return {
+            checkedAt: res.value.checkedAt,
+            section: {
+              status: 'ready',
+              items: [...sorted.available, ...sorted.unavailable].map(mapStoreItem),
+            },
+          }
+        }
+        const err = displayError(res, '礼物商店读取失败，请重试')
+        return { checkedAt: Date.now(), section: { status: 'error', items: [], error: err.message, errorDetail: err.detail } }
+      } catch (reason) {
+        const err = displayError(reason, '礼物商店读取失败，请重试')
+        return { checkedAt: Date.now(), section: { status: 'error', items: [], error: err.message, errorDetail: err.detail } }
+      }
+    },
+
     async loadSnapshot(target, options): Promise<PluginGiftSnapshot> {
       const accountId = target.accountId
       if (!accountId || !target.loggedIn) {
@@ -297,99 +392,29 @@ export function createDouyuGiftProvider(ctx: PluginFrontendContext): PluginGiftP
         }
       }
 
-      if (options?.refresh) {
-        void hostUi().douyuLive.refresh()
-      }
-
+      const includeBackpack = options?.includeBackpack !== false
       const includeBalance = options?.includeBalance !== false
       const includeStore = Boolean(options?.includeStore)
-      const { displayError } = hostUi()
+      const refresh = Boolean(options?.refresh)
 
-      // Read backpack, balance, and store independently so a balance read failure
-      // never blanks out the backpack or displays a misleading zero balance.
-      const backpackPromise = ctx.invoke<DouyuInventorySnapshot>('getInventory', options?.refresh
-        ? { accountId, room: target.roomId, refresh: true }
-        : { accountId, room: target.roomId })
-
-      const balancePromise = includeBalance
-        ? ctx.invoke<DouyuGiftBalanceRead>('getGiftBalance', { accountId, room: target.roomId })
-        : Promise.resolve(null)
-
-      const storePromise = includeStore
-        ? ctx.invoke<DouyuGiftCatalog>('getGiftCatalog', { room: target.roomId })
-        : Promise.resolve(null)
-
-      const [backpackRes, balanceRes, storeRes] = await Promise.allSettled([
-        backpackPromise,
-        balancePromise,
-        storePromise,
+      const [bp, bal, st] = await Promise.all([
+        includeBackpack ? this.loadBackpack!(target, { refresh }) : Promise.resolve(null),
+        includeBalance ? this.loadBalance!(target, { refresh }) : Promise.resolve(null),
+        includeStore ? this.loadStore!(target, { refresh }) : Promise.resolve(null),
       ])
 
-      const now = Date.now()
-      let checkedAt = now
-      let message: string | null = null
+      const timestamps = [bp?.checkedAt, bal?.checkedAt, st?.checkedAt].filter(
+        (ts): ts is number => typeof ts === 'number' && Number.isFinite(ts) && ts > 0,
+      )
+      const checkedAt = timestamps.length > 0 ? Math.max(...timestamps) : Date.now()
 
-      let backpack: PluginGiftSnapshot['backpack']
-      if (backpackRes.status === 'fulfilled') {
-        const res = backpackRes.value
-        if (res.ok && isInventorySnapshotOk(res.value, accountId, target.roomId)) {
-          checkedAt = Math.max(checkedAt, res.value.checkedAt)
-          message = res.value.message || null
-          backpack = {
-            status: 'ready',
-            items: res.value.items.map(item => mapInventoryItem(item, now)),
-          }
-        } else {
-          const err = displayError(res, '背包读取失败，请重试')
-          backpack = { status: 'error', items: [], error: err.message, errorDetail: err.detail }
-        }
-      } else {
-        const err = displayError(backpackRes.reason, '背包读取失败，请重试')
-        backpack = { status: 'error', items: [], error: err.message, errorDetail: err.detail }
+      return {
+        checkedAt,
+        balances: bal ? bal.section : { status: 'idle', items: [] },
+        backpack: bp ? bp.section : { status: 'idle', items: [] },
+        store: st ? st.section : { status: 'idle', items: [] },
+        message: bp?.message ?? null,
       }
-
-      let balances: PluginGiftSnapshot['balances'] = { status: 'idle', items: [] }
-      if (includeBalance) {
-        if (balanceRes.status === 'fulfilled' && balanceRes.value) {
-          const res = balanceRes.value
-          if (res.ok && res.value && typeof res.value === 'object' && 'balances' in res.value) {
-            const items = mapBalances(res.value)
-            if (items.length > 0) {
-              balances = { status: 'ready', items }
-            } else {
-              balances = { status: 'error', items: [], error: '余额读取失败' }
-            }
-          } else {
-            const err = displayError(res, '余额读取失败')
-            balances = { status: 'error', items: [], error: err.message, errorDetail: err.detail }
-          }
-        } else if (balanceRes.status === 'rejected') {
-          const err = displayError(balanceRes.reason, '余额读取失败')
-          balances = { status: 'error', items: [], error: err.message, errorDetail: err.detail }
-        }
-      }
-
-      let store: PluginGiftSnapshot['store'] = { status: 'idle', items: [] }
-      if (includeStore) {
-        if (storeRes.status === 'fulfilled' && storeRes.value) {
-          const res = storeRes.value
-          if (res.ok && res.value && res.value.room === target.roomId && Array.isArray(res.value.items)) {
-            const sorted = sortCatalogItems(res.value.items)
-            store = {
-              status: 'ready',
-              items: [...sorted.available, ...sorted.unavailable].map(mapStoreItem),
-            }
-          } else {
-            const err = displayError(res, '礼物商店读取失败，请重试')
-            store = { status: 'error', items: [], error: err.message, errorDetail: err.detail }
-          }
-        } else if (storeRes.status === 'rejected') {
-          const err = displayError(storeRes.reason, '礼物商店读取失败，请重试')
-          store = { status: 'error', items: [], error: err.message, errorDetail: err.detail }
-        }
-      }
-
-      return { checkedAt, balances, backpack, store, message }
     },
 
     async quickSendFree({ target, itemId, quantity }): Promise<PluginGiftExecutionResult> {

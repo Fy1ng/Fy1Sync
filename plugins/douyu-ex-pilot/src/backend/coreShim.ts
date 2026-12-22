@@ -32,6 +32,7 @@ export interface DouyuTasksSnapshot {
 export interface DouyuAccountSummary {
   id: string
   label: string
+  uid?: string
   busy?: boolean
   login: { loggedIn: boolean; nickname?: string; expiresAt?: number | null }
 }

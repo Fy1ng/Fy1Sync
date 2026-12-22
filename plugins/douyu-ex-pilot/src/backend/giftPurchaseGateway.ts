@@ -2,7 +2,7 @@
 import { hostAllowed, safeFetch, validDouyuRoom, type DouyuActionDependencies } from './coreShim'
 import { abortable, cancelBody } from './actionHttp'
 import { DouyuBackpackGateway, DouyuRenewalGatewayError, parseDouyuGatewayJson } from './backpackGateway'
-import { giftMoney, inventoryArray, inventoryFields, inventoryInteger, inventoryName, multiplyGiftMoney, normalizeDouyuIconUrl } from './inventoryService'
+import { giftMoney, inventoryArray, inventoryFields, inventoryInteger, inventoryName, multiplyGiftMoney, pickDouyuMediaUrl } from './inventoryService'
 import type { DouyuGiftBalanceProvider, DouyuGiftBalanceRead, DouyuGiftCatalog, DouyuGiftCatalogItem, DouyuGiftPurchase, DouyuGiftReceipt } from './inventoryTypes'
 
 const PURCHASE_URL = 'https://www.douyu.com/japi/gift/donate/mainsite/v3'
@@ -68,24 +68,18 @@ export function catalogTransactionIdentity(gift: DouyuGiftCatalogItem): Omit<Dou
   return core
 }
 
-function pickCatalogIconUrl(gift: Record<string, unknown>, basic: Record<string, unknown>): string | null {
-  const prefix = gift.picUrlPrefix
-  const tryMediaArray = (raw: unknown): string | null => {
-    if (!Array.isArray(raw)) return null
-    for (const entry of raw) {
-      if (entry && typeof entry === 'object' && !Array.isArray(entry)) {
-        const src = (entry as Record<string, unknown>).src
-        const resolved = normalizeDouyuIconUrl(src, prefix)
-        if (resolved) return resolved
-      }
-    }
-    return null
-  }
-  return tryMediaArray(basic.giftPic)
-    ?? normalizeDouyuIconUrl(basic.sendPic, prefix)
-    ?? tryMediaArray(basic.chatPic)
-    ?? normalizeDouyuIconUrl(gift.himg, prefix)
-    ?? normalizeDouyuIconUrl(gift.pic, prefix)
+function nonEmptyPrefix(raw: unknown): string | undefined {
+  return typeof raw === 'string' && raw.trim() ? raw : undefined
+}
+
+function pickCatalogIconUrl(gift: Record<string, unknown>, basic: Record<string, unknown>, payloadPrefix: unknown): string | null {
+  const prefix = nonEmptyPrefix(gift.picUrlPrefix) ?? nonEmptyPrefix(basic.picUrlPrefix) ?? nonEmptyPrefix(payloadPrefix)
+  return pickDouyuMediaUrl(basic.giftPic, prefix)
+    ?? pickDouyuMediaUrl(basic.sendPic, prefix)
+    ?? pickDouyuMediaUrl(basic.chatPic, prefix)
+    ?? pickDouyuMediaUrl(basic.focusPic, prefix)
+    ?? pickDouyuMediaUrl(gift.himg, prefix)
+    ?? pickDouyuMediaUrl(gift.pic, prefix)
 }
 
 export function parseDouyuGiftCatalog(payload: unknown, room: string, checkedAt: number): DouyuGiftCatalog {
@@ -119,7 +113,7 @@ export function parseDouyuGiftCatalog(payload: unknown, room: string, checkedAt:
             : skinId === null ? '礼物信息不完整，请刷新或到斗鱼赠送'
               : countLimit === null || !batch.valid ? '礼物数量限制尚未核验'
                 : start === null || end === null || (start > 0 && start * 1000 > checkedAt) || (end > 0 && end * 1000 <= checkedAt) ? '礼物有效时段尚未满足' : null
-    const iconUrl = pickCatalogIconUrl(gift, basic)
+    const iconUrl = pickCatalogIconUrl(gift, basic, data.picUrlPrefix)
     return { giftId: String(id), name: inventoryName(gift.name), iconUrl, unitPrice, skinId: skinId ?? 0,
       countLimit, allowedQuantities: reason === null ? batch.allowedQuantities : null, available: reason === null, unavailableReason: reason }
   })
