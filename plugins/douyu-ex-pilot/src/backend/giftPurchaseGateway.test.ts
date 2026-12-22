@@ -38,6 +38,40 @@ describe('catalog and trusted member balance normalization', () => {
     expect(parseDouyuGiftCatalog(catalog([gift({ priceInfo: { priceType: 600 } })]), '100', NOW).items[0]).toMatchObject({ available: false, unitPrice: null })
   })
 
+  it('extracts store icon URLs from media arrays preferring webp/png and falling back when item picUrlPrefix is empty', () => {
+    const parsed = parseDouyuGiftCatalog({
+      error: 0,
+      data: {
+        onceLimit: 500000,
+        picUrlPrefix: 'https://gfs-op.douyucdn.cn/dygift',
+        giftList: [
+          gift({
+            id: 20010,
+            picUrlPrefix: '',
+            basicInfo: {
+              giftType: 0,
+              guardLevel: 0,
+              giftPic: [
+                { type: 'image/avif', src: '/2026/a.avif' },
+                { type: 'image/webp', src: '/2026/a.png/fmtwebp_rs144' },
+              ],
+            },
+          }),
+          gift({
+            id: 20011,
+            basicInfo: {
+              giftType: 0,
+              guardLevel: 0,
+              sendPic: '/2026/send-fallback.png',
+            },
+          }),
+        ],
+      },
+    }, '100', NOW)
+    expect(parsed.items[0]?.iconUrl).toBe('https://gfs-op.douyucdn.cn/dygift/2026/a.png/fmtwebp_rs144')
+    expect(parsed.items[1]?.iconUrl).toBe('https://gfs-op.douyucdn.cn/dygift/2026/send-fallback.png')
+  })
+
   it('keeps YUWAN separate, including zero balance, and never fabricates missing balances', () => {
     expect(parseDouyuGiftBalance('42', { gold: '12345', silver: '0' }, NOW)).toEqual({ uid: '42', checkedAt: NOW, balances: { YUCHI: 12345, YUWAN: 0 } })
     expect(parseDouyuGiftBalance('42', { gold: 'bad' }, NOW).balances).toEqual({ YUCHI: null, YUWAN: null })

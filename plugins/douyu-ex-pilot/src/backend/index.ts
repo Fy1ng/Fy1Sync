@@ -48,6 +48,10 @@ const PLUGIN_PROXY_CONFIG: ProxyConfig = {
 }
 
 const INVENTORY_CACHE_TTL_MS = 15_000
+const BALANCE_CACHE_TTL_MS = 20_000
+const CATALOG_CACHE_TTL_MS = 5 * 60_000
+const MAX_CACHED_CATALOGS = 16
+const MAX_CACHED_BALANCES = 16
 
 interface CachedInventoryEntry {
   readonly value: DouyuInventorySnapshot
@@ -55,6 +59,19 @@ interface CachedInventoryEntry {
   readonly accountEpoch: number
   readonly roomEpoch: number
   readonly writeEpoch: number
+}
+
+interface CachedBalanceEntry {
+  readonly value: DouyuGiftBalanceRead
+  readonly cachedAt: number
+  readonly accountEpoch: number
+  readonly roomEpoch: number
+  readonly writeEpoch: number
+}
+
+interface CachedCatalogEntry {
+  readonly value: DouyuGiftCatalog
+  readonly cachedAt: number
 }
 
 let activeCleanup: (() => void) | null = null
@@ -80,6 +97,9 @@ export async function activate(ctx: PluginBackendContext): Promise<void> {
   }
 
   const inventoryCache = new Map<string, CachedInventoryEntry>()
+  const balanceCache = new Map<string, CachedBalanceEntry>()
+  const balanceFlights = new Map<string, Promise<DouyuGiftBalanceRead>>()
+  const catalogCache = new Map<string, CachedCatalogEntry>()
   const catalogFlights = new Map<string, Promise<DouyuGiftCatalog>>()
   const disposers: Array<() => void> = []
 
@@ -88,6 +108,8 @@ export async function activate(ctx: PluginBackendContext): Promise<void> {
   // Subscribe to host events BEFORE fetching initial snapshots so no transitions are missed.
   const invalidateAllCaches = () => {
     inventoryCache.clear()
+    balanceCache.clear()
+    balanceFlights.clear()
   }
 
   let automations: AutomationManager | null = null
@@ -133,12 +155,17 @@ export async function activate(ctx: PluginBackendContext): Promise<void> {
   disposers.push(ctx.onHostEvent('douyu:tasks', (raw) => {
     const payload = raw as { roomEpoch?: number; writeEpoch?: number; snapshot?: DouyuTasksSnapshot } | null
     if (!payload) return
-    if (typeof payload.roomEpoch === 'number' && payload.roomEpoch > roomEpoch) roomEpoch = payload.roomEpoch
+    const prevRoom = tasksSnapshot.currentRoom
+    const roomEpochChanged = typeof payload.roomEpoch === 'number' && payload.roomEpoch > roomEpoch
+    if (roomEpochChanged) roomEpoch = payload.roomEpoch!
     if (typeof payload.writeEpoch === 'number' && payload.writeEpoch > writeEpoch) writeEpoch = payload.writeEpoch
     invalidateAllCaches()
     if (payload.snapshot) {
       tasksSnapshot = payload.snapshot
       taskBridge.updateSnapshot(payload.snapshot)
+    }
+    if (roomEpochChanged || prevRoom !== tasksSnapshot.currentRoom) {
+      giftPlanService?.invalidateRoom(prevRoom)
     }
   }))
 
@@ -321,6 +348,8 @@ export async function activate(ctx: PluginBackendContext): Promise<void> {
     tasks: taskBridge.port,
     accountReady: syncAccountReady,
     resolveRoom,
+    contextVersion: () => `${accountEpoch}:${roomEpoch}`,
+    onExecutionState: (state) => { ctx.emit('gift-execution', state) },
   })
 
   renewalService = new DouyuRenewalService({
@@ -330,13 +359,26 @@ export async function activate(ctx: PluginBackendContext): Promise<void> {
     resolveRoom,
   })
 
-  const readCatalog = (room: string): Promise<DouyuGiftCatalog> => {
+  const readCatalog = (room: string, refresh = false): Promise<DouyuGiftCatalog> => {
+    if (!refresh) {
+      const cached = catalogCache.get(room)
+      if (cached && Date.now() - cached.cachedAt <= CATALOG_CACHE_TTL_MS) {
+        return Promise.resolve(structuredClone(cached.value))
+      }
+    }
     const existing = catalogFlights.get(room)
     if (existing) return existing
     if (catalogFlights.size >= 4) fail('busy', '礼物目录查询较多，请稍后再试')
     const controller = new AbortController()
     const work = purchase.readCatalog(room, controller.signal).then((catalog) => {
       if (!disposed) {
+        if (catalogCache.has(room)) catalogCache.delete(room)
+        while (catalogCache.size >= MAX_CACHED_CATALOGS) {
+          const oldest = catalogCache.keys().next().value
+          if (!oldest) break
+          catalogCache.delete(oldest)
+        }
+        catalogCache.set(room, { value: structuredClone(catalog), cachedAt: Date.now() })
         const prices = catalog.items.flatMap(item => item.unitPrice?.currency === 'YUCHI'
           ? [{
               kind: 'gift' as const,
@@ -444,10 +486,90 @@ export async function activate(ctx: PluginBackendContext): Promise<void> {
   }))
 
   disposers.push(ctx.handle('getGiftCatalog', async (raw) => {
-    const room = (raw as { room?: unknown } | null)?.room
-    if (!validDouyuRoom(room)) fail('invalid-arguments', '房间参数无效')
-    return readCatalog(room)
+    const args = (raw ?? {}) as { room?: unknown; refresh?: unknown }
+    if (!validDouyuRoom(args.room)) fail('invalid-arguments', '房间参数无效')
+    return readCatalog(args.room, Boolean(args.refresh))
   }))
+
+  disposers.push(ctx.handle('getGiftBalance', async (raw) => {
+    const args = (raw ?? {}) as { accountId?: unknown; room?: unknown; refresh?: unknown }
+    if (!isDouyuAccountId(args.accountId)) fail('invalid-arguments', '账号参数无效')
+    const accountId = args.accountId
+    const targetRoom = args.room === undefined ? taskBridge.port.snapshot().currentRoom : args.room
+    if (!validDouyuRoom(targetRoom)) fail('invalid-arguments', '目标房间无效')
+    await requireReadyAccount(accountId)
+
+    const key = `${accountId}:${targetRoom}`
+    const startAccountEpoch = accountEpoch
+    const startRoomEpoch = roomEpoch
+    const startWriteEpoch = writeEpoch
+
+    if (!args.refresh) {
+      const cached = balanceCache.get(key)
+      if (
+        cached
+        && Date.now() - cached.cachedAt <= BALANCE_CACHE_TTL_MS
+        && cached.accountEpoch === startAccountEpoch
+        && cached.roomEpoch === startRoomEpoch
+        && cached.writeEpoch === startWriteEpoch
+      ) {
+        return structuredClone(cached.value)
+      }
+      const inFlight = balanceFlights.get(key)
+      if (inFlight) return structuredClone(await inFlight)
+    }
+
+    const work = (async () => {
+      const controller = new AbortController()
+      const timer = setTimeout(() => controller.abort(), 15_000)
+      try {
+        const value = await ambientLeaseScope.run(
+          { accountId },
+          () => purchase.readBalance(accountId, targetRoom, controller.signal),
+        )
+        if (
+          !disposed
+          && accountEpoch === startAccountEpoch
+          && roomEpoch === startRoomEpoch
+          && writeEpoch === startWriteEpoch
+          && syncAccountReady(accountId)
+        ) {
+          if (balanceCache.has(key)) balanceCache.delete(key)
+          while (balanceCache.size >= MAX_CACHED_BALANCES) {
+            const oldest = balanceCache.keys().next().value
+            if (!oldest) break
+            balanceCache.delete(oldest)
+          }
+          balanceCache.set(key, {
+            value: structuredClone(value),
+            cachedAt: Date.now(),
+            accountEpoch: startAccountEpoch,
+            roomEpoch: startRoomEpoch,
+            writeEpoch: startWriteEpoch,
+          })
+        }
+        return value
+      } finally {
+        clearTimeout(timer)
+      }
+    })().finally(() => {
+      if (balanceFlights.get(key) === work) balanceFlights.delete(key)
+    })
+    if (!args.refresh) balanceFlights.set(key, work)
+    return structuredClone(await work)
+  }))
+
+  disposers.push(ctx.handle('quickSendFreeInventory', async (raw) => {
+    const args = (raw ?? {}) as { accountId?: unknown; input?: unknown }
+    if (!isDouyuAccountId(args.accountId)) fail('invalid-arguments', '账号参数无效')
+    const accountId = args.accountId
+    await requireReadyAccount(accountId)
+    const result = await giftPlanService!.quickSendFree(accountId, args.input)
+    invalidateAllCaches()
+    return result
+  }))
+
+  disposers.push(ctx.handle('getGiftExecutionState', () => giftPlanService!.executionState()))
 
   disposers.push(ctx.handle('previewInventoryGift', async (raw) => {
     const args = (raw ?? {}) as { accountId?: unknown; input?: unknown }
@@ -564,6 +686,9 @@ export async function activate(ctx: PluginBackendContext): Promise<void> {
     giftPlanService?.dispose()
     renewalService?.dispose()
     inventoryCache.clear()
+    balanceCache.clear()
+    balanceFlights.clear()
+    catalogCache.clear()
     catalogFlights.clear()
   }
 

@@ -2,7 +2,7 @@
 import { isIP } from 'node:net'
 import { hostAllowed, isProxyConnectFailure, dnsResolver, safeFetch, validDouyuRoom, type DouyuActionDependencies } from './coreShim'
 import { abortable, cancelBody, cancelled, MAX_TIMEOUT_MS, record } from './actionHttp'
-import { parseDouyuInventory } from './inventoryService'
+import { inventoryTransactionIdentity, parseDouyuInventory } from './inventoryService'
 import type { DouyuInventoryDonation } from './inventoryTypes'
 import type { DouyuBackpackDonation, DouyuBackpackRead, DouyuBackpackReceipt, DouyuBadgePageRead } from './renewalTypes'
 
@@ -188,7 +188,9 @@ export class DouyuBackpackGateway {
       const before = await this.readBackpack(target.accountId, target.room, signal)
       if (before.uid !== target.expectedUid) return notSubmitted('所选账号已变化。未提交背包赠送。')
       const item = parseDouyuInventory(before.payload, Date.now()).find(candidate => candidate.propId === target.propId)
-      if (!item?.canGift || JSON.stringify(item) !== JSON.stringify(expected) || item.quantity < target.quantity
+      if (!item?.canGift
+        || JSON.stringify(inventoryTransactionIdentity(item)) !== JSON.stringify(inventoryTransactionIdentity(expected))
+        || item.quantity < target.quantity
         || (!item.batchSupported && target.quantity !== 1)) return notSubmitted('可赠库存或数量已变化。未提交背包赠送。')
       return await this.donateTarget(target, signal, false, item.propType!)
     } catch { return notSubmitted(signal.aborted ? '赠送已取消。未提交背包赠送。' : '无法确认可赠库存。未提交背包赠送。') }

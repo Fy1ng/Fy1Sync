@@ -22,17 +22,17 @@ const PLUGIN_ITEMS: PluginDockItemDescriptor[] = [
     defaultOrder: 10,
   },
   {
-    dockId: pluginDockItemId('fy1.douyu-ex-pilot', 'douyu-gift'),
-    key: 'fy1.douyu-ex-pilot:douyu-gift',
-    pluginId: 'fy1.douyu-ex-pilot',
-    pluginName: 'DouyuEx',
-    label: '斗鱼礼物',
+    dockId: pluginDockItemId('fy1.demo', 'quick-tool'),
+    key: 'fy1.demo:quick-tool',
+    pluginId: 'fy1.demo',
+    pluginName: 'Demo',
+    label: '快捷工具',
     defaultOrder: 20,
   },
 ]
 
 describe('dockCustomization', () => {
-  it('places plugin buttons right before builtin:danmaku by default', () => {
+  it('places plugin buttons right before builtin:gift and builtin:danmaku by default', () => {
     const resolved = resolveDockItems(DEFAULT_DOCK_LAYOUT, PLUGIN_ITEMS)
     expect(resolved.map(i => i.id)).toEqual([
       'builtin:quality',
@@ -41,7 +41,8 @@ describe('dockCustomization', () => {
       'builtin:pip',
       'builtin:cast',
       'plugin:fy1.douyu-ex-pilot:douyu-ex',
-      'plugin:fy1.douyu-ex-pilot:douyu-gift',
+      'plugin:fy1.demo:quick-tool',
+      'builtin:gift',
       'builtin:danmaku',
       'builtin:fullscreen',
     ])
@@ -49,15 +50,49 @@ describe('dockCustomization', () => {
     expect(isDockLayoutCustomized(DEFAULT_DOCK_LAYOUT)).toBe(false)
   })
 
+  it('excludes conditional builtins like builtin:gift cleanly when no gift provider is installed', () => {
+    const clean = resolveDockItems(DEFAULT_DOCK_LAYOUT, [], {
+      excludeBuiltins: new Set(['builtin:gift']),
+    })
+    expect(clean.map(i => i.id)).toEqual([
+      'builtin:quality',
+      'builtin:camera',
+      'builtin:capture',
+      'builtin:pip',
+      'builtin:cast',
+      'builtin:danmaku',
+      'builtin:fullscreen',
+    ])
+  })
+
+  it('migrates legacy plugin:fy1.douyu-ex-pilot:douyu-gift layout entries to builtin:gift with canonical precedence', () => {
+    expect(normalizeDockLayout({
+      order: ['builtin:quality', 'plugin:fy1.douyu-ex-pilot:douyu-gift', 'builtin:danmaku'],
+      hidden: ['plugin:fy1.douyu-ex-pilot:douyu-gift'],
+    })).toEqual({
+      order: ['builtin:quality', 'builtin:gift', 'builtin:danmaku'],
+      hidden: ['builtin:gift'],
+    })
+
+    // Canonical builtin:gift wins position if both legacy alias and canonical ID are stored.
+    expect(normalizeDockLayout({
+      order: ['plugin:fy1.douyu-ex-pilot:douyu-gift', 'builtin:quality', 'builtin:gift'],
+      hidden: [],
+    })).toEqual({
+      order: ['builtin:quality', 'builtin:gift'],
+      hidden: [],
+    })
+  })
+
   it('reorders items, hides items, and preserves custom positions across temporary plugin disable', () => {
     const initial = resolveDockItems(DEFAULT_DOCK_LAYOUT, PLUGIN_ITEMS).map(i => i.id)
     const reordered = reorderDockItem(DEFAULT_DOCK_LAYOUT, initial, 'plugin:fy1.douyu-ex-pilot:douyu-ex', 0)
-    const hiddenLayout = setDockItemVisible(reordered, 'plugin:fy1.douyu-ex-pilot:douyu-gift', false)
+    const hiddenLayout = setDockItemVisible(reordered, 'plugin:fy1.demo:quick-tool', false)
     expect(isDockLayoutCustomized(hiddenLayout)).toBe(true)
 
     const withPlugins = resolveDockItems(hiddenLayout, PLUGIN_ITEMS)
     expect(withPlugins[0]?.id).toBe('plugin:fy1.douyu-ex-pilot:douyu-ex')
-    expect(withPlugins.find(i => i.id === 'plugin:fy1.douyu-ex-pilot:douyu-gift')?.hidden).toBe(true)
+    expect(withPlugins.find(i => i.id === 'plugin:fy1.demo:quick-tool')?.hidden).toBe(true)
 
     // Temporarily disable plugin -> only built-ins render, but moving a built-in keeps saved plugin slot in order.
     const withoutPlugins = resolveDockItems(hiddenLayout, [])
@@ -67,17 +102,22 @@ describe('dockCustomization', () => {
     // Re-enable plugin -> hidden flag and saved order entry still apply!
     const restored = resolveDockItems(afterBuiltinMove, PLUGIN_ITEMS)
     expect(restored[0]?.id).toBe('builtin:pip')
-    expect(restored.find(i => i.id === 'plugin:fy1.douyu-ex-pilot:douyu-gift')?.hidden).toBe(true)
+    expect(restored.find(i => i.id === 'plugin:fy1.demo:quick-tool')?.hidden).toBe(true)
   })
 
-  it('inserts newly installed plugin buttons before builtin:danmaku when a custom order already exists', () => {
+  it('inserts newly installed plugin buttons before builtin:gift (or builtin:danmaku when gift is excluded) when a custom order already exists', () => {
     const existing = {
       order: ['builtin:fullscreen', 'builtin:quality', 'builtin:danmaku', 'builtin:cast'],
       hidden: [],
     }
-    const resolved = resolveDockItems(existing, [PLUGIN_ITEMS[0]!])
-    const ids = resolved.map(i => i.id)
-    expect(ids.indexOf('plugin:fy1.douyu-ex-pilot:douyu-ex')).toBe(ids.indexOf('builtin:danmaku') - 1)
+    const withGift = resolveDockItems(existing, [PLUGIN_ITEMS[0]!]).map(i => i.id)
+    expect(withGift.indexOf('plugin:fy1.douyu-ex-pilot:douyu-ex')).toBe(withGift.indexOf('builtin:gift') - 1)
+    expect(withGift.indexOf('builtin:gift')).toBe(withGift.indexOf('builtin:danmaku') - 1)
+
+    const withoutGift = resolveDockItems(existing, [PLUGIN_ITEMS[0]!], {
+      excludeBuiltins: new Set(['builtin:gift']),
+    }).map(i => i.id)
+    expect(withoutGift.indexOf('plugin:fy1.douyu-ex-pilot:douyu-ex')).toBe(withoutGift.indexOf('builtin:danmaku') - 1)
   })
 
   it('sanitizes malformed stored dock layout blobs safely', () => {

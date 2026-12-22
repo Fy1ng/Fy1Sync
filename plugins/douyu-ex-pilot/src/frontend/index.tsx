@@ -3,15 +3,15 @@
  * - Registers one unified workbench inside `设置 -> 插件 -> DouyuEx` (no tabs injected into core 账号 -> 斗鱼).
  * - Registers the classic DouyuEx Pokeball button on the player dock opening a DanmakuPanel-style floating popover
  *   (一键签到 / 一键续牌 / 扩展功能: 自动钓鱼、抢红包、开宝箱、定时弹幕).
- * - Retains the existing 斗鱼礼物 dock slot unchanged while native gift panel UX overhaul is deferred.
+ * - Registers platform-agnostic Gift Provider & Gift Extension slots powering Fy1Sync's Native Gift Panel.
  */
 
-import type { PluginFrontendContext, PluginPlayerContext, PluginDockSlotState } from '../../../../packages/plugin-sdk'
-import { hostUi, setActivePluginContext } from './hostBridge'
+import type { PluginFrontendContext, PluginDockSlotState } from '../../../../packages/plugin-sdk'
+import { setActivePluginContext } from './hostBridge'
 import { PokeballIcon } from './PokeballIcon'
 import { DouyuExPanel } from './DouyuExPanel'
 import { DouyuExSettingsPage } from './DouyuExSettingsPage'
-import { GiftPanel } from './GiftPanel'
+import { createDouyuGiftExtension, createDouyuGiftProvider } from './douyuGiftProvider'
 import './automations.css'
 import './backpack.css'
 import './douyuEx.css'
@@ -124,81 +124,9 @@ export function activate(ctx: PluginFrontendContext): void {
     ),
   }))
 
-  // 2. Existing Douyu Gift dock button (UX overhaul deferred; users can hide/reorder via dock customization).
-  let giftBusy = false
-  let giftHasReceipt = false
-
-  const computeGiftDockState = (player: PluginPlayerContext): PluginDockSlotState => ({
-    visible: Boolean(player.douyuRoom),
-    retain: giftBusy || giftHasReceipt,
-    busy: giftBusy,
-    canClose: !giftBusy,
-  })
-
-  disposers.push(ctx.slots.registerPlayerDockAction({
-    id: 'douyu-gift',
-    label: '斗鱼礼物',
-    description: '仅在斗鱼直播间显示；原生礼物面板整合与体验优化暂缓',
-    order: 20,
-    renderIcon: () => {
-      const { Icon } = hostUi()
-      return <Icon name="gift" />
-    },
-    getInitialState: computeGiftDockState,
-    resolveState: (player) => computeGiftDockState(player),
-    renderButton: ({ open, setOpen }) => {
-      const { Icon } = hostUi()
-      return (
-        <button
-          type="button"
-          className={`icon-btn dock-gift-btn${open ? ' is-open' : ''}`}
-          aria-expanded={open}
-          aria-label="礼物"
-          title={open ? (giftBusy ? '正在赠送礼物' : '关闭礼物面板') : '赠送斗鱼礼物'}
-          onClick={() => {
-            if (open) {
-              if (!giftBusy) setOpen(false)
-              return
-            }
-            setOpen(true)
-          }}
-        >
-          <Icon name="gift" />
-        </button>
-      )
-    },
-    renderPanel: ({ player, setOpen, openSettings, updateSlotState }) => (
-      <GiftPanel
-        room={player.douyuRoom ?? ''}
-        onClose={() => { if (!giftBusy) setOpen(false) }}
-        onOpenSettings={(section, _account, subTab) => {
-          if (section === 'accounts' && (subTab === 'backpack' || subTab === 'renewal' || subTab === 'automations' || subTab === 'tasks')) {
-            openSettings('plugins', { pluginId: ctx.pluginId, pluginSubTab: subTab })
-            return
-          }
-          openSettings(section, { account: _account, subTab })
-        }}
-        onBusyChange={(busy) => {
-          giftBusy = busy
-          updateSlotState({
-            visible: Boolean(player.douyuRoom),
-            retain: giftBusy || giftHasReceipt,
-            busy: giftBusy,
-            canClose: !giftBusy,
-          })
-        }}
-        onReceiptChange={(hasReceipt) => {
-          giftHasReceipt = hasReceipt
-          updateSlotState({
-            visible: Boolean(player.douyuRoom),
-            retain: giftBusy || giftHasReceipt,
-            busy: giftBusy,
-            canClose: !giftBusy,
-          })
-        }}
-      />
-    ),
-  }))
+  // 2. Register Douyu Gift Provider & Extension for Fy1Sync's Native Gift Panel.
+  disposers.push(ctx.slots.registerGiftProvider(createDouyuGiftProvider(ctx)))
+  disposers.push(ctx.slots.registerGiftExtension(createDouyuGiftExtension(ctx)))
 }
 
 export function deactivate(): void {

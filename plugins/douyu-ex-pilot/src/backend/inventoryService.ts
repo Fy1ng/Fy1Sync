@@ -1,10 +1,12 @@
 import { types as utilTypes } from 'node:util'
-import { isDouyuAccountId, validDouyuRoom, type PluginDouyuTaskPort as DouyuTaskManager, type ResolveDouyuRoom } from './coreShim'
+import { hostAllowed, isDouyuAccountId, validDouyuRoom, type PluginDouyuTaskPort as DouyuTaskManager, type ResolveDouyuRoom } from './coreShim'
 import { abortable, cancelled } from './actionHttp'
 import type { DouyuBackpackGateway } from './backpackGateway'
-import type { DouyuGiftCurrency, DouyuGiftMoney, DouyuInventoryItem, DouyuInventorySnapshot } from './inventoryTypes'
+import type { DouyuGiftCurrency, DouyuGiftMoney, DouyuInventoryItem, DouyuInventorySnapshot, DouyuInventoryValueClass } from './inventoryTypes'
 
 const MAX_SECONDS = 253_402_300_799
+const DEFAULT_DOUYU_GIFT_PIC_PREFIX = 'https://gfs-op.douyucdn.cn/dygift'
+const DOUYU_ICON_HOSTS = ['*.douyucdn.cn', '*.douyucdn2.cn', '*.douyu.com']
 const MESSAGES = {
   'invalid-arguments': '背包查询参数无效',
   'invalid-data': '斗鱼背包数据无法完整核对，请重新读取',
@@ -72,6 +74,127 @@ function truth(raw: unknown): boolean | null {
   return raw === 0 || raw === '0' || raw === false ? false : raw === 1 || raw === '1' || raw === true ? true : null
 }
 
+/**
+ * Strictly normalizes an optional Douyu gift/prop icon URL.
+ * Invalid, untrusted, non-HTTPS, credentialed, or non-default-port URLs degrade cleanly to `null`
+ * so display metadata never breaks inventory or catalog parsing.
+ */
+export function normalizeDouyuIconUrl(raw: unknown, prefix?: unknown): string | null {
+  if (typeof raw !== 'string') return null
+  const cleaned = raw.replace(/[\x00-\x1f\x7f-\x9f]/g, '').trim()
+  if (!cleaned || cleaned.length > 512) return null
+  let candidate = cleaned
+  if (cleaned.startsWith('//')) {
+    candidate = `https:${cleaned}`
+  } else if (!/^https?:\/\//i.test(cleaned)) {
+    const rawPrefix = typeof prefix === 'string'
+      ? prefix.replace(/[\x00-\x1f\x7f-\x9f]/g, '').trim().replace(/\/+$/, '')
+      : ''
+    const cleanPrefix = rawPrefix.startsWith('//') ? `https:${rawPrefix}` : rawPrefix
+    const base = /^https?:\/\/[^/?#]+/i.test(cleanPrefix) ? cleanPrefix : DEFAULT_DOUYU_GIFT_PIC_PREFIX
+    candidate = `${base}/${cleaned.replace(/^\/+/, '')}`
+  }
+  if (candidate.length > 512) return null
+  try {
+    const parsed = new URL(candidate)
+    if (!['https:', 'http:'].includes(parsed.protocol) || parsed.username || parsed.password || parsed.port !== '' || parsed.hash) {
+      return null
+    }
+    if (!hostAllowed(parsed.hostname.toLowerCase(), DOUYU_ICON_HOSTS)) return null
+    parsed.protocol = 'https:'
+    return parsed.href
+  } catch {
+    return null
+  }
+}
+
+/**
+ * 3-state economic classification for Douyu backpack props:
+ * - `valuable`: explicitly marked `isValuable === 1` OR positive typed currency value (`YUCHI` / `YUWAN`).
+ * - `verified-free`: explicitly marked `isValuable === 0`, no `priceType` currency field, zero typed currency value,
+ *   and `price` is either absent or a valid non-negative integer (Douyu's backpack API returns `isValuable: 0` with a
+ *   bare display/intimacy reference `price` such as `10` for free glowsticks and event props).
+ * - `unknown`: missing/ambiguous `isValuable`, present `priceType` without valid paid pricing, or malformed `price`,
+ *   which MUST always require explicit confirmation and is NEVER eligible for direct quick-send.
+ */
+export function classifyDouyuInventoryValue(input: {
+  readonly propId: string
+  readonly name: string
+  readonly isValuable: boolean | null
+  readonly rawPrice: number | null
+  readonly pricePresent?: boolean
+  readonly hasCurrency?: boolean
+  readonly unitValue: DouyuGiftMoney | null
+}): DouyuInventoryValueClass {
+  if (input.isValuable === true) return 'valuable'
+  if (input.unitValue !== null && input.unitValue.amountMinor > 0) return 'valuable'
+  if (input.isValuable !== false) return 'unknown'
+  if (input.hasCurrency) return 'unknown'
+  if (!input.pricePresent || input.rawPrice !== null) return 'verified-free'
+  return 'unknown'
+}
+
+/** Transaction-critical projection of a backpack item, excluding pure display `iconUrl`. */
+export function inventoryTransactionIdentity(item: DouyuInventoryItem): Omit<DouyuInventoryItem, 'iconUrl'> {
+  const { iconUrl: _iconUrl, ...core } = item
+  return core
+}
+
+function nonEmptyString(raw: unknown): string | undefined {
+  return typeof raw === 'string' && raw.trim() ? raw : undefined
+}
+
+/**
+ * Extracts a trusted Douyu gift/prop icon URL from either a string or a Douyu v5 media array
+ * (`[{ src, type }]`), preferring `image/webp` / `image/png`, then `image/jpeg` / `image/gif`,
+ * then any other valid raster entry.
+ */
+export function pickDouyuMediaUrl(raw: unknown, prefix?: unknown): string | null {
+  if (typeof raw === 'string') return normalizeDouyuIconUrl(raw, prefix)
+  if (!Array.isArray(raw)) return null
+  let jpegOrGif: string | null = null
+  let fallback: string | null = null
+  for (const entry of raw) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue
+    const rec = entry as Record<string, unknown>
+    const resolved = normalizeDouyuIconUrl(rec.src ?? rec.url, prefix)
+    if (!resolved) continue
+    const mime = typeof rec.type === 'string' ? rec.type.toLowerCase() : ''
+    if (mime === 'image/webp' || mime === 'image/png') return resolved
+    if (mime === 'image/jpeg' || mime === 'image/gif') {
+      jpegOrGif ??= resolved
+      continue
+    }
+    fallback ??= resolved
+  }
+  return jpegOrGif ?? fallback
+}
+
+function pickBackpackIconUrl(item: Record<string, unknown>, payloadPrefix: unknown): string | null {
+  const prefix = nonEmptyString(item.picUrlPrefix) ?? nonEmptyString(payloadPrefix)
+  for (const key of [
+    'propPicOrigin',
+    'propPic',
+    'sendPic',
+    'chatPic',
+    'focusPic',
+    'webIcon',
+    'himg',
+    'pic',
+    'pcIcon',
+    'pc_icon',
+    'icon',
+    'small_pic',
+    'bimg',
+    'cimg',
+    'mimg',
+  ]) {
+    const resolved = pickDouyuMediaUrl(item[key], prefix)
+    if (resolved) return resolved
+  }
+  return null
+}
+
 /** expiry is an official display day bucket. Only met supplies execution timestamps. */
 export function parseDouyuInventory(payload: unknown, now: number): DouyuInventoryItem[] {
   if (inventoryInteger(now, MAX_SECONDS * 1000) === null) return fail()
@@ -96,8 +219,14 @@ export function parseDouyuInventory(payload: unknown, now: number): DouyuInvento
       expiresAt: seconds === null ? null : seconds * 1000,
       dayBucket: bucket !== null && bucket >= 1 ? bucket : null,
     }
+    const pricePresent = Object.hasOwn(item, 'price') && item.price !== undefined
     const rawPrice = inventoryInteger(item.price)
+    const priceTypePresent = Object.hasOwn(item, 'priceType') && item.priceType !== undefined && item.priceType !== null && item.priceType !== ''
     const currency = item.priceType === 'YUCHI' || item.priceType === 'YUWAN' ? item.priceType : null
+    // Douyu v5 backpack returns numeric priceType 2 (free gift) or 0 (unpriced) on verified-free props
+    // such as 粉丝荧光棒 (id=268, isValuable=0, priceType=2, price=10). All other values stay fail-closed.
+    const verifiedFreePriceType = item.priceType === 0 || item.priceType === '0' || item.priceType === 2 || item.priceType === '2'
+    const hasUnverifiedCurrency = priceTypePresent && !verifiedFreePriceType
     // A bare backpack price can be an intimacy/display value. Do not label it as money.
     const unitValue = currency && rawPrice !== null ? giftMoney(currency, rawPrice) : null
     const intimacyPerUnit = inventoryInteger(item.intimate)
@@ -121,8 +250,12 @@ export function parseDouyuInventory(payload: unknown, now: number): DouyuInvento
                   : quantity < 1 ? '没有可用库存'
                     : expiration.kind === 'unknown' ? '无法确认准确到期时间，暂不可赠送'
                       : expiration.expiresAt !== null && expiration.expiresAt <= now + 5000 ? '已过期或即将过期，不可赠送' : null
+    const propId = String(id)
+    const name = inventoryName(item.name)
+    const iconUrl = pickBackpackIconUrl(item, fields.picUrlPrefix)
+    const valueClass = classifyDouyuInventoryValue({ propId, name, isValuable, rawPrice, pricePresent, hasCurrency: hasUnverifiedCurrency, unitValue })
     return {
-      propId: String(id), name: inventoryName(item.name), quantity, propType, isValuable, expiration,
+      propId, name, iconUrl, quantity, propType, isValuable, valueClass, expiration,
       rawPrice, unitValue, totalValue: unitValue ? multiplyGiftMoney(unitValue, quantity) : null,
       intimacyPerUnit, intimacyTotal, canGift: reason === null, unavailableReason: reason, batchSupported,
     }

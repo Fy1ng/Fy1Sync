@@ -144,10 +144,98 @@ test.describe('open plugin host, unified Plugins tab, dock customization, settin
         await panelTabs.getByRole('tab', { name: '扩展功能', exact: true }).click()
         await expect(exPanel.getByRole('switch', { name: /自动钓鱼/ })).toBeVisible()
 
-        // Right-click bottom dock directly while DouyuEx panel is open:
+        // 4b. Open the Native Gift Panel from built-in dock `礼物` button (closing DouyuEx Pokeball cleanly)
+        // and inspect 4-col backpack grid, live balance, expiring banner, ⚡ 扩展, 礼物商店, and embedded confirmation sheet.
+        const giftBtn = running.page.locator('.dock').getByRole('button', { name: '礼物', exact: true })
+        await expect(giftBtn).toBeVisible()
+        await giftBtn.click()
+        await expect(exPanel).toBeHidden()
+        const giftPanel = running.page.getByRole('complementary', { name: '斗鱼礼物' })
+        await expect(giftPanel).toBeVisible()
+        await expect(giftPanel.getByText('18.5 鱼翅')).toBeVisible({ timeout: 10_000 })
+        await expect(giftPanel.getByText('3,420 鱼丸')).toBeVisible()
+        const backpackGrid = giftPanel.getByRole('listbox', { name: '背包可赠道具' })
+        const glowstickCard = backpackGrid.getByRole('option', { name: /离线测试荧光棒/ })
+        await expect(glowstickCard).toBeVisible()
+        await expect(glowstickCard).toContainText('免费')
+        await expect(glowstickCard).not.toContainText('需确认')
+        await expect(backpackGrid.getByRole('option', { name: /离线办卡道具/ })).toBeVisible()
+        await expect(giftPanel.getByText('有 5 个免费道具今天到期')).toBeVisible()
+        await expect(giftPanel.getByRole('button', { name: '赠送 ×1' })).toBeVisible()
+        // Verify ALL backpack card icons really decoded through `app://app/gift-icon` (naturalWidth === 16, zero fallbacks).
+        await expect.poll(async () => backpackGrid.evaluate((grid) => {
+          const imgs = Array.from(grid.querySelectorAll<HTMLImageElement>('img.ngp-art-img'))
+          const fallbacks = grid.querySelectorAll('.ngp-art-fallback').length
+          return {
+            count: imgs.length,
+            decoded: imgs.filter(img => img.complete && img.naturalWidth === 16 && img.naturalHeight === 16).length,
+            fallbacks,
+          }
+        }), { timeout: 10_000 }).toEqual({ count: 2, decoded: 2, fallbacks: 0 })
+        await running.page.evaluate(async () => {
+          await Promise.all(document.getAnimations().map(anim => anim.finished.catch(() => {})))
+        })
+        await running.page.screenshot({ path: testInfo.outputPath('player-native-gift-backpack.png') })
+
+        // Verify valuable backpack item switches primary CTA to 核对并赠送 and opens embedded confirmation overlay.
+        await backpackGrid.getByRole('option', { name: /离线办卡道具/ }).click()
+        await expect(giftPanel.getByRole('button', { name: '核对并赠送' })).toBeVisible()
+        await giftPanel.getByRole('button', { name: '核对并赠送' }).click()
+        const confirmSheet = giftPanel.getByRole('region', { name: '赠送确认单' })
+        await expect(confirmSheet).toBeVisible({ timeout: 10_000 })
+        await running.page.evaluate(async () => {
+          await Promise.all(document.getAnimations().map(anim => anim.finished.catch(() => {})))
+        })
+        await running.page.screenshot({ path: testInfo.outputPath('player-native-gift-confirm.png') })
+        await confirmSheet.getByRole('button', { name: '取消', exact: true }).click()
+        await expect(confirmSheet).toBeHidden()
+
+        // Switch to 礼物商店: lazy-loads 24-gift catalog (>16 burst) and verifies ALL 24 icons decode through bounded GiftIconProxy queue!
+        await giftPanel.getByRole('tab', { name: '礼物商店', exact: true }).click()
+        const storeGrid = giftPanel.getByRole('listbox', { name: '可购礼物' })
+        await expect(storeGrid.getByRole('option', { name: /赞/ })).toBeVisible({ timeout: 10_000 })
+        await expect(storeGrid.getByRole('option', { name: /办卡/ })).toBeVisible()
+        await expect(storeGrid.getByRole('option')).toHaveCount(24)
+        await expect(giftPanel.getByRole('button', { name: '核对并赠送' })).toBeVisible()
+        await giftPanel.locator('.ngp-body').evaluate((el) => { el.scrollTop = el.scrollHeight })
+        await expect.poll(async () => storeGrid.evaluate((grid) => {
+          const imgs = Array.from(grid.querySelectorAll<HTMLImageElement>('img.ngp-art-img'))
+          const fallbacks = grid.querySelectorAll('.ngp-art-fallback').length
+          return {
+            count: imgs.length,
+            decoded: imgs.filter(img => img.complete && img.naturalWidth === 16 && img.naturalHeight === 16).length,
+            fallbacks,
+          }
+        }), { timeout: 15_000 }).toEqual({ count: 24, decoded: 24, fallbacks: 0 })
+        await giftPanel.locator('.ngp-body').evaluate((el) => { el.scrollTop = 0 })
+        await running.page.evaluate(async () => {
+          await Promise.all(document.getAnimations().map(anim => anim.finished.catch(() => {})))
+        })
+        await running.page.screenshot({ path: testInfo.outputPath('player-native-gift-store.png') })
+
+        // Close and immediately reopen NativeGiftPanel -> ZERO skeleton screen flash, cached items & balances appear immediately!
+        await giftPanel.getByRole('button', { name: '关闭礼物面板', exact: true }).click()
+        await expect(giftPanel).toBeHidden()
+        await giftBtn.click()
+        await expect(giftPanel).toBeVisible()
+        await expect(giftPanel.locator('.ngp-skeleton-grid')).toHaveCount(0)
+        await expect(giftPanel.getByRole('option', { name: /离线测试荧光棒/ })).toBeVisible()
+        await expect(giftPanel.getByText('18.5 鱼翅')).toBeVisible()
+
+        // Open ⚡ 扩展 drawer inside NativeGiftPanel.
+        await giftPanel.getByRole('button', { name: '插件扩展', exact: true }).click()
+        const extDrawer = giftPanel.getByRole('region', { name: '礼物插件扩展' })
+        await expect(extDrawer).toBeVisible()
+        await running.page.evaluate(async () => {
+          await Promise.all(document.getAnimations().map(anim => anim.finished.catch(() => {})))
+        })
+        await running.page.screenshot({ path: testInfo.outputPath('player-native-gift-ext.png') })
+        await extDrawer.getByRole('button', { name: '关闭插件扩展', exact: true }).click()
+
+        // Right-click bottom dock directly while NativeGiftPanel is open:
         // verifies shared float-panel ghost cancellation + horizontal WYSIWYG customizer!
         await running.page.locator('.dock-right').click({ button: 'right' })
-        await expect(exPanel).toBeHidden()
+        await expect(giftPanel).toBeHidden()
         const dockPop = running.page.getByRole('complementary', { name: '自定义底栏按钮' })
         await expect(dockPop).toBeVisible()
         await expect(dockPop.locator('.dock-stage-ghost-left')).toHaveCount(0)

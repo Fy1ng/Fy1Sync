@@ -94,7 +94,7 @@ export function SettingsSheet({ target, room, onClose, onWatch, onFill, onStartO
   onStartOnboarding?: () => void
   onOpenFavorites?: () => void
 }): React.ReactNode {
-  const { runtime: pluginRuntime, settingsSections, playerDockActions } = usePluginHost()
+  const { runtime: pluginRuntime, settingsSections, playerDockActions, giftProviders } = usePluginHost()
   const sections: { id: SettingsSection; label: string }[] = BUILTIN_SECTIONS
   const normalizeSection = (raw: string): SettingsSection => (
     BUILTIN_SECTIONS.some(item => item.id === raw) ? raw as SettingsSection : 'general'
@@ -138,8 +138,9 @@ export function SettingsSheet({ target, room, onClose, onWatch, onFill, onStartO
       plugins: pluginRuntime.plugins,
       settingsSections,
       playerDockActions,
+      hasGiftProviders: giftProviders.length > 0,
     }),
-    [pluginRuntime.plugins, settingsSections, playerDockActions],
+    [pluginRuntime.plugins, settingsSections, playerDockActions, giftProviders.length],
   )
   const searchMatches = useMemo(
     () => searchSettingsCatalog(searchCatalog, searchQuery),

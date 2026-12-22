@@ -3,9 +3,9 @@ import { isDouyuAccountId, validDouyuRoom, type PluginDouyuTaskPort as DouyuTask
 import { abortable, cancelled } from './actionHttp'
 import type { DouyuBackpackGateway } from './backpackGateway'
 import type { DouyuGiftPurchaseGateway, DouyuGiftPurchaseVerified } from './giftPurchaseGateway'
-import { purchaseQuantityAllowed, purchaseWithinOnceLimit } from './giftPurchaseGateway'
+import { catalogTransactionIdentity, purchaseQuantityAllowed, purchaseWithinOnceLimit } from './giftPurchaseGateway'
 import { giftMoney, inventoryArray, inventoryFields, inventoryInteger, multiplyGiftMoney, parseDouyuInventory } from './inventoryService'
-import type { DouyuGiftBalanceRead, DouyuGiftCatalog, DouyuGiftCatalogItem, DouyuGiftMoney, DouyuGiftPlan, DouyuGiftPlanRow, DouyuGiftReceipt, DouyuGiftResult, DouyuGiftResultRow, DouyuInventoryGiftInput, DouyuInventoryItem, DouyuPurchaseGiftInput } from './inventoryTypes'
+import type { DouyuGiftBalanceRead, DouyuGiftCatalog, DouyuGiftCatalogItem, DouyuGiftExecutionState, DouyuGiftMoney, DouyuGiftPlan, DouyuGiftPlanRow, DouyuGiftReceipt, DouyuGiftResult, DouyuGiftResultRow, DouyuInventoryGiftInput, DouyuInventoryItem, DouyuPurchaseGiftInput, DouyuQuickSendFreeInput } from './inventoryTypes'
 
 const PLAN_TTL_MS = 120_000
 const MAX_OPERATIONS = 10_000
@@ -17,6 +17,7 @@ const MESSAGES = {
   'inventory-changed': '可赠库存已变化，已停止后续赠送',
   'price-changed': '礼物价格或可赠状态已变化，已停止后续赠送',
   'balance-changed': '余额未知，不足或已变化，已停止后续赠送',
+  'requires-confirm': '该道具价值未确认为免费或不支持单次批量，请通过确认单赠送',
   unavailable: '当前没有可确认的赠礼条件',
   busy: '已有赠礼操作尚未结束',
   cancelled: '赠礼操作已取消',
@@ -32,6 +33,8 @@ export interface DouyuGiftPlanDependencies {
   tasks: Pick<DouyuTaskManager, 'snapshot' | 'runAccountOperation'>
   accountReady: (id: string) => boolean
   resolveRoom: ResolveDouyuRoom
+  contextVersion?: () => string
+  onExecutionState?: (state: DouyuGiftExecutionState) => void
   now?: () => number
   id?: () => string
 }
@@ -40,6 +43,7 @@ type StoredPlan = {
   public: DouyuGiftPlan
   uid: string
   originRoom: string
+  contextVersion: string
   inventory: Map<string, DouyuInventoryItem>
   gift: DouyuGiftCatalogItem | null
   onceLimit: number | null
@@ -92,9 +96,17 @@ export function readPurchaseGiftInput(raw: unknown): DouyuPurchaseGiftInput {
   return { room: value.room, giftId: value.giftId, quantity: value.quantity, repeat: value.repeat, intervalMs }
 }
 
-/** Count-derived fields are checked separately after each operation. */
+export function readQuickSendFreeInput(raw: unknown): DouyuQuickSendFreeInput {
+  const value = fields(raw, ['room', 'propId', 'quantity'])
+  if (typeof value.room !== 'string' || !validDouyuRoom(value.room) || !propId(value.propId) || !positive(value.quantity)) {
+    return invalid()
+  }
+  return { room: value.room, propId: value.propId, quantity: value.quantity }
+}
+
+/** Count-derived and pure display fields are excluded from static transaction identity comparison. */
 function inventoryIdentity(item: DouyuInventoryItem): unknown {
-  const { quantity: _quantity, totalValue: _totalValue, intimacyTotal: _intimacyTotal, canGift: _canGift, unavailableReason: _reason, ...identity } = item
+  const { iconUrl: _iconUrl, quantity: _quantity, totalValue: _totalValue, intimacyTotal: _intimacyTotal, canGift: _canGift, unavailableReason: _reason, ...identity } = item
   return identity
 }
 
@@ -110,17 +122,37 @@ function safeReceipt(receipt: DouyuGiftReceipt): DouyuGiftReceipt['status'] {
 export class DouyuGiftPlanService {
   private readonly now: () => number
   private readonly id: () => string
+  private readonly contextVersion: () => string
   private plan: StoredPlan | null = null
   private reading: { accountId: string; controller: AbortController } | null = null
   private execution: Execution | null = null
+  private latestState: DouyuGiftExecutionState | null = null
   private disposed = false
 
-  constructor(private readonly deps: DouyuGiftPlanDependencies) { this.now = deps.now ?? Date.now; this.id = deps.id ?? randomUUID }
+  constructor(private readonly deps: DouyuGiftPlanDependencies) {
+    this.now = deps.now ?? Date.now
+    this.id = deps.id ?? randomUUID
+    this.contextVersion = deps.contextVersion ?? (() => '0')
+  }
 
-  private scope(accountId: string, room: string): void {
+  executionState(): DouyuGiftExecutionState | null {
+    return this.latestState ? copy(this.latestState) : null
+  }
+
+  private emitExecutionState(state: DouyuGiftExecutionState): void {
+    this.latestState = copy(state)
+    try {
+      this.deps.onExecutionState?.(copy(state))
+    } catch { /* Isolate observer errors. */ }
+  }
+
+  private scope(accountId: string, room: string, expectedContextVersion?: string): void {
     if (!isDouyuAccountId(accountId) || !validDouyuRoom(room)) return invalid()
     const state = this.deps.tasks.snapshot()
     if (this.disposed || state.activeAccountId !== accountId || state.currentRoom !== room || !this.deps.accountReady(accountId)) throw new DouyuGiftPlanError('account-changed')
+    if (expectedContextVersion !== undefined && this.contextVersion() !== expectedContextVersion) {
+      throw new DouyuGiftPlanError('account-changed')
+    }
   }
 
   private async read<T>(accountId: string, room: string, operation: (signal: AbortSignal) => Promise<T>): Promise<T> {
@@ -172,9 +204,10 @@ export class DouyuGiftPlanService {
         intervalMs: input.intervalMs!, budget: null, balanceBefore: null,
         excludedItems: items.filter(item => !item.canGift).map(item => ({ propId: item.propId, name: item.name, quantity: item.quantity, reason: item.unavailableReason! })),
         message: '仅赠送下列背包道具，不购买或领取。库存变化时停止剩余赠送。' })
-      this.scope(accountId, input.room)
+      const versionAtCreate = this.contextVersion()
+      this.scope(accountId, input.room, versionAtCreate)
       if (signal.aborted) throw cancelled()
-      this.plan = { public: copy(result), uid: before.uid, originRoom: input.room, inventory, gift: null, onceLimit: null }
+      this.plan = { public: copy(result), uid: before.uid, originRoom: input.room, contextVersion: versionAtCreate, inventory, gift: null, onceLimit: null }
       return copy(result)
     })
   }
@@ -197,9 +230,10 @@ export class DouyuGiftPlanService {
           expiresAt: null, unitPrice: gift.unitPrice, total: budget }], totalQuantity: input.quantity * input.repeat, totalOperations: input.repeat,
         budget, balanceBefore: giftMoney(budget.currency, available), excludedItems: [],
         message: '按本页预算购买并赠送，不充值或追加预算。价格或余额变化，或结果未确认时停止剩余赠送。' })
-      this.scope(accountId, input.room)
+      const versionAtCreate = this.contextVersion()
+      this.scope(accountId, input.room, versionAtCreate)
       if (signal.aborted) throw cancelled()
-      this.plan = { public: copy(result), uid: balance.uid, originRoom: input.room, inventory: new Map(), gift: copy(gift), onceLimit: catalog.onceLimit }
+      this.plan = { public: copy(result), uid: balance.uid, originRoom: input.room, contextVersion: versionAtCreate, inventory: new Map(), gift: copy(gift), onceLimit: catalog.onceLimit }
       return copy(result)
     })
   }
@@ -224,17 +258,210 @@ export class DouyuGiftPlanService {
     if (this.execution?.plan.public.accountId === accountId) this.execution.controller.abort()
   }
 
+  /** Invalidates pending reads/plans when the active room context changes (preventing A -> B -> A plan replay). */
+  invalidateRoom(room: string | null): void {
+    if (this.reading) this.reading.controller.abort()
+    if (this.plan && (room === null || this.plan.originRoom === room)) this.plan = null
+  }
+
   dispose(): void { this.disposed = true; this.plan = null; this.reading?.controller.abort(); this.execution?.controller.abort() }
+
+  /**
+   * Direct one-click send STRICTLY for a single backend-verified free backpack prop (`valueClass === 'verified-free'`).
+   * Claims the exclusive execution gate synchronously before the first `await`, refuses if a preview or execution
+   * is active, rejects non-batch multi-quantity requests, and NEVER invokes purchase/claim/exchange endpoints.
+   */
+  async quickSendFree(accountId: string, raw: unknown): Promise<DouyuGiftResult> {
+    const input = readQuickSendFreeInput(raw)
+    if (this.execution || this.reading || this.plan) throw new DouyuGiftPlanError('busy')
+    const startVersion = this.contextVersion()
+    this.scope(accountId, input.room, startVersion)
+    const opId = this.id()
+    if (!planId(opId)) throw new DouyuGiftPlanError('invalid-data')
+    const now = this.now()
+    const syntheticPublic: DouyuGiftPlan = {
+      id: opId,
+      accountId,
+      room: input.room,
+      kind: 'inventory',
+      createdAt: now,
+      expiresAt: now + PLAN_TTL_MS,
+      intervalMs: 0,
+      totalQuantity: input.quantity,
+      totalOperations: 1,
+      repeat: 1,
+      budget: null,
+      balanceBefore: null,
+      rows: [],
+      excludedItems: [],
+      message: '免费背包道具快捷赠送',
+    }
+    const stored: StoredPlan = {
+      public: syntheticPublic,
+      uid: '',
+      originRoom: input.room,
+      contextVersion: startVersion,
+      inventory: new Map(),
+      gift: null,
+      onceLimit: null,
+    }
+    const execution: Execution = { plan: stored, controller: new AbortController(), entered: false, settled: false, rows: [] }
+    this.execution = execution
+    this.emitExecutionState({
+      operationId: opId,
+      status: 'running',
+      accountId,
+      room: input.room,
+      label: '正在赠送免费背包道具',
+      result: null,
+      updatedAt: this.now(),
+    })
+    const timer = setTimeout(() => execution.controller.abort(), 90_000)
+    try {
+      const outcome = await this.deps.tasks.runAccountOperation(
+        { accountId, originRoom: input.room, rooms: [input.room] },
+        async signal => {
+          execution.entered = true
+          try {
+            return await this.performQuickFree(execution, input, signal)
+          } finally {
+            execution.settled = true
+            if (this.execution === execution) this.execution = null
+          }
+        },
+        execution.controller.signal,
+      )
+      const finalResult = outcome.status === 'completed'
+        ? copy(outcome.value)
+        : this.result(
+            execution,
+            outcome.status === 'cancelled' ? 'cancelled' : 'failed',
+            outcome.status === 'cancelled'
+              ? '赠送已停止。可能已送出的道具请到斗鱼核对，不会自动重送。'
+              : outcome.status === 'busy'
+                ? '已有其他斗鱼写操作正在进行，请稍后再试'
+                : '本次快捷赠送未能开始或完成',
+            outcome.status === 'cancelled' ? 'cancelled' : outcome.status === 'busy' ? 'queue-busy' : 'unavailable',
+          )
+      this.emitExecutionState({
+        operationId: opId,
+        status: finalResult.status,
+        accountId,
+        room: input.room,
+        label: execution.rows[0]?.name ?? null,
+        result: finalResult,
+        updatedAt: this.now(),
+      })
+      return finalResult
+    } finally {
+      clearTimeout(timer)
+      if ((!execution.entered || execution.settled) && this.execution === execution) this.execution = null
+    }
+  }
+
+  private async performQuickFree(
+    execution: Execution,
+    input: DouyuQuickSendFreeInput,
+    signal: AbortSignal,
+  ): Promise<DouyuGiftResult> {
+    const plan = execution.plan
+    try {
+      this.ensureCurrent(plan, signal)
+      const identity = await abortable(this.deps.resolveRoom(input.room), signal)
+      this.ensureCurrent(plan, signal)
+      if (!identity.ok || identity.identity.room !== input.room) throw new DouyuGiftPlanError('stale-plan')
+
+      const before = await abortable(this.deps.gateway.readBackpack(plan.public.accountId, input.room, signal), signal)
+      this.ensureCurrent(plan, signal)
+      const item = parseDouyuInventory(before.payload, this.now()).find(entry => entry.propId === input.propId)
+      if (!item || !item.canGift || item.quantity < input.quantity) throw new DouyuGiftPlanError('inventory-changed')
+      if (item.valueClass !== 'verified-free') throw new DouyuGiftPlanError('requires-confirm')
+      if (!item.batchSupported && input.quantity !== 1) throw new DouyuGiftPlanError('requires-confirm')
+
+      plan.uid = before.uid
+      const approved = copy(item)
+      const output: DouyuGiftResultRow = {
+        propId: approved.propId,
+        giftId: null,
+        name: approved.name,
+        quantity: input.quantity,
+        repetition: 1,
+        status: 'unknown',
+        message: '本次请求可能已提交，尚未完成核对',
+      }
+      execution.rows.push(output)
+      const receipt = await this.deps.gateway.donateInventory({
+        accountId: plan.public.accountId,
+        expectedUid: before.uid,
+        room: input.room,
+        propId: approved.propId,
+        quantity: input.quantity,
+        expectedInventory: approved,
+      }, signal)
+      const receiptStatus = safeReceipt(receipt)
+      if (receiptStatus === 'not-submitted') {
+        output.status = 'not-submitted'
+        output.message = receipt.message || '此笔未提交'
+      }
+      this.ensureCurrent(plan, signal)
+      if (receiptStatus !== 'receipt-received') {
+        output.status = receiptStatus
+        output.message = receiptStatus === 'not-submitted'
+          ? (receipt.message || '此笔未提交')
+          : '此笔结果未知，请到斗鱼核对，不会自动重送'
+        return this.result(
+          execution,
+          receiptStatus === 'unknown' ? 'waiting-user' : 'failed',
+          output.message,
+          receiptStatus === 'unknown' ? 'unconfirmed' : 'unavailable',
+        )
+      }
+      const after = await abortable(this.deps.gateway.readBackpack(plan.public.accountId, input.room, signal), signal)
+      this.ensureCurrent(plan, signal)
+      if (after.uid !== before.uid) throw new DouyuGiftPlanError('account-changed')
+      const remaining = parseDouyuInventory(after.payload, this.now()).find(entry => entry.propId === approved.propId)
+      const expectedStock = approved.quantity - input.quantity
+      if ((remaining?.quantity ?? 0) !== expectedStock || (remaining && !equals(inventoryIdentity(remaining), inventoryIdentity(approved)))) {
+        throw new DouyuGiftPlanError('inventory-changed')
+      }
+      output.status = 'receipt-received'
+      output.message = '已收到赠送回执，库存变化已核对'
+      return this.result(execution, 'completed', `已送出 ${approved.name} ×${input.quantity}。`)
+    } catch (error) {
+      const issue = signal.aborted ? new DouyuGiftPlanError('cancelled') : problem(error)
+      const submitted = execution.rows.some(row => row.status !== 'not-submitted')
+      const reason: DouyuGiftResult['reason'] = issue.code === 'stale-plan' ? 'plan-changed'
+        : ['inventory-changed', 'balance-changed', 'price-changed', 'account-changed', 'requires-confirm', 'cancelled'].includes(issue.code)
+          ? issue.code as DouyuGiftResult['reason']
+          : submitted ? 'unconfirmed' : 'unavailable'
+      return this.result(
+        execution,
+        signal.aborted ? 'cancelled' : submitted ? 'waiting-user' : 'failed',
+        submitted ? `${issue.message}。已可能提交的项目不会自动重送。` : issue.message,
+        reason,
+      )
+    }
+  }
 
   async execute(id: string): Promise<DouyuGiftResult> {
     if (!planId(id)) return invalid()
     if (this.execution) throw new DouyuGiftPlanError('busy')
     const plan = this.plan
     if (!plan || plan.public.id !== id || plan.public.expiresAt <= this.now()) throw new DouyuGiftPlanError('stale-plan')
-    this.scope(plan.public.accountId, plan.originRoom)
+    this.scope(plan.public.accountId, plan.originRoom, plan.contextVersion)
     this.plan = null
     const execution: Execution = { plan, controller: new AbortController(), entered: false, settled: false, rows: [] }
     this.execution = execution
+    const firstLabel = plan.public.rows[0]?.name ?? null
+    this.emitExecutionState({
+      operationId: plan.public.id,
+      status: 'running',
+      accountId: plan.public.accountId,
+      room: plan.public.room,
+      label: firstLabel,
+      result: null,
+      updatedAt: this.now(),
+    })
     const maximumDuration = Math.min(2_147_483_647, plan.public.totalOperations * (60_000 + plan.public.intervalMs) + 45_000)
     const timer = setTimeout(() => execution.controller.abort(), maximumDuration)
     try {
@@ -243,10 +470,21 @@ export class DouyuGiftPlanService {
         try { return await this.perform(execution, signal) }
         finally { execution.settled = true; if (this.execution === execution) this.execution = null }
       }, execution.controller.signal)
-      if (outcome.status === 'completed') return copy(outcome.value)
-      return this.result(execution, outcome.status === 'cancelled' ? 'cancelled' : 'failed', outcome.status === 'cancelled'
-        ? '赠送已停止。可能已送出的礼物请到斗鱼核对，不会自动重送。' : '本次赠送未能开始或完成，请重新生成确认单',
-      outcome.status === 'cancelled' ? 'cancelled' : outcome.status === 'busy' ? 'queue-busy' : 'unavailable')
+      const finalResult = outcome.status === 'completed'
+        ? copy(outcome.value)
+        : this.result(execution, outcome.status === 'cancelled' ? 'cancelled' : 'failed', outcome.status === 'cancelled'
+          ? '赠送已停止。可能已送出的礼物请到斗鱼核对，不会自动重送。' : '本次赠送未能开始或完成，请重新生成确认单',
+        outcome.status === 'cancelled' ? 'cancelled' : outcome.status === 'busy' ? 'queue-busy' : 'unavailable')
+      this.emitExecutionState({
+        operationId: plan.public.id,
+        status: finalResult.status,
+        accountId: plan.public.accountId,
+        room: plan.public.room,
+        label: firstLabel,
+        result: finalResult,
+        updatedAt: this.now(),
+      })
+      return finalResult
     } finally {
       clearTimeout(timer)
       if ((!execution.entered || execution.settled) && this.execution === execution) this.execution = null
@@ -255,7 +493,7 @@ export class DouyuGiftPlanService {
 
   private ensureCurrent(plan: StoredPlan, signal: AbortSignal): void {
     if (signal.aborted) throw cancelled()
-    this.scope(plan.public.accountId, plan.originRoom)
+    this.scope(plan.public.accountId, plan.originRoom, plan.contextVersion)
   }
 
   private result(execution: Execution, status: DouyuGiftResult['status'], message: string, reason?: DouyuGiftResult['reason']): DouyuGiftResult {
@@ -304,7 +542,7 @@ export class DouyuGiftPlanService {
           const catalog = await abortable(this.deps.purchase.readCatalog(plan.public.room, signal), signal)
           this.ensureCurrent(plan, signal)
           const gift = catalog.items.find(item => item.giftId === row.giftId)
-          if (!gift?.available || !equals(gift, plan.gift) || catalog.onceLimit !== plan.onceLimit
+          if (!gift?.available || !plan.gift || !equals(catalogTransactionIdentity(gift), catalogTransactionIdentity(plan.gift)) || catalog.onceLimit !== plan.onceLimit
             || !purchaseQuantityAllowed(gift, row.quantity)) throw new DouyuGiftPlanError('price-changed')
           // Reuse the just-verified post-purchase balance on zero-delay consecutive steps
           // and pass preverified snapshots to purchase() to avoid 3x WS auth storms per step.

@@ -64,6 +64,12 @@ export interface DouyuPluginBridgeDeps {
   fetchImpl?: typeof fetch
   /** Optional hook allowing offline E2E tests to inject deterministic Douyu responses. */
   offlineNetHandler?: (input: PluginNetRequest, signal: AbortSignal) => Promise<PluginNetResponse | null>
+  /** Optional hook allowing offline E2E tests to inject deterministic balance reads. */
+  offlineBalanceHandler?: (accountId: string, room: string) => Promise<{
+    uid: string
+    checkedAt: number
+    balances: { YUCHI: number | null; YUWAN: number | null }
+  } | null>
   emitHostEvent: (topic: string, data: unknown) => void
 }
 
@@ -202,8 +208,12 @@ export class DouyuPluginBridge {
   }
 
   async inspectBalance(accountId: string, room: string, signal?: AbortSignal): Promise<unknown> {
-    if (!this.deps.sender) throw new Error('斗鱼余额读取服务不可用')
     if (!this.isAccountReadySync(accountId)) throw new Error('账号状态已变化，请重新操作')
+    if (this.deps.offlineBalanceHandler) {
+      const mocked = await this.deps.offlineBalanceHandler(accountId, room)
+      if (mocked) return mocked
+    }
+    if (!this.deps.sender) throw new Error('斗鱼余额读取服务不可用')
     const state = await this.deps.sender.inspect(accountId, room, signal ?? new AbortController().signal, 'balance')
     return {
       uid: state.uid,

@@ -387,6 +387,260 @@ export interface PluginFollowingProviderContribution {
   }): Promise<PluginFollowedListResult>
 }
 
+/** Platform-agnostic native Gift Panel provider & extension contracts. */
+
+export type PluginGiftValueClass = 'verified-free' | 'valuable' | 'unknown'
+
+export interface PluginGiftBalanceItem {
+  readonly currency: string
+  readonly label: string
+  readonly amountMinor: number
+  readonly scale: number
+  readonly accent?: 'gold' | 'muted'
+}
+
+export interface PluginGiftInventoryItem {
+  readonly id: string
+  readonly name: string
+  readonly iconUrl?: string | null
+  readonly stock: number
+  readonly valueClass: PluginGiftValueClass
+  readonly canGift: boolean
+  readonly unavailableReason?: string | null
+  readonly expireLabel?: string | null
+  readonly expireSoon?: boolean
+  readonly expiresAt?: number | null
+  readonly intimacyLabel?: string | null
+  readonly unitValueLabel?: string | null
+  readonly batchSupported: boolean
+  readonly maxPerSend?: number | null
+}
+
+export interface PluginGiftStoreItem {
+  readonly id: string
+  readonly name: string
+  readonly iconUrl?: string | null
+  readonly currency: string
+  readonly currencyLabel: string
+  readonly unitPriceMinor: number
+  readonly scale: number
+  /** True for any balance-consuming store purchase; native UI always enforces 2-phase confirmation. */
+  readonly requiresConfirmation: boolean
+  readonly paid: boolean
+  readonly available: boolean
+  readonly unavailableReason?: string | null
+  readonly allowedQuantities?: readonly number[] | null
+  readonly countLimit?: number | null
+}
+
+export interface PluginGiftSectionState<T> {
+  readonly status: 'idle' | 'ready' | 'error'
+  readonly items: readonly T[]
+  readonly error?: string | null
+  readonly errorDetail?: unknown
+}
+
+export interface PluginGiftSnapshot {
+  readonly checkedAt: number
+  readonly balances: PluginGiftSectionState<PluginGiftBalanceItem>
+  readonly backpack: PluginGiftSectionState<PluginGiftInventoryItem>
+  readonly store: PluginGiftSectionState<PluginGiftStoreItem>
+  readonly message?: string | null
+}
+
+export interface PluginGiftTargetContext {
+  readonly platform: string
+  readonly platformLabel: string
+  readonly roomId: string
+  readonly roomLabel?: string | null
+  readonly accountId?: string | null
+  readonly accountLabel?: string | null
+  /** Verified signed-in platform user/session identity (e.g. UID + expiry). Required to reuse display cache across reopens. */
+  readonly sessionIdentity?: string | null
+  readonly loggedIn: boolean
+  readonly ready: boolean
+  readonly canGift: boolean
+  readonly blockReason?: string | null
+  /** Monotonic token bumped on account/room/auth context transitions to invalidate stale views & plans. */
+  readonly contextKey: string
+  readonly loginTarget?: {
+    readonly section: string
+    readonly target?: PluginSettingsOpenTarget
+  }
+}
+
+export type PluginGiftPreviewRequest =
+  | {
+      readonly kind: 'inventory'
+      readonly target: PluginGiftTargetContext
+      readonly selection: 'all' | readonly { readonly itemId: string; readonly quantity: number }[]
+      readonly intervalMs?: number
+    }
+  | {
+      readonly kind: 'store'
+      readonly target: PluginGiftTargetContext
+      readonly itemId: string
+      readonly quantity: number
+      readonly repeat?: number
+      readonly intervalMs?: number
+    }
+
+export interface PluginGiftPlanRow {
+  readonly itemId: string
+  readonly source: 'inventory' | 'store'
+  readonly name: string
+  readonly quantity: number
+  readonly repeat: number
+  readonly stock?: number | null
+  readonly unitPriceLabel?: string | null
+  readonly totalLabel?: string | null
+}
+
+export interface PluginGiftPlanSummary {
+  readonly planId: string
+  readonly kind: 'inventory' | 'store'
+  readonly targetRoomId: string
+  readonly accountId?: string | null
+  readonly accountLabel?: string | null
+  readonly title: string
+  readonly subtitle?: string | null
+  readonly requiresPaymentAccent: boolean
+  readonly rows: readonly PluginGiftPlanRow[]
+  readonly totalQuantity: number
+  readonly totalOperations: number
+  readonly totalCostLabel?: string | null
+  readonly balanceBeforeLabel?: string | null
+  readonly balanceAfterLabel?: string | null
+  readonly expiresAt: number
+  readonly excludedCount?: number
+  readonly message?: string | null
+}
+
+export interface PluginGiftExecutionRow {
+  readonly itemId: string
+  readonly name: string
+  readonly quantity: number
+  readonly repetition: number
+  readonly status: 'receipt-received' | 'not-submitted' | 'unknown'
+  readonly message: string
+}
+
+export interface PluginGiftExecutionResult {
+  readonly operationId: string
+  readonly status: 'completed' | 'waiting-user' | 'cancelled' | 'failed'
+  readonly rows: readonly PluginGiftExecutionRow[]
+  readonly submittedQuantity: number
+  readonly confirmedQuantity: number
+  readonly message: string
+  readonly reason?: string
+}
+
+export interface PluginGiftOperationState {
+  readonly operationId: string
+  readonly status: 'running' | 'completed' | 'waiting-user' | 'cancelled' | 'failed'
+  readonly accountId?: string | null
+  readonly roomId: string
+  readonly label?: string | null
+  readonly result?: PluginGiftExecutionResult | null
+  readonly updatedAt: number
+}
+
+export interface PluginGiftProviderContribution {
+  readonly id: string
+  readonly platform: string
+  readonly label: string
+  readonly order?: number
+  resolveContext(player: PluginPlayerContext): PluginGiftTargetContext | null
+  subscribe?(listener: () => void): () => void
+  loadSnapshot(
+    target: PluginGiftTargetContext,
+    options?: {
+      readonly refresh?: boolean
+      readonly includeBackpack?: boolean
+      readonly includeStore?: boolean
+      readonly includeBalance?: boolean
+    },
+  ): Promise<PluginGiftSnapshot>
+  /** Optional granular loaders so backpack, balance, and store render and revalidate independently. */
+  loadBackpack?(
+    target: PluginGiftTargetContext,
+    options?: { readonly refresh?: boolean },
+  ): Promise<{
+    readonly checkedAt: number
+    readonly section: PluginGiftSectionState<PluginGiftInventoryItem>
+    readonly message?: string | null
+  }>
+  loadBalance?(
+    target: PluginGiftTargetContext,
+    options?: { readonly refresh?: boolean },
+  ): Promise<{
+    readonly checkedAt: number
+    readonly section: PluginGiftSectionState<PluginGiftBalanceItem>
+  }>
+  loadStore?(
+    target: PluginGiftTargetContext,
+    options?: { readonly refresh?: boolean },
+  ): Promise<{
+    readonly checkedAt: number
+    readonly section: PluginGiftSectionState<PluginGiftStoreItem>
+  }>
+  /** Direct one-click send STRICTLY for backend-verified free backpack props (`valueClass === 'verified-free'`). */
+  quickSendFree?(input: {
+    readonly target: PluginGiftTargetContext
+    readonly itemId: string
+    readonly quantity: number
+  }): Promise<PluginGiftExecutionResult>
+  previewGift(request: PluginGiftPreviewRequest): Promise<PluginGiftPlanSummary>
+  executePlan(planId: string): Promise<PluginGiftExecutionResult>
+  cancelPlan(planId: string): Promise<{ readonly cancelled: boolean }>
+  getOperationState?(): Promise<PluginGiftOperationState | null>
+  subscribeOperation?(listener: (state: PluginGiftOperationState | null) => void): () => void
+}
+
+export interface PluginGiftExtensionBanner {
+  readonly text: string
+  readonly buttonLabel: string
+  readonly request: PluginGiftPreviewRequest
+}
+
+export type PluginGiftExtensionAction =
+  | {
+      readonly id: string
+      readonly kind: 'preview-request'
+      readonly title: string
+      readonly description: string
+      readonly buttonLabel: string
+      readonly disabled?: boolean
+      readonly request: PluginGiftPreviewRequest
+    }
+  | {
+      readonly id: string
+      readonly kind: 'open-settings'
+      readonly title: string
+      readonly description: string
+      readonly buttonLabel: string
+      readonly section: string
+      readonly target?: PluginSettingsOpenTarget
+    }
+
+export interface PluginGiftExtensionContribution {
+  readonly id: string
+  readonly platform: string
+  readonly label: string
+  readonly description?: string
+  readonly order?: number
+  getBanner?(ctx: {
+    readonly target: PluginGiftTargetContext
+    readonly snapshot: PluginGiftSnapshot | null
+    readonly busy: boolean
+  }): PluginGiftExtensionBanner | null
+  getActions(ctx: {
+    readonly target: PluginGiftTargetContext
+    readonly snapshot: PluginGiftSnapshot | null
+    readonly busy: boolean
+  }): readonly PluginGiftExtensionAction[]
+}
+
 export interface PluginFrontendContext {
   readonly pluginId: string
   readonly version: string
@@ -400,6 +654,8 @@ export interface PluginFrontendContext {
     registerChatHeaderAction(contrib: PluginSimpleSlotContribution): () => void
     registerPlayerOverlay(contrib: PluginSimpleSlotContribution): () => void
     registerFollowingProvider(contrib: PluginFollowingProviderContribution): () => void
+    registerGiftProvider(contrib: PluginGiftProviderContribution): () => void
+    registerGiftExtension(contrib: PluginGiftExtensionContribution): () => void
   }
   /** Shared native host UI primitives and hooks so plugins look and feel 100% native. */
   readonly ui: Record<string, unknown>

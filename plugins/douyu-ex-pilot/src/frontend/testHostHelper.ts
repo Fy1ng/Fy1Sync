@@ -8,7 +8,7 @@ import { Icon, Segmented, Switch, useSlidingIndicator } from '../../../../src/st
 import { ReadError } from '../../../../src/studio/ReadError'
 import { useTaskActions } from '../../../../src/studio/douyu/taskActions'
 import { LaneLine, TaskFormButtons, startsOnSubmit } from '../../../../src/studio/douyu/taskUi'
-import { accountName, roomTaskStartBlock, useDouyu } from '../../../../src/studio/douyu/useDouyu'
+import { accountName, douyuLiveStore, roomTaskStartBlock, useDouyu } from '../../../../src/studio/douyu/useDouyu'
 import { colorForIndex } from '../../../../server/danmaku/douyuProtocol'
 import { isDouyuActivityKind } from '../../../../server/douyu/types'
 import { readMessageSchedule } from '../../../../server/douyu/taskConfig'
@@ -52,6 +52,8 @@ export function installTestPluginContext(): () => void {
       registerChatHeaderAction: () => () => {},
       registerPlayerOverlay: () => () => {},
       registerFollowingProvider: () => () => {},
+      registerGiftProvider: () => () => {},
+      registerGiftExtension: () => () => {},
     },
     ui: {
       Icon,
@@ -70,6 +72,11 @@ export function installTestPluginContext(): () => void {
       useRemembered,
       remember,
       useDouyu,
+      douyuLive: {
+        getSnapshot: douyuLiveStore.getSnapshot,
+        subscribe: douyuLiveStore.subscribe,
+        refresh: douyuLiveStore.refresh,
+      },
       accountName,
       roomTaskStartBlock,
       colorForIndex,
