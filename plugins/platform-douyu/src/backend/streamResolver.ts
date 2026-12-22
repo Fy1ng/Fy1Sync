@@ -453,23 +453,20 @@ export async function resolveDouyuStream(
   const targetAttempt = typeof req.lineAttempt === 'number' && Number.isSafeInteger(req.lineAttempt) && req.lineAttempt > 0
     ? req.lineAttempt
     : 0
-  const shouldAvoidSharedDefault = targetAttempt === 0
-    && Boolean(active.cdn && isDouyuSharedCdn(active.cdn))
-    && initialCdns.regular.length > 0
-  if (shouldAvoidSharedDefault || (targetAttempt > 0 && initialCdns.effective.length > 1)) {
-    const pool = initialCdns.effective
-    const candidateCdns: string[] = shouldAvoidSharedDefault
-      ? initialCdns.regular.filter(candidate => candidate !== active.cdn).slice(0, 2)
-      : (() => {
-          const primary = pool[targetAttempt % pool.length]!
-          if (primary === active.cdn) return []
-          const list: string[] = [primary]
-          if (pool.length > 2) {
-            const fallback = pool[(targetAttempt + 1) % pool.length]!
-            if (fallback !== active.cdn && fallback !== primary) list.push(fallback)
-          }
-          return list
-        })()
+  const defaultIsShared = Boolean(active.cdn && isDouyuSharedCdn(active.cdn))
+  const mustLeaveSharedDefault = defaultIsShared && initialCdns.regular.length > 0
+  if (mustLeaveSharedDefault || (targetAttempt > 0 && initialCdns.effective.length > 1)) {
+    const pool = mustLeaveSharedDefault ? initialCdns.regular : initialCdns.effective
+    const startIdx = targetAttempt % pool.length
+    const candidateCdns: string[] = []
+    if (mustLeaveSharedDefault || pool[startIdx] !== active.cdn) {
+      for (let offset = 0; offset < pool.length; offset += 1) {
+        const candidate = pool[(startIdx + offset) % pool.length]!
+        if (candidate !== active.cdn && !candidateCdns.includes(candidate)) {
+          candidateCdns.push(candidate)
+        }
+      }
+    }
     for (const targetCdn of candidateCdns) {
       const rotated = await requestPlay(targetCdn, effectiveRequestedRate)
       if (!rotated.ok) {

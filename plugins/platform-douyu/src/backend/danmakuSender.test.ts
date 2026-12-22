@@ -418,6 +418,10 @@ describe('DouyuPluginDanmakuSender real DouyuWriteLeaseBroker + PluginSocketBrid
 
   function createBrokerSocketHarness(options: {
     holdChatRes?: boolean
+    timeoutMs?: number
+    delaySendWithLeaseReply?: (
+      executeInMain: () => { ok: true; dispatched: true } | { ok: false; code: string; message: string; dispatched: boolean },
+    ) => Promise<{ ok: true; dispatched: true } | { ok: false; code: string; message: string; dispatched: boolean }>
     onChatDispatched?: (frame: Record<string, string>, ws: BridgeFakeWebSocket) => void
     onBeforeSendWithLease?: () => void
   } = {}) {
@@ -497,6 +501,9 @@ describe('DouyuPluginDanmakuSender real DouyuWriteLeaseBroker + PluginSocketBrid
         send: (data) => socketBridge.send(ownerKey, socketId, data),
         sendWithLease: async (data, leaseId) => {
           options.onBeforeSendWithLease?.()
+          if (options.delaySendWithLeaseReply) {
+            return options.delaySendWithLeaseReply(() => socketBridge.sendWithLease(ownerKey, 1, socketId, data, leaseId))
+          }
           return socketBridge.sendWithLease(ownerKey, 1, socketId, data, leaseId)
         },
         close: (code, reason) => socketBridge.close(ownerKey, socketId, code, reason),
@@ -508,6 +515,7 @@ describe('DouyuPluginDanmakuSender real DouyuWriteLeaseBroker + PluginSocketBrid
     }
 
     const sender = new DouyuPluginDanmakuSender({
+      ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
       net: {
         request: async (input) => ({
           status: 200,
@@ -534,6 +542,7 @@ describe('DouyuPluginDanmakuSender real DouyuWriteLeaseBroker + PluginSocketBrid
       },
       cancelWriteLease: async (opId) => broker.cancel(opId),
       releaseWriteLease: async (leaseId) => broker.release(leaseId, 1),
+      getWriteLeaseStatus: async (opId) => broker.status(opId),
     })
     senderRef = sender
 
@@ -820,5 +829,167 @@ describe('DouyuPluginDanmakuSender real DouyuWriteLeaseBroker + PluginSocketBrid
     expect(afterExpiry.activeColor).toBe(0)
 
     inst2.sender.dispose()
+  })
+
+  it('B1 IPC confirmation window: checks Main ledger on cancel and timeout while sendWithLease reply is delayed', async () => {
+    // (a) Main executes dispatchBoundSync (`submitted = true`), IPC reply is delayed, caller cancels -> MUST return waiting-user (uncertain)!
+    {
+      let mainExecuted!: () => void
+      const mainExecutedPromise = new Promise<void>(resolve => { mainExecuted = resolve })
+      let releaseReply!: (res: { ok: true; dispatched: true }) => void
+      const h = createBrokerSocketHarness({
+        holdChatRes: true,
+        delaySendWithLeaseReply: (executeInMain) => {
+          const res = executeInMain()
+          expect(res).toEqual({ ok: true, dispatched: true })
+          mainExecuted()
+          return new Promise(resolve => { releaseReply = resolve })
+        },
+      })
+      try {
+        const ac = new AbortController()
+        const sendPromise = h.sender.send({ accountId: 'default', room: '6979222', text: 'ipc-cancel', color: 0 }, ac.signal)
+        await mainExecutedPromise
+        ac.abort()
+        const outcome = await sendPromise
+        expect(outcome.status).toBe('waiting-user')
+        expect(outcome.detail?.reason).toBe('aborted-after-dispatch')
+        expect(h.broker.status(h.getLastOperationId())).toMatchObject({ submitted: true, settled: true })
+        expect(h.broker.hasActiveWrites()).toBe(false)
+        expect(h.socketBridge.activeSocketCount()).toBe(0)
+        releaseReply({ ok: true, dispatched: true })
+      } finally {
+        h.dispose()
+      }
+    }
+
+    // (b) Main executes dispatchBoundSync (`submitted = true`), IPC reply is delayed, prepare timeout fires -> MUST return waiting-user (uncertain)!
+    {
+      let releaseReply!: (res: { ok: true; dispatched: true }) => void
+      const h = createBrokerSocketHarness({
+        holdChatRes: true,
+        timeoutMs: 60,
+        delaySendWithLeaseReply: (executeInMain) => {
+          const res = executeInMain()
+          expect(res).toEqual({ ok: true, dispatched: true })
+          return new Promise(resolve => { releaseReply = resolve })
+        },
+      })
+      try {
+        const outcome = await h.sender.send({ accountId: 'default', room: '6979222', text: 'ipc-timeout', color: 0 }, new AbortController().signal)
+        expect(outcome.status).toBe('waiting-user')
+        expect(outcome.detail?.reason).toBe('dispatch-timeout')
+        expect(h.broker.status(h.getLastOperationId())).toMatchObject({ submitted: true, settled: true })
+        expect(h.broker.hasActiveWrites()).toBe(false)
+        expect(h.socketBridge.activeSocketCount()).toBe(0)
+        releaseReply({ ok: true, dispatched: true })
+      } finally {
+        h.dispose()
+      }
+    }
+
+    // (c) IPC request NEVER reached Main (`submitted = false`, `settled = true` after cancel) -> returns failed ("未发送") and releases lease!
+    {
+      let ipcPending!: () => void
+      const ipcPendingPromise = new Promise<void>(resolve => { ipcPending = resolve })
+      let releaseReply!: (res: { ok: false; code: string; message: string; dispatched: boolean }) => void
+      const h = createBrokerSocketHarness({
+        delaySendWithLeaseReply: () => {
+          ipcPending()
+          return new Promise(resolve => { releaseReply = resolve })
+        },
+      })
+      try {
+        const ac = new AbortController()
+        const sendPromise = h.sender.send({ accountId: 'default', room: '6979222', text: 'ipc-not-sent', color: 0 }, ac.signal)
+        await ipcPendingPromise
+        ac.abort()
+        const outcome = await sendPromise
+        expect(outcome.status).toBe('failed')
+        expect(outcome.detail?.reason).toBe('aborted-before-dispatch')
+        expect(h.broker.status(h.getLastOperationId())).toMatchObject({ submitted: false, settled: true })
+        expect(h.broker.hasActiveWrites()).toBe(false)
+        expect(h.socketBridge.activeSocketCount()).toBe(0)
+        releaseReply({ ok: false, code: 'lease-aborted', message: 'cancelled', dispatched: false })
+      } finally {
+        h.dispose()
+      }
+    }
+  })
+
+  it('B4 same-slot UID change: never reuses previous UID color preference when snapshot fails or omits uid', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fy1-douyu-uid-change-'))
+    tempDirs.push(dir)
+    const storage = createTestFileStorage(dir)
+    const COOKIE_20099 =
+      'acf_uid=20099; dy_did=fedcba9876543210fedcba9876543210; acf_username=auto_user2; acf_auth_wl=tok20099'
+    const COOKIE_10086 = VALID_COOKIE
+
+    let currentUid: string | undefined = '20099'
+    let currentCookie = COOKIE_20099
+    let failSnapshot = false
+    const gw = createGatewayMock()
+    const netReq = async (input: PluginNetRequest): Promise<PluginNetResponse> => ({
+      status: 200,
+      ok: true,
+      url: input.url,
+      headers: {},
+      bodyText: JSON.stringify(input.url.includes('getEncryption') ? ENCRYPTION_PAYLOAD : GATEWAY_PAYLOAD),
+      dispatched: true,
+    })
+
+    const sender = new DouyuPluginDanmakuSender({
+      net: { request: netReq, openSocket: gw.openSocket },
+      storage,
+      getAccountsSnapshot: async () => {
+        if (failSnapshot) throw new Error('snapshot unavailable')
+        return {
+          accountEpoch: 1,
+          snapshot: {
+            activeAccountId: 'default',
+            accounts: [{ id: 'default', label: '主号', ...(currentUid ? { uid: currentUid } : {}), login: { loggedIn: true } }],
+          },
+        }
+      },
+      getCookieHeader: async () => currentCookie,
+      acquireWriteLease: async () => ({ status: 'granted', operationId: 'op-u', leaseId: 'lease-u', workerGeneration: 1 }),
+      cancelWriteLease: async () => ({ cancelled: true, submitted: false }),
+      releaseWriteLease: async () => ({ released: true, settled: true }),
+    })
+
+    try {
+      // 1. Account 'default' logged in as UID 20099 selects color 1.
+      const setRes = await sender.setColor({ accountId: 'default', room: '6979222', color: 1 }, new AbortController().signal)
+      expect(setRes).toMatchObject({ ok: true, activeColor: 1 })
+
+      // 2. Same account slot 'default' invalidates and relogs as UID 10086.
+      sender.invalidateAccount('default')
+      currentUid = '10086'
+      currentCookie = COOKIE_10086
+
+      // (a) Account snapshot fails during sendFromPlatformCall -> MUST NOT reuse UID 20099's color 1!
+      failSnapshot = true
+      const sendAfterSnapFail = await sender.sendFromPlatformCall(
+        { accountId: 'default', room: '6979222', text: 'snap-fail-relog' },
+        new AbortController().signal,
+      )
+      expect(sendAfterSnapFail.status).toBe('succeeded')
+      const chat1 = gw.sentFrames.find(f => f.type === 'chatmessage' && f.content === 'snap-fail-relog')
+      expect(chat1).toMatchObject({ col: '0', ifs: '0', sender: '10086' })
+
+      // (b) Account snapshot succeeds with missing `uid` -> MUST NOT reuse UID 20099's color 1!
+      failSnapshot = false
+      currentUid = undefined
+      currentCookie = ''
+      const stateMissingUid = await sender.getState({ accountId: 'default', room: '6979222' }, new AbortController().signal)
+      expect(stateMissingUid.activeColor).toBe(0)
+
+      // And with fresh cookie for UID 10086 while snapshot omits uid -> still resolves default 0 (not 20099's color 1)!
+      currentCookie = COOKIE_10086
+      const stateCookie10086 = await sender.getState({ accountId: 'default', room: '6979222' }, new AbortController().signal)
+      expect(stateCookie10086.activeColor).toBe(0)
+    } finally {
+      sender.dispose()
+    }
   })
 })

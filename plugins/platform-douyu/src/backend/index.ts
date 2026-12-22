@@ -118,6 +118,7 @@ export function createDouyuPlatformRuntime(ctx: PluginBackendContext): {
     acquireWriteLease: (context, signal) => ctx.douyu.acquireWriteLease(context, signal),
     cancelWriteLease: (operationId) => ctx.douyu.cancelWriteLease(operationId),
     releaseWriteLease: (leaseId) => ctx.douyu.releaseWriteLease(leaseId),
+    getWriteLeaseStatus: (operationId) => ctx.douyu.getWriteLeaseStatus(operationId),
     getEpochs: () => ({ accountEpoch, writeEpoch }),
   })
 

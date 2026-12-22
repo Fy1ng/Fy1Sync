@@ -211,6 +211,44 @@ describe('Douyu room input matching & parsing', () => {
     expect(r4.ok).toBe(false)
     expect(upstreamSignal?.aborted).toBe(true)
   })
+
+  it('NB1: prevents a late-resolving cancelled room lookup from overwriting a newer cached room identity', async () => {
+    let callIdx = 0
+    let resolveFirst!: (res: PluginNetResponse) => void
+    let resolveSecond!: (res: PluginNetResponse) => void
+    const net = {
+      request: (_input: PluginNetRequest): Promise<PluginNetResponse> => {
+        callIdx += 1
+        // Intentionally ignore AbortSignal on call 1 to simulate an IPC/transport reply arriving late!
+        if (callIdx === 1) {
+          return new Promise<PluginNetResponse>((resolve) => { resolveFirst = resolve })
+        }
+        return new Promise<PluginNetResponse>((resolve) => { resolveSecond = resolve })
+      },
+    }
+    const resolver = new DouyuRoomResolver({ net })
+
+    // Lookup 1 starts and is cancelled before resolving.
+    const ac1 = new AbortController()
+    const p1 = resolver.resolve('6657', ac1.signal)
+    ac1.abort()
+    const r1 = await p1
+    expect(r1.ok).toBe(false)
+
+    // Lookup 2 starts, resolves with canonical room 22222, and populates cache.
+    const p2 = resolver.resolve('6657')
+    resolveSecond(okResponse('https://m.douyu.com/6657', makeRoomHtml({ rid: 22222, vipId: 6657, nickname: '新主播' })))
+    const r2 = await p2
+    expect(r2).toMatchObject({ ok: true, identity: { room: '22222', streamerName: '新主播' } })
+
+    // Lookup 1 now resolves late with stale room 11111 -> MUST NOT overwrite cache!
+    resolveFirst(okResponse('https://m.douyu.com/6657', makeRoomHtml({ rid: 11111, vipId: 6657, nickname: '旧主播' })))
+    await new Promise(r => setTimeout(r, 10))
+
+    const cached = await resolver.resolve('6657')
+    expect(cached).toMatchObject({ ok: true, identity: { room: '22222', streamerName: '新主播' } })
+    expect(callIdx).toBe(2)
+  })
 })
 
 describe('Douyu stream signing, CDN parsing, and stream resolution', () => {
@@ -507,6 +545,90 @@ describe('Douyu stream signing, CDN parsing, and stream resolution', () => {
     )
     expect(allScdn1.ok && allScdn1.stream.douyuWatchCdn).toBe('scdn-b')
     expect(allScdnRequested).toEqual(['', 'scdn-b'])
+  })
+
+  it('B3: always leaves a default scdn* even with a single regular CDN across all lineAttempts and falls back to other regular CDNs on HTTP 502', async () => {
+    // Case 1: Default scdn-a + single regular CDN ['tct-h5'] across lineAttempt = 0, 1, 2 -> ALWAYS switches to tct-h5!
+    const singleRegRequested: string[] = []
+    const singleRegNet = {
+      async request(input: PluginNetRequest): Promise<PluginNetResponse> {
+        if (input.url.includes('getEncryption')) return okResponse(input.url, { error: 0, data: ENCRYPTION })
+        const cdn = new URLSearchParams(String(input.body)).get('cdn') ?? ''
+        singleRegRequested.push(cdn)
+        const actualCdn = cdn || 'scdn-a'
+        return okResponse(input.url, {
+          error: 0,
+          data: {
+            rtmp_url: `http://${actualCdn}.douyucdn.invalid/live`,
+            rtmp_live: '9999.flv?sig=1',
+            rate: 0,
+            rtmp_cdn: actualCdn,
+            multirates: MULTIRATES,
+            cdnsWithName: [
+              { name: '共享', cdn: 'scdn-a' },
+              { name: '主线', cdn: 'tct-h5' },
+            ],
+          },
+        })
+      },
+    }
+    const singleResolver = new DouyuRoomResolver({ net: singleRegNet })
+    for (const attempt of [0, 1, 2]) {
+      singleRegRequested.length = 0
+      const res = await resolveDouyuStream(
+        { input: '9999', platform: 'douyu', confirmedRoom: '9999', lineAttempt: attempt },
+        { net: singleRegNet, roomResolver: singleResolver, now: () => 1_792_257_600_000 },
+      )
+      expect(res.ok).toBe(true)
+      if (res.ok) {
+        expect(res.stream.douyuWatchCdn).toBe('tct-h5')
+        expect(res.stream.cdnLineCount).toBe(1)
+      }
+      expect(singleRegRequested).toEqual(['', 'tct-h5'])
+    }
+
+    // Case 2: Default scdn-a + dual regular ['tct-h5', 'hw-h5'] where tct-h5 returns HTTP 502 -> falls back to hw-h5, NEVER scdn-a!
+    const dualFallbackRequested: string[] = []
+    const dualFallbackNet = {
+      async request(input: PluginNetRequest): Promise<PluginNetResponse> {
+        if (input.url.includes('getEncryption')) return okResponse(input.url, { error: 0, data: ENCRYPTION })
+        const cdn = new URLSearchParams(String(input.body)).get('cdn') ?? ''
+        dualFallbackRequested.push(cdn)
+        if (cdn === 'tct-h5') {
+          return { status: 502, ok: false, url: input.url, headers: {}, bodyText: 'bad gateway', dispatched: true }
+        }
+        const actualCdn = cdn || 'scdn-a'
+        return okResponse(input.url, {
+          error: 0,
+          data: {
+            rtmp_url: `http://${actualCdn}.douyucdn.invalid/live`,
+            rtmp_live: '9999.flv?sig=1',
+            rate: 0,
+            rtmp_cdn: actualCdn,
+            multirates: MULTIRATES,
+            cdnsWithName: [
+              { name: '共享', cdn: 'scdn-a' },
+              { name: '主线', cdn: 'tct-h5' },
+              { name: '备线', cdn: 'hw-h5' },
+            ],
+          },
+        })
+      },
+    }
+    const dualResolver = new DouyuRoomResolver({ net: dualFallbackNet })
+    for (const attempt of [0, 2]) {
+      dualFallbackRequested.length = 0
+      const res = await resolveDouyuStream(
+        { input: '9999', platform: 'douyu', confirmedRoom: '9999', lineAttempt: attempt },
+        { net: dualFallbackNet, roomResolver: dualResolver, now: () => 1_792_257_600_000 },
+      )
+      expect(res.ok).toBe(true)
+      if (res.ok) {
+        expect(res.stream.douyuWatchCdn).toBe('hw-h5')
+        expect(res.stream.cdnLineCount).toBe(2)
+      }
+      expect(dualFallbackRequested).toEqual(['', 'tct-h5', 'hw-h5'])
+    }
   })
 
   it('classifies offline, room-not-found, restricted, local-host URL, and anonymous requiresLogin tiers accurately', async () => {

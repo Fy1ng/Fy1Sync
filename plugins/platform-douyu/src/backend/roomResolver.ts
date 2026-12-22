@@ -242,6 +242,8 @@ interface PendingLookup {
 export class DouyuRoomResolver {
   private readonly cache = new Map<string, CachedIdentity>()
   private readonly pending = new Map<string, PendingLookup>()
+  private readonly keyGenerations = new Map<string, number>()
+  private lookupSeq = 0
   private readonly now: () => number
   private readonly ttlMs: number
   private readonly capacity: number
@@ -301,13 +303,15 @@ export class DouyuRoomResolver {
         return fail('upstream-error', '直播间查询繁忙，请稍后重试')
       }
       const controller = new AbortController()
+      const gen = ++this.lookupSeq
+      this.recordKeyGeneration(cacheKey, gen)
       const created: PendingLookup = {
         controller,
         promise: Promise.resolve(fail('upstream-error', '直播间查询已取消')),
         subscribers: 0,
         settled: false,
       }
-      created.promise = this.fetchAndParse(parsed, networkPurpose, controller.signal).finally(() => {
+      created.promise = this.fetchAndParse(parsed, networkPurpose, controller.signal, cacheKey, gen).finally(() => {
         created.settled = true
         if (this.pending.get(pendingKey) === created) {
           this.pending.delete(pendingKey)
@@ -373,7 +377,9 @@ export class DouyuRoomResolver {
   private async fetchAndParse(
     parsed: DouyuParsedTarget,
     networkPurpose: 'api' | 'media',
-    signal?: AbortSignal,
+    signal: AbortSignal | undefined,
+    cacheKey: string,
+    gen: number,
   ): Promise<DouyuRoomResult> {
     try {
       const firstUrl = `${DOUYU_MOBILE_ORIGIN}/${encodeURIComponent(parsed.target)}`
@@ -438,10 +444,14 @@ export class DouyuRoomResolver {
       }
 
       const result = parseDouyuRoomPage(res.bodyText, parsed.target)
-      if (result.ok) {
-        this.remember(parsed.target.toLowerCase(), result.identity)
-        if (result.identity.room !== parsed.target) {
-          this.remember(result.identity.room, result.identity)
+      if (result.ok && !signal?.aborted && this.keyGenerations.get(cacheKey) === gen) {
+        this.remember(cacheKey, result.identity)
+        const roomKey = result.identity.room.toLowerCase()
+        if (roomKey !== cacheKey) {
+          const roomGen = this.keyGenerations.get(roomKey)
+          if (roomGen === undefined || roomGen <= gen) {
+            this.remember(roomKey, result.identity)
+          }
         }
       }
       return result
@@ -459,6 +469,15 @@ export class DouyuRoomResolver {
       }
       return fail('upstream-error', '查询斗鱼直播间失败，请检查网络后重试', error)
     }
+  }
+
+  private recordKeyGeneration(key: string, gen: number): void {
+    while (this.keyGenerations.size >= this.capacity * 4 && !this.keyGenerations.has(key)) {
+      const oldest = this.keyGenerations.keys().next().value
+      if (oldest === undefined) break
+      this.keyGenerations.delete(oldest)
+    }
+    this.keyGenerations.set(key, gen)
   }
 
   private remember(key: string, identity: DouyuRoomIdentity): void {

@@ -11,10 +11,12 @@
 import type {
   DouyuWriteLeaseAcquireResult,
   DouyuWriteLeaseContext,
+  DouyuWriteLeaseStatus,
   PluginBackendContext,
   PluginNetRequest,
   PluginNetResponse,
   PluginNetSocketHandle,
+  PluginNetSocketLeaseWriteResult,
   PluginNetSocketRequest,
 } from '../../../../packages/plugin-sdk'
 import {
@@ -163,6 +165,7 @@ export interface DouyuDanmakuSenderDeps {
   readonly acquireWriteLease: (context: DouyuWriteLeaseContext, signal?: AbortSignal) => Promise<DouyuWriteLeaseAcquireResult>
   readonly cancelWriteLease: (operationId: string) => Promise<{ readonly cancelled: boolean; readonly submitted: boolean }>
   readonly releaseWriteLease: (leaseId: string) => Promise<{ readonly released: boolean; readonly settled: boolean }>
+  readonly getWriteLeaseStatus?: (operationId: string) => Promise<DouyuWriteLeaseStatus | null>
   readonly getEpochs?: () => { readonly accountEpoch: number; readonly writeEpoch: number }
   readonly now?: () => number
   readonly timeoutMs?: number
@@ -188,6 +191,7 @@ type StepOutcome = {
 
 type ExchangeContext = {
   dispatched: boolean
+  dispatchPending: boolean
   closed: boolean
   cleanup: (() => void) | null
   lastUnassociatedRes?: number
@@ -200,6 +204,7 @@ type ColorInspection = {
   complete: boolean
   receivedColors: boolean
   colorDetails: ReadonlyMap<number, DouyuFdmColorEntry> | null
+  uid?: string
 }
 
 const ERROR_MESSAGES: Record<number, string> = {
@@ -329,7 +334,6 @@ export class DouyuPluginDanmakuSender {
   private readonly colorPalettes = new Map<string, { accountId: string; revision: number; expiresAt: number; palette: DouyuDanmakuColorPalette }>()
   private readonly inFlightColors = new Map<string, Promise<DouyuDanmakuColorPalette>>()
   private readonly persistedColors = new Map<string, Map<string, number>>()
-  private readonly knownAccountUids = new Map<string, string>()
   private colorsLoadPromise: Promise<void> | null = null
   private persistQueue: Promise<void> = Promise.resolve()
   private lastCst = 0
@@ -372,7 +376,6 @@ export class DouyuPluginDanmakuSender {
 
   async removeAccount(accountId: string): Promise<void> {
     this.invalidateAccount(accountId)
-    this.knownAccountUids.delete(accountId)
     await this.ensureColorsLoaded()
     let changed = false
     for (const scopeKey of [...this.persistedColors.keys()]) {
@@ -398,7 +401,6 @@ export class DouyuPluginDanmakuSender {
     this.colorPalettes.clear()
     this.inFlightColors.clear()
     this.persistedColors.clear()
-    this.knownAccountUids.clear()
     for (const controller of this.leaseAborts.values()) controller.abort()
     this.leaseAborts.clear()
     for (const op of this.active.values()) op.controller.abort()
@@ -416,18 +418,13 @@ export class DouyuPluginDanmakuSender {
     return typeof raw === 'string' && DOUYU_UID_RE.test(raw.trim()) ? raw.trim() : undefined
   }
 
-  private rememberAccountUid(accountId: string, uid?: unknown): string | undefined {
-    const clean = this.normalizeUid(uid)
-    if (clean) {
-      this.knownAccountUids.set(accountId, clean)
-      return clean
-    }
-    return this.knownAccountUids.get(accountId)
+  private confirmAccountUid(_accountId: string, uid?: unknown): string | undefined {
+    return this.normalizeUid(uid)
   }
 
-  private colorScopeKey(accountId: string, uid?: string): string {
-    const cleanUid = this.normalizeUid(uid) ?? this.knownAccountUids.get(accountId)
-    return cleanUid ? `${accountId}:${cleanUid}` : accountId
+  private colorScopeKey(accountId: string, uid?: string): string | null {
+    const cleanUid = this.normalizeUid(uid)
+    return cleanUid ? `${accountId}:${cleanUid}` : null
   }
 
   private async ensureColorsLoaded(): Promise<void> {
@@ -500,6 +497,7 @@ export class DouyuPluginDanmakuSender {
 
   private setPersistedColorSync(accountId: string, room: string, color: number, uid?: string): boolean {
     const scopeKey = this.colorScopeKey(accountId, uid)
+    if (!scopeKey) return false
     const rooms = this.persistedColors.get(scopeKey)
     if (color === DOUYU_DEFAULT_COLOR) {
       if (!rooms || !rooms.has(room)) return false
@@ -527,6 +525,7 @@ export class DouyuPluginDanmakuSender {
 
   getSelectedColor(accountId: string, room: string, uid?: string): number {
     const scopeKey = this.colorScopeKey(accountId, uid)
+    if (!scopeKey) return DOUYU_DEFAULT_COLOR
     const scoped = this.persistedColors.get(scopeKey)?.get(room)
     if (scoped !== undefined) return scoped
     return DOUYU_DEFAULT_COLOR
@@ -562,7 +561,7 @@ export class DouyuPluginDanmakuSender {
     const cookie = await abortable(this.deps.getCookieHeader(targetId, SITE), signal).catch(() => null)
     const credStatus = messageCredentialStatus(cookie ?? '')
     const creds = messageCredentials(cookie ?? '')
-    const uid = this.rememberAccountUid(targetId, account.uid ?? creds?.uid)
+    const uid = this.confirmAccountUid(targetId, account.uid ?? creds?.uid)
     const canSend = credStatus.canSend && !account.busy && targetId === snapshot.activeAccountId
     const activeColor = room ? this.getSelectedColor(targetId, room, uid) : DOUYU_DEFAULT_COLOR
     return {
@@ -611,7 +610,22 @@ export class DouyuPluginDanmakuSender {
         message: '请先登录并激活斗鱼账号',
       }
     }
-    const uid = this.rememberAccountUid(accountId, account?.uid)
+    let uid = this.confirmAccountUid(accountId, account?.uid)
+    if (!uid) {
+      const cookie = await abortable(this.deps.getCookieHeader(accountId, SITE), signal).catch(() => null)
+      uid = this.confirmAccountUid(accountId, messageCredentials(cookie ?? '')?.uid)
+    }
+    if (!uid) {
+      return {
+        ok: false,
+        status: 'failed',
+        platform: DOUYU_PLATFORM_ID,
+        room,
+        color: req.color,
+        activeColor: DOUYU_DEFAULT_COLOR,
+        message: '无法确认当前斗鱼账号身份，请重新登录后再设置颜色',
+      }
+    }
     const current = this.getSelectedColor(accountId, room, uid)
     if (req.color !== DOUYU_DEFAULT_COLOR) {
       const cached = this.cachedDouyuPalette(accountId, room)
@@ -660,8 +674,12 @@ export class DouyuPluginDanmakuSender {
       throw Object.assign(new Error('请先登录并激活斗鱼账号'), { code: 'login-required' })
     }
     const account = snapshot.accounts.find(a => a.id === accountId)
-    this.rememberAccountUid(accountId, account?.uid)
-    return this.inspectColors(accountId, room, signal, req.refresh === true)
+    let uid = this.confirmAccountUid(accountId, account?.uid)
+    if (!uid) {
+      const cookie = await abortable(this.deps.getCookieHeader(accountId, SITE), signal).catch(() => null)
+      uid = this.confirmAccountUid(accountId, messageCredentials(cookie ?? '')?.uid)
+    }
+    return this.inspectColors(accountId, room, signal, req.refresh === true, uid)
   }
 
   /** Read-only authenticated gateway inspection for room danmaku colors (`fdm`); preemptable by `send()`. */
@@ -670,13 +688,14 @@ export class DouyuPluginDanmakuSender {
     room: string,
     signal: AbortSignal,
     refresh = false,
+    confirmedUid?: string,
   ): Promise<DouyuDanmakuColorPalette> {
     if (this.disposed || signal.aborted) throw cancelledError()
     await abortable(this.ensureColorsLoaded(), signal)
     if (!validDouyuRoom(room) || !isDouyuAccountId(accountId)) {
       throw new MessageProtocolError()
     }
-    const activeColor = this.getSelectedColor(accountId, room)
+    const activeColor = this.getSelectedColor(accountId, room, confirmedUid)
     if (!refresh) {
       const cached = this.cachedDouyuPalette(accountId, room)
       if (cached) return { ...cached, activeColor }
@@ -686,7 +705,7 @@ export class DouyuPluginDanmakuSender {
       const existingFlight = this.inFlightColors.get(cacheKey)
       if (existingFlight) {
         const res = structuredClone(await abortable(existingFlight, signal))
-        return { ...res, activeColor: this.getSelectedColor(accountId, room) }
+        return { ...res, activeColor: this.getSelectedColor(accountId, room, confirmedUid) }
       }
     }
     if ((this.priorityWaiters.get(accountId) ?? 0) > 0) {
@@ -718,8 +737,8 @@ export class DouyuPluginDanmakuSender {
     const timeout = new AbortController()
     const timer = setTimeout(() => timeout.abort(), this.timeoutMs)
     const combined = AbortSignal.any([signal, owner.signal, timeout.signal])
-    const context: ExchangeContext = { dispatched: false, closed: false, cleanup: null }
-    const inspection: ColorInspection = { complete: false, receivedColors: false, colorDetails: null }
+    const context: ExchangeContext = { dispatched: false, dispatchPending: false, closed: false, cleanup: null }
+    const inspection: ColorInspection = { complete: false, receivedColors: false, colorDetails: null, uid: confirmedUid }
     let releaseDone!: () => void
     const done = new Promise<void>(resolve => { releaseDone = resolve })
     this.active.set(accountId, { controller: owner, kind: 'inspect-colors', room, done })
@@ -744,28 +763,29 @@ export class DouyuPluginDanmakuSender {
         if (outcome.detail?.reason === 'login-required') {
           throw Object.assign(new Error('Login required'), { code: 'login-required' })
         }
+        const resolvedUid = inspection.uid ?? confirmedUid
         if (!inspection.complete || outcome.status !== 'succeeded') {
           return buildDefaultDouyuColorPalette(room, {
             notice: '暂时无法读取当前房间的斗鱼彩色弹幕权限，可点击刷新重试',
             checkedAt: this.clock(),
-            activeColor: this.getSelectedColor(accountId, room),
+            activeColor: this.getSelectedColor(accountId, room, resolvedUid),
           })
         }
         if (!inspection.colorDetails) {
           return buildDefaultDouyuColorPalette(room, {
             notice: '当前房间暂未返回彩色弹幕配置，可点击刷新重试',
             checkedAt: this.clock(),
-            activeColor: this.getSelectedColor(accountId, room),
+            activeColor: this.getSelectedColor(accountId, room, resolvedUid),
           })
         }
-        return this.cacheDouyuPalette(accountId, room, opRevision, inspection.colorDetails)
+        return this.cacheDouyuPalette(accountId, room, opRevision, inspection.colorDetails, undefined, resolvedUid)
       } catch (caught) {
         if (combined.aborted) throw cancelledError()
         if (caught instanceof Error && (caught as { code?: unknown }).code === 'login-required') throw caught
         return buildDefaultDouyuColorPalette(room, {
           notice: '暂时无法读取当前房间的斗鱼彩色弹幕权限，可点击刷新重试',
           checkedAt: this.clock(),
-          activeColor: this.getSelectedColor(accountId, room),
+          activeColor: this.getSelectedColor(accountId, room, inspection.uid ?? confirmedUid),
         })
       } finally {
         clearTimeout(timer)
@@ -798,11 +818,16 @@ export class DouyuPluginDanmakuSender {
     }
     if (accountId && snap) {
       const account = snap.snapshot.accounts.find(a => a.id === accountId)
-      accountUid = this.rememberAccountUid(accountId, account?.uid)
+      accountUid = this.confirmAccountUid(accountId, account?.uid)
+    }
+    if (raw.color === undefined && accountId && room && !accountUid) {
+      // Snapshot failed or omitted `uid`: verify live credentials rather than falling back to cached UID.
+      const cookie = await abortable(this.deps.getCookieHeader(accountId, SITE), signal).catch(() => null)
+      accountUid = this.confirmAccountUid(accountId, messageCredentials(cookie ?? '')?.uid)
     }
     const color = raw.color !== undefined
       ? Number(raw.color)
-      : (accountId && room ? this.getSelectedColor(accountId, room, accountUid) : DOUYU_DEFAULT_COLOR)
+      : (accountId && room && accountUid ? this.getSelectedColor(accountId, room, accountUid) : DOUYU_DEFAULT_COLOR)
     return this.send(
       {
         accountId: accountId ?? '',
@@ -899,7 +924,7 @@ export class DouyuPluginDanmakuSender {
     const deadline = current + this.timeoutMs
     const timer = setTimeout(() => timeout.abort(), this.timeoutMs)
     const combined = AbortSignal.any([signal, leaseAbort.signal, owner.signal, timeout.signal])
-    const context: ExchangeContext = { dispatched: false, closed: false, cleanup: null }
+    const context: ExchangeContext = { dispatched: false, dispatchPending: false, closed: false, cleanup: null }
     let outcome: StepOutcome
 
     try {
@@ -938,6 +963,27 @@ export class DouyuPluginDanmakuSender {
         }
       }
     } catch (caught) {
+      if (!context.dispatched && context.dispatchPending) {
+        // Interrupted while `sendWithLease` IPC was still in flight.
+        // Consult Main's authoritative write-lease ledger before claiming "not sent".
+        if (acquiredOpId) {
+          await this.deps.cancelWriteLease(acquiredOpId).catch(() => {})
+        }
+        let ledgerStatus: DouyuWriteLeaseStatus | null = null
+        if (acquiredOpId && this.deps.getWriteLeaseStatus) {
+          try {
+            ledgerStatus = await this.deps.getWriteLeaseStatus(acquiredOpId)
+          } catch {
+            ledgerStatus = null
+          }
+        }
+        const confirmedNotSent = ledgerStatus !== null
+          && ledgerStatus.submitted === false
+          && ledgerStatus.settled === true
+        if (!confirmedNotSent) {
+          context.dispatched = true
+        }
+      }
       if (context.dispatched) {
         const protocol = caught instanceof MessageProtocolError ? caught : null
         const reason: DouyuSendDiagnosticReason = timeout.signal.aborted
@@ -1013,14 +1059,15 @@ export class DouyuPluginDanmakuSender {
     revision: number,
     details: ReadonlyMap<number, DouyuFdmColorEntry> | null,
     notice?: string,
+    uid?: string,
   ): DouyuDanmakuColorPalette {
     const checkedAt = this.clock()
-    let activeColor = this.getSelectedColor(accountId, room)
+    let activeColor = this.getSelectedColor(accountId, room, uid)
     if (activeColor !== DOUYU_DEFAULT_COLOR) {
       const entry = details?.get(activeColor)
       if (!entry?.unlocked) {
         activeColor = DOUYU_DEFAULT_COLOR
-        if (this.setPersistedColorSync(accountId, room, DOUYU_DEFAULT_COLOR)) {
+        if (this.setPersistedColorSync(accountId, room, DOUYU_DEFAULT_COLOR, uid)) {
           void this.persistColors()
         }
       }
@@ -1141,7 +1188,6 @@ export class DouyuPluginDanmakuSender {
     const header = await abortable(this.deps.getCookieHeader(accountId, SITE), signal)
     this.assertActive(signal)
     const creds = messageCredentials(header ?? '')
-    if (creds) this.rememberAccountUid(accountId, creds.uid)
     return creds
   }
 
@@ -1165,6 +1211,7 @@ export class DouyuPluginDanmakuSender {
       return needLogin()
     }
     if (!credentials) return needLogin()
+    if (inspection) inspection.uid = credentials.uid
 
     const keys = messageSigningKeys(
       await this.getJson(`${SITE}wgapi/livenc/liveweb/websec/getEncryption?did=${encodeURIComponent(credentials.did)}`, 'GET', signal),
@@ -1430,7 +1477,17 @@ export class DouyuPluginDanmakuSender {
           const encodedFrame = encodeMessageFrame(chatFrame)
           outboundBytes += encodedFrame.byteLength
           if (outboundBytes > MAX_OUTBOUND_BYTES) throw new MessageProtocolError()
-          const writeRes = await socket.sendWithLease(encodedFrame, leaseId)
+          context.dispatchPending = true
+          let writeRes: PluginNetSocketLeaseWriteResult
+          try {
+            writeRes = await socket.sendWithLease(encodedFrame, leaseId)
+          } finally {
+            context.dispatchPending = false
+          }
+          if (done || context.closed) {
+            if (writeRes.dispatched) context.dispatched = true
+            return
+          }
           if (!writeRes.ok) {
             if (writeRes.dispatched) {
               context.dispatched = true
@@ -1535,11 +1592,11 @@ export class DouyuPluginDanmakuSender {
               const palette = new Set([0])
               for (const entry of details.values()) if (entry.unlocked) palette.add(entry.color)
               colorPalette = palette
-              this.cacheDouyuPalette(target.accountId, target.room, opRevision, details)
+              this.cacheDouyuPalette(target.accountId, target.room, opRevision, details, undefined, credentials.uid)
             } else {
               try {
                 const details = messageColorPaletteDetails(message.list)
-                this.cacheDouyuPalette(target.accountId, target.room, opRevision, details)
+                this.cacheDouyuPalette(target.accountId, target.room, opRevision, details, undefined, credentials.uid)
               } catch { /* Optional fdm parse error on default white never blocks delivery. */ }
             }
           }
