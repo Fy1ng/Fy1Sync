@@ -70,6 +70,7 @@ test.describe('pure-core platform plugins (fy1.platform-bilibili)', () => {
     expect(Object.keys(hlsAssets.segments).length).toBeGreaterThanOrEqual(4)
 
     const running = await launchApplication('platform-plugins-bilibili-pure-core', {
+      strictOffline: true,
       extraEnv: {
         STREAM_SYNC_DISABLE_BUILTIN_PLATFORMS: '1',
       },

@@ -40,7 +40,7 @@ export function compactBilibiliOutboundCookieHeader(
   header: string,
   maxBytes = BILIBILI_MAX_OUTBOUND_COOKIE_HEADER_BYTES,
 ): string {
-  if (header.length <= maxBytes) return header
+  if (Buffer.byteLength(header, 'utf8') <= maxBytes) return header
   const values = new Map<string, string>()
   for (const part of header.split(';')) {
     const trimmed = part.trim()
@@ -59,7 +59,8 @@ export function compactBilibiliOutboundCookieHeader(
   const tryPush = (name: string, value: string, required: boolean): void => {
     if (included.has(name)) return
     const entry = `${name}=${value}`
-    const added = parts.length === 0 ? entry.length : entry.length + 2
+    const entryBytes = Buffer.byteLength(entry, 'utf8')
+    const added = parts.length === 0 ? entryBytes : entryBytes + 2
     if (!required && total + added > maxBytes) return
     parts.push(entry)
     included.add(name)
@@ -76,7 +77,11 @@ export function compactBilibiliOutboundCookieHeader(
   for (const [name, value] of values) {
     tryPush(name, value, false)
   }
-  return parts.join('; ')
+  const compacted = parts.join('; ')
+  if (Buffer.byteLength(compacted, 'utf8') > maxBytes) {
+    throw Object.assign(new Error('B 站鉴权 Cookie 超出长度限制，请重新登录'), { code: 'cookie-too-large' })
+  }
+  return compacted
 }
 
 export interface PluginOfflineStreamResult {

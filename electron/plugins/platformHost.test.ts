@@ -24,7 +24,7 @@ import { StreamSessions } from '../streamSessions'
 import { readWorkspacePlayerReport } from '../workspaceContracts'
 import { PluginAuthBridge } from './authBridge'
 import { DouyuPluginBridge } from './douyuBridge'
-import { PluginNetworkBridge } from './networkBridge'
+import { compactBilibiliOutboundCookieHeader, PluginNetworkBridge } from './networkBridge'
 import { getPluginStreamExtractionHandle, PlatformHostRouter } from './platformHost'
 import { PluginManager, type PluginWorkerProcessLike } from './pluginManager'
 import { PluginSocketBridge } from './socketBridge'
@@ -3386,6 +3386,9 @@ export function activate(ctx) {
           authEpoch: '7',
         }),
       ).rejects.toMatchObject({ code: 'auth-changed', dispatched: false })
+
+      // Required cookies exceeding 8192 bytes on their own MUST fail explicitly rather than dispatching oversized headers.
+      expect(() => compactBilibiliOutboundCookieHeader(`SESSDATA=${'s'.repeat(8_200)}; bili_jct=abc`)).toThrow(/超出长度限制/)
     } finally {
       bridge.dispose()
     }
