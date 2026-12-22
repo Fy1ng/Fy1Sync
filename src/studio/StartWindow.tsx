@@ -190,7 +190,11 @@ function RemoteSourceLoaderProvider({ workspace, onOpenSettings, children }: {
       return false
     }
     const generation = ++generations.current[role]
-    const shouldAwaitCatalog = !isExplicitDirectMediaInput(roomInput) && pluginHost.hasPendingInit()
+    const initialPlatform = typed && roomPlatform === 'bilibili' ? 'bilibili' : parsed.platform
+    const skipCatalogWait = initialPlatform === 'test'
+      || initialPlatform === 'file'
+      || (initialPlatform === 'direct' && isExplicitDirectMediaInput(roomInput))
+    const shouldAwaitCatalog = !skipCatalogWait && pluginHost.hasPendingInit()
     if (shouldAwaitCatalog) {
       patchLocal(role, { busy: true, problem: null })
       pluginSnapshot = await pluginHost.whenReady()

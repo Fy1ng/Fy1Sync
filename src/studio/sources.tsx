@@ -568,7 +568,8 @@ export function SourceLoaderProvider({ children, onOpenSettings, onSourceAttachi
     try {
       // On cold start, wait briefly for the initial plugin/platform catalog before classifying
       // dynamic platforms or checking pure-core missing-plugin status.
-      if (!isExplicitDirectMediaInput(roomInput) && pluginHost.hasPendingInit()) {
+      const skipCatalogWait = parsed.platform === 'direct' && isExplicitDirectMediaInput(roomInput)
+      if (!skipCatalogWait && pluginHost.hasPendingInit()) {
         pluginSnapshot = await pluginHost.whenReady()
         if (generation !== session.sourceRevision(role) || loads.current[role] !== request) return false
         const reparsed = parseSourceInput(roomInput, pluginSnapshot.platforms)

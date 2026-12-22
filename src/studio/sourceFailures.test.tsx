@@ -607,7 +607,7 @@ describe('source failure explanations', () => {
     // Submit both a YouTube URL (official) and a 7th-platform URL (commentary) BEFORE initial catalog arrives.
     fireEvent.click(screen.getByRole('radio', { name: /画面/ }))
     const field = screen.getByLabelText('直播间链接')
-    fireEvent.change(field, { target: { value: 'https://www.youtube.com/watch?v=abcdefghijk' } })
+    fireEvent.change(field, { target: { value: 'https://www.youtube.com/@example.ts' } })
     fireEvent.submit(field.closest('form')!)
 
     fireEvent.click(screen.getByRole('radio', { name: /解说/ }))
@@ -642,7 +642,8 @@ describe('source failure explanations', () => {
       },
     })
 
-    // YouTube must surface plugin-required (never YouTube login); MockTV must resolve as 'mocktv' (never 'direct').
+    // YouTube handle ending in `.ts` must still wait for catalog and surface plugin-required (never YouTube login);
+    // MockTV must resolve as 'mocktv' (never 'direct').
     const alerts = await screen.findAllByRole('alert')
     expect(alerts.some(el => el.textContent?.includes('YouTube 需要先安装或启用对应的 .fy 平台插件'))).toBe(true)
     expect(loginStatusSpy).not.toHaveBeenCalled()
@@ -650,5 +651,38 @@ describe('source failure explanations', () => {
     expect(resolveSpy.mock.calls[0]?.[0]).toBe('https://live.mocktv.example/room99')
     expect(resolveSpy.mock.calls[0]?.[1]).toBe('mocktv')
     expect(resolveSpy.mock.calls[0]?.[2]).toBe('commentary')
+  })
+
+  it('does not block explicit direct media URLs on cold-start pluginHost catalog', async () => {
+    vi.spyOn(apiClient, 'feature').mockImplementation((method) => {
+      if (method === 'getPluginsState') return new Promise(() => {})
+      return Promise.resolve({ ok: true, value: null })
+    })
+    const resolveSpy = vi.spyOn(apiClient, 'resolve').mockResolvedValue({
+      ok: true,
+      value: { ok: false, failure: { code: 'upstream-error', message: '直链暂时不可用' } },
+    })
+
+    pluginHost.start()
+    expect(pluginHost.hasPendingInit()).toBe(true)
+
+    const session = new Session({ createSampler: () => null })
+    sessions.push(session)
+    render(
+      <SessionProvider session={session}>
+        <SourceLoaderProvider onOpenSettings={vi.fn()}>
+          <Intake onClose={() => {}} onSchedule={() => {}} />
+        </SourceLoaderProvider>
+      </SessionProvider>,
+    )
+
+    fireEvent.click(screen.getByRole('radio', { name: /画面/ }))
+    const field = screen.getByLabelText('直播间链接')
+    fireEvent.change(field, { target: { value: 'https://cdn.example.com/live/stream.m3u8' } })
+    fireEvent.submit(field.closest('form')!)
+
+    await waitFor(() => expect(resolveSpy).toHaveBeenCalledTimes(1))
+    expect(resolveSpy.mock.calls[0]?.[0]).toBe('https://cdn.example.com/live/stream.m3u8')
+    expect(resolveSpy.mock.calls[0]?.[1]).toBe('direct')
   })
 })

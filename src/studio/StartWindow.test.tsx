@@ -889,7 +889,7 @@ describe('decoupled Start Menu and Player windows', () => {
     expect(resolveSpy.mock.calls[0]?.[2]).toBe('official')
   })
 
-  it('waits for cold-start pluginHost catalog in StartWindow before intercepting missing-plugin YouTube URLs', async () => {
+  it('waits for cold-start pluginHost catalog in StartWindow even when a platform URL ends with a media extension like @example.ts, while explicit direct streams proceed immediately', async () => {
     let resolvePluginsState!: (value: unknown) => void
     const featureSpy = createStrictFeatureMock({
       getPluginsState: () => new Promise((resolve) => { resolvePluginsState = resolve }),
@@ -902,11 +902,21 @@ describe('decoupled Start Menu and Player windows', () => {
     render(<SessionProvider session={makeSession()}><StartWindow /></SessionProvider>)
     fireEvent.click(screen.getByRole('radio', { name: /^画面/ }))
     const field = screen.getByRole('textbox', { name: '直播间链接' })
-    fireEvent.change(field, { target: { value: 'https://www.youtube.com/watch?v=abcdefghijk' } })
+    fireEvent.change(field, { target: { value: 'https://www.youtube.com/@example.ts' } })
     fireEvent.click(screen.getByRole('button', { name: '添加' }))
 
-    // Must wait for initial plugin catalog instead of immediately dispatching to Player.
+    // Must wait for initial plugin catalog instead of skipping wait because of `.ts` suffix.
     expect(featureSpy).not.toHaveBeenCalledWith('dispatchPlayerAction', expect.anything())
+
+    // Explicit direct media URL on commentary slot must NOT wait for pluginHost catalog.
+    fireEvent.click(screen.getByRole('radio', { name: /^解说/ }))
+    fireEvent.change(field, { target: { value: 'https://cdn.example.com/live/stream.m3u8' } })
+    fireEvent.click(screen.getByRole('button', { name: '添加' }))
+    await waitFor(() => expect(featureSpy).toHaveBeenCalledWith('dispatchPlayerAction', {
+      kind: 'load-input',
+      role: 'commentary',
+      input: 'https://cdn.example.com/live/stream.m3u8',
+    }))
 
     resolvePluginsState({
       ok: true,
@@ -921,7 +931,7 @@ describe('decoupled Start Menu and Player windows', () => {
     })
 
     expect(await screen.findByRole('alert')).toHaveTextContent('YouTube 需要先安装或启用对应的 .fy 平台插件')
-    expect(featureSpy).not.toHaveBeenCalledWith('dispatchPlayerAction', expect.anything())
+    expect(featureSpy).not.toHaveBeenCalledWith('dispatchPlayerAction', expect.objectContaining({ role: 'official' }))
   })
 
   it('replays locally intercepted missing-plugin submission B instead of remote retry of A when player is already open', async () => {
