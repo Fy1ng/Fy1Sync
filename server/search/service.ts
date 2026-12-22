@@ -1,6 +1,9 @@
 import { randomBytes } from 'node:crypto'
+import { types as utilTypes } from 'node:util'
+import { FeatureApiError } from '../featureApiError'
 import { networkContext, type NetworkContext } from '../networkPolicy'
 import type { Resolver } from '../safeFetch'
+import type { PlatformHostRouter } from '../../electron/plugins/platformHost'
 import { SearchImageStore } from './imageStore'
 import {
   BilibiliSearchSession,
@@ -39,6 +42,8 @@ export type PlatformSearchRunner = (
 
 export interface LiveSearchServiceOptions {
   images?: SearchImageStore
+  platformHost?: PlatformHostRouter
+  builtinPlatformsEnabled?: boolean
   bilibiliCookieHeader?: (url: string) => Promise<string>
   fetchImpl?: typeof fetch
   resolve?: Resolver
@@ -46,6 +51,58 @@ export interface LiveSearchServiceOptions {
   now?: () => number
   runner?: PlatformSearchRunner
   cacheTtlMs?: number
+}
+
+const MAX_QUERY_LENGTH = 100
+const INVALID_CONTROL_RE = /[\x00-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069]/
+
+function parseRequestWithAllowedPlatforms(raw: unknown, allowedPlatforms: readonly string[]): { query: string; platforms?: LiveSearchPlatform[]; refresh?: boolean } {
+  if (!raw || typeof raw !== 'object' || utilTypes.isProxy(raw) || Array.isArray(raw)
+    || ![Object.prototype, null].includes(Object.getPrototypeOf(raw) as object | null)) {
+    throw new FeatureApiError('invalid-arguments')
+  }
+  const allowedKeys = new Set(['query', 'platforms', 'refresh'])
+  for (const key of Reflect.ownKeys(raw)) {
+    if (typeof key !== 'string' || !allowedKeys.has(key)) {
+      throw new FeatureApiError('invalid-arguments')
+    }
+    const descriptor = Object.getOwnPropertyDescriptor(raw, key)
+    if (!descriptor || !('value' in descriptor)) {
+      throw new FeatureApiError('invalid-arguments')
+    }
+  }
+  const rec = raw as Record<string, unknown>
+  if (typeof rec.query !== 'string' || INVALID_CONTROL_RE.test(rec.query)) {
+    throw new FeatureApiError('invalid-arguments')
+  }
+  const query = rec.query.trim()
+  if (!query || query.length > MAX_QUERY_LENGTH) {
+    throw new FeatureApiError('invalid-arguments')
+  }
+  const allowedSet = new Set<string>([...SEARCH_PLATFORMS, ...allowedPlatforms])
+  let platforms: LiveSearchPlatform[] | undefined
+  if (rec.platforms !== undefined) {
+    if (!Array.isArray(rec.platforms) || rec.platforms.length === 0 || rec.platforms.length > Math.max(SEARCH_PLATFORMS.length, allowedSet.size)) {
+      throw new FeatureApiError('invalid-arguments')
+    }
+    const seen = new Set<string>()
+    platforms = []
+    for (const entry of rec.platforms) {
+      if (typeof entry !== 'string' || !allowedSet.has(entry) || seen.has(entry)) {
+        throw new FeatureApiError('invalid-arguments')
+      }
+      seen.add(entry)
+      platforms.push(entry)
+    }
+  }
+  if (rec.refresh !== undefined && typeof rec.refresh !== 'boolean') {
+    throw new FeatureApiError('invalid-arguments')
+  }
+  return {
+    query,
+    ...(platforms ? { platforms } : {}),
+    ...(rec.refresh === true ? { refresh: true } : {}),
+  }
 }
 
 const STATUS_WEIGHT: Record<LiveSearchStatus, number> = {
@@ -89,13 +146,16 @@ export class LiveSearchService {
   private readonly lifetime = new AbortController()
   private readonly bilibiliSession = new BilibiliSearchSession()
   private readonly cache = new Map<string, CacheEntry>()
-  private readonly inflight = new Map<string, Promise<LiveSearchItem[]>>()
+  private readonly inflight = new Map<string, { epoch: number; promise: Promise<LiveSearchItem[]> }>()
   private readonly activeKeys = new Map<string, { latestGen: number; count: number }>()
+  private readonly platformEpochs = new Map<string, number>()
+  private readonly flightControllers = new Map<string, Set<AbortController>>()
   private nextGen = 0
   private readonly douyuDeviceId = randomBytes(16).toString('hex')
   private readonly now: () => number
   private readonly cacheTtlMs: number
   private readonly providerDeps: SearchProviderDeps
+  private readonly releaseOwnerWatcher?: () => void
 
   constructor(private readonly options: LiveSearchServiceOptions = {}) {
     this.images = options.images ?? new SearchImageStore({
@@ -103,6 +163,13 @@ export class LiveSearchService {
       resolve: options.resolve,
       networkFor: options.networkFor
         ? platform => (platform === 'douyin' ? networkContext('douyin') : options.networkFor!(platform))
+        : undefined,
+      platformPolicy: options.platformHost
+        ? platform => {
+            const mediaHosts = options.platformHost!.getMediaHosts(platform)
+            const referer = options.platformHost!.getReferer(platform)
+            return mediaHosts.length > 0 ? { mediaHosts, ...(referer ? { referer } : {}) } : null
+          }
         : undefined,
     })
     this.now = options.now ?? Date.now
@@ -116,16 +183,76 @@ export class LiveSearchService {
       now: this.now,
       douyuDeviceId: this.douyuDeviceId,
     }
+    if (options.platformHost) {
+      const syncPolicy = (platformId: string) => {
+        const mediaHosts = options.platformHost!.getMediaHosts(platformId)
+        const referer = options.platformHost!.getReferer(platformId)
+        this.images.setPlatformMediaPolicy(
+          platformId,
+          mediaHosts.length > 0 ? { mediaHosts, ...(referer ? { referer } : {}) } : null,
+        )
+      }
+      for (const entry of options.platformHost.getPlatformCatalog()) {
+        if (entry.source === 'plugin') syncPolicy(entry.id)
+      }
+      this.releaseOwnerWatcher = options.platformHost.onPlatformOwnerChanged(({ platformId, reason }) => {
+        syncPolicy(platformId)
+        if (reason !== 'ready' && reason !== 'boot-activating') {
+          this.invalidatePlatform(platformId)
+        }
+      })
+    }
+  }
+
+  invalidatePlatform(platform?: LiveSearchPlatform): void {
+    if (!platform) {
+      for (const p of [...new Set([...this.platformEpochs.keys(), ...this.flightControllers.keys()])]) {
+        this.platformEpochs.set(p, (this.platformEpochs.get(p) ?? 0) + 1)
+      }
+      this.cache.clear()
+      this.inflight.clear()
+      this.activeKeys.clear()
+      for (const controllers of this.flightControllers.values()) {
+        for (const controller of controllers) controller.abort()
+      }
+      this.flightControllers.clear()
+      return
+    }
+    this.platformEpochs.set(platform, (this.platformEpochs.get(platform) ?? 0) + 1)
+    const prefix = `${platform}\0`
+    for (const key of [...this.cache.keys()]) {
+      if (key.startsWith(prefix)) this.cache.delete(key)
+    }
+    for (const key of [...this.inflight.keys()]) {
+      if (key.startsWith(prefix)) this.inflight.delete(key)
+    }
+    for (const key of [...this.activeKeys.keys()]) {
+      if (key.startsWith(prefix)) this.activeKeys.delete(key)
+    }
+    const controllers = this.flightControllers.get(platform)
+    if (controllers) {
+      this.flightControllers.delete(platform)
+      for (const controller of controllers) controller.abort()
+    }
   }
 
   async search(raw: unknown): Promise<LiveSearchResponse> {
     this.lifetime.signal.throwIfAborted()
-    const request = parseLiveSearchRequest(raw)
-    const targetPlatforms: readonly LiveSearchPlatform[] = request.platforms ?? SEARCH_PLATFORMS
+    const availableSearchPlatforms = this.options.platformHost
+      ? this.options.platformHost.listSearchPlatforms()
+      : (this.options.builtinPlatformsEnabled === false ? [] : [...SEARCH_PLATFORMS])
+    const request = this.options.platformHost
+      ? parseRequestWithAllowedPlatforms(raw, availableSearchPlatforms)
+      : parseLiveSearchRequest(raw)
+    const targetPlatforms: readonly LiveSearchPlatform[] = request.platforms ?? availableSearchPlatforms
     const normalizedQuery = normalizeCacheQuery(request.query)
     const startedAt = this.now()
 
-    const outcomes = await Promise.all(
+    const epochsBefore = new Map<LiveSearchPlatform, number>(
+      targetPlatforms.map(platform => [platform, this.platformEpochs.get(platform) ?? 0]),
+    )
+
+    const rawOutcomes = await Promise.all(
       targetPlatforms.map(async (platform): Promise<{ state: LiveSearchPlatformState; items: LiveSearchItem[] }> => {
         const key = `${platform}\0${normalizedQuery}`
         if (!request.refresh) {
@@ -162,6 +289,23 @@ export class LiveSearchService {
       }),
     )
 
+    const outcomes = rawOutcomes.map(outcome => {
+      const platform = outcome.state.platform
+      if ((this.platformEpochs.get(platform) ?? 0) !== (epochsBefore.get(platform) ?? 0)) {
+        return {
+          state: {
+            platform,
+            ok: false,
+            count: 0,
+            error: '平台来源已切换，请重新搜索',
+            errorCode: 'unavailable' as const,
+          },
+          items: [] as LiveSearchItem[],
+        }
+      }
+      return outcome
+    })
+
     const allItems = outcomes.flatMap(entry => entry.items)
     return {
       query: request.query,
@@ -172,7 +316,12 @@ export class LiveSearchService {
   }
 
   dispose(): void {
+    this.releaseOwnerWatcher?.()
     this.lifetime.abort()
+    for (const controllers of this.flightControllers.values()) {
+      for (const controller of controllers) controller.abort()
+    }
+    this.flightControllers.clear()
     this.cache.clear()
     this.inflight.clear()
     this.activeKeys.clear()
@@ -217,40 +366,88 @@ export class LiveSearchService {
     key: string,
     refresh: boolean,
   ): Promise<LiveSearchItem[]> {
+    const ownerEpoch = this.platformEpochs.get(platform) ?? 0
     if (!refresh) {
       const shared = this.inflight.get(key)
-      if (shared) return shared
+      if (shared && shared.epoch === ownerEpoch) return shared.promise
     }
     const gen = ++this.nextGen
     const active = this.activeKeys.get(key)
     this.activeKeys.set(key, { latestGen: gen, count: (active?.count ?? 0) + 1 })
-    const work = this.executePlatform(platform, query, this.lifetime.signal)
+    const flightController = new AbortController()
+    let controllers = this.flightControllers.get(platform)
+    if (!controllers) {
+      controllers = new Set()
+      this.flightControllers.set(platform, controllers)
+    }
+    controllers.add(flightController)
+    const signal = AbortSignal.any([this.lifetime.signal, flightController.signal])
+    const work = this.executePlatform(platform, query, refresh, signal)
       .then(items => {
-        if (!this.lifetime.signal.aborted && this.activeKeys.get(key)?.latestGen === gen) {
+        const currentEpoch = this.platformEpochs.get(platform) ?? 0
+        if (this.lifetime.signal.aborted || flightController.signal.aborted || currentEpoch !== ownerEpoch) {
+          throw new SearchProviderError('unavailable', '平台来源已切换，请重新搜索')
+        }
+        if (this.activeKeys.get(key)?.latestGen === gen) {
           this.writeCache(key, items)
         }
         return items
       })
       .finally(() => {
-        if (this.inflight.get(key) === work) this.inflight.delete(key)
+        const set = this.flightControllers.get(platform)
+        if (set) {
+          set.delete(flightController)
+          if (set.size === 0) this.flightControllers.delete(platform)
+        }
+        if (this.inflight.get(key)?.promise === work) this.inflight.delete(key)
         const current = this.activeKeys.get(key)
         if (current) {
           if (current.count <= 1) this.activeKeys.delete(key)
           else this.activeKeys.set(key, { latestGen: current.latestGen, count: current.count - 1 })
         }
       })
-    this.inflight.set(key, work)
+    this.inflight.set(key, { epoch: ownerEpoch, promise: work })
     return work
   }
 
-  private executePlatform(
+  private async executePlatform(
     platform: LiveSearchPlatform,
     query: string,
+    refresh: boolean,
     signal: AbortSignal,
   ): Promise<LiveSearchItem[]> {
+    const platformHost = this.options.platformHost
+    const builtinEnabled = this.options.builtinPlatformsEnabled ?? platformHost?.builtinPlatformsEnabled ?? true
+
+    if (platformHost && (platformHost.isPluginOwned(platform) || !builtinEnabled)) {
+      const delegated = await platformHost.search(platform, { query, refresh }, signal)
+      if (delegated.handled) {
+        return delegated.items.map((item, idx) => ({
+          id: item.id,
+          platform: item.platform,
+          roomId: item.roomId,
+          ...(item.displayRoom ? { displayRoom: item.displayRoom } : {}),
+          url: item.url,
+          nickname: item.nickname,
+          title: item.title,
+          ...(item.category ? { category: item.category } : {}),
+          status: item.status,
+          viewerCount: item.viewerCount,
+          ...(item.viewerText ? { viewerText: item.viewerText } : {}),
+          coverUrl: item.rawCoverUrl ? this.images.register(item.platform, item.rawCoverUrl) : null,
+          avatarUrl: item.rawAvatarUrl ? this.images.register(item.platform, item.rawAvatarUrl) : null,
+          relevanceRank: typeof item.relevanceRank === 'number' ? item.relevanceRank : idx,
+        }))
+      }
+    }
+
     if (this.options.runner) {
       return this.options.runner(platform, query, signal)
     }
+    if (!builtinEnabled) {
+      throw new SearchProviderError('unavailable', '该平台尚未安装或启用对应的平台插件')
+    }
+    platformHost?.recordBuiltinCall(platform, 'search')
     switch (platform) {
       case 'douyu':
         return searchDouyu(query, this.providerDeps, signal)
@@ -262,6 +459,8 @@ export class LiveSearchService {
         return searchTwitch(query, this.providerDeps, signal)
       case 'youtube':
         return searchYouTube(query, this.providerDeps, signal)
+      default:
+        throw new SearchProviderError('unavailable', '暂不支持该平台搜索')
     }
   }
 }

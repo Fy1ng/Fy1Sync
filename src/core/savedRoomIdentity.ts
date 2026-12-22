@@ -40,6 +40,19 @@ export function savedRoomKey(platform: string, input: string): string {
       return `youtube:${id ? `video:${id}` : path.startsWith('/@') ? path.toLowerCase() : path}`
     } catch { /* Validation belongs to the store and collector. */ }
   }
+  if (!['douyu', 'bilibili', 'huya', 'douyin', 'twitch', 'youtube', 'direct'].includes(platform)) {
+    try {
+      const url = new URL(/^https?:\/\//i.test(normalized) ? normalized : `https://${normalized}`)
+      const cleanPath = url.pathname.replace(/\/+$/, '')
+      const sortedParams = [...url.searchParams.entries()].sort(
+        ([ak, av], [bk, bv]) => ak.localeCompare(bk) || av.localeCompare(bv),
+      )
+      const search = sortedParams.length > 0 ? `?${new URLSearchParams(sortedParams).toString()}` : ''
+      return `${platform}:${url.hostname.toLowerCase()}${cleanPath}${search}`
+    } catch {
+      return `${platform}:${normalized.toLowerCase()}`
+    }
+  }
   return `${platform}:${normalized}`
 }
 
@@ -58,6 +71,29 @@ export function savedRoomTarget(room: { platform: string; input: string; metadat
       return metadataKey === inputKey ? savedRoomInput('youtube', metadataUrl) : input
     }
     if (isYouTubeVideoKey(metadataKey)) return input
+  }
+  if (!['douyu', 'bilibili', 'huya', 'douyin', 'twitch', 'youtube', 'direct'].includes(room.platform)) {
+    try {
+      const inUrl = new URL(/^https?:\/\//i.test(input) ? input : `https://${input}`)
+      const metaUrl = new URL(/^https?:\/\//i.test(metadataUrl) ? metadataUrl : `https://${metadataUrl}`)
+      if (inUrl.search) {
+        const metaCounts = new Map<string, number>()
+        for (const [k, v] of metaUrl.searchParams.entries()) {
+          const pair = `${k}\0${v}`
+          metaCounts.set(pair, (metaCounts.get(pair) ?? 0) + 1)
+        }
+        const inCounts = new Map<string, number>()
+        for (const [k, v] of inUrl.searchParams.entries()) {
+          const pair = `${k}\0${v}`
+          inCounts.set(pair, (inCounts.get(pair) ?? 0) + 1)
+        }
+        for (const [pair, needed] of inCounts.entries()) {
+          if ((metaCounts.get(pair) ?? 0) < needed) {
+            return input
+          }
+        }
+      }
+    } catch { /* Fall through to metadataUrl. */ }
   }
   return savedRoomInput(room.platform, metadataUrl)
 }

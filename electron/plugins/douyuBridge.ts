@@ -5,7 +5,9 @@ import type { DouyuTaskManager } from '../douyuTasks'
 import type { DouyuMessageSender } from '../../server/douyu/messageSender'
 import type { DouyuInsightsGateway } from '../../server/douyu/insightsGateway'
 import type { DouyuInsightsService } from '../../server/douyu/insightsService'
-import type { ResolveDouyuRoom } from '../../server/platforms/douyuRoom'
+import { parseDouyuRoom, validDouyuRoom, type ResolveDouyuRoom } from '../../server/platforms/douyuRoom'
+import { ERROR_TEXT } from '../../server/featureApiError'
+import type { PlatformHostRouter } from './platformHost'
 import type { ProxyConfig } from '../../server/config'
 import { safeFetch } from '../../server/safeFetch'
 import { readPlatformText } from '../../server/platformResponse'
@@ -61,6 +63,8 @@ export interface DouyuPluginBridgeDeps {
   insightsGateway?: DouyuInsightsGateway
   insights?: DouyuInsightsService
   resolveRoom: ResolveDouyuRoom
+  platformHost?: PlatformHostRouter
+  builtinPlatformsEnabled?: boolean
   fetchImpl?: typeof fetch
   /** Optional hook allowing offline E2E tests to inject deterministic Douyu responses. */
   offlineNetHandler?: (input: PluginNetRequest, signal: AbortSignal) => Promise<PluginNetResponse | null>
@@ -197,7 +201,56 @@ export class DouyuPluginBridge {
     }
   }
 
-  async resolveRoom(input: string): Promise<unknown> {
+  async resolveRoom(input: string, callerPluginId?: string): Promise<unknown> {
+    const platformHost = this.deps.platformHost
+    if (callerPluginId && platformHost?.getOwnerPluginId('douyu') === callerPluginId) {
+      throw Object.assign(
+        new Error('斗鱼平台插件不能在 resolveRoom 中重入调用 ctx.douyu.resolveRoom'),
+        { code: 'reentrant-platform-call' },
+      )
+    }
+    const builtinEnabled = this.deps.builtinPlatformsEnabled ?? platformHost?.builtinPlatformsEnabled ?? true
+    if (platformHost && (platformHost.isPluginOwned('douyu') || !builtinEnabled)) {
+      const delegated = await platformHost.resolveRoom('douyu', input, undefined, { requireExplicitMethod: true })
+      if (delegated.handled) {
+        if (!delegated.ok) {
+          return {
+            ok: false,
+            failure: {
+              code: delegated.code === 'plugin-required'
+                ? 'plugin-required'
+                : delegated.code === 'room-not-found'
+                  ? 'room-not-found'
+                  : delegated.code === 'reentrant-platform-call'
+                    ? 'reentrant-platform-call'
+                    : 'upstream-error',
+              message: delegated.message,
+              ...(delegated.code === 'plugin-required' ? { requiredPlatform: 'douyu' } : {}),
+            },
+          }
+        }
+        const roomId = validDouyuRoom(delegated.resolution.roomId)
+        if (!roomId) {
+          return { ok: false, failure: { code: 'upstream-error', message: '斗鱼平台插件返回的房间身份无效' } }
+        }
+        return {
+          ok: true,
+          identity: {
+            room: roomId,
+            inputRoom: parseDouyuRoom(input) ?? input.trim(),
+            ...(delegated.resolution.displayRoom ? { displayRoom: delegated.resolution.displayRoom } : {}),
+            ...(delegated.resolution.streamerName ? { streamerName: delegated.resolution.streamerName } : {}),
+          },
+        }
+      }
+    }
+    if (!builtinEnabled) {
+      return {
+        ok: false,
+        failure: { code: 'plugin-required', requiredPlatform: 'douyu', message: ERROR_TEXT['plugin-required'] },
+      }
+    }
+    platformHost?.recordBuiltinCall('douyu', 'resolve-room')
     return this.deps.resolveRoom(input)
   }
 

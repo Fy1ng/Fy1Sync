@@ -1,8 +1,9 @@
 import { WebSocket, type Dispatcher } from 'undici'
+import { hostAllowed } from '../config'
 import { networkContext, routeCandidates, routeUsesRemoteDns, type NetworkContext } from '../networkPolicy'
 import { checkUrl, createPinnedDispatcher, type Resolver } from '../safeFetch'
 import { createProxyDispatcher, isProxyConnectFailure, normalizeWebSocketLimits, type WebSocketLimits } from '../proxyDispatcher'
-import type { DanmakuPlatform, WebSocketLike } from './types'
+import type { DanmakuPlatform, NetworkWebSocketLike } from './types'
 import { isBilibiliDanmakuEndpoint } from './bilibiliClient'
 
 const ENDPOINTS = {
@@ -14,42 +15,91 @@ export interface NetworkSocketOptions {
   network?: NetworkContext
   resolve?: Resolver
   timeoutMs?: number
-  /** Main-produced Douyin handshake metadata. Login cookies never reach this socket. */
+  /** Main-produced Douyin handshake metadata. Login cookies never reach this socket unless plugin socket headers are opted in. */
   headers?: Record<string, string>
   /** Optional undici WebSocket frame/fragment bounds for bounded control protocols. */
   webSocket?: WebSocketLimits
+  /** Optional plugin-declared socket host allowlist (e.g. `eventsub.wss.twitch.tv`, `*.mocktv.example`). */
+  allowedHosts?: readonly string[]
+  /** When true (plugin proxied sockets), validates arbitrary non-control-char headers instead of Douyin-only headers. */
+  allowCustomHeaders?: boolean
+  /** Optional WebSocket subprotocols. */
+  protocols?: readonly string[]
 }
 
 /** Defer transport creation until the platform policy and direct DNS guard have settled. */
-export function createNetworkSocket(raw: string, platform: DanmakuPlatform, options: NetworkSocketOptions = {}): WebSocketLike {
+export function createNetworkSocket(raw: string, platform: DanmakuPlatform, options: NetworkSocketOptions = {}): NetworkWebSocketLike {
   const webSocket = normalizeWebSocketLimits(options.webSocket)
   const url = new URL(raw)
-  const expected = platform === 'bilibili' ? { hostname: url.hostname, port: url.port }
-    : platform === 'douyin' ? { hostname: url.hostname, port: '' } : ENDPOINTS[platform]
-  const douyinTarget = platform === 'douyin'
-    && /^webcast[1-9][0-9]{0,2}-ws-web-(?:lf|hl|lq)\.douyin\.com$/.test(url.hostname)
-    && url.pathname === '/webcast/im/push/v2/' && raw.length <= 32_768 && !/[\x00-\x20\x7f]/.test(raw)
-  if (!expected || url.protocol !== 'wss:' || url.hostname !== expected.hostname || url.port !== expected.port
-    || url.username || url.password || url.hash
-    || (platform === 'bilibili' ? !isBilibiliDanmakuEndpoint(raw)
-      : platform === 'douyin' ? !douyinTarget : url.pathname !== '/' || url.search)) throw new Error('弹幕连接地址不在允许范围内')
-  let headers: Record<string, string> | undefined = platform === 'bilibili' ? { Origin: 'https://live.bilibili.com' } : undefined
-  if (options.headers) {
-    if (platform !== 'douyin' || Object.keys(options.headers).length > 4) throw new Error('弹幕请求头不在允许范围内')
-    headers = {}
-    for (const [key, value] of Object.entries(options.headers)) {
-      const name = key.toLowerCase()
-      if (!['cookie', 'user-agent', 'origin', 'referer'].includes(name) || typeof value !== 'string' || value.length > 8192
-        || /[\x00-\x1f\x7f]/.test(value) || Object.hasOwn(headers, name)
-        || (name === 'origin' && value !== 'https://live.douyin.com')
-        || (name === 'referer' && value !== 'https://live.douyin.com/')
-        || (name === 'cookie' && !/^ttwid=[^;\s]{1,4096}$/.test(value))) throw new Error('弹幕请求头不在允许范围内')
-      headers[name] = value
+  const pluginHosts = options.allowedHosts
+  let expectedHostname: string
+  let allowNonStandardPorts: boolean
+  let headers: Record<string, string> | undefined
+
+  if (pluginHosts) {
+    if (
+      (url.protocol !== 'wss:' && url.protocol !== 'ws:')
+      || url.username || url.password || url.hash
+      || raw.length > 32_768
+      || /[\x00-\x20\x7f]/.test(raw)
+      || !hostAllowed(url.hostname, pluginHosts)
+    ) {
+      throw new Error('弹幕连接地址不在允许范围内')
+    }
+    expectedHostname = url.hostname.toLowerCase()
+    allowNonStandardPorts = Boolean(url.port)
+    if (options.headers) {
+      const entries = Object.entries(options.headers)
+      if (entries.length > 16) throw new Error('弹幕请求头不在允许范围内')
+      headers = {}
+      for (const [key, value] of entries) {
+        const name = key.trim().toLowerCase()
+        if (
+          !name || name.length > 128 || !/^[a-z0-9-]+$/.test(name)
+          || typeof value !== 'string' || value.length > 8192
+          || /[\x00-\x1f\x7f]/.test(value) || Object.hasOwn(headers, name)
+        ) {
+          throw new Error('弹幕请求头不在允许范围内')
+        }
+        headers[name] = value
+      }
+    }
+  } else {
+    const builtinEndpoint = platform === 'douyu'
+      ? ENDPOINTS.douyu
+      : platform === 'huya'
+        ? ENDPOINTS.huya
+        : undefined
+    const expected = platform === 'bilibili' ? { hostname: url.hostname, port: url.port }
+      : platform === 'douyin' ? { hostname: url.hostname, port: '' } : builtinEndpoint
+    const douyinTarget = platform === 'douyin'
+      && /^webcast[1-9][0-9]{0,2}-ws-web-(?:lf|hl|lq)\.douyin\.com$/.test(url.hostname)
+      && url.pathname === '/webcast/im/push/v2/' && raw.length <= 32_768 && !/[\x00-\x20\x7f]/.test(raw)
+    if (!expected || url.protocol !== 'wss:' || url.hostname !== expected.hostname || url.port !== expected.port
+      || url.username || url.password || url.hash
+      || (platform === 'bilibili' ? !isBilibiliDanmakuEndpoint(raw)
+        : platform === 'douyin' ? !douyinTarget : url.pathname !== '/' || url.search)) throw new Error('弹幕连接地址不在允许范围内')
+    expectedHostname = expected.hostname
+    allowNonStandardPorts = platform === 'douyu' || platform === 'bilibili'
+    headers = platform === 'bilibili' ? { Origin: 'https://live.bilibili.com' } : undefined
+    if (options.headers) {
+      if (platform !== 'douyin' || Object.keys(options.headers).length > 4) throw new Error('弹幕请求头不在允许范围内')
+      headers = {}
+      for (const [key, value] of Object.entries(options.headers)) {
+        const name = key.toLowerCase()
+        if (!['cookie', 'user-agent', 'origin', 'referer'].includes(name) || typeof value !== 'string' || value.length > 8192
+          || /[\x00-\x1f\x7f]/.test(value) || Object.hasOwn(headers, name)
+          || (name === 'origin' && value !== 'https://live.douyin.com')
+          || (name === 'referer' && value !== 'https://live.douyin.com/')
+          || (name === 'cookie' && !/^ttwid=[^;\s]{1,4096}$/.test(value))) throw new Error('弹幕请求头不在允许范围内')
+        headers[name] = value
+      }
     }
   }
+  const protocols = options.protocols?.filter(p => typeof p === 'string' && p.length > 0 && p.length <= 128 && !/[\x00-\x20\x7f]/.test(p))
   const network = options.network ?? networkContext(platform)
   const listeners = new Map<string, Set<(event: any) => void>>()
-  let transport: WebSocketLike | undefined
+  let transport: NetworkWebSocketLike | undefined
   let dispatcher: Dispatcher | undefined
   let stopped = false
   let opened = false
@@ -81,7 +131,7 @@ export function createNetworkSocket(raw: string, platform: DanmakuPlatform, opti
     emit('error', { message: '弹幕网络连接失败，请检查出网设置' })
     emit('close', { code: 1006, reason: '弹幕网络连接已断开', wasClean: false })
   }
-  const facade: WebSocketLike = {
+  const facade: NetworkWebSocketLike = {
     addEventListener(type, listener) {
       let entries = listeners.get(type)
       if (!entries) { entries = new Set(); listeners.set(type, entries) }
@@ -91,12 +141,12 @@ export function createNetworkSocket(raw: string, platform: DanmakuPlatform, opti
       if (stopped || !opened || !transport) throw new Error('弹幕连接尚未就绪')
       transport.send(data)
     },
-    close() {
+    close(code?: number, reason?: string) {
       if (stopped) return
       stopped = true
-      try { transport?.close() } catch { /* Transport teardown is idempotent. */ }
+      try { transport?.close(code, reason) } catch { /* Transport teardown is idempotent. */ }
       release()
-      queueMicrotask(() => emit('close', { code: 1000, reason: '', wasClean: true }))
+      queueMicrotask(() => emit('close', { code: code ?? 1000, reason: reason ?? '', wasClean: true }))
     },
     get binaryType() { return binaryType },
     set binaryType(value) {
@@ -118,8 +168,8 @@ export function createNetworkSocket(raw: string, platform: DanmakuPlatform, opti
       timer = setTimeout(fail, timeoutMs)
       // Keep fixed endpoint validation while proxy DNS belongs to the selected route.
       const target = new URL(url)
-      target.protocol = 'https:'
-      const check = await checkUrl(target.href, { enabled: true, hosts: [expected.hostname], allowNonStandardPorts: platform === 'douyu' || platform === 'bilibili',
+      target.protocol = url.protocol === 'ws:' ? 'http:' : 'https:'
+      const check = await checkUrl(target.href, { enabled: true, hosts: [expectedHostname], allowNonStandardPorts,
         maxRedirects: 0, requestTimeoutMs: timeoutMs }, options.resolve, routeUsesRemoteDns(route))
       if (stopped) return
       if (!check.ok) throw new Error('弹幕连接地址校验失败')
@@ -138,7 +188,11 @@ export function createNetworkSocket(raw: string, platform: DanmakuPlatform, opti
       const attempt = await new Promise<unknown>(resolve => {
         settleAttempt = resolve
         // Undici refuses HTTP redirects during the WebSocket handshake.
-        const socket = new WebSocket(url.href, { dispatcher, ...(headers ? { headers } : {}) }) as unknown as WebSocketLike
+        const socket = new WebSocket(url.href, {
+          dispatcher,
+          ...(headers ? { headers } : {}),
+          ...(protocols && protocols.length > 0 ? { protocols } : {}),
+        }) as unknown as NetworkWebSocketLike
         transport = socket
         socket.binaryType = binaryType
         socket.addEventListener('open', () => {

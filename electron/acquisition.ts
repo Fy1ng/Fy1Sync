@@ -22,6 +22,7 @@ import { isPostPublishQualityFallbackFailure, type BufferInput, type BufferLastR
 import { createRtmpRedirectState, type RtmpRedirectState } from './rtmpClient'
 import type { LoginManager } from './login'
 import { getYouTubeExtractionBinding, youtubeSingleRouteDigest, type YtDlpDiagnostic } from './ytdlp'
+import { getPluginStreamExtractionHandle, pluginRequiredFailure, type PlatformHostRouter } from './plugins/platformHost'
 import type { AcquisitionDiagnosticRecorder, DiagnosticAttemptSink } from './diagnosticContracts'
 import { diagnosticCode } from './diagnosticSanitizer'
 
@@ -188,8 +189,16 @@ export class Acquisition implements AcquisitionService {
     readyTimeoutMs?: number
     preferHardwareCodecs?: () => boolean
     ensureTools?: (platform: PlatformKind | null) => Promise<void>
+    platformHost?: PlatformHostRouter
+    builtinPlatformsEnabled?: boolean
   }) {
     this.fetchBilibiliAnchor = createBilibiliAnchorNameFetcher(deps.proxy, deps.fetchImpl)
+  }
+
+  private detectInputPlatform(input: string, explicit?: PlatformKind): PlatformKind | null {
+    return this.deps.platformHost
+      ? this.deps.platformHost.detectPlatform(input, explicit)
+      : detectPlatform(input, explicit)
   }
 
   async resolve(
@@ -209,7 +218,7 @@ export class Acquisition implements AcquisitionService {
     const validRetainSeconds = retainSeconds !== undefined && isValidBufferRetentionSeconds(retainSeconds)
       ? retainSeconds
       : undefined
-    const diagnostic = detectPlatform(input, platform) === 'youtube' ? this.deps.diagnostics?.begin(role) : undefined
+    const diagnostic = this.detectInputPlatform(input, platform) === 'youtube' ? this.deps.diagnostics?.begin(role) : undefined
     try {
       const result = stripInternalFailure(await this.resolveAttempt(
         input,
@@ -296,7 +305,7 @@ export class Acquisition implements AcquisitionService {
       return { ok: true, stream: structuredClone(stream) }
     }
     if (!this.deps.proxy.enabled) return refusal('远程媒体读取已关闭')
-    const detected = detectPlatform(input, platform)
+    const detected = this.detectInputPlatform(input, platform)
     if (detected !== 'youtube') this.youtubeCache.delete(role)
     const previousSlot = this.activeSlots.get(role)
     const sameSource = previousSlot?.selection.input === input && previousSlot.selection.platform === platform
@@ -3216,7 +3225,7 @@ export class Acquisition implements AcquisitionService {
     preferAdaptive = false,
     hlsOnly = false,
     confirmedRoom?: string,
-    network: NetworkContext = networkContext(detectPlatform(input, platform)),
+    network: NetworkContext = networkContext(this.detectInputPlatform(input, platform)),
     diagnostic?: DiagnosticAttemptSink,
     direct?: DirectStreamOptions,
     lineAttempt = 0,
@@ -3241,57 +3250,101 @@ export class Acquisition implements AcquisitionService {
       return { ok: false, failure: { code: 'unsupported-url', message: 'RTMP 直播流不支持自定义 HTTP 请求头' } }
     }
     const resolver = createResolverDeps(this.deps.proxy, (url) => url, this.deps.fetchImpl, network)
-    const detected = detectPlatform(input, platform)
+    const detected = this.detectInputPlatform(input, platform)
     const adaptiveExtraction = extra.youtubeAdaptive ?? !hlsOnly
     const preferLowBitrateCodec = isYouTubePreferLowBitrateEnabled(network.media)
-    const result = await resolveStream(input, {
-      ...resolver, quality, preferAdaptive, hlsOnly,
-      ...(extra.preferHighestQuality !== undefined ? { preferHighestQuality: extra.preferHighestQuality } : {}),
-      ...(extra.compactStream ? { compactStream: true } : {}),
-      ...(preferLowBitrateCodec ? { preferLowBitrateCodec: true } : {}),
-      ...(extra.preferHardwareCodecs === false ? { preferHardwareCodecs: false } : {}),
-      ...(extra.excludeVideoCodecs?.length ? { excludeVideoCodecs: extra.excludeVideoCodecs } : {}),
-      ...(extra.excludeFormatIds?.size ? { excludeFormatIds: [...extra.excludeFormatIds] } : {}),
-      ...(lineAttempt > 0 ? { lineAttempt } : {}),
-      ...(extra.disableDolby ? { disableDolby: true } : {}),
-      ...(extra.excludeFormats?.size ? { excludeFormats: extra.excludeFormats } : {}),
-      ...(extra.requiredVideoCodec ? { requiredVideoCodec: extra.requiredVideoCodec } : {}),
-      ...(extra.preferredVideoCodec ? { preferredVideoCodec: extra.preferredVideoCodec } : {}),
-      ...(extra.requiredAudioCodec ? { requiredAudioCodec: extra.requiredAudioCodec } : {}),
-      ...(extra.maxQuality !== undefined ? { maxQuality: extra.maxQuality } : {}),
-      ...(extra.excludeEndpoints?.size ? { excludeEndpoints: extra.excludeEndpoints } : {}),
-      ...(direct?.headers ? { directHeaders: direct.headers } : {}),
-      ...(direct?.label ? { directLabel: direct.label } : {}),
-      resolveDouyuRoom: this.deps.resolveDouyuRoom ?? createDouyuRoomResolver(this.deps.proxy, this.deps.fetchImpl, this.deps.dns, network).resolve,
-      ...(confirmedRoom ? (() => {
-        const cached = this.douyuIdentityCache.get(confirmedRoom)
-        return {
-          douyuRoomIdentity: {
-            room: confirmedRoom,
-            inputRoom: cached?.displayRoom ?? confirmedRoom,
-            ...(cached?.displayRoom ? { displayRoom: cached.displayRoom } : {}),
-            ...(cached?.streamerName ? { streamerName: cached.streamerName } : {}),
-          },
+    const platformHost = this.deps.platformHost
+    const builtinEnabled = this.deps.builtinPlatformsEnabled ?? platformHost?.builtinPlatformsEnabled ?? true
+
+    let result: ResolveResult
+    if (detected && detected !== 'direct' && (platformHost?.isPluginOwned(detected) || !builtinEnabled)) {
+      if (!platformHost) {
+        result = pluginRequiredFailure(detected)
+      } else {
+        const delegated = await platformHost.resolveStream(detected, {
+          input,
+          platform: detected,
+          ...(quality !== undefined ? { quality } : {}),
+          ...(preferAdaptive ? { preferAdaptive: true } : {}),
+          ...(extra.preferHighestQuality !== undefined ? { preferHighestQuality: extra.preferHighestQuality } : {}),
+          ...(extra.compactStream ? { compactStream: true } : {}),
+          ...(hlsOnly ? { hlsOnly: true } : {}),
+          ...(preferLowBitrateCodec ? { preferLowBitrateCodec: true } : {}),
+          ...(extra.preferHardwareCodecs === false ? { preferHardwareCodecs: false } : {}),
+          ...(extra.excludeVideoCodecs?.length ? { excludeVideoCodecs: [...extra.excludeVideoCodecs] } : {}),
+          ...(extra.excludeFormatIds?.size ? { excludeFormatIds: [...extra.excludeFormatIds] } : {}),
+          ...(extra.disableDolby ? { disableDolby: true } : {}),
+          ...(extra.excludeFormats?.size ? { excludeFormats: [...extra.excludeFormats] } : {}),
+          ...(extra.requiredVideoCodec ? { requiredVideoCodec: extra.requiredVideoCodec } : {}),
+          ...(extra.preferredVideoCodec ? { preferredVideoCodec: extra.preferredVideoCodec } : {}),
+          ...(extra.requiredAudioCodec ? { requiredAudioCodec: extra.requiredAudioCodec } : {}),
+          ...(extra.maxQuality !== undefined ? { maxQuality: extra.maxQuality } : {}),
+          ...(lineAttempt > 0 ? { lineAttempt } : {}),
+          ...(extra.excludeEndpoints?.size ? { excludeEndpoints: [...extra.excludeEndpoints] } : {}),
+          ...(confirmedRoom ? { confirmedRoom } : {}),
+        }, network.signal)
+        result = delegated ?? pluginRequiredFailure(detected)
+        if (result.ok && extra.youtubeMetadata?.onInfo) {
+          const handleId = getPluginStreamExtractionHandle(result.stream)
+          const record = handleId ? platformHost.getToolsBridge()?.resolveHandle(handleId) : null
+          if (record?.info !== undefined) {
+            extra.youtubeMetadata.onInfo(record.info)
+          }
         }
-      })() : {}),
-      ...(detected === 'bilibili' ? { fetchBilibiliAnchorName: (uid: string) => this.fetchBilibiliAnchor(uid, network) } : {}),
-      runYtDlp: async url => {
-        if (extra.youtubeMetadata?.info !== undefined) return extra.youtubeMetadata.info
-        const info = await (diagnostic
-          ? this.deps.runYtDlp(url, adaptiveExtraction, network, event => diagnostic.record(event))
-          : this.deps.runYtDlp(url, adaptiveExtraction, network))
-        extra.youtubeMetadata?.onInfo?.(info)
-        return info
-      },
-      douyuCookie: detected === 'douyu' ? await this.deps.logins.cookieHeader('douyu') : undefined,
-      cookieHeader: detected === 'bilibili' || detected === 'huya'
-        ? (cookiePlatform, requestUrl) => cookiePlatform === detected ? this.deps.logins.cookieHeader(cookiePlatform, requestUrl) : Promise.resolve('')
-        : undefined,
-      douyinCookieHeader: detected === 'douyin' ? requestUrl => this.deps.logins.cookieHeader('douyin', requestUrl) : undefined,
-      twitchAuthorization: detected === 'twitch' && this.deps.logins.twitchAuthorization
-        ? requestUrl => this.deps.logins.twitchAuthorization!(requestUrl)
-        : undefined,
-    }, platform)
+      }
+    } else {
+      if (detected && detected !== 'direct') {
+        platformHost?.recordBuiltinCall(detected, 'stream')
+      }
+      result = await resolveStream(input, {
+        ...resolver, quality, preferAdaptive, hlsOnly,
+        ...(extra.preferHighestQuality !== undefined ? { preferHighestQuality: extra.preferHighestQuality } : {}),
+        ...(extra.compactStream ? { compactStream: true } : {}),
+        ...(preferLowBitrateCodec ? { preferLowBitrateCodec: true } : {}),
+        ...(extra.preferHardwareCodecs === false ? { preferHardwareCodecs: false } : {}),
+        ...(extra.excludeVideoCodecs?.length ? { excludeVideoCodecs: extra.excludeVideoCodecs } : {}),
+        ...(extra.excludeFormatIds?.size ? { excludeFormatIds: [...extra.excludeFormatIds] } : {}),
+        ...(lineAttempt > 0 ? { lineAttempt } : {}),
+        ...(extra.disableDolby ? { disableDolby: true } : {}),
+        ...(extra.excludeFormats?.size ? { excludeFormats: extra.excludeFormats } : {}),
+        ...(extra.requiredVideoCodec ? { requiredVideoCodec: extra.requiredVideoCodec } : {}),
+        ...(extra.preferredVideoCodec ? { preferredVideoCodec: extra.preferredVideoCodec } : {}),
+        ...(extra.requiredAudioCodec ? { requiredAudioCodec: extra.requiredAudioCodec } : {}),
+        ...(extra.maxQuality !== undefined ? { maxQuality: extra.maxQuality } : {}),
+        ...(extra.excludeEndpoints?.size ? { excludeEndpoints: extra.excludeEndpoints } : {}),
+        ...(direct?.headers ? { directHeaders: direct.headers } : {}),
+        ...(direct?.label ? { directLabel: direct.label } : {}),
+        resolveDouyuRoom: this.deps.resolveDouyuRoom ?? createDouyuRoomResolver(this.deps.proxy, this.deps.fetchImpl, this.deps.dns, network).resolve,
+        ...(confirmedRoom ? (() => {
+          const cached = this.douyuIdentityCache.get(confirmedRoom)
+          return {
+            douyuRoomIdentity: {
+              room: confirmedRoom,
+              inputRoom: cached?.displayRoom ?? confirmedRoom,
+              ...(cached?.displayRoom ? { displayRoom: cached.displayRoom } : {}),
+              ...(cached?.streamerName ? { streamerName: cached.streamerName } : {}),
+            },
+          }
+        })() : {}),
+        ...(detected === 'bilibili' ? { fetchBilibiliAnchorName: (uid: string) => this.fetchBilibiliAnchor(uid, network) } : {}),
+        runYtDlp: async url => {
+          if (extra.youtubeMetadata?.info !== undefined) return extra.youtubeMetadata.info
+          const info = await (diagnostic
+            ? this.deps.runYtDlp(url, adaptiveExtraction, network, event => diagnostic.record(event))
+            : this.deps.runYtDlp(url, adaptiveExtraction, network))
+          extra.youtubeMetadata?.onInfo?.(info)
+          return info
+        },
+        douyuCookie: detected === 'douyu' ? await this.deps.logins.cookieHeader('douyu') : undefined,
+        cookieHeader: detected === 'bilibili' || detected === 'huya'
+          ? (cookiePlatform, requestUrl) => cookiePlatform === detected ? this.deps.logins.cookieHeader(cookiePlatform, requestUrl) : Promise.resolve('')
+          : undefined,
+        douyinCookieHeader: detected === 'douyin' ? requestUrl => this.deps.logins.cookieHeader('douyin', requestUrl) : undefined,
+        twitchAuthorization: detected === 'twitch' && this.deps.logins.twitchAuthorization
+          ? requestUrl => this.deps.logins.twitchAuthorization!(requestUrl)
+          : undefined,
+      }, platform)
+    }
     if (!result.ok) {
       const availableQualities = result.failure.availableQualities
       const sanitized = sanitizedFailure(result)

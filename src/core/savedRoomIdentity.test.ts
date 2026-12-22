@@ -44,4 +44,34 @@ describe('favorite room identities', () => {
     expect(savedRoomTarget({ platform: 'douyu', input: '6657', metadata: { url: 'https://www.douyu.com/6979222' } }))
       .toBe('https://www.douyu.com/6979222')
   })
+
+  it('preserves query parameters in canonical keys for open plugin platforms (B8)', () => {
+    const urlA = 'https://mock.example/live?id=1'
+    const urlB = 'https://mock.example/live?id=2'
+    expect(savedRoomKey('mocktv', urlA)).toBe('mocktv:mock.example/live?id=1')
+    expect(savedRoomKey('mocktv', urlB)).toBe('mocktv:mock.example/live?id=2')
+    expect(savedRoomKey('mocktv', urlA)).not.toBe(savedRoomKey('mocktv', urlB))
+    // Query parameter order normalizes cleanly without colliding distinct values.
+    expect(savedRoomKey('mocktv', 'https://mock.example/live?b=2&a=1')).toBe(savedRoomKey('mocktv', 'https://mock.example/live?a=1&b=2'))
+    // Sloppy metadata URL that drops query params must not collapse distinct query-keyed plugin rooms.
+    expect(savedRoomTarget({ platform: 'mocktv', input: urlA, metadata: { url: 'https://mock.example/live' } })).toBe(urlA)
+    expect(savedRoomCanonicalKey({ platform: 'mocktv', input: urlA, metadata: { url: 'https://mock.example/live' } }))
+      .not.toBe(savedRoomCanonicalKey({ platform: 'mocktv', input: urlB, metadata: { url: 'https://mock.example/live' } }))
+  })
+
+  it('prevents partial query parameter loss from merging distinct plugin rooms (R2-8)', () => {
+    const room1 = 'https://mock.example/live?id=1&lang=zh'
+    const room2 = 'https://mock.example/live?id=2&lang=zh'
+    const partialMetaUrl = 'https://mock.example/live?lang=zh'
+    // Metadata URL that drops `id=1`/`id=2` while keeping `lang=zh` MUST NOT replace input.
+    expect(savedRoomTarget({ platform: 'mocktv', input: room1, metadata: { url: partialMetaUrl } })).toBe(room1)
+    expect(savedRoomTarget({ platform: 'mocktv', input: room2, metadata: { url: partialMetaUrl } })).toBe(room2)
+    expect(savedRoomCanonicalKey({ platform: 'mocktv', input: room1, metadata: { url: partialMetaUrl } }))
+      .toBe('mocktv:mock.example/live?id=1&lang=zh')
+    expect(savedRoomCanonicalKey({ platform: 'mocktv', input: room2, metadata: { url: partialMetaUrl } }))
+      .toBe('mocktv:mock.example/live?id=2&lang=zh')
+    // Metadata URL that preserves all input query key-value pairs (even reordered or with extra tracking param) is allowed.
+    expect(savedRoomTarget({ platform: 'mocktv', input: room1, metadata: { url: 'https://mock.example/live?lang=zh&id=1&ref=share' } }))
+      .toBe('https://mock.example/live?lang=zh&id=1&ref=share')
+  })
 })

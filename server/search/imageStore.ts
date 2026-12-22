@@ -5,8 +5,8 @@ import { safeFetch, type Resolver } from '../safeFetch'
 import { isAppOrigin } from '../../electron/security'
 import type { LiveSearchPlatform } from './types'
 
-/** Image proxy covers live search platforms plus Douyin following preview avatars. */
-export type ImageProxyPlatform = LiveSearchPlatform | 'douyin'
+/** Image proxy covers live search platforms, Douyin following avatars, and dynamic plugin platforms. */
+export type ImageProxyPlatform = LiveSearchPlatform | 'douyin' | (string & {})
 
 const TOKEN_RE = /^[a-f0-9]{32}$/
 const MAX_TOKENS = 2000
@@ -16,7 +16,7 @@ const MAX_CACHE_TOTAL_BYTES = 24 * 1024 * 1024
 const IMAGE_TIMEOUT_MS = 10_000
 const DEFAULT_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36'
 
-const IMAGE_HOSTS: Record<ImageProxyPlatform, readonly string[]> = {
+const IMAGE_HOSTS: Record<string, readonly string[]> = {
   douyu: ['*.douyucdn.cn', '*.douyucdn2.cn'],
   huya: ['*.msstatic.com', '*.huya.com'],
   bilibili: ['*.hdslb.com'],
@@ -25,7 +25,7 @@ const IMAGE_HOSTS: Record<ImageProxyPlatform, readonly string[]> = {
   youtube: ['i.ytimg.com', 'yt3.ggpht.com', 'yt3.googleusercontent.com'],
 }
 
-const PLATFORM_REFERER: Partial<Record<ImageProxyPlatform, string>> = {
+const PLATFORM_REFERER: Record<string, string | undefined> = {
   douyu: 'https://www.douyu.com/',
   huya: 'https://www.huya.com/',
   bilibili: 'https://live.bilibili.com/',
@@ -43,20 +43,34 @@ const ALLOWED_TYPES = new Set([
 type TokenRecord = { platform: ImageProxyPlatform; url: string }
 type CachedImage = { bytes: Uint8Array<ArrayBuffer>; type: string }
 
+export interface PlatformImageMediaPolicy {
+  readonly mediaHosts: readonly string[]
+  readonly referer?: string
+}
+
 export interface SearchImageStoreOptions {
   fetchImpl?: typeof fetch
   resolve?: Resolver
   networkFor?: (platform: ImageProxyPlatform) => NetworkContext
+  platformPolicy?: (platform: ImageProxyPlatform) => PlatformImageMediaPolicy | null | undefined
 }
 
-export function normalizeSearchImageUrl(raw: unknown, platform: ImageProxyPlatform): string | null {
+export function normalizeSearchImageUrl(
+  raw: unknown,
+  platform: ImageProxyPlatform,
+  extraHosts?: readonly string[],
+): string | null {
   if (typeof raw !== 'string') return null
   const trimmed = raw.replace(/[\x00-\x1f\x7f-\x9f]/g, '').trim()
   if (!trimmed || trimmed.length > 2048) return null
+  const allowedHosts = extraHosts?.length
+    ? [...new Set([...(IMAGE_HOSTS[platform] ?? []), ...extraHosts])]
+    : (IMAGE_HOSTS[platform] ?? [])
+  if (allowedHosts.length === 0) return null
   try {
     const url = new URL(trimmed.startsWith('//') ? `https:${trimmed}` : trimmed)
     if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password || url.port) return null
-    if (!hostAllowed(url.hostname, IMAGE_HOSTS[platform])) return null
+    if (!hostAllowed(url.hostname, allowedHosts)) return null
     url.protocol = 'https:'
     return url.href
   } catch {
@@ -136,12 +150,37 @@ export class SearchImageStore {
   private readonly tokens = new Map<string, TokenRecord>()
   private readonly cache = new Map<string, CachedImage>()
   private readonly inflight = new Map<string, Promise<CachedImage | null>>()
+  private readonly dynamicPolicies = new Map<string, PlatformImageMediaPolicy>()
   private cachedBytes = 0
 
   constructor(private readonly options: SearchImageStoreOptions = {}) {}
 
+  setPlatformMediaPolicy(platform: ImageProxyPlatform, policy: PlatformImageMediaPolicy | null): void {
+    if (!policy || policy.mediaHosts.length === 0) {
+      this.dynamicPolicies.delete(platform)
+      return
+    }
+    this.dynamicPolicies.set(platform, {
+      mediaHosts: [...policy.mediaHosts],
+      ...(policy.referer ? { referer: policy.referer } : {}),
+    })
+  }
+
+  private resolvePolicy(platform: ImageProxyPlatform): PlatformImageMediaPolicy | null {
+    const fromOption = this.options.platformPolicy?.(platform)
+    const fromDynamic = this.dynamicPolicies.get(platform)
+    if (fromOption && fromDynamic) {
+      return {
+        mediaHosts: [...new Set([...fromOption.mediaHosts, ...fromDynamic.mediaHosts])],
+        referer: fromOption.referer ?? fromDynamic.referer,
+      }
+    }
+    return fromOption ?? fromDynamic ?? null
+  }
+
   register(platform: ImageProxyPlatform, rawUrl: unknown): string | null {
-    const normalized = normalizeSearchImageUrl(rawUrl, platform)
+    const policy = this.resolvePolicy(platform)
+    const normalized = normalizeSearchImageUrl(rawUrl, platform, policy?.mediaHosts)
     if (!normalized) return null
     const token = createHash('sha256').update(`${platform}\0${normalized}`).digest('hex').slice(0, 32)
     if (this.tokens.has(token)) {
@@ -247,7 +286,7 @@ export class SearchImageStore {
 
     const work = (async (): Promise<CachedImage | null> => {
       const timeout = AbortSignal.timeout(IMAGE_TIMEOUT_MS)
-      const referer = PLATFORM_REFERER[target.platform]
+      const referer = this.resolvePolicy(target.platform)?.referer ?? PLATFORM_REFERER[target.platform]
       const hostname = new URL(target.url).hostname
       try {
         const { response } = await safeFetch(target.url, {

@@ -4,6 +4,7 @@ import { isRtmpScheme } from '../src/core/rtmpUrl'
 import type { RoomPlatform } from '../src/core/sourceDanmaku'
 import { sanitizeDisplayRoom, sanitizeStreamerName } from '../src/core/streamerName'
 import type { MediaDescriptor, PlatformId, SourceRole } from '../src/core/types'
+import { isValidPlatformKind } from '../server/platforms/types'
 import type { LoginPlatform } from './cookies'
 
 const LOGIN_PLATFORMS = new Set<string>(['douyu', 'youtube', 'twitch', 'bilibili', 'huya', 'douyin'])
@@ -134,6 +135,14 @@ const PLATFORMS = new Set<string>(['youtube', 'twitch', 'douyu', 'bilibili', 'hu
 const SLOT_STATUSES = new Set<string>(['empty', 'loading', 'ready', 'error'])
 const MEDIA_KINDS = new Set<string>(['hls', 'progressive', 'file', 'test'])
 
+function isAllowedRoomPlatform(value: unknown): value is RoomPlatform {
+  return typeof value === 'string' && (ROOM_PLATFORMS.has(value) || (isValidPlatformKind(value) && value !== 'direct'))
+}
+
+function isAllowedWorkspacePlatform(value: unknown): value is PlatformId {
+  return typeof value === 'string' && (PLATFORMS.has(value) || isValidPlatformKind(value))
+}
+
 function plainObject(raw: unknown): raw is Record<string, unknown> {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false
   const proto = Object.getPrototypeOf(raw)
@@ -222,7 +231,7 @@ export function readWorkspacePlayerAction(raw: unknown): WorkspacePlayerAction |
     if (!isRole(role) || input === null || !input.trim()) return null
     const trimmed = input.trim()
     if (isRtmpScheme(trimmed) && (/[\x00-\x1f\x7f]/.test(input) || hasExplicitDirectHeaders(rawDirect))) return null
-    if (platform !== undefined && (typeof platform !== 'string' || !ROOM_PLATFORMS.has(platform))) return null
+    if (platform !== undefined && !isAllowedRoomPlatform(platform)) return null
     const direct = validateDirectOptions(rawDirect)
     if (direct === null) return null
     return {
@@ -255,7 +264,7 @@ function readDescriptor(raw: unknown): MediaDescriptor | null | undefined {
   const rawDisplayRoom = own(raw, 'displayRoom')
   if (typeof kind !== 'string' || !MEDIA_KINDS.has(kind) || url === null || input === null || label === null) return undefined
   if (typeof loop !== 'boolean' || typeof viaProxy !== 'boolean') return undefined
-  if (platform !== undefined && (typeof platform !== 'string' || !PLATFORMS.has(platform))) return undefined
+  if (platform !== undefined && !isAllowedWorkspacePlatform(platform)) return undefined
   if (sourceRoom !== undefined && boundedString(sourceRoom, 160, true) === null) return undefined
   if (sourceChannel !== undefined && boundedString(sourceChannel, 160, true) === null) return undefined
   if (sourceQuality !== undefined && boundedString(sourceQuality, 64, true) === null) return undefined
@@ -301,7 +310,7 @@ function readProblem(raw: unknown): WorkspaceRoleProblem | null | undefined {
   if (code !== undefined && boundedString(code, 120, true) === null) return undefined
   if (reason !== undefined && boundedString(reason, 120, true) === null) return undefined
   if (stage !== undefined && boundedString(stage, 120, true) === null) return undefined
-  if (platform !== undefined && (typeof platform !== 'string' || !PLATFORMS.has(platform))) return undefined
+  if (platform !== undefined && !isAllowedWorkspacePlatform(platform)) return undefined
   if (tool !== undefined && boundedString(tool, 120, true) === null) return undefined
   if (ok !== undefined && ok !== false) return undefined
   if (detail !== undefined && !plainObject(detail)) return undefined

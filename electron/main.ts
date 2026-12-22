@@ -90,8 +90,14 @@ import { readHuyaOnTvPanel } from '../server/platforms/huyaOnTv'
 import type { DouyuGiftCatalog } from '../server/douyu/catalogReader'
 import type { DouyuMessageInput, DouyuRuntimeState, DouyuTaskStorage } from '../server/douyu/types'
 import { DouyuPluginBridge } from './plugins/douyuBridge'
+import { PluginAuthBridge, type PluginAuthOfflineHandler } from './plugins/authBridge'
+import { PluginNetworkBridge, type PluginOfflineNetHandler, type PluginOfflineStreamHandler } from './plugins/networkBridge'
+import { PluginSocketBridge, type PluginOfflineSocketHandler } from './plugins/socketBridge'
+import { PluginToolsBridge, type PluginOfflineYtDlpHandler } from './plugins/toolsBridge'
+import { PlatformHostRouter } from './plugins/platformHost'
 import { PluginManager, PluginManagerError, type PluginInstallTargetExpectation } from './plugins/pluginManager'
 import { createPluginHandlers } from './plugins/pluginHandlers'
+import { createRoomMetadataCollector } from '../server/platforms/roomMetadata'
 import {
   ensureWindowsFyFileAssociation,
   extractPluginPackagePathsFromArgv,
@@ -955,6 +961,19 @@ async function start(): Promise<void> {
     }
   }
   let platformRooms: ReturnType<typeof registerPlatformRoomFeatures> | undefined
+  let pluginManager: PluginManager | undefined
+  let pluginToolsBridge: PluginToolsBridge | undefined
+  let pluginTransportFixtureInstalled = false
+  const builtinPlatformsEnabled = process.env.STREAM_SYNC_DISABLE_BUILTIN_PLATFORMS !== '1'
+  const pluginAuthBridge = new PluginAuthBridge({
+    logins,
+    douyuAccounts,
+    emitHostEvent: (topic, data) => pluginManager?.emitHostEvent(topic, data),
+  })
+  const notifyPluginAuthChanged = (platform: string) => {
+    pluginToolsBridge?.invalidateAuth(platform)
+    pluginAuthBridge.notifyAuthChanged(platform)
+  }
   let bilibiliLoginGeneration = 0
   const refreshBilibili = () => {
     bilibiliLoginGeneration++
@@ -969,32 +988,32 @@ async function start(): Promise<void> {
       if (platform === 'douyin') {
         douyinMessages.invalidate()
         try { return await logins.login(platform) }
-        finally { douyinMessages.invalidate(); backend?.following.invalidate('douyin'); relay.refreshPlatform('douyin') }
+        finally { douyinMessages.invalidate(); backend?.following.invalidate('douyin'); relay.refreshPlatform('douyin'); notifyPluginAuthChanged('douyin') }
       }
       if (platform === 'bilibili') {
         refreshBilibili()
-        try { return await logins.login(platform) } finally { refreshBilibili(); backend?.following.invalidate('bilibili') }
+        try { return await logins.login(platform) } finally { refreshBilibili(); backend?.following.invalidate('bilibili'); notifyPluginAuthChanged('bilibili') }
       }
       if (platform === 'huya') {
         huyaMessages.invalidate()
-        try { return await logins.login(platform) } finally { huyaMessages.invalidate(); backend?.following.invalidate('huya'); relay.refreshPlatform('huya') }
+        try { return await logins.login(platform) } finally { huyaMessages.invalidate(); backend?.following.invalidate('huya'); relay.refreshPlatform('huya'); notifyPluginAuthChanged('huya') }
       }
-      try { return await logins.login(platform) } finally { backend?.following.invalidate(platform) }
+      try { return await logins.login(platform) } finally { backend?.following.invalidate(platform); notifyPluginAuthChanged(platform) }
     },
     async logout(platform: LoginPlatform) {
       backend?.following.invalidate(platform)
       if (platform === 'douyu') return douyuAccounts ? douyuAccounts.logoutActive() : Promise.reject(new DouyuAccountError('storage-failed'))
-      if (platform === 'douyin') { douyinMessages.invalidate(); try { await logins.logout(platform) } finally { douyinMessages.invalidate(); backend?.following.invalidate('douyin'); relay.refreshPlatform('douyin') } return }
+      if (platform === 'douyin') { douyinMessages.invalidate(); try { await logins.logout(platform) } finally { douyinMessages.invalidate(); backend?.following.invalidate('douyin'); relay.refreshPlatform('douyin'); notifyPluginAuthChanged('douyin') } return }
       if (platform === 'bilibili') {
         refreshBilibili()
-        try { return await logins.logout(platform) } finally { refreshBilibili(); backend?.following.invalidate('bilibili') }
+        try { return await logins.logout(platform) } finally { refreshBilibili(); backend?.following.invalidate('bilibili'); notifyPluginAuthChanged('bilibili') }
       }
       if (platform === 'huya') {
         huyaMessages.invalidate()
-        try { await logins.logout(platform) } finally { huyaMessages.invalidate(); backend?.following.invalidate('huya'); relay.refreshPlatform('huya') }
+        try { await logins.logout(platform) } finally { huyaMessages.invalidate(); backend?.following.invalidate('huya'); relay.refreshPlatform('huya'); notifyPluginAuthChanged('huya') }
         return
       }
-      try { return await logins.logout(platform) } finally { backend?.following.invalidate(platform) }
+      try { return await logins.logout(platform) } finally { backend?.following.invalidate(platform); notifyPluginAuthChanged(platform) }
     },
     async loginStatus() {
       const status = await logins.loginStatus()
@@ -1043,6 +1062,7 @@ async function start(): Promise<void> {
         if (platform === 'huya' || platform === 'douyin') relay.refreshPlatform(platform)
         if (platform === 'bilibili') refreshBilibili()
         backend?.following.invalidate(platform)
+        notifyPluginAuthChanged(platform)
       }
     },
   })
@@ -1073,6 +1093,26 @@ async function start(): Promise<void> {
     directIpv4: youtubeDirectIpv4,
     systemCa: ytdlpSystemCa,
     diagnostic: e2e ? event => { youtubeDiagnostics.push(event); if (youtubeDiagnostics.length > 100) youtubeDiagnostics.shift() } : undefined,
+  })
+  pluginToolsBridge = new PluginToolsBridge({
+    runYtDlp: (url, adaptive, context) => ytdlp.resolve(url, adaptive, context),
+    network: platform => network.mediaContext(platform),
+    authBridge: pluginAuthBridge,
+  })
+  const pluginNetworkBridge = new PluginNetworkBridge({
+    proxy,
+    authBridge: pluginAuthBridge,
+    network: platform => network.context(platform),
+    mediaNetwork: platform => network.mediaContext(platform),
+  })
+  const pluginSocketBridge = new PluginSocketBridge({
+    authBridge: pluginAuthBridge,
+    network: platform => network.context(platform),
+  })
+  const platformHost = new PlatformHostRouter({
+    builtinPlatformsEnabled,
+    networkBridge: pluginNetworkBridge,
+    toolsBridge: pluginToolsBridge,
   })
   const bufferDiagnostics: unknown[] = []
   const trackStats = () => ({ segments: 0, bytes: 0, firstSq: null as number | null, lastSq: null as number | null, gaps: 0, repeated: 0, maxHeadLag: 0 })
@@ -1145,7 +1185,7 @@ async function start(): Promise<void> {
     }
     return globalThis.fetch(input, init)
   }, offlineE2e ? async () => ['8.8.8.8'] : undefined)
-  const acquisition = new Acquisition({ buffer, logins: playbackLogins, diagnostics,
+  const acquisition = new Acquisition({ buffer, logins: playbackLogins, diagnostics, platformHost, builtinPlatformsEnabled,
     runYtDlp: (url, adaptive, context, diagnostic) => ytdlp.resolve(url, adaptive, context, diagnostic), network: platform => network.mediaContext(platform),
     mediaInput: (url, headers, context, access) => gateway.register(url, headers, context, access), proxy, resolveDouyuRoom: offlineE2e ? roomResolver.resolve : undefined,
     preferHardwareCodecs: () => {
@@ -1155,7 +1195,9 @@ async function start(): Promise<void> {
         && effectiveDecoderPreferenceState(decoderPreferences.get(), startupDisabled).effectiveMode !== 'software'
     },
     ensureTools: async (platform) => {
-      if (offlineE2e) throw new Error('默认离线测试禁止真实平台取流')
+      if (offlineE2e && !(pluginTransportFixtureInstalled && platform && platformHost.isPluginOwned(platform))) {
+        throw new Error('默认离线测试禁止真实平台取流')
+      }
       await locateTool('ffmpeg', toolSettings, process.env, toolContext)
       await locateTool('ffprobe', toolSettings, process.env, toolContext)
       if (platform === 'youtube') await locateTool('yt-dlp', toolSettings, process.env, toolContext)
@@ -1164,7 +1206,7 @@ async function start(): Promise<void> {
   // Offline E2E drives events through the real IPC subscriptions, without a live room.
   const resolveHuyaRoom = huyaWiring.resolveHuyaRoom
   const bilibiliCookieHeader = (url: string) => logins.loginInProgress('bilibili') ? Promise.resolve('') : playbackLogins.cookieHeader('bilibili', url)
-  const relay = new DanmakuRelay({ huya: huyaWiring.relayHuyaDeps,
+  const relay = new DanmakuRelay({ platformHost, huya: huyaWiring.relayHuyaDeps,
     bilibili: {
       cookieHeader: bilibiliCookieHeader,
       createSocket: url => bilibiliSendFixture?.enabled ? bilibiliSendFixture.socket() : createNetworkSocket(url, 'bilibili', { network: network.context('bilibili') }),
@@ -1223,9 +1265,16 @@ async function start(): Promise<void> {
       return structuredClone(fixture)
     },
   } : undefined
+  const pluginAwareRoomMetadataCollector = createRoomMetadataCollector({
+    proxy,
+    userDataDir,
+    resolveRoom: roomResolver.resolve,
+    platformHost,
+  })
   backend = createBackendRuntime({
     userDataDir, bundledLogoDir, proxy, acquisition, relay, danmaku: danmakuFeatures, accounts: douyuAccounts, tasks: douyuTasks,
     sender: douyuMessageSender, resolveRoom: roomResolver.resolve, activityPreferences, ...backendConfig,
+    platformHost,
     maxExtraStreams: preferences.extraStreamLimit,
     gatewayCoordinator: douyuGatewayCoordinator, networkRuntimePath, watchEnabled: !offlineE2e,
     onboardingBootstrap,
@@ -1234,7 +1283,10 @@ async function start(): Promise<void> {
     openDouyuLotteryExternal: offlineE2e ? async url => {
       if (offlineLottery && douyuLotteryOpened.length < 32) douyuLotteryOpened.push(url)
     } : undefined,
-    roomMetadataCollector: offlineE2e ? async room => {
+    roomMetadataCollector: offlineE2e ? async (room, signal) => {
+      if (platformHost.isPluginOwned(room.platform)) {
+        return pluginAwareRoomMetadataCollector(room, signal)
+      }
       const fixture = savedRoomFixtures.get(room.input)
       if (!fixture) throw new Error('Offline metadata fixture unavailable')
       return { ...structuredClone(fixture), collectedAt: Date.now() }
@@ -1519,6 +1571,7 @@ async function start(): Promise<void> {
   }))
   if (backend) platformRooms = registerPlatformRoomFeatures({
     api: backend.api, relay, proxy, source: role => acquisition.describe(role), enabled: !offlineE2e,
+    platformHost,
     network: platform => network.context(platform),
     openExternal: async url => { if (!offlineE2e) await shell.openExternal(url) },
     bilibiliCookieHeader,
@@ -1591,7 +1644,6 @@ async function start(): Promise<void> {
       crashLogger.info('user-application-restart-requested', { reason: 'decoder-preferences' })
     },
   }))
-  let pluginManager: PluginManager | undefined
   const douyuPluginBridge = new DouyuPluginBridge({
     userDataDir,
     proxy,
@@ -1601,6 +1653,8 @@ async function start(): Promise<void> {
     insightsGateway: backend.insightsGateway,
     insights: backend.insights,
     resolveRoom: roomResolver.resolve,
+    platformHost,
+    builtinPlatformsEnabled,
     emitHostEvent: (topic, data) => pluginManager?.emitHostEvent(topic, data),
     ...(offlineE2e ? {
       offlineNetHandler: async (input, signal) => {
@@ -1805,12 +1859,19 @@ async function start(): Promise<void> {
       },
     } : {}),
   })
+  pluginNetworkBridge.setDouyuBridge(douyuPluginBridge)
   pluginManager = new PluginManager({
     userDataDir,
     workerEntryPath: join(__dirname, 'plugin-worker.cjs'),
     safeMode: initialPluginSafeMode,
     safeModeReason: initialPluginSafeMode ? '已通过 --safe-mode 参数启动插件安全模式' : undefined,
+    builtinPlatformsEnabled,
+    platformHost,
     douyuBridge: douyuPluginBridge,
+    networkBridge: pluginNetworkBridge,
+    socketBridge: pluginSocketBridge,
+    authBridge: pluginAuthBridge,
+    toolsBridge: pluginToolsBridge,
     onStateChanged: snapshot => features.publish({ topic: 'plugins-state', data: snapshot }),
     onPluginEvent: event => features.publish({ topic: 'plugin-event', data: event }),
     ...(testDiagnostics.enabled ? {
@@ -1979,13 +2040,15 @@ async function start(): Promise<void> {
       }
       return { restarting: true }
     },
+    getPlatformCatalog: () => platformHost.getPlatformCatalog(),
+    classifyMediaInput: input => platformHost.classifyMediaInput(input),
   }))
   void pluginManager.start()
   promoteNextQueuedPluginFile()
   const service = createDesktopService({
     dataDir: process.env.STREAM_SYNC_DATA_DIR || userDataDir, proxy, relay, resolveDouyuRoom: roomResolver.resolve, resolveHuyaRoom,
     registerMedia: (url, access, headers) => media.register(url, headers, undefined, access), acquisition, decoderPreferences: effectiveDecoderPreferences, hardwareAcceleration, networkPreferences: preferences, tools, diagnostics, douyuAccounts, douyuTasks,
-    features, douyinMessages, huyaMessages, bilibiliMessages,
+    features, douyinMessages, huyaMessages, bilibiliMessages, platformHost, builtinPlatformsEnabled,
   })
   session.defaultSession.setPermissionRequestHandler((contents, permission, callback, details) => {
     callback(allowsAppPermission(permission, {
@@ -2015,7 +2078,7 @@ async function start(): Promise<void> {
       else if (url.pathname.startsWith('/plugins/')) response = pluginManager?.handleAssetRequest(request) ?? new Response(null, { status: 404 })
       else if (url.pathname.startsWith('/team-logo/')) response = teamLogoResponse(request, userDataDir, bundledLogoDir)
       else if (url.pathname.startsWith('/room-image/')) response = backend?.roomImages.response(request) ?? new Response(null, { status: 404 })
-      else if (url.pathname.startsWith('/search-image/')) response = offlineE2e ? new Response(null, { status: 404 }) : await (backend?.searchImages.response(request) ?? new Response(null, { status: 404 }))
+      else if (url.pathname.startsWith('/search-image/')) response = (offlineE2e && !pluginTransportFixtureInstalled) ? new Response(null, { status: 404 }) : await (backend?.searchImages.response(request) ?? new Response(null, { status: 404 }))
       else if (url.pathname === '/bilibili-emote') response = offlineE2e ? new Response(null, { status: 404 }) : await bilibiliEmoteResponse(request)
       else if (url.pathname === '/gift-icon') response = await giftIcons.response(request)
       else if (['/pip', '/pip/', '/start', '/start/', '/player', '/player/', SECONDARY_POPOUT_PATH, `${SECONDARY_POPOUT_PATH}/`, CHAT_POPOUT_PATH, `${CHAT_POPOUT_PATH}/`].includes(url.pathname)
@@ -2166,6 +2229,7 @@ async function start(): Promise<void> {
       void backend?.capture.releaseSender(id).catch(() => {})
     },
     onMainRoomChanged: room => platformRooms?.select(room),
+    platformHost,
     resolveBilibiliRoom: async room => {
       if (bilibiliSendFixture?.enabled) return bilibiliSendFixture.resolveRoomNumber(room)
       if (offlineE2e) throw new Error('默认离线测试禁止真实哔哩哔哩房间查询')
@@ -2733,6 +2797,24 @@ async function start(): Promise<void> {
       ...(options?.lowLatency !== undefined ? { lowLatency: options.lowLatency } : {}),
     })),
     bufferWaiterCount: () => buffer.activeWaiterCount(),
+    ...(!app.isPackaged ? {
+      setPlatformTransportFixture(fixture: {
+        net?: PluginOfflineNetHandler
+        stream?: PluginOfflineStreamHandler
+        socket?: PluginOfflineSocketHandler
+        ytdlp?: PluginOfflineYtDlpHandler
+        auth?: PluginAuthOfflineHandler
+      } | null) {
+        pluginTransportFixtureInstalled = Boolean(fixture)
+        pluginNetworkBridge.setOfflineHandlers({ net: fixture?.net, stream: fixture?.stream })
+        pluginSocketBridge.setOfflineHandler(fixture?.socket)
+        pluginToolsBridge?.setOfflineHandler(fixture?.ytdlp)
+        pluginAuthBridge.setOfflineHandler(fixture?.auth)
+      },
+      getPlatformInvocationStats: () => platformHost.getInvocationStats(),
+      resetPlatformInvocationStats: () => platformHost.resetInvocationStats(),
+      getPlatformCatalog: () => platformHost.getPlatformCatalog(),
+    } : {}),
   }))
   const index = join(clientDir, 'index.html')
   if (process.env.STREAM_SYNC_DEV === '1') {

@@ -3,7 +3,9 @@ import type { Acquisition } from './acquisition'
 import type { BufferState } from './bufferManager'
 import { isExtraStreamId, isStreamId, type StreamId } from './streamIdentity'
 import { detectPlatform, type PlatformKind, type ResolvedStream, type ResolveResult } from '../server/platforms'
-import { parseExcludeVideoCodecs, type YouTubeLowBitrateCodec } from '../server/platforms/types'
+import { BUILTIN_PLATFORM_KINDS, parseExcludeVideoCodecs, type YouTubeLowBitrateCodec } from '../server/platforms/types'
+import { isValidPluginPlatformId } from '../packages/plugin-sdk'
+import type { PlatformHostRouter } from './plugins/platformHost'
 import { sanitizedFailure } from '../server/api'
 import { classifyNetworkFailure } from '../server/networkFailure'
 import { hasExplicitDirectHeaders, validateDirectOptions, type DirectStreamOptions } from '../src/core/directStream'
@@ -76,16 +78,18 @@ export class StreamSessions {
   private readonly listeners = new Set<(value: StreamSessionsSnapshot) => void>()
   private readonly release: () => void
   private readonly progressCoalesceMs: number
+  private readonly platformHost?: PlatformHostRouter
   private progressTimer: ReturnType<typeof setTimeout> | null = null
   private disposed = false
   constructor(
     private readonly acquisition: AcquisitionPort,
     private readonly streamLimit: number | (() => number) = 16,
     private readonly id: () => string = () => `stream-${randomUUID().replaceAll('-', '')}`,
-    options: { progressCoalesceMs?: number } = {},
+    options: { progressCoalesceMs?: number; platformHost?: PlatformHostRouter } = {},
   ) {
     if (!Number.isSafeInteger(this.maxExtraStreams()) || this.maxExtraStreams() < 0) throw new StreamSessionError('invalid-arguments')
     this.progressCoalesceMs = Math.max(0, Math.floor(options.progressCoalesceMs ?? STREAM_PROGRESS_COALESCE_MS))
+    this.platformHost = options.platformHost
     this.release = acquisition.subscribe(state => {
       const session = this.sessions.get(state.role)
       if (!session) return
@@ -149,7 +153,7 @@ export class StreamSessions {
   refreshLimits(): void { if (!this.disposed) this.publish() }
   async open(raw: OpenStreamInput): Promise<StreamSessionView> {
     this.alive()
-    const input = readOpenStream(raw)
+    const input = readOpenStream(raw, this.platformHost ? { platformHost: this.platformHost } : undefined)
     const limit = this.maxExtraStreams()
     if (limit > 0 && this.sessions.size >= limit) throw new StreamSessionError('stream-limit')
     const id = this.id()
@@ -368,12 +372,20 @@ function mergeExcludeVideoCodecs(
   return ordered
 }
 
-export function readOpenStream(raw: unknown): OpenStreamInput {
+export function readOpenStream(
+  raw: unknown,
+  options?: { readonly platformHost?: PlatformHostRouter; readonly allowOpenPlatform?: boolean },
+): OpenStreamInput {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new StreamSessionError('invalid-arguments')
   const value = raw as Record<string, unknown>
+  const platformValid = value.platform === undefined
+    || (typeof value.platform === 'string' && (
+      BUILTIN_PLATFORM_KINDS.has(value.platform)
+      || (isValidPluginPlatformId(value.platform) && (options?.allowOpenPlatform === true || options?.platformHost?.hasPlatform(value.platform) === true))
+    ))
   if (Object.keys(value).some(k => !['input', 'platform', 'quality', 'preferAdaptive', 'preferHighestQuality', 'compactStream', 'retainSeconds', 'direct', 'excludeVideoCodecs'].includes(k))
     || typeof value.input !== 'string' || !value.input.trim() || value.input.length > MAX_MEDIA_INPUT_LENGTH
-    || (value.platform !== undefined && !['youtube', 'twitch', 'douyu', 'bilibili', 'huya', 'douyin', 'direct'].includes(String(value.platform)))
+    || !platformValid
     || (value.quality !== undefined && (typeof value.quality !== 'string' || !value.quality || value.quality.length > 128))
     || (value.preferAdaptive !== undefined && typeof value.preferAdaptive !== 'boolean')
     || (value.preferHighestQuality !== undefined && typeof value.preferHighestQuality !== 'boolean')
@@ -388,7 +400,7 @@ export function readOpenStream(raw: unknown): OpenStreamInput {
   const direct = validateDirectOptions(value.direct)
   if (direct === null) throw new StreamSessionError('invalid-arguments')
   const platform = value.platform as PlatformKind | undefined
-  if (direct && detectPlatform(trimmed, platform) !== 'direct') throw new StreamSessionError('invalid-arguments')
+  if (direct && detectPlatform(trimmed, platform, options?.platformHost) !== 'direct') throw new StreamSessionError('invalid-arguments')
   return { input: trimmed, ...(platform ? { platform } : {}),
     ...(value.quality ? { quality: value.quality as string } : {}),
     ...(value.preferAdaptive !== undefined ? { preferAdaptive: value.preferAdaptive as boolean } : {}),

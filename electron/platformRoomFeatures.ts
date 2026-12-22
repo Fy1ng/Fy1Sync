@@ -14,6 +14,7 @@ import { DOUYIN_LOTTERY_POLL_MS, douyinLotteryId, douyinLotteryRemaining, type D
 import { buildYouTubeWatchEvidence } from '../src/core/youtubeWatchEvidence'
 import { createTwitchProgressSnapshot } from '../src/core/twitchProgress'
 import type { SourceRole } from '../src/core/types'
+import type { PlatformHostRouter } from './plugins/platformHost'
 
 interface PlatformRoomOptions {
   api: FeatureApi
@@ -25,6 +26,7 @@ interface PlatformRoomOptions {
   bilibiliCookieHeader: BilibiliCookieHeader
   bilibiliAccount: () => Promise<string | null>
   enabled: boolean
+  platformHost?: PlatformHostRouter
 }
 
 export function registerPlatformRoomFeatures(options: PlatformRoomOptions) {
@@ -65,6 +67,10 @@ export function registerPlatformRoomFeatures(options: PlatformRoomOptions) {
     readBilibiliLottery: async (args, context) => {
       const source = sourceRoom(args.slot, 'bilibili')
       if (source.sourceRoom !== args.input) throw new FeatureApiError('room-changed')
+      if (options.platformHost && (options.platformHost.isPluginOwned('bilibili') || !options.platformHost.builtinPlatformsEnabled)) {
+        const delegated = await options.platformHost.handleRoomFeature('bilibili', 'readBilibiliLottery', args, selectedLifetime.signal)
+        if (delegated.handled) return delegated.value as Awaited<ReturnType<typeof lotteryHandlers.readBilibiliLottery>>
+      }
       const result = await lotteryHandlers.readBilibiliLottery(args, context)
       if (sourceRoom(args.slot, 'bilibili').sourceRoom !== args.input || (result.room && result.room !== args.input)) throw new FeatureApiError('room-changed')
       return result
@@ -83,6 +89,10 @@ export function registerPlatformRoomFeatures(options: PlatformRoomOptions) {
       const target = bilibiliRoom(room).slice(9)
       if (!options.enabled) throw new FeatureApiError('not-available')
       const signal = AbortSignal.any([selectedLifetime.signal, bilibiliLoginLifetime.signal])
+      if (options.platformHost && (options.platformHost.isPluginOwned('bilibili') || !options.platformHost.builtinPlatformsEnabled)) {
+        const delegated = await options.platformHost.handleRoomFeature('bilibili', 'getBilibiliWatchEvidence', { room: target }, signal)
+        if (delegated.handled) return delegated.value as ReturnType<typeof bilibiliWatchEvidenceStatus>
+      }
       const [identity, account] = await Promise.all([readBilibiliRoomIdentity(target, signal), options.bilibiliAccount()])
       signal.throwIfAborted()
       if (identity.room !== target) throw new FeatureApiError('room-changed')
@@ -92,6 +102,10 @@ export function registerPlatformRoomFeatures(options: PlatformRoomOptions) {
       const target = bilibiliRoom(room).slice(9)
       if (!options.enabled) throw new FeatureApiError('not-available')
       const signal = AbortSignal.any([selectedLifetime.signal, bilibiliLoginLifetime.signal])
+      if (options.platformHost && (options.platformHost.isPluginOwned('bilibili') || !options.platformHost.builtinPlatformsEnabled)) {
+        const delegated = await options.platformHost.handleRoomFeature('bilibili', 'getBilibiliEmoteCatalog', { room: target }, signal)
+        if (delegated.handled) return delegated.value as Awaited<ReturnType<typeof readBilibiliEmoteCatalog>>
+      }
       const account = await options.bilibiliAccount()
       signal.throwIfAborted()
       if (!account) throw new FeatureApiError('login-required')
@@ -99,10 +113,24 @@ export function registerPlatformRoomFeatures(options: PlatformRoomOptions) {
       signal.throwIfAborted()
       return result
     },
-    getDouyinLottery: ({ room }) => {
+    getDouyinLottery: async ({ room }) => {
       const target = douyinRoom(room)
+      if (!options.enabled) return null
+      if (options.platformHost && (options.platformHost.isPluginOwned('douyin') || !options.platformHost.builtinPlatformsEnabled)) {
+        const metadata = await relay.queryRoomClient(target, 'lottery-metadata')
+        const delegated = await options.platformHost.handleRoomFeature(
+          'douyin',
+          'getDouyinLottery',
+          { room: target, metadata },
+          selectedLifetime.signal,
+        )
+        if (delegated.handled) {
+          douyinSnapshot = (delegated.value as DouyinLotterySnapshot | null) ?? null
+          return douyinSnapshot
+        }
+      }
       const client = relay.activeDouyinClient(target)
-      if (!client || !options.enabled) return null
+      if (!client) return null
       if (douyinFlight) return douyinFlight
       const signal = selectedLifetime.signal
       const work = client.readLottery((metadata, readSignal) =>
@@ -116,9 +144,20 @@ export function registerPlatformRoomFeatures(options: PlatformRoomOptions) {
     openDouyinLotteryRoom: async ({ room, roomId, activityId }) => {
       const target = douyinRoom(room)
       if (!douyinLotteryId(roomId) || !douyinLotteryId(activityId)) throw new FeatureApiError('invalid-arguments')
-      const client = relay.activeDouyinClient(target)
       const snapshot = douyinSnapshot
       const age = Date.now() - (snapshot?.observedAt ?? 0)
+      if (options.platformHost && options.platformHost.isPluginOwned('douyin')) {
+        if (snapshot?.status !== 'active' || snapshot.room !== target || snapshot.roomId !== roomId
+          || snapshot.activity.id !== activityId || age < 0 || age >= DOUYIN_LOTTERY_POLL_MS
+          || !douyinLotteryRemaining(snapshot.activity, age)) throw new FeatureApiError('not-available')
+        const currentMeta = await relay.queryRoomClient(target, 'lottery-metadata') as { roomId?: string } | null
+        if (!currentMeta || currentMeta.roomId !== roomId || selectedLifetime.signal.aborted || snapshot !== douyinSnapshot) {
+          throw new FeatureApiError('room-changed')
+        }
+        await options.openExternal(douyinLotteryOfficialUrl(target))
+        return { opened: true }
+      }
+      const client = relay.activeDouyinClient(target)
       if (snapshot?.status !== 'active' || snapshot.room !== target || snapshot.roomId !== roomId
         || snapshot.activity.id !== activityId || age < 0 || age >= DOUYIN_LOTTERY_POLL_MS
         || !douyinLotteryRemaining(snapshot.activity, age) || !client) throw new FeatureApiError('not-available')

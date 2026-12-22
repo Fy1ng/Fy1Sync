@@ -30,6 +30,7 @@ import {
 } from './types'
 import type { NetworkContext } from '../networkPolicy'
 import type { Resolver } from '../safeFetch'
+import type { PlatformHostRouter } from '../../electron/plugins/platformHost'
 
 const CACHE_TTL_MS = 60_000
 const MAX_CONCURRENT_READS = 4
@@ -61,6 +62,8 @@ export interface FollowingServiceOptions {
   auth?: FollowingServiceAuthDeps
   douyu?: FollowingServiceDouyuDeps
   images?: Pick<SearchImageStore, 'register'>
+  platformHost?: PlatformHostRouter
+  builtinPlatformsEnabled?: boolean
   fetchImpl?: typeof fetch
   resolve?: Resolver
   networkFor?: (platform: FollowingPlatform) => NetworkContext
@@ -151,11 +154,19 @@ export class FollowingService {
   private readonly callersByKey = new Map<string, ActiveCaller>()
   private readonly generations = new Map<string, number>()
   private readonly now: () => number
+  private readonly releaseOwnerWatcher?: () => void
   private totalWaiters = 0
   private disposed = false
 
   constructor(private readonly options: FollowingServiceOptions) {
     this.now = options.now ?? Date.now
+    if (options.platformHost) {
+      this.releaseOwnerWatcher = options.platformHost.onPlatformOwnerChanged(({ platformId, reason }) => {
+        if (reason !== 'ready' && reason !== 'boot-activating') {
+          this.invalidate(platformId as FollowingPlatform)
+        }
+      })
+    }
   }
 
   async listSources(): Promise<FollowingSourceSummary[]> {
@@ -163,13 +174,44 @@ export class FollowingService {
     if (this.options.offlineFixture) {
       return structuredClone(this.options.offlineFixture.listSources())
     }
+    const platformHost = this.options.platformHost
+    const builtinEnabled = this.options.builtinPlatformsEnabled ?? platformHost?.builtinPlatformsEnabled ?? true
+    const targetPlatforms: string[] = platformHost
+      ? platformHost.listFollowingPlatforms()
+      : (builtinEnabled ? [...FOLLOWING_PLATFORMS] : [])
+
     const [loginStatus, douyuSnapshot] = await Promise.all([
       this.options.auth?.localLoginStatus().catch(() => null) ?? Promise.resolve(null),
       this.options.douyu?.listAccounts().catch(() => null) ?? Promise.resolve(null),
     ])
 
     const sources: FollowingSourceSummary[] = []
-    for (const platform of FOLLOWING_PLATFORMS) {
+    for (const platform of targetPlatforms) {
+      if (platformHost?.isPluginOwned(platform)) {
+        const delegated = await platformHost.getFollowingSourceStatus(platform, this.lifetime.signal)
+        if (delegated.handled) {
+          const st = delegated.status
+          sources.push({
+            platform: st.platform as FollowingPlatform,
+            loggedIn: st.loggedIn,
+            busy: st.busy,
+            feedScope: st.feedScope,
+            supportsLiveStatus: st.supportsLiveStatus,
+            ...(st.scopeUntrusted ? { scopeUntrusted: true } : {}),
+            ...(st.accountLabel ? { accountLabel: st.accountLabel } : {}),
+            ...(st.accounts ? {
+              accounts: st.accounts.map(a => ({
+                id: a.id,
+                label: a.label,
+                loggedIn: a.loggedIn,
+                active: Boolean(a.active),
+              })),
+            } : {}),
+          })
+          continue
+        }
+      }
+      if (!builtinEnabled || !isFollowingPlatform(platform)) continue
       if (platform === 'douyu') {
         const accounts: FollowingAccountSummary[] = (douyuSnapshot?.accounts ?? []).map(acc => ({
           id: acc.id,
@@ -209,10 +251,12 @@ export class FollowingService {
 
   async read(rawRequest: FollowingReadRequest, senderId = 0): Promise<FollowingListResult> {
     if (this.disposed) throw new FeatureApiError('service-closed')
-    if (!rawRequest || typeof rawRequest !== 'object' || !isFollowingPlatform(rawRequest.platform)) {
+    const rawPlatform = (rawRequest as { platform?: unknown } | null)?.platform
+    const isPluginFollowing = typeof rawPlatform === 'string' && Boolean(this.options.platformHost?.hasPlatform(rawPlatform))
+    if (!rawRequest || typeof rawRequest !== 'object' || (!isFollowingPlatform(rawPlatform) && !isPluginFollowing)) {
       throw new FeatureApiError('invalid-arguments')
     }
-    const platform = rawRequest.platform
+    const platform = rawPlatform as FollowingPlatform
     const refresh = rawRequest.refresh === true
     const requestId = rawRequest.requestId
     if (requestId !== undefined && (typeof requestId !== 'string' || !REQUEST_ID_RE.test(requestId))) {
@@ -248,7 +292,137 @@ export class FollowingService {
 
     try {
       const callerSignal = AbortSignal.any([this.lifetime.signal, callerController.signal])
+      const platformHost = this.options.platformHost
+      const builtinEnabled = this.options.builtinPlatformsEnabled ?? platformHost?.builtinPlatformsEnabled ?? true
+
+      if (platformHost && (platformHost.isPluginOwned(platform) || !builtinEnabled)) {
+        const isManagedDouyu = Boolean(platform === 'douyu' && this.options.douyu)
+        const hasManagedLogin = Boolean(this.options.auth && isFollowingPlatform(platform) && platform !== 'douyu')
+        const douyuAuthFingerprint = (snap: DouyuAccountsSnapshot, accountId: string | undefined): string => {
+          const acc = accountId ? snap.accounts.find(a => a.id === accountId) : undefined
+          return `douyu:${snap.revision}:${snap.activeAccountId ?? 'none'}:${accountId ?? 'none'}:${acc?.uid ?? ''}:${acc?.login.loggedIn ? '1' : '0'}`
+        }
+        let effectiveAccountId = rawRequest.accountId
+        let douyuSnapBefore: DouyuAccountsSnapshot | null = null
+        if (isManagedDouyu) {
+          douyuSnapBefore = await this.options.douyu!.listAccounts()
+          if (callerSignal.aborted) throw new FeatureApiError('cancelled')
+          const activeId = douyuSnapBefore.activeAccountId
+          if (rawRequest.accountId && rawRequest.accountId !== activeId) {
+            throw new FeatureApiError('account-changed')
+          }
+          effectiveAccountId = rawRequest.accountId ?? activeId ?? undefined
+          const activeAccount = activeId
+            ? douyuSnapBefore.accounts.find(acc => acc.id === activeId)
+            : undefined
+          if (activeAccount?.busy) {
+            throw new FeatureApiError('account-busy')
+          }
+        }
+        if (hasManagedLogin && this.options.auth!.loginInProgress(platform)) {
+          throw new FeatureApiError('account-busy')
+        }
+        const authRevision = isManagedDouyu && douyuSnapBefore
+          ? douyuAuthFingerprint(douyuSnapBefore, effectiveAccountId)
+          : hasManagedLogin
+            ? this.options.auth!.readRevision(platform)
+            : 'plugin'
+        const cacheKey = isManagedDouyu
+          ? `douyu:${effectiveAccountId ?? 'none'}`
+          : `${platform}:${effectiveAccountId ?? 'default'}`
+        const currentGen = this.generations.get(platform) ?? 0
+        if (!refresh) {
+          const cached = this.cache.get(cacheKey)
+          if (cached && cached.generation === currentGen && cached.revision === authRevision && cached.expiresAt > this.now()) {
+            return this.materializeResult(cached.value)
+          }
+        }
+        const flightController = new AbortController()
+        const trackedFlight: SharedFlight = {
+          key: platform,
+          revision: authRevision,
+          generation: currentGen,
+          controller: flightController,
+          waiters: new Set(),
+          promise: Promise.resolve({} as RawFollowingReadResult),
+        }
+        this.liveFlights.add(trackedFlight)
+        const combinedSignal = AbortSignal.any([callerSignal, flightController.signal])
+        let delegated: Awaited<ReturnType<PlatformHostRouter['readFollowing']>>
+        try {
+          delegated = await platformHost.readFollowing(platform, {
+            ...(effectiveAccountId ? { accountId: effectiveAccountId } : {}),
+            refresh,
+          }, combinedSignal)
+        } catch (error) {
+          if (!callerSignal.aborted && (flightController.signal.aborted || (this.generations.get(platform) ?? 0) !== currentGen)) {
+            throw new FeatureApiError('account-changed')
+          }
+          throw error
+        } finally {
+          this.liveFlights.delete(trackedFlight)
+        }
+        if (callerSignal.aborted) throw new FeatureApiError('cancelled')
+        if (flightController.signal.aborted || (this.generations.get(platform) ?? 0) !== currentGen) {
+          throw new FeatureApiError('account-changed')
+        }
+        if (isManagedDouyu && douyuSnapBefore) {
+          const douyuSnapAfter = await this.options.douyu!.listAccounts()
+          if (callerSignal.aborted) throw new FeatureApiError('cancelled')
+          const activeAfter = douyuSnapAfter.activeAccountId
+            ? douyuSnapAfter.accounts.find(acc => acc.id === douyuSnapAfter.activeAccountId)
+            : undefined
+          if (activeAfter?.busy) throw new FeatureApiError('account-busy')
+          if (douyuAuthFingerprint(douyuSnapAfter, effectiveAccountId) !== authRevision) {
+            throw new FeatureApiError('account-changed')
+          }
+        }
+        if (hasManagedLogin) {
+          if (this.options.auth!.loginInProgress(platform)) throw new FeatureApiError('account-busy')
+          if (this.options.auth!.readRevision(platform) !== authRevision) throw new FeatureApiError('account-changed')
+        }
+        if (delegated.handled) {
+          const r = delegated.result
+          const adapted: RawFollowingReadResult = {
+            platform: r.platform as FollowingPlatform,
+            ...(r.accountId ? { accountId: r.accountId } : {}),
+            checkedAt: r.checkedAt,
+            coverage: r.coverage,
+            feedScope: r.feedScope,
+            supportsLiveStatus: r.supportsLiveStatus,
+            channels: r.channels.map(ch => ({
+              id: ch.id,
+              platform: ch.platform as FollowingPlatform,
+              input: ch.input,
+              roomId: ch.roomId,
+              nickname: ch.nickname,
+              title: ch.title,
+              rawAvatarUrl: ch.rawAvatarUrl ?? null,
+              status: ch.status,
+              startedAt: ch.startedAt ?? null,
+              popularity: ch.popularity ?? null,
+              ...(ch.area ? { area: ch.area } : {}),
+              url: ch.url ?? ch.input,
+            })),
+            notice: r.notice ?? null,
+          }
+          if ((this.generations.get(platform) ?? 0) === currentGen) {
+            this.cache.set(cacheKey, {
+              revision: authRevision,
+              expiresAt: this.now() + CACHE_TTL_MS,
+              generation: currentGen,
+              value: adapted,
+            })
+          }
+          return this.materializeResult(adapted)
+        }
+      }
+      if (!builtinEnabled) {
+        throw new FeatureApiError('plugin-required')
+      }
+
       if (platform === 'douyu') {
+        platformHost?.recordBuiltinCall('douyu', 'following')
         const result = await this.readDouyu(rawRequest.accountId, refresh, callerSignal)
         return this.materializeResult(result)
       }
@@ -311,6 +485,10 @@ export class FollowingService {
   invalidate(platform?: FollowingPlatform): void {
     if (platform) {
       this.cache.delete(platform)
+      const prefix = `${platform}:`
+      for (const key of [...this.cache.keys()]) {
+        if (key.startsWith(prefix)) this.cache.delete(key)
+      }
       this.generations.set(platform, (this.generations.get(platform) ?? 0) + 1)
       this.sharedFlights.delete(platform)
       for (const flight of [...this.liveFlights]) {
@@ -321,7 +499,7 @@ export class FollowingService {
       return
     }
     this.cache.clear()
-    for (const p of FOLLOWING_PLATFORMS) {
+    for (const p of new Set<string>([...FOLLOWING_PLATFORMS, ...this.generations.keys()])) {
       this.generations.set(p, (this.generations.get(p) ?? 0) + 1)
     }
     this.sharedFlights.clear()
@@ -333,6 +511,7 @@ export class FollowingService {
 
   dispose(): void {
     this.disposed = true
+    this.releaseOwnerWatcher?.()
     this.lifetime.abort()
     this.invalidate()
     for (const caller of [...this.activeCallers]) caller.controller.abort()
@@ -467,6 +646,7 @@ export class FollowingService {
     platform: Exclude<FollowingPlatform, 'douyu'>,
     signal: AbortSignal,
   ): Promise<RawFollowingReadResult> {
+    this.options.platformHost?.recordBuiltinCall(platform, 'following')
     const auth = this.options.auth!
     const common = {
       fetchImpl: this.options.fetchImpl,

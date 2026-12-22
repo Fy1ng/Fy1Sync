@@ -15,6 +15,9 @@ import { parseTwitchChannel } from './twitch'
 import { parseYouTubeUrl } from './youtube'
 import { parseDouyinPage, parseDouyinWebResponse, asRecord, type DouyinRoomData } from './douyinPage'
 import type { PlatformKind } from './types'
+import { FeatureApiError } from '../featureApiError'
+import type { Resolver } from '../safeFetch'
+import type { PlatformHostRouter } from '../../electron/plugins/platformHost'
 
 type Metadata = Omit<SavedRoomMetadata, 'collectedAt' | 'startTimeSource'>
 const AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/144.0.0.0 Safari/537.36'
@@ -43,12 +46,16 @@ export function metadataTime(value: unknown, now: number): number | null {
   }
   return Number.isSafeInteger(time) && time >= 946_684_800_000 && time <= now ? time : null
 }
-function imageUrl(value: unknown, platform: string): string | null {
+function imageUrl(value: unknown, platform: string, extraHosts?: readonly string[]): string | null {
   const raw = text(value, 2048)
   if (!raw) return null
+  const allowedHosts = extraHosts?.length
+    ? [...new Set([...(HOSTS[platform] ?? []), ...extraHosts])]
+    : (HOSTS[platform] ?? [])
+  if (allowedHosts.length === 0) return null
   try {
     const url = new URL(raw.startsWith('//') ? `https:${raw}` : raw)
-    if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password || url.port || !hostAllowed(url.hostname, HOSTS[platform] ?? [])) return null
+    if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password || url.port || !hostAllowed(url.hostname, allowedHosts)) return null
     url.protocol = 'https:'
     return url.href
   } catch { return null }
@@ -282,18 +289,35 @@ function youtubeData(html: string, variable: string): unknown {
   return undefined
 }
 
-export function createRoomMetadataCollector(options: { proxy: ProxyConfig; userDataDir: string; resolveRoom: ResolveDouyuRoom; now?: () => number }): RoomMetadataCollector {
+export function createRoomMetadataCollector(options: {
+  proxy: ProxyConfig
+  userDataDir: string
+  resolveRoom: ResolveDouyuRoom
+  platformHost?: PlatformHostRouter
+  builtinPlatformsEnabled?: boolean
+  fetchImpl?: typeof fetch
+  resolve?: Resolver
+  now?: () => number
+}): RoomMetadataCollector {
   const images = new SavedRoomImages(options.userDataDir)
   return async (room: SavedRoom, signal: AbortSignal): Promise<SavedRoomMetadata> => {
     const platform = room.platform
-    if (!HOSTS[platform] || !options.proxy.enabled) return fail()
+    if (!options.proxy.enabled) return fail()
     const now = (options.now ?? Date.now)()
     const input = savedRoomTarget(room)
+    const platformHost = options.platformHost
+    const builtinEnabled = options.builtinPlatformsEnabled ?? platformHost?.builtinPlatformsEnabled ?? true
+    const dynamicMediaHosts = platformHost?.getMediaHosts(platform) ?? []
+    const allowedHosts = [...new Set([...(HOSTS[platform] ?? []), ...dynamicMediaHosts])]
+
     const request = async (url: string, init?: RequestInit): Promise<{ response: Response; finalUrl: string }> => {
-      const result = await safeFetch(url, { ...options.proxy, hosts: HOSTS[platform]!, maxRedirects: 3, allowNonStandardPorts: false }, {
+      if (allowedHosts.length === 0) return fail()
+      const result = await safeFetch(url, { ...options.proxy, hosts: allowedHosts, maxRedirects: 3, allowNonStandardPorts: false }, {
         signal, network: networkContext(platform as PlatformKind), method: init?.method,
         body: typeof init?.body === 'string' ? init.body : undefined,
         headers: { 'User-Agent': AGENT, ...Object.fromEntries(new Headers(init?.headers).entries()) },
+        ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
+        ...(options.resolve ? { resolve: options.resolve } : {}),
       })
       if (!result.response.ok) { await result.response.body?.cancel(); return fail() }
       return { response: result.response, finalUrl: result.finalUrl.href }
@@ -303,64 +327,96 @@ export function createRoomMetadataCollector(options: { proxy: ProxyConfig; userD
       return { text: await readPlatformText(result.response, signal), finalUrl: result.finalUrl }
     }
     const json = async (url: string, init?: RequestInit): Promise<unknown> => JSON.parse((await read(url, init)).text) as unknown
+
     let result: Metadata
-    if (platform === 'douyu') {
-      const identity = await options.resolveRoom(input)
-      if (!identity.ok || !parseDouyuRoom(identity.identity.room)) return fail()
-      result = douyuMetadata(await json(`https://www.douyu.com/betard/${identity.identity.room}`), identity.identity.room, now)
-    } else if (platform === 'bilibili') {
-      const target = parseBilibiliRoom(input)
-      if (!target) return fail()
-      try { result = bilibiliMetadata(await json(`https://api.live.bilibili.com/xlive/web-room/v1/index/getInfoByRoom?room_id=${target}`, { headers: { Referer: `https://live.bilibili.com/${target}` } }), now) }
-      catch {
-        if (signal.aborted) return fail()
-        const legacy = asRecord(await json(`https://api.live.bilibili.com/room/v1/Room/get_info?room_id=${target}`))
-        const info = asRecord(legacy.data)
-        if (legacy.code !== 0 || !id(info.room_id)) return fail()
-        const anchor = asRecord(await json(`https://api.live.bilibili.com/live_user/v1/UserInfo/get_anchor_in_room?roomid=${info.room_id as number}`))
-        if (anchor.code !== 0) return fail()
-        result = bilibiliMetadata({ code: 0, data: { room_info: { ...info, live_start_time: info.live_time }, anchor_info: { base_info: asRecord(anchor.data).info } } }, now)
+    let pluginStartSource: SavedRoomMetadata['startTimeSource'] | undefined
+    if (platformHost && (platformHost.isPluginOwned(platform) || !builtinEnabled)) {
+      const delegated = await platformHost.collectRoomMetadata(platform, {
+        input,
+        ...(room.metadata?.roomId ? { roomId: room.metadata.roomId } : {}),
+        ...(room.metadata?.url ? { url: room.metadata.url } : {}),
+      }, signal)
+      if (!delegated.handled) throw new FeatureApiError('plugin-required')
+      const m = delegated.metadata
+      const cleanRoomId = text(m.roomId, 160)
+      const cleanUrl = text(m.url, 500)
+      if (!cleanRoomId || !cleanUrl || !/^https:\/\//.test(cleanUrl)) return fail()
+      if (!['live', 'offline', 'replay', 'unknown'].includes(String(m.status))) return fail()
+      const lastStartedAt = m.lastStartedAt === null || m.lastStartedAt === undefined ? null : metadataTime(m.lastStartedAt, now)
+      result = {
+        roomId: cleanRoomId,
+        url: cleanUrl,
+        nickname: text(m.nickname, 200),
+        title: text(m.title, 500),
+        avatarUrl: imageUrl(m.rawAvatarUrl, platform, dynamicMediaHosts),
+        coverUrl: imageUrl(m.rawCoverUrl, platform, dynamicMediaHosts),
+        status: m.status,
+        lastStartedAt,
       }
-    } else if (platform === 'huya') {
-      const target = parseHuyaRoom(input)
-      if (!target) return fail()
-      result = huyaMetadata((await read(`https://www.huya.com/${target}`)).text, now)
-    } else if (platform === 'twitch') {
-      const target = parseTwitchChannel(input)
-      if (!target) return fail()
-      result = twitchMetadata(await json('https://gql.twitch.tv/gql', { method: 'POST', headers: { 'Client-ID': 'kimne78kx3ncx6brgo4mv6wki5h1ko', 'Content-Type': 'application/json' },
-        body: JSON.stringify({ query: 'query RoomMetadata($login:String!){user(login:$login){id login displayName profileImageURL(width:150) broadcastSettings{title} stream{id title type createdAt}}}', variables: { login: target } }) }), target, now)
-    } else if (platform === 'douyin') {
-      const target = parseDouyinInput(input)
-      if (!target) return fail()
-      const page = await read(target.url)
-      const final = parseDouyinInput(page.finalUrl)
-      let data = parseDouyinPage(page.text, target.kind === 'room' ? target.room : final?.kind === 'room' ? final.room : undefined)
-      const webRoom = data?.webRoom ?? (target.kind === 'room' ? target.room : final?.kind === 'room' ? final.room : undefined)
-      if (!data && webRoom) data = parseDouyinWebResponse(await json(`https://live.douyin.com/webcast/room/web/enter/?aid=6383&app_name=douyin_web&live_id=1&device_platform=web&web_rid=${webRoom}`), webRoom)
-      if (!data) return fail()
-      result = douyinMetadata(data, now)
+      pluginStartSource = lastStartedAt === null ? null : (m.startTimeSource ?? 'platform')
+    } else if (!builtinEnabled) {
+      throw new FeatureApiError('plugin-required')
     } else {
-      const target = parseYouTubeUrl(input)
-      if (!target) return fail()
-      const isChannelLive = target.endsWith('/live')
-      let page = await read(target)
-      try {
-        result = youtubeMetadata(page.text, page.finalUrl, now, target)
-        if (result.status === 'unknown' && isChannelLive && result.url.endsWith('/live')) {
-          const streams = result.url.slice(0, -5) + '/streams'
-          const streamsPage = await read(streams)
-          result = youtubeMetadata(streamsPage.text, streamsPage.finalUrl, now, streams)
+      if (!HOSTS[platform]) return fail()
+      platformHost?.recordBuiltinCall(platform, 'room-metadata')
+      if (platform === 'douyu') {
+        const identity = await options.resolveRoom(input)
+        if (!identity.ok || !parseDouyuRoom(identity.identity.room)) return fail()
+        result = douyuMetadata(await json(`https://www.douyu.com/betard/${identity.identity.room}`), identity.identity.room, now)
+      } else if (platform === 'bilibili') {
+        const target = parseBilibiliRoom(input)
+        if (!target) return fail()
+        try { result = bilibiliMetadata(await json(`https://api.live.bilibili.com/xlive/web-room/v1/index/getInfoByRoom?room_id=${target}`, { headers: { Referer: `https://live.bilibili.com/${target}` } }), now) }
+        catch {
+          if (signal.aborted) return fail()
+          const legacy = asRecord(await json(`https://api.live.bilibili.com/room/v1/Room/get_info?room_id=${target}`))
+          const info = asRecord(legacy.data)
+          if (legacy.code !== 0 || !id(info.room_id)) return fail()
+          const anchor = asRecord(await json(`https://api.live.bilibili.com/live_user/v1/UserInfo/get_anchor_in_room?roomid=${info.room_id as number}`))
+          if (anchor.code !== 0) return fail()
+          result = bilibiliMetadata({ code: 0, data: { room_info: { ...info, live_start_time: info.live_time }, anchor_info: { base_info: asRecord(anchor.data).info } } }, now)
+        }
+      } else if (platform === 'huya') {
+        const target = parseHuyaRoom(input)
+        if (!target) return fail()
+        result = huyaMetadata((await read(`https://www.huya.com/${target}`)).text, now)
+      } else if (platform === 'twitch') {
+        const target = parseTwitchChannel(input)
+        if (!target) return fail()
+        result = twitchMetadata(await json('https://gql.twitch.tv/gql', { method: 'POST', headers: { 'Client-ID': 'kimne78kx3ncx6brgo4mv6wki5h1ko', 'Content-Type': 'application/json' },
+          body: JSON.stringify({ query: 'query RoomMetadata($login:String!){user(login:$login){id login displayName profileImageURL(width:150) broadcastSettings{title} stream{id title type createdAt}}}', variables: { login: target } }) }), target, now)
+      } else if (platform === 'douyin') {
+        const target = parseDouyinInput(input)
+        if (!target) return fail()
+        const page = await read(target.url)
+        const final = parseDouyinInput(page.finalUrl)
+        let data = parseDouyinPage(page.text, target.kind === 'room' ? target.room : final?.kind === 'room' ? final.room : undefined)
+        const webRoom = data?.webRoom ?? (target.kind === 'room' ? target.room : final?.kind === 'room' ? final.room : undefined)
+        if (!data && webRoom) data = parseDouyinWebResponse(await json(`https://live.douyin.com/webcast/room/web/enter/?aid=6383&app_name=douyin_web&live_id=1&device_platform=web&web_rid=${webRoom}`), webRoom)
+        if (!data) return fail()
+        result = douyinMetadata(data, now)
+      } else {
+        const target = parseYouTubeUrl(input)
+        if (!target) return fail()
+        const isChannelLive = target.endsWith('/live')
+        let page = await read(target)
+        try {
+          result = youtubeMetadata(page.text, page.finalUrl, now, target)
+          if (result.status === 'unknown' && isChannelLive && result.url.endsWith('/live')) {
+            const streams = result.url.slice(0, -5) + '/streams'
+            const streamsPage = await read(streams)
+            result = youtubeMetadata(streamsPage.text, streamsPage.finalUrl, now, streams)
+          }
+        }
+        catch {
+          if (!isChannelLive) throw new Error('无法读取 YouTube 直播资料')
+          const streams = target.slice(0, -5) + '/streams'
+          page = await read(streams)
+          result = youtubeMetadata(page.text, page.finalUrl, now, streams)
         }
       }
-      catch {
-        if (!isChannelLive) throw new Error('无法读取 YouTube 直播资料')
-        const streams = target.slice(0, -5) + '/streams'
-        page = await read(streams)
-        result = youtubeMetadata(page.text, page.finalUrl, now, streams)
-      }
     }
-    // Avatar failures preserve the previous local image while other metadata can refresh.
+    // Avatar/cover failures preserve the previous local image while other metadata can refresh.
     let avatarUrl = room.metadata?.avatarUrl ?? null
     if (result.avatarUrl) {
       const fallback = platform === 'bilibili' ? bilibiliAvatarWebpFallbackUrl(result.avatarUrl) : null
@@ -378,8 +434,26 @@ export function createRoomMetadataCollector(options: { proxy: ProxyConfig; userD
         if (signal.aborted) throw new Error('Metadata request cancelled')
       }
     }
+    let coverUrl = room.metadata?.coverUrl ?? null
+    if (result.coverUrl) {
+      try {
+        const cached = await images.cache(result.coverUrl, async url => (await request(url, {
+          headers: { Accept: 'image/webp,image/png,image/jpeg,image/gif,*/*;q=0.8' },
+        })).response, signal)
+        if (cached) coverUrl = cached
+      } catch {
+        if (signal.aborted) throw new Error('Metadata request cancelled')
+      }
+    }
     if (signal.aborted) return fail()
-    return { ...result, nickname: result.nickname || room.metadata?.nickname || '', title: result.title || room.metadata?.title || '',
-      avatarUrl, collectedAt: (options.now ?? Date.now)(), startTimeSource: result.lastStartedAt === null ? null : 'platform' }
+    return {
+      ...result,
+      nickname: result.nickname || room.metadata?.nickname || '',
+      title: result.title || room.metadata?.title || '',
+      avatarUrl,
+      coverUrl,
+      collectedAt: (options.now ?? Date.now)(),
+      startTimeSource: pluginStartSource !== undefined ? pluginStartSource : (result.lastStartedAt === null ? null : 'platform'),
+    }
   }
 }

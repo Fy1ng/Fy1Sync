@@ -1,5 +1,6 @@
 export const SEARCH_PLATFORMS = ['douyu', 'huya', 'bilibili', 'twitch', 'youtube'] as const
-export type LiveSearchPlatform = typeof SEARCH_PLATFORMS[number]
+export type BuiltinLiveSearchPlatform = typeof SEARCH_PLATFORMS[number]
+export type LiveSearchPlatform = BuiltinLiveSearchPlatform | (string & {})
 
 export type LiveSearchStatus = 'live' | 'replay' | 'offline'
 
@@ -51,6 +52,6 @@ export interface LiveSearchResponse {
 
 const PLATFORM_SET: ReadonlySet<string> = new Set(SEARCH_PLATFORMS)
 
-export function isLiveSearchPlatform(value: unknown): value is LiveSearchPlatform {
+export function isLiveSearchPlatform(value: unknown): value is BuiltinLiveSearchPlatform {
   return typeof value === 'string' && PLATFORM_SET.has(value)
 }

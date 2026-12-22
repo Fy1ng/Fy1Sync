@@ -355,4 +355,99 @@ describe('PluginManager lifecycle, hot reload, packaging, and asset serving', ()
       await safeManager.dispose()
     }
   })
+
+  it('ignores stale-generation exits, late replies, and late registrations without disturbing current generation or siblings', async () => {
+    const userDataDir = makeTempDir()
+    const dirA = createDevPluginDir('fy1.alpha')
+    const dirB = createDevPluginDir('fy1.beta')
+    const workersByPlugin = new Map<string, FakeWorker[]>()
+    let pendingBetaReply: ((ok: boolean, value: unknown) => void) | null = null
+
+    const manager = new PluginManager({
+      userDataDir,
+      workerEntryPath: path.join(userDataDir, 'plugin-worker.cjs'),
+      forkWorker: (_entry, pluginId) => {
+        const key = pluginId ?? 'unknown'
+        const w = new FakeWorker((worker, msg) => {
+          if (msg.type === 'shutdown') {
+            worker.emitMessage({ type: 'reply', requestId: msg.requestId, ok: true, value: { stopped: true } })
+            if (!worker.holdExit) queueMicrotask(() => worker.emitExit(0))
+            return
+          }
+          if (msg.type === 'load') {
+            worker.emitMessage({ type: 'reply', requestId: msg.requestId, ok: true, value: { loaded: true } })
+            return
+          }
+          if (msg.type === 'invoke' && key.includes('fy1.beta') && msg.method === 'slow') {
+            pendingBetaReply = (ok, value) => {
+              worker.emitMessage({ type: 'reply', requestId: msg.requestId, ok, value })
+            }
+            return
+          }
+          if (typeof msg.requestId === 'string') {
+            worker.emitMessage({ type: 'reply', requestId: msg.requestId, ok: true, value: { from: key, gen: workersByPlugin.get(key)?.indexOf(worker) } })
+          }
+        })
+        const list = workersByPlugin.get(key) ?? []
+        list.push(w)
+        workersByPlugin.set(key, list)
+        queueMicrotask(() => w.emitMessage({ type: 'ready' }))
+        return w
+      },
+    })
+
+    try {
+      await manager.start()
+      await manager.loadDevDirectory(dirA)
+      await manager.loadDevDirectory(dirB)
+
+      const alphaWorkers = [...workersByPlugin.entries()].find(([k]) => k.includes('fy1.alpha'))![1]
+      const betaWorkers = [...workersByPlugin.entries()].find(([k]) => k.includes('fy1.beta'))![1]
+      expect(alphaWorkers).toHaveLength(1)
+      expect(betaWorkers).toHaveLength(1)
+
+      // Start an in-flight call on sibling plugin B.
+      const betaSlowPromise = manager.invokePlugin('fy1.beta', 'slow', { step: 1 })
+      await new Promise(r => setTimeout(r, 10))
+      expect(pendingBetaReply).not.toBeNull()
+
+      // Reload plugin A -> creates gen 2 worker while plugin B stays on its original worker!
+      const staleAlpha = alphaWorkers[0]!
+      await manager.reloadPlugin('fy1.alpha')
+      expect(alphaWorkers).toHaveLength(2)
+      expect(betaWorkers).toHaveLength(1)
+
+      // Simulate stale generation 1 emitting late reply/event/crash AFTER gen 2 is active.
+      staleAlpha.emitMessage({
+        type: 'platform-register',
+        descriptor: {
+          id: 'staleplat',
+          label: 'Stale',
+          domains: [],
+          mediaHosts: [],
+          socketHosts: [],
+          capabilities: [],
+          methods: {
+            matchInput: false, resolveRoom: false, resolveStream: false, danmaku: false,
+            danmakuQuery: false, danmakuSend: false, danmakuSendColors: false, danmakuSendSetColor: false,
+            search: false, roomMetadata: false, following: false, followingStatus: false, roomFeatures: false,
+          },
+        },
+      })
+      staleAlpha.exited = false
+      staleAlpha.emitExit(1)
+
+      // Current gen 2 of A MUST stay running with crashCount === 0, stale platform MUST NOT register!
+      expect(manager.platformHost.hasPlatform('staleplat')).toBe(false)
+      const alphaSnap = manager.snapshot().plugins.find(p => p.id === 'fy1.alpha')
+      expect(alphaSnap).toMatchObject({ hostState: 'running', crashCount: 0, generation: 2 })
+      expect(await manager.invokePlugin('fy1.alpha', 'ping', undefined)).toMatchObject({ ok: true, value: { gen: 1 } })
+
+      // Sibling plugin B's in-flight call resolves cleanly!
+      pendingBetaReply!(true, { ok: 'beta-survived' })
+      expect(await betaSlowPromise).toEqual({ ok: true, value: { ok: 'beta-survived' } })
+    } finally {
+      await manager.dispose()
+    }
+  })
 })
