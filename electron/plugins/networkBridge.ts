@@ -19,6 +19,70 @@ const MAX_ACTIVE_STREAMS_PER_OWNER = 16
 const MAX_STREAM_CHUNK_BYTES = 256 * 1024
 const MAX_RESPONSE_BYTES_CEILING = 8 * 1_048_576
 const MAX_CHUNKS = 16_384
+const BILIBILI_MAX_OUTBOUND_COOKIE_HEADER_BYTES = 8_192
+const BILIBILI_REQUIRED_OUTBOUND_COOKIES = ['SESSDATA', 'DedeUserID', 'bili_jct'] as const
+const BILIBILI_PRIORITY_OUTBOUND_COOKIES = [
+  'SESSDATA',
+  'DedeUserID',
+  'DedeUserID__ckMd5',
+  'bili_jct',
+  'buvid3',
+  'buvid4',
+  'buvid_fp',
+  'b_nut',
+  '_uuid',
+  'LIVE_BUVID',
+  'sid',
+  'bili_ticket',
+] as const
+
+export function compactBilibiliOutboundCookieHeader(
+  header: string,
+  maxBytes = BILIBILI_MAX_OUTBOUND_COOKIE_HEADER_BYTES,
+): string {
+  if (Buffer.byteLength(header, 'utf8') <= maxBytes) return header
+  const values = new Map<string, string>()
+  for (const part of header.split(';')) {
+    const trimmed = part.trim()
+    if (!trimmed) continue
+    const eq = trimmed.indexOf('=')
+    if (eq <= 0) continue
+    const name = trimmed.slice(0, eq).trim()
+    const value = trimmed.slice(eq + 1).trim()
+    if (!name || /[\x00-\x1f\x7f]/.test(name) || /[\x00-\x1f\x7f]/.test(value)) continue
+    if (!values.has(name)) values.set(name, value)
+  }
+  if (values.size === 0) return header.slice(0, maxBytes)
+  const parts: string[] = []
+  const included = new Set<string>()
+  let total = 0
+  const tryPush = (name: string, value: string, required: boolean): void => {
+    if (included.has(name)) return
+    const entry = `${name}=${value}`
+    const entryBytes = Buffer.byteLength(entry, 'utf8')
+    const added = parts.length === 0 ? entryBytes : entryBytes + 2
+    if (!required && total + added > maxBytes) return
+    parts.push(entry)
+    included.add(name)
+    total += added
+  }
+  for (const key of BILIBILI_REQUIRED_OUTBOUND_COOKIES) {
+    const value = values.get(key)
+    if (value !== undefined) tryPush(key, value, true)
+  }
+  for (const key of BILIBILI_PRIORITY_OUTBOUND_COOKIES) {
+    const value = values.get(key)
+    if (value !== undefined) tryPush(key, value, false)
+  }
+  for (const [name, value] of values) {
+    tryPush(name, value, false)
+  }
+  const compacted = parts.join('; ')
+  if (Buffer.byteLength(compacted, 'utf8') > maxBytes) {
+    throw Object.assign(new Error('B 站鉴权 Cookie 超出长度限制，请重新登录'), { code: 'cookie-too-large' })
+  }
+  return compacted
+}
 
 export interface PluginOfflineStreamResult {
   readonly status: number
@@ -231,9 +295,16 @@ export class PluginNetworkBridge {
     authPlatform: string | undefined,
     authEpoch: string | number | undefined,
     douyuAccountId: string | undefined,
-  ): Promise<Record<string, string>> {
+    authCheckOnly?: boolean,
+  ): Promise<{ headers: Record<string, string>; beforeRequest?: () => void }> {
     const headers: Record<string, string> = { ...(rawHeaders ?? {}) }
-    if (!authPlatform) return headers
+    if (authCheckOnly && (!authPlatform || authEpoch === undefined)) {
+      throw Object.assign(new Error('authCheckOnly 必须同时提供 authPlatform 和 authEpoch'), {
+        code: 'invalid-arguments',
+        dispatched: false,
+      })
+    }
+    if (!authPlatform) return { headers }
     const auth = this.deps.authBridge
     if (!auth) throw new Error('宿主鉴权桥接不可用')
     const checkEpoch = () => {
@@ -244,6 +315,7 @@ export class PluginNetworkBridge {
       }
     }
     checkEpoch()
+    if (authCheckOnly) return { headers, beforeRequest: checkEpoch }
     if (authPlatform === 'twitch') {
       const hasAuth = Object.keys(headers).some(k => k.toLowerCase() === 'authorization')
       if (!hasAuth) {
@@ -251,7 +323,7 @@ export class PluginNetworkBridge {
         checkEpoch()
         if (token) headers.authorization = token
       }
-      return headers
+      return { headers, beforeRequest: checkEpoch }
     }
     const cookie = await auth.getCookieHeader(authPlatform, url.href, douyuAccountId ? { accountId: douyuAccountId } : undefined)
     checkEpoch()
@@ -259,9 +331,11 @@ export class PluginNetworkBridge {
       for (const existing of Object.keys(headers)) {
         if (existing.toLowerCase() === 'cookie') delete headers[existing]
       }
-      headers.cookie = cookie
+      headers.cookie = authPlatform === 'bilibili'
+        ? compactBilibiliOutboundCookieHeader(cookie)
+        : cookie
     }
-    return headers
+    return { headers, beforeRequest: checkEpoch }
   }
 
   abortRequest(ownerKey: string, requestId: string): void {
@@ -291,12 +365,13 @@ export class PluginNetworkBridge {
       }
 
       // Verify authEpoch & inject auth BEFORE offline or real dispatch!
-      const headers = await this.prepareHeadersAndAuth(
+      const { headers, beforeRequest } = await this.prepareHeadersAndAuth(
         input.headers,
         parsedUrl,
         input.authPlatform,
         input.authEpoch,
         input.douyuAccountId,
+        input.authCheckOnly,
       )
 
       const bodyBytesInput = toUint8Array(input.body)
@@ -322,6 +397,7 @@ export class PluginNetworkBridge {
       }
 
       if (this.offlineNetHandler) {
+        beforeRequest?.()
         const intercepted = await this.offlineNetHandler(normalizedInput, controller.signal)
         if (intercepted) {
           return {
@@ -363,6 +439,7 @@ export class PluginNetworkBridge {
         ...(requestBody !== undefined ? { body: requestBody } : {}),
         signal: controller.signal,
         network,
+        ...(beforeRequest ? { beforeRequest } : {}),
         ...(mediaAccess ? { mediaAccess } : {}),
         ...(this.deps.fetchImpl ? { fetchImpl: this.deps.fetchImpl } : {}),
         ...(this.deps.resolve ? { resolve: this.deps.resolve } : {}),
@@ -444,7 +521,7 @@ export class PluginNetworkBridge {
     }
 
     try {
-      const headers = await this.prepareHeadersAndAuth(
+      const { headers, beforeRequest } = await this.prepareHeadersAndAuth(
         input.headers,
         parsedUrl,
         input.authPlatform,
@@ -462,6 +539,7 @@ export class PluginNetworkBridge {
       const streamId = randomUUID()
 
       if (this.offlineStreamHandler) {
+        beforeRequest?.()
         const mocked = await this.offlineStreamHandler(normalizedInput, controller.signal)
         if (mocked) {
           let nextSourceChunk: () => Promise<Uint8Array | null>
@@ -544,6 +622,7 @@ export class PluginNetworkBridge {
         ...(requestBody !== undefined ? { body: requestBody } : {}),
         signal: controller.signal,
         network,
+        ...(beforeRequest ? { beforeRequest } : {}),
         ...(mediaAccess ? { mediaAccess } : {}),
         ...(this.deps.fetchImpl ? { fetchImpl: this.deps.fetchImpl } : {}),
         ...(this.deps.resolve ? { resolve: this.deps.resolve } : {}),

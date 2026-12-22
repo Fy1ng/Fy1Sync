@@ -51,7 +51,7 @@ import { browserCookieReader } from './browserCookieReader'
 import { browserIdentityVerifier } from './browserImportIdentity'
 import { installBrowserImportIpc } from './browserImportIpc'
 import { BrowserImportFixtures } from './browserImportFixtures'
-import { safeFetch } from '../server/safeFetch'
+import { dnsResolver, safeFetch } from '../server/safeFetch'
 import type { EmbeddedLoginPlatform } from './embeddedLoginContracts'
 import { Acquisition } from './acquisition'
 import { cleanupStaleYtDlpConfigs, YtDlpRunner, type YtDlpDiagnostic } from './ytdlp'
@@ -529,7 +529,23 @@ async function start(): Promise<void> {
   preferences.attach(network)
   installNetworkPolicy(network)
   const media = new MediaRegistry({ config: proxy })
-  const gateway = new MediaGateway(proxy)
+  let offlinePlatformMediaFixture: ((url: string, init?: RequestInit) => Promise<Response | null>) | undefined
+  const gateway = new MediaGateway(
+    proxy,
+    !app.isPackaged && process.env.STREAM_SYNC_OFFLINE_E2E === '1'
+      ? {
+          resolve: async hostname => (offlinePlatformMediaFixture ? ['93.184.216.34'] : dnsResolver(hostname)),
+          fetchImpl: async (input, init) => {
+            const url = input instanceof Request ? input.url : String(input)
+            if (offlinePlatformMediaFixture) {
+              const intercepted = await offlinePlatformMediaFixture(url, init)
+              if (intercepted) return intercepted
+            }
+            return globalThis.fetch(input, init)
+          },
+        }
+      : {},
+  )
   const bundledLogoDir = app.isPackaged ? join(process.resourcesPath, 'team-logos') : undefined
   let danmakuFeatures: DanmakuFeatures
   let activityPreferences: ActivityPreferencesStore
@@ -2804,8 +2820,10 @@ async function start(): Promise<void> {
         socket?: PluginOfflineSocketHandler
         ytdlp?: PluginOfflineYtDlpHandler
         auth?: PluginAuthOfflineHandler
+        media?: (url: string, init?: RequestInit) => Promise<Response | null>
       } | null) {
         pluginTransportFixtureInstalled = Boolean(fixture)
+        offlinePlatformMediaFixture = fixture?.media
         pluginNetworkBridge.setOfflineHandlers({ net: fixture?.net, stream: fixture?.stream })
         pluginSocketBridge.setOfflineHandler(fixture?.socket)
         pluginToolsBridge?.setOfflineHandler(fixture?.ytdlp)
@@ -2879,6 +2897,7 @@ async function start(): Promise<void> {
     service.dispose()
     acquisition.dispose()
     await Promise.all([media.dispose(), gateway.dispose(), ytdlp.dispose(), buffer.dispose(), logins.dispose(), douyuAccounts?.dispose()])
+    offlinePlatformMediaFixture = undefined
     media.clear()
     protocol.unhandle('app')
     delete (globalThis as { __streamSyncerTest?: unknown }).__streamSyncerTest

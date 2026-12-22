@@ -24,7 +24,7 @@ import { StreamSessions } from '../streamSessions'
 import { readWorkspacePlayerReport } from '../workspaceContracts'
 import { PluginAuthBridge } from './authBridge'
 import { DouyuPluginBridge } from './douyuBridge'
-import { PluginNetworkBridge } from './networkBridge'
+import { compactBilibiliOutboundCookieHeader, PluginNetworkBridge } from './networkBridge'
 import { getPluginStreamExtractionHandle, PlatformHostRouter } from './platformHost'
 import { PluginManager, type PluginWorkerProcessLike } from './pluginManager'
 import { PluginSocketBridge } from './socketBridge'
@@ -3289,4 +3289,356 @@ export function activate(ctx) {
       await manager.dispose()
     }
   }, 20_000)
+
+  it('compacts oversized >8192B Bilibili outbound Cookie headers in PluginNetworkBridge while preserving priority auth cookies and authEpoch checks', async () => {
+    let authRev = '7'
+    const junkCookies = Array.from({ length: 40 }, (_, i) => `tracking_junk_${i}=${'x'.repeat(260)}`).join('; ')
+    const priorityCookies = [
+      'SESSDATA=valid_sess_token_123456',
+      'DedeUserID=987654321',
+      'DedeUserID__ckMd5=abcdef0123456789',
+      'bili_jct=csrf_token_987654',
+      'buvid3=BUVID3-KEEP-ME',
+      'buvid4=BUVID4-KEEP-ME',
+      'buvid_fp=FP-KEEP-ME',
+      'b_nut=1700000000',
+      '_uuid=UUID-KEEP-ME',
+      'LIVE_BUVID=AUTO123456',
+      'sid=SID-KEEP-ME',
+      'bili_ticket=TICKET-KEEP-ME',
+    ].join('; ')
+    // Put junk BEFORE priority cookies so naive truncation would destroy SESSDATA/bili_jct!
+    const oversizedCookieJar = `${junkCookies}; ${priorityCookies}`
+    expect(oversizedCookieJar.length).toBeGreaterThan(8_192)
+
+    let capturedCookie = ''
+    const authBridge = new PluginAuthBridge({
+      logins: {
+        localLoginStatus: async () => ({
+          youtube: { loggedIn: false, cookieCount: 0, authKeysPresent: [], expiresAt: null, hasSessionCookies: false },
+          twitch: { loggedIn: false, cookieCount: 0, authKeysPresent: [], expiresAt: null, hasSessionCookies: false },
+          douyu: { loggedIn: false, cookieCount: 0, authKeysPresent: [], expiresAt: null, hasSessionCookies: false },
+          huya: { loggedIn: false, cookieCount: 0, authKeysPresent: [], expiresAt: null, hasSessionCookies: false },
+          douyin: { loggedIn: false, cookieCount: 0, authKeysPresent: [], expiresAt: null, hasSessionCookies: false },
+          bilibili: { loggedIn: true, cookieCount: 52, authKeysPresent: ['SESSDATA', 'DedeUserID', 'bili_jct'], expiresAt: null, hasSessionCookies: true },
+        }),
+        loginInProgress: () => false,
+        readRevision: () => authRev,
+        cookieHeader: async () => oversizedCookieJar,
+        savedUserId: async () => '987654321',
+        twitchAuthorization: async () => '',
+        readHuyaSendCredentials: async () => ({
+          hasCheckAuth: false, hasSendAuth: false, scopeTrusted: false, credentialRevision: 0,
+          expiresAtMs: null, cookieUid: null, sendHeader: '', missingFields: [],
+        }),
+        douyinSigningMaterial: async () => null,
+        withYoutubeReadOnlyCookies: async <T>(cb: (cookies: unknown[]) => Promise<T> | T) => cb([]),
+      } as unknown as NonNullable<ConstructorParameters<typeof PluginAuthBridge>[0]>['logins'],
+    })
+
+    const bridge = new PluginNetworkBridge({
+      proxy: resolveConfig({}).proxy,
+      authBridge,
+      offlineNetHandler: async req => {
+        capturedCookie = req.headers?.cookie ?? ''
+        return { status: 200, ok: true, url: req.url, headers: {}, bodyText: '{"code":0}', dispatched: true }
+      },
+    })
+
+    try {
+      await bridge.request('fy1.platform-bilibili:1', 1, {
+        url: 'https://api.live.bilibili.com/msg/send',
+        method: 'POST',
+        platform: 'bilibili',
+        authPlatform: 'bilibili',
+        authEpoch: '7',
+        headers: { Cookie: 'SESSDATA=spoofed_by_plugin' },
+      })
+
+      expect(capturedCookie.length).toBeGreaterThan(0)
+      expect(capturedCookie.length).toBeLessThanOrEqual(8_192)
+      expect(capturedCookie).not.toContain('spoofed_by_plugin')
+      for (const expected of [
+        'SESSDATA=valid_sess_token_123456',
+        'DedeUserID=987654321',
+        'DedeUserID__ckMd5=abcdef0123456789',
+        'bili_jct=csrf_token_987654',
+        'buvid3=BUVID3-KEEP-ME',
+        'buvid4=BUVID4-KEEP-ME',
+        'buvid_fp=FP-KEEP-ME',
+        'b_nut=1700000000',
+        '_uuid=UUID-KEEP-ME',
+        'LIVE_BUVID=AUTO123456',
+        'sid=SID-KEEP-ME',
+        'bili_ticket=TICKET-KEEP-ME',
+      ]) {
+        expect(capturedCookie).toContain(expected)
+      }
+
+      // Auth epoch mismatch MUST still abort before dispatch!
+      authRev = '8'
+      await expect(
+        bridge.request('fy1.platform-bilibili:1', 1, {
+          url: 'https://api.live.bilibili.com/msg/send',
+          method: 'POST',
+          platform: 'bilibili',
+          authPlatform: 'bilibili',
+          authEpoch: '7',
+        }),
+      ).rejects.toMatchObject({ code: 'auth-changed', dispatched: false })
+
+      // Required cookies exceeding 8192 bytes on their own MUST fail explicitly rather than dispatching oversized headers.
+      expect(() => compactBilibiliOutboundCookieHeader(`SESSDATA=${'s'.repeat(8_200)}; bili_jct=abc`)).toThrow(/超出长度限制/)
+    } finally {
+      bridge.dispose()
+      authBridge.dispose()
+    }
+  })
+
+  it('PluginNetworkBridge authCheckOnly enforces non-busy and revision match without overwriting custom signed Cookie headers', async () => {
+    let douyinRev = 'rev-1'
+    let douyinBusy = false
+    const emptyLogin = { loggedIn: false, cookieCount: 0, authKeysPresent: [] as string[], expiresAt: null, hasSessionCookies: false }
+    const authBridge = new PluginAuthBridge({
+      logins: {
+        localLoginStatus: async () => ({
+          youtube: { ...emptyLogin },
+          twitch: { ...emptyLogin },
+          douyu: { ...emptyLogin },
+          bilibili: { ...emptyLogin },
+          huya: { ...emptyLogin },
+          douyin: { loggedIn: true, cookieCount: 2, authKeysPresent: ['sessionid'], expiresAt: null, hasSessionCookies: true },
+        }),
+        loginInProgress: (platform) => (platform === 'douyin' ? douyinBusy : false),
+        readRevision: (platform) => (platform === 'douyin' ? douyinRev : '0'),
+        cookieHeader: async () => 'sessionid=bridge-default-cookie',
+        twitchAuthorization: async () => '',
+        readHuyaSendCredentials: async () => { throw new Error('unused') },
+        douyinSigningMaterial: async () => { throw new Error('unused') },
+        withYoutubeReadOnlyCookies: async () => { throw new Error('unused') },
+      },
+    })
+
+    const dispatchedRequests: Array<{ url: string; headers?: Readonly<Record<string, string>> }> = []
+    const networkBridge = new PluginNetworkBridge({
+      proxy: resolveConfig({}).proxy,
+      authBridge,
+      offlineNetHandler: async (req) => {
+        dispatchedRequests.push({ url: req.url, headers: req.headers })
+        return {
+          status: 200,
+          ok: true,
+          url: req.url,
+          headers: {},
+          bodyText: 'ok',
+          dispatched: true,
+        }
+      },
+    })
+
+    try {
+      const signedCookie = 'sessionid=base-session; bd-web-sign-page-guard=SYNTHETIC_SIGNED_GUARD'
+      const okRes = await networkBridge.request('fy1.platform-douyin:1', 1, {
+        url: 'https://live.douyin.com/webcast/room/chat/?room_id=1',
+        method: 'GET',
+        platform: 'douyin',
+        authPlatform: 'douyin',
+        authEpoch: 'rev-1',
+        authCheckOnly: true,
+        headers: {
+          Cookie: signedCookie,
+          'bd-ticket-guard-version': '2',
+        },
+      })
+      expect(okRes.status).toBe(200)
+      expect(dispatchedRequests).toHaveLength(1)
+      expect(dispatchedRequests[0]?.headers?.Cookie).toBe(signedCookie)
+      expect(dispatchedRequests[0]?.headers?.cookie).toBeUndefined()
+      expect(dispatchedRequests[0]?.headers?.['bd-ticket-guard-version']).toBe('2')
+
+      // Control check: default mode (without authCheckOnly) still injects authBridge cookies.
+      await networkBridge.request('fy1.platform-douyin:1', 1, {
+        url: 'https://live.douyin.com/webcast/web/feed/follow/',
+        method: 'GET',
+        platform: 'douyin',
+        authPlatform: 'douyin',
+        authEpoch: 'rev-1',
+        headers: { Cookie: signedCookie },
+      })
+      expect(dispatchedRequests).toHaveLength(2)
+      expect(dispatchedRequests[1]?.headers?.cookie).toBe('sessionid=bridge-default-cookie')
+      expect(dispatchedRequests[1]?.headers?.Cookie).toBeUndefined()
+
+      // Revision mismatch -> rejects pre-dispatch with auth-changed & dispatched:false, 0 upstream requests.
+      douyinRev = 'rev-2'
+      await expect(networkBridge.request('fy1.platform-douyin:1', 1, {
+        url: 'https://live.douyin.com/webcast/room/chat/?room_id=2',
+        method: 'GET',
+        platform: 'douyin',
+        authPlatform: 'douyin',
+        authEpoch: 'rev-1',
+        authCheckOnly: true,
+        headers: { Cookie: signedCookie },
+      })).rejects.toMatchObject({ code: 'auth-changed', dispatched: false })
+      expect(dispatchedRequests).toHaveLength(2)
+
+      // Busy login state -> rejects pre-dispatch with auth-changed & dispatched:false, 0 upstream requests.
+      douyinRev = 'rev-1'
+      douyinBusy = true
+      await expect(networkBridge.request('fy1.platform-douyin:1', 1, {
+        url: 'https://live.douyin.com/webcast/room/chat/?room_id=3',
+        method: 'GET',
+        platform: 'douyin',
+        authPlatform: 'douyin',
+        authEpoch: 'rev-1',
+        authCheckOnly: true,
+        headers: { Cookie: signedCookie },
+      })).rejects.toMatchObject({ code: 'auth-changed', dispatched: false })
+      expect(dispatchedRequests).toHaveLength(2)
+
+      // Misconfigured authCheckOnly without authPlatform or authEpoch MUST fail explicitly.
+      douyinBusy = false
+      await expect(networkBridge.request('fy1.platform-douyin:1', 1, {
+        url: 'https://live.douyin.com/webcast/room/chat/?room_id=4',
+        method: 'GET',
+        platform: 'douyin',
+        authCheckOnly: true,
+        headers: { Cookie: signedCookie },
+      })).rejects.toMatchObject({ code: 'invalid-arguments', dispatched: false })
+      await expect(networkBridge.request('fy1.platform-douyin:1', 1, {
+        url: 'https://live.douyin.com/webcast/room/chat/?room_id=5',
+        method: 'GET',
+        platform: 'douyin',
+        authPlatform: 'douyin',
+        authCheckOnly: true,
+        headers: { Cookie: signedCookie },
+      })).rejects.toMatchObject({ code: 'invalid-arguments', dispatched: false })
+      expect(dispatchedRequests).toHaveLength(2)
+    } finally {
+      networkBridge.dispose()
+      authBridge.dispose()
+    }
+  })
+
+  it('PluginNetworkBridge re-checks authEpoch in safeFetch.beforeRequest across direct DNS and proxy route delays (0 fetchImpl calls on mid-flight change)', async () => {
+    let douyinRev = 'rev-1'
+    let douyinBusy = false
+    let mode: 'direct' | 'proxy' = 'direct'
+    let mutateDuringAsync: (() => void) | null = null
+    const emptyLogin = { loggedIn: false, cookieCount: 0, authKeysPresent: [] as string[], expiresAt: null, hasSessionCookies: false }
+    const authBridge = new PluginAuthBridge({
+      logins: {
+        localLoginStatus: async () => ({
+          youtube: { ...emptyLogin },
+          twitch: { ...emptyLogin },
+          douyu: { ...emptyLogin },
+          bilibili: { ...emptyLogin },
+          huya: { ...emptyLogin },
+          douyin: { loggedIn: true, cookieCount: 2, authKeysPresent: ['sessionid'], expiresAt: null, hasSessionCookies: true },
+        }),
+        loginInProgress: (platform) => (platform === 'douyin' ? douyinBusy : false),
+        readRevision: (platform) => (platform === 'douyin' ? douyinRev : '0'),
+        cookieHeader: async () => 'sessionid=bridge-default-cookie',
+        twitchAuthorization: async () => '',
+        readHuyaSendCredentials: async () => { throw new Error('unused') },
+        douyinSigningMaterial: async () => { throw new Error('unused') },
+        withYoutubeReadOnlyCookies: async () => { throw new Error('unused') },
+      },
+    })
+
+    const fetchedHeaders: Array<Record<string, string>> = []
+    const fetchImpl = vi.fn(async (_url: unknown, init?: RequestInit) => {
+      fetchedHeaders.push(Object.fromEntries(new Headers(init?.headers).entries()))
+      return new Response('{"status_code":0}', { status: 200, headers: { 'content-type': 'application/json' } })
+    }) as unknown as typeof fetch
+
+    const networkBridge = new PluginNetworkBridge({
+      proxy: resolveConfig({}).proxy,
+      authBridge,
+      fetchImpl,
+      resolve: async () => {
+        if (mode === 'direct' && mutateDuringAsync) {
+          const fn = mutateDuringAsync
+          mutateDuringAsync = null
+          await Promise.resolve()
+          fn()
+        }
+        return ['93.184.216.34']
+      },
+      network: () => ({
+        platform: 'douyin',
+        route: async () => {
+          if (mode === 'proxy' && mutateDuringAsync) {
+            const fn = mutateDuringAsync
+            mutateDuringAsync = null
+            await Promise.resolve()
+            fn()
+          }
+          return mode === 'proxy'
+            ? { kind: 'http' as const, proxyUrl: 'http://127.0.0.1:18080' }
+            : { kind: 'direct' as const }
+        },
+      }),
+    })
+
+    const signedCookie = 'sessionid=base-session; bd-web-sign-page-guard=SYNTHETIC_SIGNED_GUARD'
+    const sendReq = () => networkBridge.request('fy1.platform-douyin:1', 1, {
+      url: 'https://live.douyin.com/webcast/room/chat/?room_id=99',
+      method: 'GET',
+      platform: 'douyin',
+      networkPurpose: 'api',
+      authPlatform: 'douyin',
+      authEpoch: 'rev-1',
+      authCheckOnly: true,
+      headers: { Cookie: signedCookie },
+    })
+
+    try {
+      // 1. Direct route: revision flips during async DNS resolution -> 0 fetchImpl calls.
+      mode = 'direct'
+      douyinRev = 'rev-1'
+      douyinBusy = false
+      mutateDuringAsync = () => { douyinRev = 'rev-2' }
+      await expect(sendReq()).rejects.toMatchObject({ code: 'auth-changed', dispatched: false })
+      expect(fetchImpl).toHaveBeenCalledTimes(0)
+
+      // 2. Direct route: login turns busy during async DNS resolution -> 0 fetchImpl calls.
+      douyinRev = 'rev-1'
+      douyinBusy = false
+      mutateDuringAsync = () => { douyinBusy = true }
+      await expect(sendReq()).rejects.toMatchObject({ code: 'auth-changed', dispatched: false })
+      expect(fetchImpl).toHaveBeenCalledTimes(0)
+
+      // 3. Proxy route: revision flips during async route resolution -> preserves auth-changed (NOT StreamFailureError), 0 fetchImpl calls.
+      mode = 'proxy'
+      douyinRev = 'rev-1'
+      douyinBusy = false
+      mutateDuringAsync = () => { douyinRev = 'rev-2' }
+      await expect(sendReq()).rejects.toMatchObject({ code: 'auth-changed', dispatched: false })
+      expect(fetchImpl).toHaveBeenCalledTimes(0)
+
+      // 4. Proxy route: login turns busy during async route resolution -> preserves auth-changed (NOT StreamFailureError), 0 fetchImpl calls.
+      douyinRev = 'rev-1'
+      douyinBusy = false
+      mutateDuringAsync = () => { douyinBusy = true }
+      await expect(sendReq()).rejects.toMatchObject({ code: 'auth-changed', dispatched: false })
+      expect(fetchImpl).toHaveBeenCalledTimes(0)
+
+      // 5. Recovery: once auth state stabilizes, both direct and proxy requests dispatch with signed Cookie intact.
+      douyinRev = 'rev-1'
+      douyinBusy = false
+      mode = 'direct'
+      const directRes = await sendReq()
+      expect(directRes.status).toBe(200)
+      mode = 'proxy'
+      const proxyRes = await sendReq()
+      expect(proxyRes.status).toBe(200)
+      expect(fetchImpl).toHaveBeenCalledTimes(2)
+      expect(fetchedHeaders[0]?.cookie).toBe(signedCookie)
+      expect(fetchedHeaders[1]?.cookie).toBe(signedCookie)
+    } finally {
+      networkBridge.dispose()
+      authBridge.dispose()
+    }
+  })
 })

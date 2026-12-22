@@ -198,6 +198,11 @@ export interface PluginNetRequest {
   readonly authPlatform?: string
   /** Optional expected auth revision; Main aborts before dispatch if account state changed. */
   readonly authEpoch?: string | number
+  /**
+   * When true alongside `authPlatform`, Main verifies `authPlatform` is not busy and matches `authEpoch`
+   * right before dispatch without overwriting plugin-supplied `Cookie`/`Authorization` headers.
+   */
+  readonly authCheckOnly?: boolean
   /** Optional parent MediaAccessScope handle ID returned by a prior Main media/page fetch. */
   readonly mediaScopeId?: string
   /** Optional Douyu account ID whose cookies should be injected right before dispatch. */

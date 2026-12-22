@@ -539,4 +539,47 @@ describe('LiveSearchService', () => {
     expect((await images.response(new Request(`app://app${coverPath}`))).status).toBe(200)
     service.dispose()
   })
+
+  it('preserves valid typed error codes from delegated platformHost search failures and falls back unknown codes to unavailable', async () => {
+    let nextCode = 'rate-limited'
+    let nextMessage = '哔哩哔哩触发频控，请稍后重试'
+    const fakeHost = {
+      builtinPlatformsEnabled: false,
+      listSearchPlatforms: () => ['bilibili'],
+      getPlatformCatalog: () => [],
+      getMediaHosts: () => [],
+      getReferer: () => undefined,
+      isPluginOwned: (platform: string) => platform === 'bilibili',
+      onPlatformOwnerChanged: () => () => {},
+      search: vi.fn(async () => {
+        const err = new Error(nextMessage) as Error & { code?: string }
+        err.code = nextCode
+        throw err
+      }),
+    }
+    const service = new LiveSearchService({
+      platformHost: fakeHost as unknown as NonNullable<ConstructorParameters<typeof LiveSearchService>[0]>['platformHost'],
+      builtinPlatformsEnabled: false,
+    })
+
+    for (const [code, expected] of [
+      ['rate-limited', 'rate-limited'],
+      ['proxy-required', 'proxy-required'],
+      ['timeout', 'timeout'],
+      ['plugin-error', 'unavailable'],
+    ] as const) {
+      nextCode = code
+      nextMessage = `err-${code}`
+      const res = await service.search({ query: `q-${code}`, platforms: ['bilibili'], refresh: true })
+      expect(res.platforms[0]).toMatchObject({
+        platform: 'bilibili',
+        ok: false,
+        errorCode: expected,
+      })
+      if (expected !== 'unavailable') {
+        expect(res.platforms[0]?.error).toBe(`err-${code}`)
+      }
+    }
+    service.dispose()
+  })
 })
