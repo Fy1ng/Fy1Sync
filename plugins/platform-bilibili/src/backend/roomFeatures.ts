@@ -396,7 +396,7 @@ export class BilibiliRoomFeatures {
   async handle(kind: string, rawArgs: unknown, signal?: AbortSignal): Promise<unknown> {
     const args = asRecord(rawArgs)
 
-    if (kind === 'readBilibiliLottery') {
+    if (kind === 'bilibili-lottery-read' || kind === 'bilibili-lottery' || kind === 'readBilibiliLottery') {
       const input = typeof args.input === 'string' ? args.input : typeof args.room === 'string' ? args.room : ''
       return this.readLottery(input, signal)
     }

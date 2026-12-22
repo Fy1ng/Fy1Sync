@@ -3289,4 +3289,105 @@ export function activate(ctx) {
       await manager.dispose()
     }
   }, 20_000)
+
+  it('compacts oversized >8192B Bilibili outbound Cookie headers in PluginNetworkBridge while preserving priority auth cookies and authEpoch checks', async () => {
+    let authRev = '7'
+    const junkCookies = Array.from({ length: 40 }, (_, i) => `tracking_junk_${i}=${'x'.repeat(260)}`).join('; ')
+    const priorityCookies = [
+      'SESSDATA=valid_sess_token_123456',
+      'DedeUserID=987654321',
+      'DedeUserID__ckMd5=abcdef0123456789',
+      'bili_jct=csrf_token_987654',
+      'buvid3=BUVID3-KEEP-ME',
+      'buvid4=BUVID4-KEEP-ME',
+      'buvid_fp=FP-KEEP-ME',
+      'b_nut=1700000000',
+      '_uuid=UUID-KEEP-ME',
+      'LIVE_BUVID=AUTO123456',
+      'sid=SID-KEEP-ME',
+      'bili_ticket=TICKET-KEEP-ME',
+    ].join('; ')
+    // Put junk BEFORE priority cookies so naive truncation would destroy SESSDATA/bili_jct!
+    const oversizedCookieJar = `${junkCookies}; ${priorityCookies}`
+    expect(oversizedCookieJar.length).toBeGreaterThan(8_192)
+
+    let capturedCookie = ''
+    const authBridge = new PluginAuthBridge({
+      logins: {
+        localLoginStatus: async () => ({
+          youtube: { loggedIn: false, cookieCount: 0, authKeysPresent: [], expiresAt: null, hasSessionCookies: false },
+          twitch: { loggedIn: false, cookieCount: 0, authKeysPresent: [], expiresAt: null, hasSessionCookies: false },
+          douyu: { loggedIn: false, cookieCount: 0, authKeysPresent: [], expiresAt: null, hasSessionCookies: false },
+          huya: { loggedIn: false, cookieCount: 0, authKeysPresent: [], expiresAt: null, hasSessionCookies: false },
+          douyin: { loggedIn: false, cookieCount: 0, authKeysPresent: [], expiresAt: null, hasSessionCookies: false },
+          bilibili: { loggedIn: true, cookieCount: 52, authKeysPresent: ['SESSDATA', 'DedeUserID', 'bili_jct'], expiresAt: null, hasSessionCookies: true },
+        }),
+        loginInProgress: () => false,
+        readRevision: () => authRev,
+        cookieHeader: async () => oversizedCookieJar,
+        savedUserId: async () => '987654321',
+        twitchAuthorization: async () => '',
+        readHuyaSendCredentials: async () => ({
+          hasCheckAuth: false, hasSendAuth: false, scopeTrusted: false, credentialRevision: 0,
+          expiresAtMs: null, cookieUid: null, sendHeader: '', missingFields: [],
+        }),
+        douyinSigningMaterial: async () => null,
+        withYoutubeReadOnlyCookies: async <T>(cb: (cookies: unknown[]) => Promise<T> | T) => cb([]),
+      } as unknown as NonNullable<ConstructorParameters<typeof PluginAuthBridge>[0]>['logins'],
+    })
+
+    const bridge = new PluginNetworkBridge({
+      proxy: resolveConfig({}).proxy,
+      authBridge,
+      offlineNetHandler: async req => {
+        capturedCookie = req.headers?.cookie ?? ''
+        return { status: 200, ok: true, url: req.url, headers: {}, bodyText: '{"code":0}', dispatched: true }
+      },
+    })
+
+    try {
+      await bridge.request('fy1.platform-bilibili:1', 1, {
+        url: 'https://api.live.bilibili.com/msg/send',
+        method: 'POST',
+        platform: 'bilibili',
+        authPlatform: 'bilibili',
+        authEpoch: '7',
+        headers: { Cookie: 'SESSDATA=spoofed_by_plugin' },
+      })
+
+      expect(capturedCookie.length).toBeGreaterThan(0)
+      expect(capturedCookie.length).toBeLessThanOrEqual(8_192)
+      expect(capturedCookie).not.toContain('spoofed_by_plugin')
+      for (const expected of [
+        'SESSDATA=valid_sess_token_123456',
+        'DedeUserID=987654321',
+        'DedeUserID__ckMd5=abcdef0123456789',
+        'bili_jct=csrf_token_987654',
+        'buvid3=BUVID3-KEEP-ME',
+        'buvid4=BUVID4-KEEP-ME',
+        'buvid_fp=FP-KEEP-ME',
+        'b_nut=1700000000',
+        '_uuid=UUID-KEEP-ME',
+        'LIVE_BUVID=AUTO123456',
+        'sid=SID-KEEP-ME',
+        'bili_ticket=TICKET-KEEP-ME',
+      ]) {
+        expect(capturedCookie).toContain(expected)
+      }
+
+      // Auth epoch mismatch MUST still abort before dispatch!
+      authRev = '8'
+      await expect(
+        bridge.request('fy1.platform-bilibili:1', 1, {
+          url: 'https://api.live.bilibili.com/msg/send',
+          method: 'POST',
+          platform: 'bilibili',
+          authPlatform: 'bilibili',
+          authEpoch: '7',
+        }),
+      ).rejects.toMatchObject({ code: 'auth-changed', dispatched: false })
+    } finally {
+      bridge.dispose()
+    }
+  })
 })

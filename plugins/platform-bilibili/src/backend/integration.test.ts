@@ -8,14 +8,16 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest
 import { build as viteBuild } from 'vite'
 import { resolveConfig } from '../../../../server/config'
 import { createDesktopService } from '../../../../server/api'
+import { FeatureApi } from '../../../../server/featureApi'
 import { DanmakuRelay } from '../../../../server/danmaku/relay'
 import type { ChatMessage, NetworkWebSocketLike, RoomSignal } from '../../../../server/danmaku/types'
 import { FollowingService } from '../../../../server/following/service'
-import { resolveStream, type ResolverDeps } from '../../../../server/platforms'
+import { resolveStream, type ResolverDeps, type ResolvedStream } from '../../../../server/platforms'
 import { createRoomMetadataCollector } from '../../../../server/platforms/roomMetadata'
 import { SearchImageStore } from '../../../../server/search/imageStore'
 import { LiveSearchService } from '../../../../server/search/service'
 import { Acquisition } from '../../../../electron/acquisition'
+import { registerPlatformRoomFeatures } from '../../../../electron/platformRoomFeatures'
 import { SavedRoomsStore } from '../../../../electron/savedRooms'
 import { SavedRoomsMonitor } from '../../../../electron/savedRoomsMonitor'
 import { PluginAuthBridge } from '../../../../electron/plugins/authBridge'
@@ -235,6 +237,7 @@ describe('fy1.platform-bilibili Real-Worker Pure-Core End-to-End Integration', (
     let authRev = '1'
     let navCalls = 0
     let sendReplyNotice = ''
+    let searchRateLimitCode: number | null = null
 
     let emitHostEventImpl: ((topic: string, data: unknown) => void) | undefined
     const authBridge = new PluginAuthBridge({
@@ -394,6 +397,9 @@ describe('fy1.platform-bilibili Real-Worker Pure-Core End-to-End Integration', (
           })
         }
         if (req.url.includes('/x/web-interface/wbi/search/type')) {
+          if (searchRateLimitCode !== null) {
+            return json({ code: searchRateLimitCode, message: '风控频控测试' })
+          }
           return json({
             code: 0,
             data: {
@@ -725,6 +731,27 @@ describe('fy1.platform-bilibili Real-Worker Pure-Core End-to-End Integration', (
       expect(searchRes.items[0]).toMatchObject({ platform: 'bilibili', roomId: '7777', nickname: '纯核心B站主播' })
       expect(searchRes.items[0]!.coverUrl).toMatch(/^\/search-image\/[a-f0-9]+$/)
 
+      // 4b. Typed search error code preservation across real worker IPC (-412 / -352 -> 'rate-limited', NOT 'unavailable')
+      searchRateLimitCode = -412
+      try {
+        const limitedRes = await searchService.search({ query: '频控测试412', platforms: ['bilibili'], refresh: true })
+        expect(limitedRes.items).toHaveLength(0)
+        expect(limitedRes.platforms[0]).toMatchObject({
+          platform: 'bilibili',
+          ok: false,
+          errorCode: 'rate-limited',
+        })
+        searchRateLimitCode = -352
+        const limitedRes352 = await searchService.search({ query: '频控测试352', platforms: ['bilibili'], refresh: true })
+        expect(limitedRes352.platforms[0]).toMatchObject({
+          platform: 'bilibili',
+          ok: false,
+          errorCode: 'rate-limited',
+        })
+      } finally {
+        searchRateLimitCode = null
+      }
+
       // 5. SavedRoomsMonitor + createRoomMetadataCollector
       const savedDir = makeTempDir('fy1-bili-saved-')
       const savedStore = new SavedRoomsStore(savedDir, { isPluginPlatform: p => platformHost.hasPlatform(p) })
@@ -766,13 +793,124 @@ describe('fy1.platform-bilibili Real-Worker Pure-Core End-to-End Integration', (
       expect(followed.channels).toHaveLength(1)
       expect(followed.channels[0]).toMatchObject({ roomId: '7777', nickname: '纯核心B站主播', status: 'live' })
 
-      // 7. Room features (lottery, watch evidence, emote catalog)
-      const lottery = await platformHost.handleRoomFeature('bilibili', 'readBilibiliLottery', { input: '7777' })
-      expect(lottery).toMatchObject({ handled: true, value: { room: '7777', phase: 'ongoing', activity: { id: '8001' } } })
-      const watch = await platformHost.handleRoomFeature('bilibili', 'getBilibiliWatchEvidence', { room: '7777' })
-      expect(watch).toMatchObject({ handled: true, value: { platform: 'bilibili', room: '7777', accountRef: 'bilibili:10086' } })
-      const emotes = await platformHost.handleRoomFeature('bilibili', 'getBilibiliEmoteCatalog', { room: '7777' })
-      expect(emotes).toMatchObject({ handled: true, value: { platform: 'bilibili', room: '7777' } })
+      // 7. Room features via real registerPlatformRoomFeatures + BilibiliLotteryService lifecycle (0 builtin calls!)
+      const featureApi = new FeatureApi()
+      const roomFeatureRelay = new DanmakuRelay({ platformHost })
+      const openedExternalUrls: string[] = []
+      let activeCommentaryRoom = '7777'
+      const makeBiliSource = (room: string): ResolvedStream => ({
+        platform: 'bilibili',
+        channel: room,
+        sourceRoom: room,
+        danmakuRoom: `bilibili:${room}`,
+        url: 'https://d1--cn-gotcha01.bilivideo.com/live-bvc/7777.m3u8',
+        kind: 'hls',
+        label: '原画',
+        requiresProxy: false,
+        qualities: [],
+      })
+      const roomFeatures = registerPlatformRoomFeatures({
+        api: featureApi,
+        relay: roomFeatureRelay,
+        proxy: resolveConfig({}).proxy,
+        source: role => (role === 'commentary' ? makeBiliSource(activeCommentaryRoom) : null),
+        openExternal: async url => {
+          openedExternalUrls.push(url)
+        },
+        network: () => ({ route: async () => ({ kind: 'direct' as const }) }),
+        bilibiliCookieHeader: async () => {
+          throw new Error('built-in bilibiliCookieHeader must not run when plugin owns bilibili')
+        },
+        bilibiliAccount: async () => {
+          throw new Error('built-in bilibiliAccount must not run when plugin owns bilibili')
+        },
+        enabled: true,
+        platformHost,
+      })
+      try {
+        const senderCtx = { senderId: 42 }
+        // 7a. Initial lottery read registers watch in BilibiliLotteryService with reminders=false.
+        const firstSnap = await featureApi.invoke(
+          'readBilibiliLottery',
+          { slot: 'commentary', watchId: 'w1', input: '7777', reminders: false },
+          senderCtx,
+        )
+        expect(firstSnap).toMatchObject({ ok: true, value: { room: '7777', phase: 'ongoing', activity: { id: '8001' }, reminder: false } })
+
+        // 7b. Toggle reminders ON on registered watch -> next poll fires reminder strictly ONCE.
+        const toggled = await featureApi.invoke(
+          'setBilibiliLotteryReminders',
+          { slot: 'commentary', watchId: 'w1', enabled: true },
+          senderCtx,
+        )
+        expect(toggled).toEqual({ ok: true, value: { enabled: true } })
+        const remindedOnce = await featureApi.invoke(
+          'readBilibiliLottery',
+          { slot: 'commentary', watchId: 'w1', input: '7777', reminders: false },
+          senderCtx,
+        )
+        expect(remindedOnce).toMatchObject({ ok: true, value: { room: '7777', phase: 'ongoing', reminder: true } })
+
+        // 7c. Repeat poll on same watch & fresh watch after stop BOTH suppress duplicate reminder!
+        const repeatSameWatch = await featureApi.invoke(
+          'readBilibiliLottery',
+          { slot: 'commentary', watchId: 'w1', input: '7777', reminders: false },
+          senderCtx,
+        )
+        expect(repeatSameWatch).toMatchObject({ ok: true, value: { room: '7777', reminder: false } })
+        await featureApi.invoke('stopBilibiliLottery', { slot: 'commentary', watchId: 'w1' }, senderCtx)
+        const repeatNewWatch = await featureApi.invoke(
+          'readBilibiliLottery',
+          { slot: 'commentary', watchId: 'w2', input: '7777', reminders: true },
+          senderCtx,
+        )
+        expect(repeatNewWatch).toMatchObject({ ok: true, value: { room: '7777', phase: 'ongoing', reminder: false } })
+
+        // 7d. Open official room validates watch + activityId and invokes openExternal.
+        const opened = await featureApi.invoke(
+          'openBilibiliLotteryRoom',
+          { slot: 'commentary', watchId: 'w2', room: '7777', activityId: '8001' },
+          senderCtx,
+        )
+        expect(opened).toEqual({ ok: true, value: { opened: true } })
+        expect(openedExternalUrls).toEqual(['https://live.bilibili.com/7777'])
+
+        // 7e. Room switch invalidates watch and rejects stale open/read with room-changed/cancelled.
+        activeCommentaryRoom = '8888'
+        roomFeatures.sourceChanged('commentary')
+        expect(
+          await featureApi.invoke(
+            'openBilibiliLotteryRoom',
+            { slot: 'commentary', watchId: 'w2', room: '7777', activityId: '8001' },
+            senderCtx,
+          ),
+        ).toMatchObject({ ok: false, code: 'room-changed' })
+        expect(
+          await featureApi.invoke(
+            'readBilibiliLottery',
+            { slot: 'commentary', watchId: 'w2', input: '7777', reminders: false },
+            senderCtx,
+          ),
+        ).toMatchObject({ ok: false, code: 'room-changed' })
+        expect(
+          await featureApi.invoke(
+            'readBilibiliLottery',
+            { slot: 'commentary', watchId: 'w2', input: '8888', reminders: false },
+            senderCtx,
+          ),
+        ).toMatchObject({ ok: false, code: 'cancelled' })
+
+        // 7f. Watch evidence and emote catalog delegate cleanly with 0 builtin calls.
+        roomFeatures.select('bilibili:7777')
+        const watch = await featureApi.invoke('getBilibiliWatchEvidence', { room: 'bilibili:7777' }, senderCtx)
+        expect(watch).toMatchObject({ ok: true, value: { platform: 'bilibili', room: '7777', accountRef: 'bilibili:10086' } })
+        const emotes = await featureApi.invoke('getBilibiliEmoteCatalog', { room: 'bilibili:7777' }, senderCtx)
+        expect(emotes).toMatchObject({ ok: true, value: { platform: 'bilibili', room: '7777' } })
+      } finally {
+        roomFeatures.dispose()
+        roomFeatureRelay.closeAll()
+        featureApi.dispose()
+      }
 
       // 8. Pure-core invocation stats proof: pluginCalls > 0 AND builtinCalls === 0 for EVERY capability!
       const stats = platformHost.getInvocationStats()

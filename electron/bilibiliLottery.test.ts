@@ -1,5 +1,11 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { FeatureApi } from '../server/featureApi'
+import { resolveConfig } from '../server/config'
+import { DanmakuRelay } from '../server/danmaku/relay'
+import type { ResolvedStream } from '../server/platforms/types'
 import { BilibiliLotteryService, type BilibiliLotteryDeps } from './bilibiliLottery'
+import { registerPlatformRoomFeatures } from './platformRoomFeatures'
+import type { PlatformHostRouter } from './plugins/platformHost'
 import { parseBilibiliLottery } from '../server/platforms/bilibiliLottery'
 import { BILIBILI_LOTTERY_FIXTURE_NOW as NOW, bilibiliLotteryFixture } from '../server/platforms/fixtures/bilibiliLottery'
 
@@ -132,5 +138,96 @@ describe('Bilibili lottery service lifecycle', () => {
       expect(snap.reminder).toBe(true)
     }
     expect(s.notify).toHaveBeenCalledTimes(1030)
+  })
+
+  it('delegates plugin-owned lottery reads through BilibiliLotteryService lifecycle with 0 builtin calls', async () => {
+    const api = new FeatureApi()
+    const relay = new DanmakuRelay()
+    const opened: string[] = []
+    let currentRoom = '21452505'
+    let pluginCalls = 0
+    let builtinCalls = 0
+    const mockPlatformHost = {
+      builtinPlatformsEnabled: false,
+      isPluginOwned: (platform: string) => platform === 'bilibili',
+      recordBuiltinCall: () => { builtinCalls += 1 },
+      handleRoomFeature: vi.fn(async (platform: string, kind: string, args: unknown) => {
+        expect(platform).toBe('bilibili')
+        expect(kind).toBe('bilibili-lottery-read')
+        pluginCalls += 1
+        const input = (args as { input?: string }).input ?? currentRoom
+        const now = Date.now()
+        const raw = bilibiliLotteryFixture({
+          room_id: Number(input),
+          current_timestamp: Math.floor(now / 1000),
+          time: 120,
+        })
+        return { handled: true as const, value: parseBilibiliLottery(raw, input, now) }
+      }),
+    } as unknown as PlatformHostRouter
+
+    const sourceFor = (room: string): ResolvedStream => ({
+      platform: 'bilibili',
+      channel: room,
+      sourceRoom: room,
+      danmakuRoom: `bilibili:${room}`,
+      url: 'https://d1--cn-gotcha01.bilivideo.com/live-bvc/test.m3u8',
+      kind: 'hls',
+      label: '原画',
+      requiresProxy: false,
+      qualities: [],
+    })
+
+    const roomFeatures = registerPlatformRoomFeatures({
+      api,
+      relay,
+      proxy: resolveConfig({}).proxy,
+      source: role => (role === 'commentary' ? sourceFor(currentRoom) : null),
+      openExternal: async url => { opened.push(url) },
+      network: () => ({ route: async () => ({ kind: 'direct' as const }) }),
+      bilibiliCookieHeader: async () => { throw new Error('builtin cookie header must not be called') },
+      bilibiliAccount: async () => { throw new Error('builtin account must not be called') },
+      enabled: true,
+      platformHost: mockPlatformHost,
+    })
+
+    try {
+      const ctx = { senderId: 7 }
+      const first = await api.invoke('readBilibiliLottery', { slot: 'commentary', watchId: 'w1', input: '21452505', reminders: false }, ctx)
+      expect(first).toMatchObject({ ok: true, value: { room: '21452505', phase: 'ongoing', activity: { id: '771' }, reminder: false } })
+
+      expect(await api.invoke('setBilibiliLotteryReminders', { slot: 'commentary', watchId: 'w1', enabled: true }, ctx)).toEqual({
+        ok: true,
+        value: { enabled: true },
+      })
+      expect(await api.invoke('readBilibiliLottery', { slot: 'commentary', watchId: 'w1', input: '21452505', reminders: false }, ctx)).toMatchObject({
+        ok: true,
+        value: { room: '21452505', phase: 'ongoing', reminder: true },
+      })
+      expect(await api.invoke('readBilibiliLottery', { slot: 'commentary', watchId: 'w1', input: '21452505', reminders: false }, ctx)).toMatchObject({
+        ok: true,
+        value: { room: '21452505', phase: 'ongoing', reminder: false },
+      })
+
+      expect(await api.invoke('openBilibiliLotteryRoom', { slot: 'commentary', watchId: 'w1', room: '21452505', activityId: '771' }, ctx)).toEqual({
+        ok: true,
+        value: { opened: true },
+      })
+      expect(opened).toEqual(['https://live.bilibili.com/21452505'])
+
+      currentRoom = '21452506'
+      roomFeatures.sourceChanged('commentary')
+      expect(await api.invoke('openBilibiliLotteryRoom', { slot: 'commentary', watchId: 'w1', room: '21452505', activityId: '771' }, ctx))
+        .toMatchObject({ ok: false, code: 'room-changed' })
+      expect(await api.invoke('readBilibiliLottery', { slot: 'commentary', watchId: 'w1', input: '21452506', reminders: false }, ctx))
+        .toMatchObject({ ok: false, code: 'cancelled' })
+
+      expect(pluginCalls).toBe(1)
+      expect(builtinCalls).toBe(0)
+    } finally {
+      roomFeatures.dispose()
+      relay.closeAll()
+      api.dispose()
+    }
   })
 })
