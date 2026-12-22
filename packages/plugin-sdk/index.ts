@@ -271,6 +271,8 @@ export interface PluginPlatformAuthStatus {
   readonly loggedIn: boolean
   readonly busy: boolean
   readonly revision: string
+  /** Monotonic Main-owned account epoch shared with renderer and plugins across worker reloads. */
+  readonly accountEpoch?: number
   readonly nickname?: string
   readonly uid?: string
   readonly expiresAt?: number | null

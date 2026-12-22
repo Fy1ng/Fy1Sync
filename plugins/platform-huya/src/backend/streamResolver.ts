@@ -225,11 +225,20 @@ export interface HuyaLine {
   readonly cdn: string
   readonly priority: number
   readonly name: string
-  readonly base: string
-  readonly antiCode: string
+  readonly base?: string
+  readonly antiCode?: string
   readonly presenter: bigint
   readonly hlsBase?: string
   readonly hlsAntiCode?: string
+}
+
+interface ActiveHuyaLine {
+  readonly cdn: string
+  readonly priority: number
+  readonly name: string
+  readonly base: string
+  readonly antiCode: string
+  readonly presenter: bigint
 }
 
 export type HuyaPageResult =
@@ -246,7 +255,7 @@ export function normalizeHuyaEndpoint(rawUrl: string): string {
   }
 }
 
-function huyaLineEndpoint(line: Pick<HuyaLine, 'base' | 'name'>, ext: 'flv' | 'm3u8' = 'flv'): string {
+function huyaLineEndpoint(line: Pick<ActiveHuyaLine, 'base' | 'name'>, ext: 'flv' | 'm3u8' = 'flv'): string {
   return normalizeHuyaEndpoint(`${line.base.replace(/\/+$/, '')}/${line.name}.${ext}`)
 }
 
@@ -325,31 +334,28 @@ export function parseHuyaPage(rawPage: string, inputRoom: string): HuyaPageResul
         const line = asRecord(raw)
         const cdn = text(line.sCdnType, 16).toUpperCase()
         const name = text(line.sStreamName, 256)
-        const base = mediaUrl(line.sFlvUrl)
         const presenter = parseUid(line.lPresenterUid)
+        const flvParsed = line.sFlvUrlSuffix === 'flv' ? mediaUrl(line.sFlvUrl) : null
+        const flvBase = flvParsed && !flvParsed.search ? flvParsed.href.replace(/\/+$/, '') : undefined
+        const hlsParsed = line.sHlsUrlSuffix === 'm3u8' ? mediaUrl(line.sHlsUrl) : null
+        const hlsBase = hlsParsed && !hlsParsed.search ? hlsParsed.href.replace(/\/+$/, '') : undefined
         if (
           !/^[A-Z0-9_-]{1,16}$/.test(cdn)
           || ['HY', 'HUYA', 'HYZJ'].includes(cdn)
           || !STREAM_RE.test(name)
           || !priorityRate(line.iWebPriorityRate)
-          || line.sFlvUrlSuffix !== 'flv'
-          || !base
-          || base.search
+          || (!flvBase && !hlsBase)
           || presenter === null
         ) {
           return []
         }
-        const hlsParsed = line.sHlsUrlSuffix === 'm3u8' ? mediaUrl(line.sHlsUrl) : null
-        const hlsBase = hlsParsed && !hlsParsed.search ? hlsParsed.href.replace(/\/+$/, '') : undefined
-        const hlsAntiCode = hlsBase ? text(line.sHlsAntiCode, MAX_TOKEN) : undefined
         return [{
           cdn,
           name,
           priority: line.iWebPriorityRate,
-          base: base.href.replace(/\/+$/, ''),
-          antiCode: text(line.sFlvAntiCode, MAX_TOKEN),
           presenter,
-          ...(hlsBase ? { hlsBase, hlsAntiCode: hlsAntiCode ?? '' } : {}),
+          ...(flvBase ? { base: flvBase, antiCode: text(line.sFlvAntiCode, MAX_TOKEN) } : {}),
+          ...(hlsBase ? { hlsBase, hlsAntiCode: text(line.sHlsAntiCode, MAX_TOKEN) } : {}),
         }]
       }).sort((a, b) => (a.priority < 0 ? 1 : 0) - (b.priority < 0 ? 1 : 0) || b.priority - a.priority)
     : []
@@ -647,20 +653,41 @@ export async function resolveHuyaStream(
   const targetAttempt = typeof req.lineAttempt === 'number' && Number.isSafeInteger(req.lineAttempt) && req.lineAttempt > 0
     ? req.lineAttempt
     : 0
-  const useHls = Boolean(req.hlsOnly && page.lines.some(line => Boolean(line.hlsBase)))
+  const hasFlvLines = page.lines.some(line => Boolean(line.base))
+  const hasHlsLines = page.lines.some(line => Boolean(line.hlsBase))
+  if (req.hlsOnly && !hasHlsLines) {
+    return fail('needs-manual-url', '虎牙当前房间暂无可用的 HLS 线路', MANUAL_URL_HINT, { reason: 'huya-no-hls-line' })
+  }
+  const useHls = Boolean(req.hlsOnly || (!hasFlvLines && hasHlsLines))
   const ext: 'flv' | 'm3u8' = useHls ? 'm3u8' : 'flv'
   const kind: 'progressive' | 'hls' = useHls ? 'hls' : 'progressive'
   const inputContainer: 'flv' | 'ts' = useHls ? 'ts' : 'flv'
 
   const authOpts = { now: deps.now, random: deps.random }
-  const activeLines = useHls
+  const activeLines: ActiveHuyaLine[] = useHls
     ? page.lines
-        .filter(line => Boolean(line.hlsBase))
-        .map(line => ({ ...line, base: line.hlsBase!, antiCode: line.hlsAntiCode ?? line.antiCode }))
+        .filter((line): line is HuyaLine & { readonly hlsBase: string } => Boolean(line.hlsBase))
+        .map(line => ({
+          cdn: line.cdn,
+          priority: line.priority,
+          name: line.name,
+          presenter: line.presenter,
+          base: line.hlsBase,
+          antiCode: line.hlsAntiCode ?? '',
+        }))
     : page.lines
+        .filter((line): line is HuyaLine & { readonly base: string } => Boolean(line.base))
+        .map(line => ({
+          cdn: line.cdn,
+          priority: line.priority,
+          name: line.name,
+          presenter: line.presenter,
+          base: line.base,
+          antiCode: line.antiCode ?? '',
+        }))
 
   // Deduplicate by normalized media endpoint (base + stream name).
-  const distinctLines: HuyaLine[] = []
+  const distinctLines: ActiveHuyaLine[] = []
   const indexByEndpoint = new Map<string, number>()
   for (const line of activeLines) {
     const key = huyaLineEndpoint(line, ext)
@@ -679,7 +706,7 @@ export async function resolveHuyaStream(
     distinctLines.push(line)
   }
 
-  const signLine = async (line: HuyaLine): Promise<{ auth: string; viaWup: boolean } | null> => {
+  const signLine = async (line: ActiveHuyaLine): Promise<{ auth: string; viaWup: boolean } | null> => {
     try {
       const wupRes = await postHuyaWupBytes(
         deps.net,
@@ -703,7 +730,7 @@ export async function resolveHuyaStream(
     return auth ? { auth, viaWup: false } : null
   }
 
-  const countRemainingPotential = (lines: readonly HuyaLine[], afterIndex: number): number => {
+  const countRemainingPotential = (lines: readonly ActiveHuyaLine[], afterIndex: number): number => {
     return Math.max(0, lines.length - afterIndex - 1)
   }
 
@@ -737,7 +764,7 @@ export async function resolveHuyaStream(
       return fail('needs-manual-url', '虎牙当前画质暂无其他可用线路', MANUAL_URL_HINT, { reason: 'huya-no-untried-cdn' })
     }
 
-    const signable: Array<{ line: HuyaLine; auth?: string }> = []
+    const signable: Array<{ line: ActiveHuyaLine; auth?: string }> = []
     for (let index = 0; index < distinctLines.length; index++) {
       const line = distinctLines[index]!
       const localAuth = buildHuyaAuth(line.name, line.antiCode, line.presenter, authOpts)
@@ -798,6 +825,10 @@ export async function resolveHuyaStream(
       stage: 'resolve',
       detail: sanitizeDiagnosticDetail(error),
     })
+  }
+
+  if (req.hlsOnly) {
+    return fail('needs-manual-url', '虎牙当前房间暂无可签名的 HLS 线路', MANUAL_URL_HINT, { reason: 'huya-no-hls-line' })
   }
 
   return resolveViaAnonymousYtDlp(page.room, page.qualities, quality, deps, signal, {

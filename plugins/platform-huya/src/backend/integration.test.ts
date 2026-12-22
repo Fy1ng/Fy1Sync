@@ -1101,4 +1101,367 @@ describe('fy1.platform-huya Real-Worker Pure-Core Integration', () => {
       platformHost.dispose()
     }
   }, 40_000)
+
+  it('preserves authoritative accountEpoch across login/logout/worker-reload, cancels in-flight send on login start without cooldown, closes late-resolving openSocket handles, and guards auth status cache generation', async () => {
+    const userDataDir = makeTempDir('fy1-huya-epoch-')
+    const startSec = Math.floor(Date.now() / 1000) - 60
+
+    let loggedIn = false
+    let busy = false
+    let authRev = 'rev-0'
+    let credRev = 1
+    let nickname = '虎牙老铁'
+    let holdGetStatus: (() => void) | null = null
+    let heldGetStatusStarted = false
+
+    const publishedHuyaAccounts: Array<{ accountEpoch: number }> = []
+    let managerRef: PluginManager | null = null
+    const authBridge = new PluginAuthBridge({
+      emitHostEvent: (topic, data) => managerRef?.emitHostEvent(topic, data),
+      offlineAuthHandler: {
+        getStatus: async (platform) => {
+          if (platform !== 'huya') return null
+          if (holdGetStatus) {
+            heldGetStatusStarted = true
+            const snapshotNick = nickname
+            await new Promise<void>(resolve => {
+              const release = holdGetStatus!
+              holdGetStatus = () => { release(); resolve() }
+            })
+            return { platform: 'huya', loggedIn, busy, revision: authRev, nickname: snapshotNick, uid: '42000' }
+          }
+          return {
+            platform: 'huya',
+            loggedIn,
+            busy,
+            revision: authRev,
+            ...(loggedIn ? { nickname, uid: '42000' } : {}),
+          }
+        },
+        getCookieHeader: async (platform) => platform === 'huya' && loggedIn ? 'udb_uid=42000; udb_biztoken=SECRET_BIZ' : null,
+        getPlatformCredentials: async (platform): Promise<HuyaSendCredentialSnapshot | null> => {
+          if (platform !== 'huya') return null
+          return {
+            checkLoginHeader: loggedIn ? 'udb_uid=42000; udb_biztoken=SECRET_BIZ' : '',
+            sendHeader: loggedIn ? 'udb_uid=42000; udb_biztoken=SECRET_BIZ; guid=guid-epoch' : '',
+            hasCheckAuth: loggedIn,
+            hasSendAuth: loggedIn,
+            scopeTrusted: true,
+            cookieUid: loggedIn ? '42000' : null,
+            expiresAtMs: loggedIn ? Date.now() + 3_600_000 : null,
+            credentialRevision: credRev,
+            fileRevision: 1,
+            ...(loggedIn ? { savedIdentity: { username: nickname, uid: '42000', nicknameVerified: true } } : {}),
+          }
+        },
+      },
+    })
+
+    // Mirrors Main's `notifyPluginAuthChanged('huya', detail)` publishing authoritative `huya-account`
+    const notifyHuyaAuth = (detail?: Record<string, unknown>) => {
+      const accountEpoch = authBridge.notifyAuthChanged('huya', detail)
+      publishedHuyaAccounts.push({ accountEpoch })
+      return accountEpoch
+    }
+
+    const networkBridge = new PluginNetworkBridge({
+      proxy: resolveConfig({}).proxy,
+      authBridge,
+      offlineNetHandler: async (req): Promise<PluginNetResponse | null> => {
+        if (req.url === 'https://www.huya.com/660000') {
+          return {
+            status: 200,
+            ok: true,
+            url: req.url,
+            headers: { 'content-type': 'text/html' },
+            bodyText: buildHuyaRoomPage({ room: 660000, presenterUid: 888001, signable: true, startSec }),
+            dispatched: true,
+          }
+        }
+        if (req.url === 'https://wup.huya.com' || req.url === 'https://wup.huya.com/') {
+          const rawStr = req.body instanceof Uint8Array ? Buffer.from(req.body).toString('utf8') : ''
+          if (rawStr.includes('getP2PStreamInfo')) {
+            return { status: 200, ok: true, url: 'https://wup.huya.com/', headers: {}, bodyText: '', bodyBytes: buildChatSignalWupRsp(888001n), dispatched: true }
+          }
+          if (rawStr.includes('getOnTVPanel')) {
+            return { status: 200, ok: true, url: 'https://wup.huya.com/', headers: {}, bodyText: '', bodyBytes: buildOnTvWupRsp(888001n), dispatched: true }
+          }
+        }
+        if (req.url.includes('do=checkLogin')) {
+          return {
+            status: 200,
+            ok: true,
+            url: req.url,
+            headers: { 'content-type': 'application/json' },
+            bodyText: JSON.stringify(loggedIn ? { isLogined: true, uid: '42000', userNick: nickname } : { isLogined: false, uid: 0 }),
+            dispatched: true,
+          }
+        }
+        if (req.url.includes('queryTeamMedalConfig')) {
+          return { status: 200, ok: true, url: req.url, headers: { 'content-type': 'application/json' }, bodyText: JSON.stringify({ status: 200, data: null }), dispatched: true }
+        }
+        return null
+      },
+      offlineStreamHandler: async (req, signal) => {
+        if (!req.url.includes('.slice')) return null
+        return {
+          status: 200,
+          ok: true,
+          url: req.url,
+          headers: {},
+          chunks: (async function* () {
+            await new Promise<void>(resolve => {
+              if (signal.aborted) { resolve(); return }
+              signal.addEventListener('abort', () => resolve(), { once: true })
+            })
+          })(),
+        }
+      },
+    })
+
+    let danmakuReceiveWs: MockNetworkWebSocket | null = null
+    let delayVerify = false
+    let releaseDelayedVerify: (() => void) | null = null
+    let sendMessageWrites = 0
+    let delayOpenSocket = false
+    let releaseDelayedOpen: ((ws: NetworkWebSocketLike) => void) | null = null
+
+    const socketBridge = new PluginSocketBridge({
+      authBridge,
+      offlineSocketHandler: async (req) => {
+        if (!req.url.startsWith('wss://cdnws.api.huya.com')) return null
+        if (delayOpenSocket) {
+          return await new Promise<NetworkWebSocketLike>(resolve => {
+            releaseDelayedOpen = resolve
+          })
+        }
+        return new MockNetworkWebSocket((bytes, ws) => {
+          const info = inspectWsFrame(bytes)
+          if (info.cmd === 16) {
+            danmakuReceiveWs = ws
+            setTimeout(() => ws.emit('message', { data: buildRegRsp(888001n) }), 0)
+            return
+          }
+          if (info.cmd === HUYA_WS_CMD.VERIFY_COOKIE_REQ) {
+            if (delayVerify) {
+              releaseDelayedVerify = () => ws.emit('message', { data: buildVerifyCookieRsp(0) })
+            } else {
+              setTimeout(() => ws.emit('message', { data: buildVerifyCookieRsp(0) }), 0)
+            }
+            return
+          }
+          if (info.cmd === HUYA_WS_CMD.WUP_REQ && info.requestId !== undefined && info.func === 'sendMessage') {
+            sendMessageWrites++
+            const rsp = new HuyaTarsWriter()
+            rsp.head(0, 10)
+            rsp.int(0, 0)
+            rsp.head(1, 10)
+            rsp.head(0, 10); rsp.int64(0, 42000n); rsp.string(2, nickname); rsp.head(0, 11)
+            rsp.int64(1, 10010n); rsp.int64(2, 20020n); rsp.string(3, '重载后弹幕'); rsp.int64(11, 888001n); rsp.string(20, 'reload-msg-777')
+            rsp.head(0, 11)
+            rsp.head(0, 11)
+            setTimeout(() => ws.emit('message', { data: buildWsWupRsp(info.requestId!, 'liveui', 'sendMessage', rsp.finish()) }), 0)
+          }
+        })
+      },
+    })
+
+    const toolsBridge = new PluginToolsBridge({ authBridge })
+    const platformHost = new PlatformHostRouter({
+      builtinPlatformsEnabled: false,
+      networkBridge,
+      toolsBridge,
+    })
+    const manager = new PluginManager({
+      userDataDir,
+      workerEntryPath: builtWorkerPath,
+      platformHost,
+      networkBridge,
+      socketBridge,
+      authBridge,
+      toolsBridge,
+      builtinPlatformsEnabled: false,
+      forkWorker: (entry) => forkRealPluginWorker(entry),
+    })
+    managerRef = manager
+    const relay = new DanmakuRelay({ platformHost })
+    const imageStore = new SearchImageStore({
+      fetchImpl: async () => new Response(PNG_BYTES, { status: 200, headers: { 'content-type': 'image/png' } }),
+      resolve: async () => ['93.184.216.34'],
+    })
+    const followingService = new FollowingService({
+      images: imageStore,
+      platformHost,
+      builtinPlatformsEnabled: false,
+    })
+
+    try {
+      await manager.start()
+      await manager.loadDevDirectory(builtHuyaDir)
+
+      // 1. Login start (1->2) -> Login finish (2->3)
+      busy = true
+      expect(notifyHuyaAuth({ busy: true })).toBe(2)
+      busy = false
+      loggedIn = true
+      authRev = 'rev-1'
+      credRev = 2
+      expect(notifyHuyaAuth()).toBe(3)
+
+      const stateAfterLogin = await platformHost.callDanmakuSend('huya', 'danmakuSend.getState', { refresh: true })
+      expect(stateAfterLogin).toMatchObject({ handled: true, ok: true, value: { loggedIn: true, canSend: true, accountEpoch: 3 } })
+
+      // 2. Logout start (3->4) -> Logout finish (4->5) -> Re-login start (5->6) -> Re-login finish (6->7)
+      busy = true
+      expect(notifyHuyaAuth({ busy: true })).toBe(4)
+      busy = false
+      loggedIn = false
+      authRev = 'rev-2'
+      credRev = 3
+      expect(notifyHuyaAuth()).toBe(5)
+
+      busy = true
+      expect(notifyHuyaAuth({ busy: true })).toBe(6)
+      busy = false
+      loggedIn = true
+      authRev = 'rev-3'
+      credRev = 4
+      expect(notifyHuyaAuth()).toBe(7)
+      expect(publishedHuyaAccounts.map(e => e.accountEpoch)).toEqual([2, 3, 4, 5, 6, 7])
+
+      // 3. REAL worker reload! Fresh worker MUST adopt authoritative accountEpoch === 7 (NEVER reset to 1!)
+      await manager.reloadPlugin('fy1.platform-huya')
+
+      // Stale epoch 6 MUST be rejected with authoritative accountEpoch 7
+      const staleSend = await platformHost.callDanmakuSend('huya', 'danmakuSend.send', {
+        room: 'huya:660000',
+        text: '旧纪元弹幕',
+        expectedUid: '42000',
+        expectedEpoch: 6,
+      })
+      expect(staleSend).toMatchObject({
+        handled: true,
+        ok: true,
+        value: { status: 'failed', accountEpoch: 7 },
+      })
+      expect(sendMessageWrites).toBe(0)
+
+      // Fresh epoch 7 send succeeds AND matches live DanmakuRelay echo accountEpoch === 7 & echoKey!
+      const relayEvents: Array<{ event: string; data: unknown; meta?: unknown }> = []
+      const unsubRelay = relay.subscribe('huya:660000', {
+        write: (event, data, meta) => { relayEvents.push({ event, data, meta }); return true },
+        close: () => {},
+      })
+      await waitFor(() => danmakuReceiveWs && relayEvents.some(e => e.event === 'state' && (e.data as { state?: string }).state === 'connected'))
+
+      const reloadedSend = await platformHost.callDanmakuSend('huya', 'danmakuSend.send', {
+        room: 'huya:660000',
+        text: '重载后弹幕',
+        expectedUid: '42000',
+        expectedEpoch: 7,
+      })
+      expect(reloadedSend).toMatchObject({
+        handled: true,
+        ok: true,
+        value: { status: 'accepted', accountEpoch: 7 },
+      })
+      const reloadedEchoKey = (reloadedSend as { ok: true; value: { echoKey: string } }).value.echoKey
+      expect(reloadedEchoKey).toBeTruthy()
+      expect(sendMessageWrites).toBe(1)
+
+      // Live echo from WS after worker reload carries identical accountEpoch (7) and echoKey!
+      danmakuReceiveWs!.emit('message', {
+        data: buildWsPush(1400, buildChatPayload({ uid: 42000n, nick: nickname, content: '重载后弹幕', rawMessageId: 'reload-msg-777' }), 71001n),
+      })
+      await waitFor(() => relayEvents.some(e => e.event === 'danmaku' && (e.data as { text?: string }).text === '重载后弹幕'))
+      const liveReloadEvt = relayEvents.find(e => e.event === 'danmaku' && (e.data as { text?: string }).text === '重载后弹幕')!
+      expect(liveReloadEvt.meta).toMatchObject({ accountEpoch: 7, echoKey: reloadedEchoKey })
+
+      unsubRelay!()
+      relay.closeIdleRoom('huya:660000')
+      await waitFor(() => socketBridge.activeSocketCount() === 0 && networkBridge.activeStreamCount() === 0)
+
+      // 4. Blocking 2 (real worker): In-flight send cancelled by login start during delayed verify
+      // Reload once to clear 5s send cooldown cleanly while retaining authoritative accountEpoch === 7!
+      await manager.reloadPlugin('fy1.platform-huya')
+      delayVerify = true
+      releaseDelayedVerify = null
+      sendMessageWrites = 0
+
+      const inflightSend = platformHost.callDanmakuSend('huya', 'danmakuSend.send', {
+        room: 'huya:660000',
+        text: '登录开始取消',
+        expectedUid: '42000',
+        expectedEpoch: 7,
+      })
+      await waitFor(() => releaseDelayedVerify !== null)
+      busy = true
+      expect(notifyHuyaAuth({ busy: true })).toBe(8)
+      releaseDelayedVerify!()
+
+      const cancelledOutcome = await inflightSend
+      expect(cancelledOutcome).toMatchObject({
+        handled: true,
+        ok: true,
+        value: { status: 'failed', accountEpoch: 8, nextAllowedAt: null },
+      })
+      expect(sendMessageWrites).toBe(0)
+      await waitFor(() => socketBridge.activeSocketCount() === 0)
+
+      // Finish login (8->9)
+      busy = false
+      authRev = 'rev-4'
+      credRev = 5
+      expect(notifyHuyaAuth()).toBe(9)
+      delayVerify = false
+
+      // 5. Blocking 3 (real worker): Late-resolving openSocket during cancelled color query MUST close without restarting worker
+      delayOpenSocket = true
+      releaseDelayedOpen = null
+      const colorAbort = new AbortController()
+      const pendingColors = platformHost.callDanmakuSend('huya', 'danmakuSend.getColors', { room: 'huya:660000', refresh: true }, colorAbort.signal)
+      await waitFor(() => releaseDelayedOpen !== null)
+      colorAbort.abort()
+      await pendingColors
+
+      let lateCloseCalls = 0
+      let lateSentFrames = 0
+      const lateWs: NetworkWebSocketLike = {
+        binaryType: 'arraybuffer',
+        addEventListener() {},
+        send() { lateSentFrames++ },
+        close() { lateCloseCalls++ },
+      }
+      releaseDelayedOpen!(lateWs)
+      await waitFor(() => lateCloseCalls === 1 && socketBridge.activeSocketCount() === 0)
+      expect(lateCloseCalls).toBe(1)
+      expect(lateSentFrames).toBe(0)
+      delayOpenSocket = false
+
+      // 6. Non-Blocking 2: authCacheGen prevents stale in-flight getStatus from poisoning cachedAuthStatus across auth:changed
+      nickname = '旧昵称'
+      holdGetStatus = () => {}
+      const staleStatusCall = followingService.listSources()
+      await waitFor(() => heldGetStatusStarted)
+      nickname = '新昵称'
+      authRev = 'rev-5'
+      notifyHuyaAuth() // bumps authCacheGen mid-flight!
+      const releaseHeld = holdGetStatus!
+      holdGetStatus = null
+      releaseHeld()
+      await staleStatusCall
+
+      const freshSources = await followingService.listSources()
+      expect(freshSources.find(s => s.platform === 'huya')?.accountLabel).toBe('新昵称')
+    } finally {
+      relay.closeAll()
+      followingService.dispose()
+      await manager.dispose()
+      networkBridge.dispose()
+      socketBridge.dispose()
+      authBridge.dispose()
+      toolsBridge.dispose()
+      platformHost.dispose()
+    }
+  }, 45_000)
 })

@@ -509,4 +509,130 @@ describe('resolveHuyaStream & resolveHuyaRoomIdentity', () => {
     })
     expect(visited).toEqual(['https://www.huya.com/lpl', 'https://www.huya.com/660000'])
   })
+
+  it('preserves HLS-only lines, honors hlsOnly strictly without falling back to FLV, separates FLV/HLS antiCodes, and supports WUP on HLS', async () => {
+    const flvOnlyAntiCode = `wsSecret=0123456789abcdef0123456789abcdef&wsTime=7fffffff&fm=${encodeURIComponent(VALID_FM)}&ctype=huya_live&fs=flv_proto&t=100`
+    const hlsOnlyAntiCode = `wsSecret=0123456789abcdef0123456789abcdef&wsTime=7fffffff&fm=${encodeURIComponent(VALID_FM)}&ctype=huya_live&fs=hls_proto&t=100`
+
+    // 1. HLS-only room (no sFlvUrl at all) is parsed and resolves to signed HLS under both default & hlsOnly
+    const hlsOnlyHtml = buildHuyaHtml({
+      lines: [{
+        sCdnType: 'TX',
+        sStreamName: '12345-660000-0-0-0-0',
+        iWebPriorityRate: 100,
+        sHlsUrl: 'http://tx.hls.huya.com/src',
+        sHlsUrlSuffix: 'm3u8',
+        sHlsAntiCode: hlsOnlyAntiCode,
+        lPresenterUid: 1234567890,
+      }],
+    })
+    const parsedHlsOnly = parseHuyaPage(hlsOnlyHtml, '660000')
+    expect(parsedHlsOnly.ok).toBe(true)
+    if (parsedHlsOnly.ok) {
+      expect(parsedHlsOnly.lines).toHaveLength(1)
+      expect(parsedHlsOnly.lines[0]!.base).toBeUndefined()
+      expect(parsedHlsOnly.lines[0]!.hlsBase).toBe('https://tx.hls.huya.com/src')
+    }
+
+    // WUP success path on HLS-only line signs `.m3u8` using WUP `t=103` token
+    const hlsWupRes = await resolveHuyaStream(
+      { input: 'huya:660000', platform: 'huya', hlsOnly: true },
+      {
+        net: {
+          async request(input): Promise<PluginNetResponse> {
+            if (input.url.startsWith('https://www.huya.com/')) {
+              return { status: 200, ok: true, url: input.url, headers: {}, bodyText: hlsOnlyHtml, dispatched: true }
+            }
+            return { status: 200, ok: true, url: input.url, headers: {}, bodyText: '', bodyBytes: buildWupTokenBytes(WUP_ANTI_CODE), dispatched: true }
+          },
+        },
+        now: () => 1_750_000_000_000,
+        random: () => 0.25,
+      },
+    )
+    expect(hlsWupRes.ok).toBe(true)
+    if (hlsWupRes.ok) {
+      expect(hlsWupRes.stream.kind).toBe('hls')
+      expect(hlsWupRes.stream.inputContainer).toBe('ts')
+      expect(hlsWupRes.stream.url).toContain('https://tx.hls.huya.com/src/12345-660000-0-0-0-0.m3u8?')
+      expect(hlsWupRes.stream.url).toContain('t=103')
+    }
+
+    // Default (non-hlsOnly) request on HLS-only room seamlessly resolves HLS instead of failing
+    const defaultOnHlsOnly = await resolveHuyaStream(
+      { input: 'huya:660000', platform: 'huya' },
+      {
+        net: {
+          async request(input): Promise<PluginNetResponse> {
+            if (input.url.startsWith('https://www.huya.com/')) {
+              return { status: 200, ok: true, url: input.url, headers: {}, bodyText: hlsOnlyHtml, dispatched: true }
+            }
+            return { status: 503, ok: false, url: input.url, headers: {}, bodyText: '', bodyBytes: new Uint8Array(0), dispatched: true }
+          },
+        },
+        now: () => 1_750_000_000_000,
+        random: () => 0.25,
+      },
+    )
+    expect(defaultOnHlsOnly.ok).toBe(true)
+    if (defaultOnHlsOnly.ok) {
+      expect(defaultOnHlsOnly.stream.kind).toBe('hls')
+      expect(defaultOnHlsOnly.stream.url).toContain('fs=hls_proto')
+    }
+
+    // 2. hlsOnly: true on FLV-only room MUST NOT silently fall back to FLV
+    const flvOnlyHtml = buildHuyaHtml({
+      lines: [{
+        sCdnType: 'TX',
+        sStreamName: '12345-660000-0-0-0-0',
+        iWebPriorityRate: 100,
+        sFlvUrl: 'http://tx.flv.huya.com/src',
+        sFlvUrlSuffix: 'flv',
+        sFlvAntiCode: flvOnlyAntiCode,
+        lPresenterUid: 1234567890,
+      }],
+    })
+    const strictHlsMiss = await resolveHuyaStream(
+      { input: 'huya:660000', platform: 'huya', hlsOnly: true },
+      {
+        net: {
+          async request(input): Promise<PluginNetResponse> {
+            return { status: 200, ok: true, url: input.url, headers: {}, bodyText: flvOnlyHtml, dispatched: true }
+          },
+        },
+      },
+    )
+    expect(strictHlsMiss).toMatchObject({ ok: false, failure: { code: 'needs-manual-url', reason: 'huya-no-hls-line' } })
+
+    // 3. Dual-protocol line keeps distinct sFlvAntiCode vs sHlsAntiCode strictly isolated when WUP is unavailable
+    const dualHtml = buildHuyaHtml({
+      lines: [{
+        sCdnType: 'TX',
+        sStreamName: '12345-660000-0-0-0-0',
+        iWebPriorityRate: 100,
+        sFlvUrl: 'http://tx.flv.huya.com/src',
+        sFlvUrlSuffix: 'flv',
+        sFlvAntiCode: flvOnlyAntiCode,
+        sHlsUrl: 'http://tx.hls.huya.com/src',
+        sHlsUrlSuffix: 'm3u8',
+        sHlsAntiCode: hlsOnlyAntiCode,
+        lPresenterUid: 1234567890,
+      }],
+    })
+    const dualNet = {
+      async request(input: PluginNetRequest): Promise<PluginNetResponse> {
+        if (input.url.startsWith('https://www.huya.com/')) {
+          return { status: 200, ok: true, url: input.url, headers: {}, bodyText: dualHtml, dispatched: true }
+        }
+        return { status: 503, ok: false, url: input.url, headers: {}, bodyText: '', bodyBytes: new Uint8Array(0), dispatched: true }
+      },
+    }
+    const flvRes = await resolveHuyaStream({ input: 'huya:660000', platform: 'huya' }, { net: dualNet, now: () => 1_750_000_000_000, random: () => 0.25 })
+    const hlsRes = await resolveHuyaStream({ input: 'huya:660000', platform: 'huya', hlsOnly: true }, { net: dualNet, now: () => 1_750_000_000_000, random: () => 0.25 })
+    expect(flvRes.ok && hlsRes.ok).toBe(true)
+    if (flvRes.ok && hlsRes.ok) {
+      expect(flvRes.stream.url).toContain('fs=flv_proto')
+      expect(hlsRes.stream.url).toContain('fs=hls_proto')
+    }
+  })
 })

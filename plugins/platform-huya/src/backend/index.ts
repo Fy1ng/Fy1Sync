@@ -37,17 +37,29 @@ let activeDisposers: Array<() => void> = []
 let activeSender: HuyaMessageSender | null = null
 let activeDanmaku: HuyaDanmakuSessionManager | null = null
 let cachedAuthStatus: CachedAuthStatus | null = null
+let authCacheGen = 0
 
 function clearAuthScopedCaches(): void {
+  authCacheGen++
   cachedAuthStatus = null
 }
 
-function readAuthChangedEvent(data: unknown): { platform: string | null; busy?: boolean } {
+function readAuthChangedEvent(data: unknown): {
+  platform: string | null
+  busy?: boolean
+  accountEpoch?: number
+} {
   if (!data || typeof data !== 'object') return { platform: null }
-  const rec = data as { platform?: unknown; busy?: unknown }
+  const rec = data as { platform?: unknown; busy?: unknown; accountEpoch?: unknown }
+  const accountEpoch = typeof rec.accountEpoch === 'number'
+    && Number.isSafeInteger(rec.accountEpoch)
+    && rec.accountEpoch >= 1
+    ? rec.accountEpoch
+    : undefined
   return {
     platform: typeof rec.platform === 'string' ? rec.platform : null,
     ...(typeof rec.busy === 'boolean' ? { busy: rec.busy } : {}),
+    ...(accountEpoch !== undefined ? { accountEpoch } : {}),
   }
 }
 
@@ -61,8 +73,11 @@ export function createHuyaPlatformProvider(
     if (cachedAuthStatus && now - cachedAuthStatus.fetchedAt < AUTH_STATUS_CACHE_TTL_MS) {
       return cachedAuthStatus.status
     }
+    const gen = authCacheGen
     const status = await ctx.auth!.getStatus(HUYA_PLATFORM_ID)
-    cachedAuthStatus = { status, fetchedAt: now }
+    if (gen === authCacheGen) {
+      cachedAuthStatus = { status, fetchedAt: Date.now() }
+    }
     return status
   }
 
@@ -85,7 +100,8 @@ export function createHuyaPlatformProvider(
       return resolveHuyaStream(req, { net: ctx.net, auth: ctx.auth, tools: ctx.tools }, signal)
     },
     danmaku: {
-      openSession(req, emit) {
+      async openSession(req, emit) {
+        await sender.syncEpochFromHost()
         danmaku.openSession(req, emit)
       },
       closeSession(sessionId) {
@@ -164,7 +180,10 @@ export function activate(ctx: PluginBackendContext): void {
     const evt = readAuthChangedEvent(data)
     if (!evt.platform || evt.platform === HUYA_PLATFORM_ID) {
       clearAuthScopedCaches()
-      sender.invalidate({ ...(evt.busy !== undefined ? { busy: evt.busy } : {}) })
+      sender.invalidate({
+        ...(evt.busy !== undefined ? { busy: evt.busy } : {}),
+        ...(evt.accountEpoch !== undefined ? { accountEpoch: evt.accountEpoch } : {}),
+      })
     }
   })
 
@@ -172,6 +191,7 @@ export function activate(ctx: PluginBackendContext): void {
   const unregPlatform = ctx.platform.register(provider)
 
   activeDisposers = [unsubAuth, unregPlatform]
+  void sender.syncEpochFromHost()
   ctx.log.info('虎牙平台插件已激活', { version: ctx.version })
 }
 

@@ -171,6 +171,7 @@ class FakeSocketHandle implements PluginNetSocketHandle {
   readonly socketId = 'fake-socket-1'
   readonly sent: Array<string | Uint8Array> = []
   closed = false
+  closeCount = 0
   private readonly openHandlers = new Set<() => void>()
   private readonly msgHandlers = new Set<(data: string | Uint8Array) => void>()
   private readonly errHandlers = new Set<(message: string) => void>()
@@ -184,6 +185,7 @@ class FakeSocketHandle implements PluginNetSocketHandle {
   }
 
   close(code = 1000, reason = ''): void {
+    this.closeCount++
     if (this.closed) return
     this.closed = true
     for (const h of [...this.closeHandlers]) h({ code, reason, wasClean: true })
@@ -555,6 +557,14 @@ describe('Huya danmakuProtocol & HuyaSliceParser', () => {
 // 2. Dual-Path HuyaRoomClient (WS + HTTP Slice + OnTV + Late Echo Meta + Teardown)
 // ---------------------------------------------------------------------------
 
+async function waitUntil(predicate: () => boolean, timeoutMs = 2_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs
+  while (!predicate()) {
+    if (Date.now() > deadline) throw new Error(`waitUntil timed out after ${timeoutMs}ms`)
+    await new Promise<void>(resolve => setImmediate(resolve))
+  }
+}
+
 describe('HuyaRoomClient dual-path coordination & teardown', () => {
   it('deduplicates WS + HTTP Slice, emits late onMessageMeta, delivers OnTV after connected, caps gifts, and tears down cleanly', async () => {
     let nowMs = 1_750_000_000_000
@@ -572,6 +582,7 @@ describe('HuyaRoomClient dual-path coordination & teardown', () => {
     const onTvSnaps: HuyaOnTvSnapshot[] = []
 
     let wsSocket: FakeSocketHandle | null = null
+    let streamOpened = false
     let streamCancelled = false
     const pendingChunkResolvers: Array<(chunk: Uint8Array | null) => void> = []
     const queuedChunks: Array<Uint8Array | null> = []
@@ -639,6 +650,7 @@ describe('HuyaRoomClient dual-path coordination & teardown', () => {
             return wsSocket
           },
           async openStream() {
+            streamOpened = true
             return fakeStream
           },
         },
@@ -646,8 +658,12 @@ describe('HuyaRoomClient dual-path coordination & teardown', () => {
     )
 
     roomClient.connect()
-    // Wait for async room resolution, WS registration, Slice open, and OnTV poll
-    await new Promise(r => setTimeout(r, 40))
+    // Deterministic condition wait: room resolved, WS connected, Slice stream opened, and active OnTV snapshot emitted
+    await waitUntil(() =>
+      states.includes('connected')
+      && streamOpened
+      && onTvSnaps.some(s => s.status === 'active' && s.room === 'huya:660000' && s.activity?.id === '7777'),
+    )
 
     expect(states).toContain('connected')
     expect(onTvSnaps.some(s => s.status === 'active' && s.room === 'huya:660000' && s.activity?.id === '7777')).toBe(true)
@@ -669,7 +685,7 @@ describe('HuyaRoomClient dual-path coordination & teardown', () => {
       70001n,
     )
     pushSliceChunk(buildSliceDataPacket(buildSliceBlock({ count: 1, sequence: 1, payload: deflateSync(sliceDup) })))
-    await new Promise(r => setTimeout(r, 20))
+    await waitUntil(() => echoMetas.length === 1)
     expect(receivedMessages).toHaveLength(1)
     expect(echoMetas).toEqual([{
       room: '660000',
@@ -691,7 +707,7 @@ describe('HuyaRoomClient dual-path coordination & teardown', () => {
       70002n,
     )
     pushSliceChunk(buildSliceDataPacket(buildSliceBlock({ count: 1, sequence: 2, payload: deflateSync(sliceStale) })))
-    await new Promise(r => setTimeout(r, 20))
+    await waitUntil(() => roomClient.diagnostics.sources.slice.chats === 2)
     expect(echoMetas).toHaveLength(1) // no stale enrichment!
 
     // 4. Gift rate limit caps at 12 per second
@@ -1000,6 +1016,197 @@ describe('Huya sendRoomParser & HuyaMessageSender', () => {
     sender.invalidate()
     const untrustedState = await sender.state(undefined, true)
     expect(untrustedState).toMatchObject({ loggedIn: true, canSend: false })
+
+    sender.dispose()
+  })
+
+  it('aborts in-flight send before writing chat frame when login starts, logs out, or credentialRevision changes during verify wait without consuming cooldown', async () => {
+    const runScenario = async (mode: 'login-start' | 'logout' | 'cred-revision') => {
+      const nowMs = 1_750_000_000_000
+      let loggedIn = true
+      let busy = false
+      let statusRev = 'r1'
+      let authEpoch = 3
+      let credSnapshot: HuyaSendCredentialSnapshot = {
+        checkLoginHeader: 'udb_uid=42000; udb_biztoken=BIZ_TOKEN',
+        sendHeader: 'udb_uid=42000; udb_biztoken=BIZ_TOKEN; guid=g1',
+        hasCheckAuth: true,
+        hasSendAuth: true,
+        scopeTrusted: true,
+        cookieUid: '42000',
+        expiresAtMs: nowMs + 3_600_000,
+        credentialRevision: 10,
+        fileRevision: 1,
+      }
+      let sendFramesWritten = 0
+      let releaseVerify: (() => void) | null = null
+      let activeSocket: FakeSocketHandle | null = null
+
+      const sender = new HuyaMessageSender({
+        now: () => nowMs,
+        disablePublicProfileLookup: true,
+        auth: {
+          async getStatus() {
+            return { platform: 'huya', loggedIn, busy, revision: statusRev, accountEpoch: authEpoch }
+          },
+          async getCookieHeader() { return credSnapshot.checkLoginHeader },
+          async getPlatformCredentials(_p, scope) {
+            expect(scope).toBe('send')
+            return credSnapshot as never
+          },
+        },
+        net: {
+          async request(input): Promise<PluginNetResponse> {
+            if (input.url.includes('do=checkLogin')) {
+              return { status: 200, ok: true, url: input.url, headers: {}, bodyText: JSON.stringify({ isLogined: true, uid: '42000', userNick: '虎牙老铁' }), dispatched: true }
+            }
+            if (input.url === 'https://www.huya.com/660000') {
+              return { status: 200, ok: true, url: input.url, headers: {}, bodyText: buildRoomHtml({ room: 660000, uid: 888001, topSid: 10010, subSid: 20020 }), dispatched: true }
+            }
+            throw new Error(`Unexpected request: ${input.url}`)
+          },
+          async openSocket() {
+            const handle = new FakeSocketHandle((raw, h) => {
+              const bytes = raw instanceof Uint8Array ? raw : new Uint8Array(0)
+              const meta = extractWsWupRequestMeta(bytes)
+              if (meta.cmd === HUYA_WS_CMD.VERIFY_COOKIE_REQ) {
+                releaseVerify = () => h.emitMessage(buildVerifyCookieRspFrame(0))
+              } else if (meta.cmd === HUYA_WS_CMD.WUP_REQ && meta.func === 'sendMessage') {
+                sendFramesWritten++
+              }
+            })
+            activeSocket = handle
+            setImmediate(() => handle.emitOpen())
+            return handle
+          },
+        },
+      })
+
+      const st = await sender.state(undefined, true)
+      expect(st).toMatchObject({ loggedIn: true, canSend: true, accountEpoch: 3 })
+
+      const sendPromise = sender.send({
+        room: 'huya:660000',
+        text: '竞态弹幕',
+        expectedUid: '42000',
+        expectedEpoch: 3,
+      })
+
+      // Wait deterministically until WS verify-cookie frame has been transmitted
+      await waitUntil(() => releaseVerify !== null)
+
+      if (mode === 'login-start') {
+        busy = true
+        authEpoch = 4
+        sender.invalidate({ busy: true, accountEpoch: 4 })
+      } else if (mode === 'logout') {
+        // Deliberately do NOT call sender.invalidate() to prove pre-write getStatus re-check catches logout!
+        loggedIn = false
+        statusRev = 'r2'
+      } else {
+        // Deliberately do NOT call sender.invalidate() to prove pre-write getPlatformCredentials re-check catches revision bump!
+        credSnapshot = { ...credSnapshot, credentialRevision: 11 }
+      }
+
+      // Release delayed verify-cookie ok frame
+      releaseVerify!()
+
+      const outcome = await sendPromise
+      expect(outcome.status).toBe('failed')
+      expect(sendFramesWritten).toBe(0)
+      expect(outcome.nextAllowedAt).toBeNull()
+      expect(activeSocket!.closed).toBe(true)
+      sender.dispose()
+    }
+
+    await runScenario('login-start')
+    await runScenario('logout')
+    await runScenario('cred-revision')
+  })
+
+  it('closes late-resolving openSocket handles strictly once with zero frames sent on cancelled color query and send', async () => {
+    const nowMs = 1_750_000_000_000
+    const credSnapshot: HuyaSendCredentialSnapshot = {
+      checkLoginHeader: 'udb_uid=42000; udb_biztoken=BIZ_TOKEN',
+      sendHeader: 'udb_uid=42000; udb_biztoken=BIZ_TOKEN; guid=g1',
+      hasCheckAuth: true,
+      hasSendAuth: true,
+      scopeTrusted: true,
+      cookieUid: '42000',
+      expiresAtMs: nowMs + 3_600_000,
+      credentialRevision: 1,
+      fileRevision: 1,
+    }
+
+    let pendingResolveSocket: ((handle: PluginNetSocketHandle) => void) | null = null
+    const sender = new HuyaMessageSender({
+      now: () => nowMs,
+      disablePublicProfileLookup: true,
+      auth: {
+        async getStatus() {
+          return { platform: 'huya', loggedIn: true, busy: false, revision: 'r1', accountEpoch: 2 }
+        },
+        async getCookieHeader() { return credSnapshot.checkLoginHeader },
+        async getPlatformCredentials() { return credSnapshot as never },
+      },
+      net: {
+        async request(input): Promise<PluginNetResponse> {
+          if (input.url.includes('do=checkLogin')) {
+            return { status: 200, ok: true, url: input.url, headers: {}, bodyText: JSON.stringify({ isLogined: true, uid: '42000', userNick: '虎牙老铁' }), dispatched: true }
+          }
+          if (input.url === 'https://www.huya.com/660000') {
+            return { status: 200, ok: true, url: input.url, headers: {}, bodyText: buildRoomHtml({ room: 660000, uid: 888001, topSid: 10010, subSid: 20020 }), dispatched: true }
+          }
+          if (input.url.includes('queryTeamMedalConfig')) {
+            return { status: 200, ok: true, url: input.url, headers: {}, bodyText: JSON.stringify({ status: 200, data: null }), dispatched: true }
+          }
+          throw new Error(`Unexpected request: ${input.url}`)
+        },
+        openSocket() {
+          return new Promise<PluginNetSocketHandle>((resolve) => {
+            pendingResolveSocket = resolve
+          })
+        },
+      },
+    })
+
+    // (a) Cancel color query while openSocket is pending
+    const colorAbort = new AbortController()
+    const colorPromise = sender.getDanmakuColors('huya:660000', colorAbort.signal, true)
+    await waitUntil(() => pendingResolveSocket !== null)
+    const resolveColorSocket = pendingResolveSocket!
+    pendingResolveSocket = null
+    colorAbort.abort()
+    const colorPalette = await colorPromise
+    expect(colorPalette.verified).toBe(false)
+
+    const lateColorHandle = new FakeSocketHandle()
+    resolveColorSocket(lateColorHandle)
+    await waitUntil(() => lateColorHandle.closeCount === 1)
+    expect(lateColorHandle.closeCount).toBe(1)
+    expect(lateColorHandle.sent).toHaveLength(0)
+
+    // (b) Cancel send while openSocket is pending
+    const sendAbort = new AbortController()
+    const sendPromise = sender.send({
+      room: 'huya:660000',
+      text: '取消测试',
+      expectedUid: '42000',
+      expectedEpoch: 2,
+    }, sendAbort.signal)
+    await waitUntil(() => pendingResolveSocket !== null)
+    const resolveSendSocket = pendingResolveSocket!
+    pendingResolveSocket = null
+    sendAbort.abort()
+    const sendOutcome = await sendPromise
+    expect(sendOutcome.status).toBe('failed')
+    expect(sendOutcome.nextAllowedAt).toBeNull()
+
+    const lateSendHandle = new FakeSocketHandle()
+    resolveSendSocket(lateSendHandle)
+    await waitUntil(() => lateSendHandle.closeCount === 1)
+    expect(lateSendHandle.closeCount).toBe(1)
+    expect(lateSendHandle.sent).toHaveLength(0)
 
     sender.dispose()
   })

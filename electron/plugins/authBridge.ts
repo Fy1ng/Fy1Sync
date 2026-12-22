@@ -38,6 +38,7 @@ export interface PluginAuthBridgeDeps {
 export class PluginAuthBridge {
   private douyuRevision = 1
   private readonly extraRevisions = new Map<string, number>()
+  private readonly accountEpochs = new Map<string, number>()
   private readonly releases: Array<() => void> = []
   private offlineHandler?: PluginAuthOfflineHandler
   private disposed = false
@@ -56,18 +57,28 @@ export class PluginAuthBridge {
     this.offlineHandler = handler
   }
 
-  notifyAuthChanged(platform: string, detail?: Record<string, unknown>): void {
-    if (this.disposed) return
+  /** Monotonic Main-owned account epoch (initial 1) preserved across plugin worker reloads. */
+  getAccountEpochSync(platform: string): number {
+    return this.accountEpochs.get(platform) ?? 1
+  }
+
+  notifyAuthChanged(platform: string, detail?: Record<string, unknown>): number {
+    const currentEpoch = this.getAccountEpochSync(platform)
+    if (this.disposed) return currentEpoch
+    const accountEpoch = currentEpoch + 1
+    this.accountEpochs.set(platform, accountEpoch)
     if (platform !== 'douyu' && !isLoginPlatform(platform)) {
       this.extraRevisions.set(platform, (this.extraRevisions.get(platform) ?? 0) + 1)
     }
     const sync = this.getRevisionSync(platform)
     this.deps.emitHostEvent?.('auth:changed', {
-      platform,
-      revision: sync.revision,
-      busy: sync.busy,
       ...(detail ?? {}),
+      platform,
+      revision: typeof detail?.revision === 'string' ? detail.revision : sync.revision,
+      busy: typeof detail?.busy === 'boolean' ? detail.busy : sync.busy,
+      accountEpoch,
     })
+    return accountEpoch
   }
 
   /** Fast synchronous revision & busy probe used right before HTTP dispatch (`authEpoch` check). */
@@ -90,13 +101,23 @@ export class PluginAuthBridge {
   async getStatus(platform: string): Promise<PluginPlatformAuthStatus> {
     if (this.offlineHandler?.getStatus) {
       const mocked = await this.offlineHandler.getStatus(platform)
-      if (mocked) return mocked
+      if (mocked) {
+        return mocked.accountEpoch !== undefined
+          ? mocked
+          : { ...mocked, accountEpoch: this.getAccountEpochSync(platform) }
+      }
     }
     if (platform === 'douyu') {
       const accounts = this.deps.douyuAccounts
       const sync = this.getRevisionSync('douyu')
       if (!accounts) {
-        return { platform: 'douyu', loggedIn: false, busy: false, revision: sync.revision }
+        return {
+          platform: 'douyu',
+          loggedIn: false,
+          busy: false,
+          revision: sync.revision,
+          accountEpoch: this.getAccountEpochSync('douyu'),
+        }
       }
       const [activeStatus, snap] = await Promise.all([
         accounts.activeLoginStatus().catch(() => null),
@@ -108,6 +129,7 @@ export class PluginAuthBridge {
         loggedIn: Boolean(activeStatus?.loggedIn),
         busy: sync.busy,
         revision: this.getRevisionSync('douyu').revision,
+        accountEpoch: this.getAccountEpochSync('douyu'),
         ...(activeStatus?.nickname || active?.label ? { nickname: activeStatus?.nickname ?? active?.label } : {}),
         ...(active?.uid ? { uid: active.uid } : {}),
         expiresAt: activeStatus?.expiresAt ?? null,
@@ -128,6 +150,7 @@ export class PluginAuthBridge {
         loggedIn: Boolean(st?.loggedIn),
         busy,
         revision,
+        accountEpoch: this.getAccountEpochSync(platform),
         ...(st?.nickname ? { nickname: st.nickname } : {}),
         ...(savedUid ? { uid: savedUid } : {}),
         expiresAt: st?.expiresAt ?? null,
@@ -140,6 +163,7 @@ export class PluginAuthBridge {
       loggedIn: false,
       busy: false,
       revision: this.getRevisionSync(platform).revision,
+      accountEpoch: this.getAccountEpochSync(platform),
     }
   }
 

@@ -591,6 +591,48 @@ interface CachedStateEntry {
   value: HuyaSendState
 }
 
+async function openSocketAbortable(
+  net: HuyaMessageSenderDeps['net'],
+  req: PluginNetSocketRequest,
+  signal: AbortSignal,
+): Promise<PluginNetSocketHandle> {
+  if (!net.openSocket) {
+    throw Object.assign(new Error('宿主不支持 WebSocket 桥接'), { code: 'huya-ws-error' })
+  }
+  if (signal.aborted) {
+    throw Object.assign(new Error('Operation aborted'), { code: 'huya-send-aborted' })
+  }
+  let abandoned = false
+  let closed = false
+  const closeOnce = (handle: PluginNetSocketHandle) => {
+    if (closed) return
+    closed = true
+    try { handle.close() } catch { /* Idempotent close. */ }
+  }
+  const openPromise = net.openSocket(req)
+  // Always observe late openSocket resolution so cancelled/timed-out attempts never orphan a live handle.
+  void openPromise.then(
+    (handle) => {
+      if (abandoned || signal.aborted) closeOnce(handle)
+    },
+    () => {
+      // Rejection is observed by the caller or safely ignored once abandoned.
+    },
+  )
+  try {
+    const handle = await abortable(openPromise, signal)
+    if (signal.aborted) {
+      abandoned = true
+      closeOnce(handle)
+      throw Object.assign(new Error('Operation aborted'), { code: 'huya-send-aborted' })
+    }
+    return handle
+  } catch (error) {
+    abandoned = true
+    throw error
+  }
+}
+
 export class HuyaMessageSender {
   private readonly lifetime = new AbortController()
   private readonly echoSecret = randomBytes(32)
@@ -660,7 +702,12 @@ export class HuyaMessageSender {
     }
   }
 
-  private revokeAuth(options: { bumpEpoch?: boolean; abortActiveSend?: boolean; skipOwner?: ReadingStateOwner } = {}): void {
+  private revokeAuth(options: {
+    bumpEpoch?: boolean
+    targetEpoch?: number
+    abortActiveSend?: boolean
+    skipOwner?: ReadingStateOwner
+  } = {}): void {
     this.cachedState = null
     this.lastAuthenticated = null
     this.verified = null
@@ -676,7 +723,11 @@ export class HuyaMessageSender {
       this.readingState = null
     }
     this.authGeneration++
-    if (options.bumpEpoch) {
+    if (options.targetEpoch !== undefined && Number.isSafeInteger(options.targetEpoch) && options.targetEpoch >= 1) {
+      if (options.targetEpoch > this.accountEpoch) {
+        this.accountEpoch = options.targetEpoch
+      }
+    } else if (options.bumpEpoch) {
       this.accountEpoch++
     }
     if (options.abortActiveSend) {
@@ -684,12 +735,52 @@ export class HuyaMessageSender {
     }
   }
 
+  /** Adopt a higher Main-owned authoritative accountEpoch without losing monotonicity. */
+  private syncAuthoritativeEpoch(epoch: unknown): void {
+    if (typeof epoch !== 'number' || !Number.isSafeInteger(epoch) || epoch < 1) return
+    if (epoch <= this.accountEpoch) return
+    const hadSessionState = Boolean(
+      this.verified
+      || this.cachedState
+      || this.lastAuthenticated
+      || this.colorPalettes.size > 0
+      || this.active
+      || this.readingState,
+    )
+    if (hadSessionState) {
+      this.revision++
+      this.revokeAuth({ targetEpoch: epoch, abortActiveSend: true })
+    } else {
+      this.accountEpoch = epoch
+    }
+  }
+
+  /** Best-effort authoritative epoch sync from Main (`ctx.auth.getStatus`) on startup/reload/session open. */
+  async syncEpochFromHost(): Promise<number> {
+    if (this.lifetime.signal.aborted || !this.deps.auth?.getStatus) return this.accountEpoch
+    try {
+      const status = await abortable(this.deps.auth.getStatus(HUYA_PLATFORM_ID), this.signal(undefined, NICKNAME_LOOKUP_TIMEOUT_MS))
+      if (status) {
+        this.loginBusyHint = Boolean(status.busy)
+        this.syncAuthoritativeEpoch(status.accountEpoch)
+      }
+    } catch {
+      // Best-effort sync; callers still reconcile on the next explicit auth status read.
+    }
+    return this.accountEpoch
+  }
+
   /** Called on `auth:changed` host events or account transitions. */
-  invalidate(detail?: { readonly busy?: boolean }): void {
+  invalidate(detail?: { readonly busy?: boolean; readonly accountEpoch?: number }): void {
     if (typeof detail?.busy === 'boolean') this.loginBusyHint = detail.busy
     else this.loginBusyHint = false
     this.revision++
-    this.revokeAuth({ bumpEpoch: true, abortActiveSend: true })
+    const targetEpoch = typeof detail?.accountEpoch === 'number'
+      && Number.isSafeInteger(detail.accountEpoch)
+      && detail.accountEpoch >= 1
+      ? detail.accountEpoch
+      : undefined
+    this.revokeAuth({ bumpEpoch: true, targetEpoch, abortActiveSend: true })
   }
 
   dispose(): void {
@@ -701,14 +792,22 @@ export class HuyaMessageSender {
     return AbortSignal.any([this.lifetime.signal, AbortSignal.timeout(timeoutMs), ...(parent ? [parent] : [])])
   }
 
-  private async isLoginBusy(signal: AbortSignal): Promise<boolean> {
-    if (!this.deps.auth?.getStatus) return this.loginBusyHint
+  private async readAuthStatus(signal: AbortSignal): Promise<{
+    readonly loggedIn: boolean
+    readonly busy: boolean
+    readonly revision: string
+    readonly accountEpoch?: number
+  } | null> {
+    if (!this.deps.auth?.getStatus) return null
     try {
       const status = await abortable(this.deps.auth.getStatus(HUYA_PLATFORM_ID), signal)
-      this.loginBusyHint = Boolean(status?.busy)
-      return this.loginBusyHint
-    } catch {
-      return this.loginBusyHint
+      if (!status) return null
+      this.loginBusyHint = Boolean(status.busy)
+      this.syncAuthoritativeEpoch(status.accountEpoch)
+      return status
+    } catch (error) {
+      if (signal.aborted) throw error
+      return null
     }
   }
 
@@ -734,7 +833,7 @@ export class HuyaMessageSender {
 
   private async loadCredentialSnapshot(signal: AbortSignal): Promise<EvaluatedCredentials> {
     const snap = this.deps.auth?.getPlatformCredentials
-      ? await abortable(this.deps.auth.getPlatformCredentials<HuyaSendCredentialSnapshot>(HUYA_PLATFORM_ID), signal)
+      ? await abortable(this.deps.auth.getPlatformCredentials<HuyaSendCredentialSnapshot>(HUYA_PLATFORM_ID, 'send'), signal)
       : null
     if (!snap) {
       return {
@@ -925,7 +1024,10 @@ export class HuyaMessageSender {
     let revision = this.revision
     let authGeneration = this.authGeneration
     try {
-      if (await this.isLoginBusy(signal)) return busy()
+      const authStatus = await this.readAuthStatus(signal)
+      if (authStatus?.busy || this.loginBusyHint) return busy()
+      revision = this.revision
+      authGeneration = this.authGeneration
       snapshot = await this.loadCredentialSnapshot(signal)
       if (this.loginBusyHint) return busy()
       if (revision !== this.revision || signal.aborted) {
@@ -1327,10 +1429,7 @@ export class HuyaMessageSender {
     check: () => void,
   ): Promise<{ stage: 'verify-failed'; validate: number } | { stage: 'ok'; privileges: HuyaNormalPrivilegeSnapshot }> {
     check()
-    if (!this.deps.net.openSocket) {
-      throw Object.assign(new Error('宿主不支持 WebSocket 桥接'), { code: 'huya-ws-error' })
-    }
-    const socket = await abortable(this.deps.net.openSocket({ url: HUYA_WS_URL, platform: HUYA_PLATFORM_ID }), signal)
+    const socket = await openSocketAbortable(this.deps.net, { url: HUYA_WS_URL, platform: HUYA_PLATFORM_ID }, signal)
     let settled = false
     let phase: 'connecting' | 'verifying' | 'querying' = 'connecting'
     let cleanupAbort = () => {}
@@ -1489,7 +1588,8 @@ export class HuyaMessageSender {
     this.activeColorReads.add(owner)
     const signal = this.signal(AbortSignal.any([owner.signal, ...(parent ? [parent] : [])]))
     try {
-      if (await this.isLoginBusy(signal)) {
+      const authStatus = await this.readAuthStatus(signal)
+      if (authStatus?.busy || this.loginBusyHint) {
         return buildDefaultHuyaColorPalette(room, { notice: '虎牙正在重新登录', checkedAt: this.now() })
       }
       const sendState = await this.state(signal, false)
@@ -1724,18 +1824,18 @@ export class HuyaMessageSender {
     },
     signal: AbortSignal,
     check: () => void,
+    beforeWrite: (signal: AbortSignal) => Promise<void>,
     onDispatch: () => void,
   ): Promise<
     | { stage: 'verify-failed'; validate: number }
     | { stage: 'sent'; frame: Extract<HuyaSendFrame, { kind: 'send-message' }> }
   > {
     check()
-    if (!this.deps.net.openSocket) {
-      throw Object.assign(new Error('宿主不支持 WebSocket 桥接'), { code: 'huya-ws-error' })
-    }
-    const socket = await abortable(this.deps.net.openSocket({ url: HUYA_WS_URL, platform: HUYA_PLATFORM_ID }), signal)
+    const socket = await openSocketAbortable(this.deps.net, { url: HUYA_WS_URL, platform: HUYA_PLATFORM_ID }, signal)
+    const wsAbort = new AbortController()
+    const wsSignal = AbortSignal.any([signal, wsAbort.signal])
     let settled = false
-    let phase: 'connecting' | 'verifying' | 'sending' = 'connecting'
+    let phase: 'connecting' | 'verifying' | 'confirming' | 'sending' = 'connecting'
     let cleanupAbort = () => {}
     let timer: ReturnType<typeof setTimeout> | undefined
     const unsubs: Array<() => void> = []
@@ -1748,6 +1848,7 @@ export class HuyaMessageSender {
           if (settled) return
           settled = true
           clearTimer()
+          wsAbort.abort()
           reject(error instanceof Error ? error : Object.assign(new Error('Huya WebSocket send failed'), { code: 'huya-ws-error', phase }))
         }
         const finish = (result:
@@ -1756,6 +1857,7 @@ export class HuyaMessageSender {
           if (settled) return
           settled = true
           clearTimer()
+          wsAbort.abort()
           resolve(result)
         }
         const resetTimer = () => {
@@ -1799,26 +1901,32 @@ export class HuyaMessageSender {
               finish({ stage: 'verify-failed', validate: frame.validate })
               return
             }
-            try {
-              check()
-              phase = 'sending'
-              resetTimer()
-              const packet = encodeHuyaSendMessageRequest({
-                uid: params.uid,
-                cookie: params.cookie,
-                guid: params.guid,
-                topSid: params.room.topSid,
-                subSid: params.room.subSid,
-                presenterUid: params.room.presenterUid,
-                content: params.text,
-                fontColor: params.fontColor,
-                requestId: params.requestId,
-              })
-              onDispatch()
-              socket.send(packet)
-            } catch (error) {
-              fail(error)
-            }
+            phase = 'confirming'
+            void (async () => {
+              try {
+                check()
+                await beforeWrite(wsSignal)
+                if (settled || wsSignal.aborted) return
+                check()
+                phase = 'sending'
+                resetTimer()
+                const packet = encodeHuyaSendMessageRequest({
+                  uid: params.uid,
+                  cookie: params.cookie,
+                  guid: params.guid,
+                  topSid: params.room.topSid,
+                  subSid: params.room.subSid,
+                  presenterUid: params.room.presenterUid,
+                  content: params.text,
+                  fontColor: params.fontColor,
+                  requestId: params.requestId,
+                })
+                onDispatch()
+                socket.send(packet)
+              } catch (error) {
+                fail(error)
+              }
+            })()
             return
           }
           if (phase === 'sending' && frame.kind === 'send-message' && frame.requestId === params.requestId) {
@@ -1831,6 +1939,7 @@ export class HuyaMessageSender {
       })
     } finally {
       clearTimer()
+      wsAbort.abort()
       cleanupAbort()
       for (const unsub of unsubs.splice(0)) {
         try { unsub() } catch { /* Idempotent unsubscribe. */ }
@@ -1840,7 +1949,7 @@ export class HuyaMessageSender {
   }
 
   async send(input: HuyaMessageInput, parent?: AbortSignal): Promise<HuyaMessageOutcome> {
-    const sendEpoch = this.accountEpoch
+    let sendEpoch = this.accountEpoch
     const text = huyaMessageText(input?.text)
     const parsedColor = huyaMessageColor(input?.color)
     if (
@@ -1858,9 +1967,6 @@ export class HuyaMessageSender {
     if (this.lifetime.signal.aborted || parent?.aborted) {
       return makeOutcome('failed', '发送已取消。', sendEpoch, this.currentNextAllowedAt())
     }
-    if (input.expectedEpoch !== sendEpoch) {
-      return makeOutcome('failed', '虎牙登录状态已变化，请确认账号后重新发送。', sendEpoch, this.currentNextAllowedAt(), { code: 'huya-account-changed' })
-    }
     if (this.active) {
       return makeOutcome('waiting-user', '上一条虎牙发送仍在等待结果', sendEpoch, this.currentNextAllowedAt())
     }
@@ -1871,8 +1977,9 @@ export class HuyaMessageSender {
     const owner = new AbortController()
     const signal = this.signal(AbortSignal.any([owner.signal, ...(parent ? [parent] : [])]))
     this.active = owner
-    const revision = this.revision
-    const authGeneration = this.authGeneration
+    let revision = this.revision
+    let authGeneration = this.authGeneration
+    let startStatusRevision: string | null = null
     const bareRoom = normalizeHuyaBareRoom(input.room)!
     const sendUid = input.expectedUid
     let dispatched = false
@@ -1898,8 +2005,18 @@ export class HuyaMessageSender {
     }
 
     try {
-      if (await this.isLoginBusy(signal)) {
+      // Sync authoritative Main accountEpoch and busy status BEFORE enforcing expectedEpoch,
+      // so a freshly reloaded worker adopts Main's epoch immediately.
+      const startStatus = await this.readAuthStatus(signal)
+      sendEpoch = this.accountEpoch
+      revision = this.revision
+      authGeneration = this.authGeneration
+      startStatusRevision = startStatus?.revision ?? null
+      if (startStatus?.busy || this.loginBusyHint) {
         return makeOutcome('waiting-user', '虎牙正在重新登录，请等待登录完成。', sendEpoch, this.currentNextAllowedAt())
+      }
+      if (input.expectedEpoch !== sendEpoch) {
+        return makeOutcome('failed', '虎牙登录状态已变化，请确认账号后重新发送。', sendEpoch, this.currentNextAllowedAt(), { code: 'huya-account-changed' })
       }
       const snapshot = await this.loadCredentialSnapshot(signal)
       snapshotCredRevision = snapshot.credentialRevision
@@ -2003,6 +2120,42 @@ export class HuyaMessageSender {
         { uid, cookie: wsCookie, guid: cookieGuid(wsCookie), room, text, fontColor, requestId },
         signal,
         check,
+        async (wsSignal) => {
+          check()
+          if (this.deps.auth?.getStatus) {
+            const freshStatus = await abortable(this.deps.auth.getStatus(HUYA_PLATFORM_ID), wsSignal)
+            if (freshStatus) {
+              this.loginBusyHint = Boolean(freshStatus.busy)
+              if (
+                freshStatus.busy
+                || !freshStatus.loggedIn
+                || (startStatusRevision !== null && freshStatus.revision !== startStatusRevision)
+                || (freshStatus.accountEpoch !== undefined && freshStatus.accountEpoch !== sendEpoch)
+              ) {
+                if (freshStatus.accountEpoch !== undefined) {
+                  this.syncAuthoritativeEpoch(freshStatus.accountEpoch)
+                }
+                throw Object.assign(new Error('Send auth status changed before write'), { code: 'huya-account-changed' })
+              }
+            }
+          }
+          check()
+          if (this.deps.auth?.getPlatformCredentials) {
+            const freshCreds = await this.loadCredentialSnapshot(wsSignal)
+            if (
+              !freshCreds.hasCheckAuth
+              || !freshCreds.scopeTrusted
+              || !freshCreds.sendReady
+              || freshCreds.credentialRevision !== snapshot.credentialRevision
+              || freshCreds.cookieUid !== sendUid
+              || freshCreds.authenticationKey !== snapshot.authenticationKey
+              || (freshCreds.expiresAtMs !== null && this.now() >= freshCreds.expiresAtMs)
+            ) {
+              throw Object.assign(new Error('Send credentials changed before write'), { code: 'huya-account-changed' })
+            }
+          }
+          check()
+        },
         () => {
           check()
           this.nextAllowedAt = this.now() + HUYA_SEND_COOLDOWN_MS
@@ -2128,7 +2281,7 @@ export class HuyaMessageSender {
       return makeOutcome(
         dispatched ? 'waiting-user' : 'failed',
         dispatched ? UNCERTAIN : '无法完成虎牙发送前检查，未发送弹幕',
-        sendEpoch,
+        this.accountEpoch,
         this.currentNextAllowedAt(),
         classified.detail,
       )
