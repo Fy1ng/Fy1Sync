@@ -560,9 +560,13 @@ export class DouyinMessageSender {
 
       const checkContext = async () => {
         signal.throwIfAborted()
-        if (revision !== this.revision) throw new Error('Send context changed')
+        if (revision !== this.revision) {
+          throw Object.assign(new Error('Send context changed'), { code: 'auth-changed', dispatched: false })
+        }
         const st = await this.readAuthStatus(signal)
-        if (st.busy || st.revision !== startAuthRev) throw new Error('Send context changed')
+        if (st.busy || st.revision !== startAuthRev) {
+          throw Object.assign(new Error('Send context changed'), { code: 'auth-changed', dispatched: false })
+        }
       }
 
       const identityHeader = await this.readCookieHeader(DOUYIN_LOGIN_IDENTITY_URL, signal)

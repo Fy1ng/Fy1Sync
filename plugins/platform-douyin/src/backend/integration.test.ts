@@ -1115,33 +1115,14 @@ describe('fy1.platform-douyin Real-Worker Pure-Core Integration', () => {
 
     const authBridge = new PluginAuthBridge({
       logins: {
-        localLoginStatus: async () => {
-          if (armedForSend && armedMode !== 'none') {
-            statusCallsAfterSendCookie++
-            // Inside send(), after cookieHeader(SEND_URL), there are 3 auth.getStatus() checks:
-            // (1) post-cookie checkContext, (2) pre-request checkContext, (3) beforeDispatch checkContext.
-            // Because PluginAuthBridge.getStatus snapshots revision & busy BEFORE awaiting localLoginStatus(),
-            // flipping revision/busy on the 3rd call lets beforeDispatch pass with old state, opening the exact
-            // TOCTOU window right before worker invokes net.request('/webcast/room/chat/')!
-            if (statusCallsAfterSendCookie === 3) {
-              toctouTriggeredCount++
-              if (armedMode === 'flip-revision') {
-                authRevision = 'rev-2'
-              } else if (armedMode === 'set-busy') {
-                loginBusy = true
-              }
-              armedForSend = false
-            }
-          }
-          return {
-            youtube: { ...emptyLogin },
-            twitch: { ...emptyLogin },
-            douyu: { ...emptyLogin },
-            bilibili: { ...emptyLogin },
-            huya: { ...emptyLogin },
-            douyin: { loggedIn: true, cookieCount: 3, authKeysPresent: ['sessionid'], nickname: 'TOCTOU测试号', expiresAt: null, hasSessionCookies: true },
-          }
-        },
+        localLoginStatus: async () => ({
+          youtube: { ...emptyLogin },
+          twitch: { ...emptyLogin },
+          douyu: { ...emptyLogin },
+          bilibili: { ...emptyLogin },
+          huya: { ...emptyLogin },
+          douyin: { loggedIn: true, cookieCount: 3, authKeysPresent: ['sessionid'], nickname: 'TOCTOU测试号', expiresAt: null, hasSessionCookies: true },
+        }),
         savedUserId: async () => '12345',
         loginInProgress: (platform) => (platform === 'douyin' ? loginBusy : false),
         readRevision: (platform) => (platform === 'douyin' ? authRevision : '0'),
@@ -1159,6 +1140,27 @@ describe('fy1.platform-douyin Real-Worker Pure-Core Integration', () => {
         withYoutubeReadOnlyCookies: async () => { throw new Error('unused') },
       },
     })
+
+    // Flip revision/busy strictly AFTER the 3rd post-cookie `getStatus()` snapshot resolves to the worker
+    // so `beforeDispatch`'s `checkContext()` passes with the old snapshot and the cross-process TOCTOU
+    // window is genuinely intercepted by Main's `PluginNetworkBridge` `authCheckOnly` check!
+    const origGetStatus = authBridge.getStatus.bind(authBridge)
+    authBridge.getStatus = async (platform) => {
+      const snapshot = await origGetStatus(platform)
+      if (platform === 'douyin' && armedForSend && armedMode !== 'none') {
+        statusCallsAfterSendCookie++
+        if (statusCallsAfterSendCookie === 3) {
+          toctouTriggeredCount++
+          if (armedMode === 'flip-revision') {
+            authRevision = 'rev-2'
+          } else if (armedMode === 'set-busy') {
+            loginBusy = true
+          }
+          armedForSend = false
+        }
+      }
+      return snapshot
+    }
 
     const networkBridge = new PluginNetworkBridge({
       proxy: resolveConfig({}).proxy,
