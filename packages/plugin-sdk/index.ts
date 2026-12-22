@@ -256,9 +256,21 @@ export interface PluginNetSocketRequest {
   readonly protocols?: readonly string[]
 }
 
+export interface PluginNetSocketAuthGuard {
+  readonly platform: string
+  readonly authEpoch: string
+  readonly accountEpoch?: number
+  readonly credentialRevision?: number
+}
+
+export type PluginNetSocketSendWithAuthResult =
+  | { readonly ok: true; readonly dispatched: true }
+  | { readonly ok: false; readonly code: string; readonly message: string; readonly dispatched: false }
+
 export interface PluginNetSocketHandle {
   readonly socketId: string
   send(data: string | Uint8Array): void
+  sendWithAuth?(data: string | Uint8Array, guard: PluginNetSocketAuthGuard): Promise<PluginNetSocketSendWithAuthResult>
   close(code?: number, reason?: string): void
   onOpen(listener: () => void): () => void
   onMessage(listener: (data: string | Uint8Array) => void): () => void
@@ -271,6 +283,8 @@ export interface PluginPlatformAuthStatus {
   readonly loggedIn: boolean
   readonly busy: boolean
   readonly revision: string
+  /** Monotonic Main-owned account epoch shared with renderer and plugins across worker reloads. */
+  readonly accountEpoch?: number
   readonly nickname?: string
   readonly uid?: string
   readonly expiresAt?: number | null

@@ -5,6 +5,8 @@ import type { PluginPlatformAuthStatus } from '../../packages/plugin-sdk'
 
 export interface PluginAuthOfflineHandler {
   getStatus?(platform: string): Promise<PluginPlatformAuthStatus | null> | PluginPlatformAuthStatus | null
+  getRevisionSync?(platform: string): { readonly revision: string; readonly busy: boolean } | null | undefined
+  getCredentialRevisionSync?(platform: string): number | null | undefined
   getCookieHeader?(platform: string, url: string, options?: { readonly accountId?: string }): Promise<string | null | undefined>
   getAuthorization?(platform: string, url: string): Promise<string | null | undefined>
   getPlatformCredentials?(platform: string, scope?: string): Promise<unknown>
@@ -21,7 +23,7 @@ export interface PluginAuthBridgeDeps {
     | 'readHuyaSendCredentials'
     | 'douyinSigningMaterial'
     | 'withYoutubeReadOnlyCookies'
-  > & Partial<Pick<LoginManager, 'savedUserId'>>
+  > & Partial<Pick<LoginManager, 'savedUserId' | 'credentialRevision'>>
   douyuAccounts?: Pick<
     DouyuAccountManager,
     'activeAccountId' | 'activeLoginStatus' | 'activeCookieHeader' | 'cookieHeader' | 'isBusy' | 'snapshot' | 'subscribe' | 'subscribeSnapshots'
@@ -38,6 +40,9 @@ export interface PluginAuthBridgeDeps {
 export class PluginAuthBridge {
   private douyuRevision = 1
   private readonly extraRevisions = new Map<string, number>()
+  private readonly accountEpochs = new Map<string, number>()
+  private readonly offlineSyncCache = new Map<string, { revision: string; busy: boolean }>()
+  private readonly offlineCredRevCache = new Map<string, number>()
   private readonly releases: Array<() => void> = []
   private offlineHandler?: PluginAuthOfflineHandler
   private disposed = false
@@ -56,22 +61,69 @@ export class PluginAuthBridge {
     this.offlineHandler = handler
   }
 
-  notifyAuthChanged(platform: string, detail?: Record<string, unknown>): void {
-    if (this.disposed) return
+  /** Monotonic Main-owned account epoch (initial 1) preserved across plugin worker reloads. */
+  getAccountEpochSync(platform: string): number {
+    return this.accountEpochs.get(platform) ?? 1
+  }
+
+  /** Advance Main's authoritative epoch when built-in sender revokes locally so built-in -> plugin hot-swap never regresses. */
+  syncExternalAccountEpoch(platform: string, epoch: number): void {
+    if (this.disposed || !Number.isSafeInteger(epoch) || epoch < 1) return
+    const current = this.getAccountEpochSync(platform)
+    if (epoch > current) {
+      this.accountEpochs.set(platform, epoch)
+    }
+  }
+
+  /** Fast synchronous credential revision probe for atomic Main-side write guards. */
+  getCredentialRevisionSync(platform: string): number | undefined {
+    if (this.offlineHandler?.getCredentialRevisionSync) {
+      const mocked = this.offlineHandler.getCredentialRevisionSync(platform)
+      if (typeof mocked === 'number' && Number.isSafeInteger(mocked)) return mocked
+    }
+    if (isLoginPlatform(platform) && this.deps.logins?.credentialRevision) {
+      return this.deps.logins.credentialRevision(platform)
+    }
+    if (this.offlineHandler) {
+      return this.offlineCredRevCache.get(platform)
+    }
+    return undefined
+  }
+
+  notifyAuthChanged(platform: string, detail?: Record<string, unknown>): number {
+    const currentEpoch = this.getAccountEpochSync(platform)
+    if (this.disposed) return currentEpoch
+    const accountEpoch = currentEpoch + 1
+    this.accountEpochs.set(platform, accountEpoch)
     if (platform !== 'douyu' && !isLoginPlatform(platform)) {
       this.extraRevisions.set(platform, (this.extraRevisions.get(platform) ?? 0) + 1)
     }
     const sync = this.getRevisionSync(platform)
+    const revision = typeof detail?.revision === 'string' ? detail.revision : sync.revision
+    const busy = typeof detail?.busy === 'boolean' ? detail.busy : sync.busy
+    if (this.offlineHandler) {
+      this.offlineSyncCache.set(platform, { revision, busy })
+    }
     this.deps.emitHostEvent?.('auth:changed', {
-      platform,
-      revision: sync.revision,
-      busy: sync.busy,
       ...(detail ?? {}),
+      platform,
+      revision,
+      busy,
+      accountEpoch,
     })
+    return accountEpoch
   }
 
-  /** Fast synchronous revision & busy probe used right before HTTP dispatch (`authEpoch` check). */
+  /** Fast synchronous revision & busy probe used right before HTTP/WS dispatch (`authEpoch` check). */
   getRevisionSync(platform: string): { readonly revision: string; readonly busy: boolean } {
+    if (this.offlineHandler?.getRevisionSync) {
+      const mocked = this.offlineHandler.getRevisionSync(platform)
+      if (mocked) return mocked
+    }
+    if (this.offlineHandler) {
+      const cached = this.offlineSyncCache.get(platform)
+      if (cached) return cached
+    }
     if (platform === 'douyu') {
       const accounts = this.deps.douyuAccounts
       const activeId = accounts?.activeAccountId ?? null
@@ -90,47 +142,69 @@ export class PluginAuthBridge {
   async getStatus(platform: string): Promise<PluginPlatformAuthStatus> {
     if (this.offlineHandler?.getStatus) {
       const mocked = await this.offlineHandler.getStatus(platform)
-      if (mocked) return mocked
+      if (mocked) {
+        this.offlineSyncCache.set(platform, { revision: mocked.revision, busy: mocked.busy })
+        return mocked.accountEpoch !== undefined
+          ? mocked
+          : { ...mocked, accountEpoch: this.getAccountEpochSync(platform) }
+      }
     }
     if (platform === 'douyu') {
       const accounts = this.deps.douyuAccounts
-      const sync = this.getRevisionSync('douyu')
+      const beforeEpoch = this.getAccountEpochSync('douyu')
+      const beforeSync = this.getRevisionSync('douyu')
       if (!accounts) {
-        return { platform: 'douyu', loggedIn: false, busy: false, revision: sync.revision }
+        return {
+          platform: 'douyu',
+          loggedIn: false,
+          busy: false,
+          revision: beforeSync.revision,
+          accountEpoch: beforeEpoch,
+        }
       }
       const [activeStatus, snap] = await Promise.all([
         accounts.activeLoginStatus().catch(() => null),
         accounts.snapshot().catch(() => null),
       ])
-      const active = snap?.accounts.find(acc => acc.id === snap.activeAccountId)
+      const afterSync = this.getRevisionSync('douyu')
+      const afterEpoch = this.getAccountEpochSync('douyu')
+      const changedOrBusy = afterSync.busy || afterEpoch !== beforeEpoch || afterSync.revision !== beforeSync.revision
+      const loggedIn = !changedOrBusy && Boolean(activeStatus?.loggedIn)
+      const active = loggedIn ? snap?.accounts.find(acc => acc.id === snap.activeAccountId) : undefined
       return {
         platform: 'douyu',
-        loggedIn: Boolean(activeStatus?.loggedIn),
-        busy: sync.busy,
-        revision: this.getRevisionSync('douyu').revision,
-        ...(activeStatus?.nickname || active?.label ? { nickname: activeStatus?.nickname ?? active?.label } : {}),
-        ...(active?.uid ? { uid: active.uid } : {}),
-        expiresAt: activeStatus?.expiresAt ?? null,
+        loggedIn,
+        busy: afterSync.busy,
+        revision: afterSync.revision,
+        accountEpoch: afterEpoch,
+        ...(loggedIn && (activeStatus?.nickname || active?.label) ? { nickname: activeStatus?.nickname ?? active?.label } : {}),
+        ...(loggedIn && active?.uid ? { uid: active.uid } : {}),
+        expiresAt: loggedIn ? (activeStatus?.expiresAt ?? null) : null,
       }
     }
     if (isLoginPlatform(platform) && this.deps.logins) {
-      const busy = this.deps.logins.loginInProgress(platform)
-      const revision = this.deps.logins.readRevision(platform)
+      const beforeEpoch = this.getAccountEpochSync(platform)
+      const beforeSync = this.getRevisionSync(platform)
       const all = await this.deps.logins.localLoginStatus().catch(() => null)
       const st = all?.[platform]
       const savedUid = st?.loggedIn && (platform === 'bilibili' || platform === 'huya' || platform === 'douyin')
         ? await this.deps.logins.savedUserId?.(platform).catch(() => undefined)
         : undefined
-      const missing = st?.missingCredentialFields
-      const scopeUntrusted = platform === 'huya' && Boolean(st?.loggedIn) && missing?.includes('cookie_scope') === true
+      const afterSync = this.getRevisionSync(platform)
+      const afterEpoch = this.getAccountEpochSync(platform)
+      const changedOrBusy = afterSync.busy || afterEpoch !== beforeEpoch || afterSync.revision !== beforeSync.revision
+      const loggedIn = !changedOrBusy && Boolean(st?.loggedIn)
+      const missing = loggedIn ? st?.missingCredentialFields : undefined
+      const scopeUntrusted = platform === 'huya' && loggedIn && missing?.includes('cookie_scope') === true
       return {
         platform,
-        loggedIn: Boolean(st?.loggedIn),
-        busy,
-        revision,
-        ...(st?.nickname ? { nickname: st.nickname } : {}),
-        ...(savedUid ? { uid: savedUid } : {}),
-        expiresAt: st?.expiresAt ?? null,
+        loggedIn,
+        busy: afterSync.busy,
+        revision: afterSync.revision,
+        accountEpoch: afterEpoch,
+        ...(loggedIn && st?.nickname ? { nickname: st.nickname } : {}),
+        ...(loggedIn && savedUid ? { uid: savedUid } : {}),
+        expiresAt: loggedIn ? (st?.expiresAt ?? null) : null,
         ...(scopeUntrusted ? { scopeUntrusted: true } : {}),
         ...(missing?.length ? { missingCredentialFields: [...missing] } : {}),
       }
@@ -140,6 +214,7 @@ export class PluginAuthBridge {
       loggedIn: false,
       busy: false,
       revision: this.getRevisionSync(platform).revision,
+      accountEpoch: this.getAccountEpochSync(platform),
     }
   }
 
@@ -192,7 +267,12 @@ export class PluginAuthBridge {
   async getPlatformCredentials(platform: string, scope?: string): Promise<unknown> {
     if (this.offlineHandler?.getPlatformCredentials) {
       const mocked = await this.offlineHandler.getPlatformCredentials(platform, scope)
-      if (mocked !== undefined) return mocked
+      if (mocked !== undefined) {
+        if (mocked && typeof mocked === 'object' && typeof (mocked as { credentialRevision?: unknown }).credentialRevision === 'number') {
+          this.offlineCredRevCache.set(platform, (mocked as { credentialRevision: number }).credentialRevision)
+        }
+        return mocked
+      }
     }
     if (platform === 'huya' && this.deps.logins) {
       return this.deps.logins.readHuyaSendCredentials()

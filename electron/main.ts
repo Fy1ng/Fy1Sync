@@ -829,6 +829,10 @@ async function start(): Promise<void> {
     youtubeRotator.startBackground(rotate => logins.rotateYoutubeCookiesInBackground(rotate))
   }
   let publishHuyaAccount: ((event: { accountEpoch: number }) => void) | undefined
+  let platformHostRef: PlatformHostRouter | undefined
+  let pluginAuthBridgeRef: PluginAuthBridge | undefined
+  const builtinPlatformsEnabled = process.env.STREAM_SYNC_DISABLE_BUILTIN_PLATFORMS !== '1'
+  const isHuyaPluginAuthoritative = () => Boolean(platformHostRef?.isPluginOwned('huya') || !builtinPlatformsEnabled)
   const browserImportFixtures = !app.isPackaged && offlineE2e ? new BrowserImportFixtures() : null
   const douyinSendFixture = !app.isPackaged && offlineE2e ? new DouyinMessageFixtures() : null
   const bilibiliSendFixture = !app.isPackaged && offlineE2e ? new BilibiliMessageFixtures() : null
@@ -854,7 +858,10 @@ async function start(): Promise<void> {
     cookieHeader: url => logins.cookieHeader('huya', url),
     readCredentials: () => logins.readHuyaSendCredentials(),
     currentCredentialRevision: () => logins.credentialRevision('huya'),
-    onAccountChange: event => publishHuyaAccount?.(event),
+    onAccountChange: event => {
+      pluginAuthBridgeRef?.syncExternalAccountEpoch('huya', event.accountEpoch)
+      if (!isHuyaPluginAuthoritative()) publishHuyaAccount?.(event)
+    },
     onVerifiedNickname: (uid, nickname, credRev) => logins.updateVerifiedHuyaNickname(uid, nickname, credRev),
     isLoginBusy: () => logins.loginInProgress('huya'),
     network: () => network.context('huya'),
@@ -980,15 +987,19 @@ async function start(): Promise<void> {
   let pluginManager: PluginManager | undefined
   let pluginToolsBridge: PluginToolsBridge | undefined
   let pluginTransportFixtureInstalled = false
-  const builtinPlatformsEnabled = process.env.STREAM_SYNC_DISABLE_BUILTIN_PLATFORMS !== '1'
   const pluginAuthBridge = new PluginAuthBridge({
     logins,
     douyuAccounts,
     emitHostEvent: (topic, data) => pluginManager?.emitHostEvent(topic, data),
   })
-  const notifyPluginAuthChanged = (platform: string) => {
+  pluginAuthBridgeRef = pluginAuthBridge
+  const notifyPluginAuthChanged = (platform: string, detail?: Record<string, unknown>) => {
     pluginToolsBridge?.invalidateAuth(platform)
-    pluginAuthBridge.notifyAuthChanged(platform)
+    const accountEpoch = pluginAuthBridge.notifyAuthChanged(platform, detail)
+    if (platform === 'huya' && isHuyaPluginAuthoritative()) {
+      publishHuyaAccount?.({ accountEpoch })
+    }
+    return accountEpoch
   }
   let bilibiliLoginGeneration = 0
   const refreshBilibili = () => {
@@ -1003,32 +1014,39 @@ async function start(): Promise<void> {
       if (platform === 'douyu') return douyuAccounts ? douyuAccounts.loginActive() : Promise.reject(new DouyuAccountError('storage-failed'))
       if (platform === 'douyin') {
         douyinMessages.invalidate()
+        notifyPluginAuthChanged('douyin', { busy: true })
         try { return await logins.login(platform) }
         finally { douyinMessages.invalidate(); backend?.following.invalidate('douyin'); relay.refreshPlatform('douyin'); notifyPluginAuthChanged('douyin') }
       }
       if (platform === 'bilibili') {
         refreshBilibili()
+        notifyPluginAuthChanged('bilibili', { busy: true })
         try { return await logins.login(platform) } finally { refreshBilibili(); backend?.following.invalidate('bilibili'); notifyPluginAuthChanged('bilibili') }
       }
       if (platform === 'huya') {
         huyaMessages.invalidate()
+        notifyPluginAuthChanged('huya', { busy: true })
         try { return await logins.login(platform) } finally { huyaMessages.invalidate(); backend?.following.invalidate('huya'); relay.refreshPlatform('huya'); notifyPluginAuthChanged('huya') }
       }
+      notifyPluginAuthChanged(platform, { busy: true })
       try { return await logins.login(platform) } finally { backend?.following.invalidate(platform); notifyPluginAuthChanged(platform) }
     },
     async logout(platform: LoginPlatform) {
       backend?.following.invalidate(platform)
       if (platform === 'douyu') return douyuAccounts ? douyuAccounts.logoutActive() : Promise.reject(new DouyuAccountError('storage-failed'))
-      if (platform === 'douyin') { douyinMessages.invalidate(); try { await logins.logout(platform) } finally { douyinMessages.invalidate(); backend?.following.invalidate('douyin'); relay.refreshPlatform('douyin'); notifyPluginAuthChanged('douyin') } return }
+      if (platform === 'douyin') { douyinMessages.invalidate(); notifyPluginAuthChanged('douyin', { busy: true }); try { await logins.logout(platform) } finally { douyinMessages.invalidate(); backend?.following.invalidate('douyin'); relay.refreshPlatform('douyin'); notifyPluginAuthChanged('douyin') } return }
       if (platform === 'bilibili') {
         refreshBilibili()
+        notifyPluginAuthChanged('bilibili', { busy: true })
         try { return await logins.logout(platform) } finally { refreshBilibili(); backend?.following.invalidate('bilibili'); notifyPluginAuthChanged('bilibili') }
       }
       if (platform === 'huya') {
         huyaMessages.invalidate()
+        notifyPluginAuthChanged('huya', { busy: true })
         try { await logins.logout(platform) } finally { huyaMessages.invalidate(); backend?.following.invalidate('huya'); relay.refreshPlatform('huya'); notifyPluginAuthChanged('huya') }
         return
       }
+      notifyPluginAuthChanged(platform, { busy: true })
       try { return await logins.logout(platform) } finally { backend?.following.invalidate(platform); notifyPluginAuthChanged(platform) }
     },
     async loginStatus() {
@@ -1069,6 +1087,7 @@ async function start(): Promise<void> {
       if (platform === 'bilibili') bilibiliMessages.invalidate()
       if (platform === 'huya') huyaMessages.invalidate()
       backend?.following.invalidate(platform)
+      notifyPluginAuthChanged(platform, { busy: true })
       try {
         const result = await logins.importCookies(platform, cookies, identity, signal, options?.douyinSigning, options?.cookieScope, options?.youtubeKeepalive)
         return result.signingReady === undefined ? {} : { signingReady: result.signingReady }
@@ -1130,6 +1149,7 @@ async function start(): Promise<void> {
     networkBridge: pluginNetworkBridge,
     toolsBridge: pluginToolsBridge,
   })
+  platformHostRef = platformHost
   const bufferDiagnostics: unknown[] = []
   const trackStats = () => ({ segments: 0, bytes: 0, firstSq: null as number | null, lastSq: null as number | null, gaps: 0, repeated: 0, maxHeadLag: 0 })
   const adaptiveStats = { rounds: 0, statuses: {} as Record<string, number>, httpErrors: 0, probes: 0, reconnects: 0, fallback: false,
@@ -2653,7 +2673,7 @@ async function start(): Promise<void> {
     ...(!app.isPackaged ? {
       setHuyaSendFixture(scenario: HuyaSendFixtureScenario = 'accepted') {
         if (!huyaSendFixture) throw new Error('Huya send fixture is offline-only')
-        huyaMessages.invalidate(); huyaSendFixture.enable(scenario)
+        huyaMessages.invalidate(); huyaSendFixture.enable(scenario); notifyPluginAuthChanged('huya')
       },
       getHuyaSendFixture() {
         if (!huyaSendFixture) throw new Error('Huya send fixture is offline-only')
