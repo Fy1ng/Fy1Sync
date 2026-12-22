@@ -42,6 +42,9 @@ query PlaybackAccessToken($login: String!, $isLive: Boolean!, $playerType: Strin
   }
 }`
 
+const GQL_AUTH_ERROR_RE = /\b(?:unauth(?:orized|enticated)?|invalid\s+oauth(?:\s+token)?|oauth\s+(?:token\s+)?(?:invalid|expired|revoked)|(?:invalid|expired|revoked)\s+(?:access\s+|auth\s+|oauth\s+)?token|authentication\s+failed|login\s+required|http\s*401)\b/i
+const GQL_RESTRICTED_ERROR_RE = /\b(?:forbidden|geo[- ]?restrict(?:ed|ion)?|restrict(?:ed|ion)|dmca|suspend(?:ed)?|banned)\b/i
+
 type TokenResponse = {
   data?: {
     streamPlaybackAccessToken?: { value?: string; signature?: string } | null
@@ -179,7 +182,7 @@ export async function resolveTwitchStream(
       url: TWITCH_GQL_ENDPOINT,
       method: 'POST',
       platform: TWITCH_PLATFORM_ID,
-      networkPurpose: 'api',
+      networkPurpose: 'media',
       headers: {
         'client-id': TWITCH_WEB_CLIENT_ID,
         'content-type': 'application/json',
@@ -268,14 +271,14 @@ export async function resolveTwitchStream(
   const gqlErrors = Array.isArray(token?.errors) ? token.errors : []
   if (gqlErrors.length > 0) {
     const joined = gqlErrors.map(e => (typeof e?.message === 'string' ? e.message : '')).join(' ')
-    if (authorization && /unauth|invalid oauth|token|login required/i.test(joined)) {
+    if (authorization && GQL_AUTH_ERROR_RE.test(joined)) {
       return fail({
         code: 'login-required',
         message: 'Twitch 登录已失效',
         hint: '请重新登录 Twitch 后重试',
       })
     }
-    if (/forbidden|geo|restrict|dmca|suspend|banned/i.test(joined)) {
+    if (GQL_RESTRICTED_ERROR_RE.test(joined)) {
       return fail({
         code: 'restricted',
         message: `频道 ${channel} 当前受限或无法访问`,

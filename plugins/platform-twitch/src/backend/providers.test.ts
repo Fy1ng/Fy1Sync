@@ -70,6 +70,7 @@ describe('resolveTwitchStream', () => {
 
     expect(getAuthorization).toHaveBeenCalledWith('twitch', 'https://gql.twitch.tv/gql')
     expect(requests).toHaveLength(2)
+    expect(requests[0]!.networkPurpose).toBe('media')
     expect(requests[0]!.headers?.['client-id']).toBe('kimne78kx3ncx6brgo4mv6wki5h1ko')
     expect(requests[0]!.headers?.Authorization).toBe('OAuth SECRET_TWITCH_OAUTH_TOKEN_0000')
     expect(requests[1]!.networkPurpose).toBe('media')
@@ -250,6 +251,47 @@ describe('resolveTwitchStream', () => {
         },
       },
     )).resolves.toMatchObject({ ok: false, failure: { code: 'restricted', status: 403 } })
+
+    // Signed-in GQL errors mentioning "playback token" or geo-restriction must NOT be misclassified as login-required
+    await expect(resolveTwitchStream(
+      { input: 'geo_ch', platform: 'twitch' },
+      {
+        auth: { getAuthorization: async () => 'OAuth VALID_USER_TOKEN' },
+        net: {
+          request: async (req) => netOk(req.url, {
+            errors: [{ message: 'geo-restricted: playback token unavailable in your region' }],
+            data: null,
+          }),
+        },
+      },
+    )).resolves.toMatchObject({ ok: false, failure: { code: 'restricted' } })
+
+    await expect(resolveTwitchStream(
+      { input: 'esl_csgo', platform: 'twitch' },
+      {
+        auth: { getAuthorization: async () => 'OAuth VALID_USER_TOKEN' },
+        net: {
+          request: async (req) => netOk(req.url, {
+            errors: [{ message: 'failed to issue playback access token' }],
+            data: null,
+          }),
+        },
+      },
+    )).resolves.toMatchObject({ ok: false, failure: { code: 'upstream-error' } })
+
+    // Explicit OAuth auth failure in GQL errors DOES classify as login-required when signed in
+    await expect(resolveTwitchStream(
+      { input: 'esl_csgo', platform: 'twitch' },
+      {
+        auth: { getAuthorization: async () => 'OAuth EXPIRED_USER_TOKEN' },
+        net: {
+          request: async (req) => netOk(req.url, {
+            errors: [{ message: 'Invalid OAuth token' }],
+            data: null,
+          }),
+        },
+      },
+    )).resolves.toMatchObject({ ok: false, failure: { code: 'login-required' } })
 
     // GQL errors without token -> upstream-error (not misclassified as not-live)
     await expect(resolveTwitchStream(

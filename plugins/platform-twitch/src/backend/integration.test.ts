@@ -36,6 +36,19 @@ function makeTempDir(prefix = 'fy1-twitch-int-'): string {
   return dir
 }
 
+async function waitFor<T>(
+  predicate: () => Promise<T | null | undefined | false> | T | null | undefined | false,
+  timeoutMs = 4_000,
+): Promise<T> {
+  const start = Date.now()
+  while (Date.now() - start < timeoutMs) {
+    const val = await predicate()
+    if (val) return val
+    await new Promise(r => setTimeout(r, 15))
+  }
+  throw new Error(`waitFor timed out after ${timeoutMs}ms`)
+}
+
 function forkRealPluginWorker(
   entryPath: string,
   options?: { onChild?: (child: ChildProcess) => void },
@@ -215,6 +228,13 @@ describe('fy1.platform-twitch Real-Worker Pure-Core Integration', () => {
     let authRevision = 'rev-1'
     let authToken: string | null = 'OAuth TEST_TWITCH_TOKEN_0001'
     let receivedGqlAuthHeader: string | undefined
+    const recordedNetworkPurposes: Record<string, Array<string | undefined>> = {
+      playbackToken: [],
+      usher: [],
+      search: [],
+      roomMetadata: [],
+      following: [],
+    }
 
     const authBridge = new PluginAuthBridge({
       offlineAuthHandler: {
@@ -232,6 +252,7 @@ describe('fy1.platform-twitch Real-Worker Pure-Core Integration', () => {
         if (req.url === 'https://gql.twitch.tv/gql') {
           const body = JSON.parse(String(req.body ?? '{}')) as { operationName?: string; query?: string; variables?: Record<string, unknown> }
           if (body.operationName === 'PlaybackAccessToken') {
+            recordedNetworkPurposes.playbackToken!.push(req.networkPurpose)
             receivedGqlAuthHeader = req.headers?.Authorization ?? req.headers?.authorization
             return {
               status: 200,
@@ -248,6 +269,7 @@ describe('fy1.platform-twitch Real-Worker Pure-Core Integration', () => {
             }
           }
           if (body.operationName === 'FollowedChannels') {
+            recordedNetworkPurposes.following!.push(req.networkPurpose)
             const after = body.variables?.after ?? null
             if (!after) {
               return {
@@ -313,6 +335,7 @@ describe('fy1.platform-twitch Real-Worker Pure-Core Integration', () => {
             }
           }
           if (typeof body.query === 'string' && body.query.includes('query SearchFor')) {
+            recordedNetworkPurposes.search!.push(req.networkPurpose)
             return {
               status: 200,
               ok: true,
@@ -347,6 +370,7 @@ describe('fy1.platform-twitch Real-Worker Pure-Core Integration', () => {
             }
           }
           if (typeof body.query === 'string' && body.query.includes('query RoomMetadata')) {
+            recordedNetworkPurposes.roomMetadata!.push(req.networkPurpose)
             return {
               status: 200,
               ok: true,
@@ -374,6 +398,7 @@ describe('fy1.platform-twitch Real-Worker Pure-Core Integration', () => {
           }
         }
         if (req.url.startsWith('https://usher.ttvnw.net/api/channel/hls/esl_csgo.m3u8')) {
+          recordedNetworkPurposes.usher!.push(req.networkPurpose)
           return {
             status: 200,
             ok: true,
@@ -566,9 +591,10 @@ describe('fy1.platform-twitch Real-Worker Pure-Core Integration', () => {
       authNickname = 'TwitchTesterB'
       authRevision = 'rev-2'
       manager.emitHostEvent('auth:changed', { platform: 'twitch', revision: 'rev-2', busy: false })
-      await new Promise(r => setTimeout(r, 40))
-      const sources2 = await followingService.listSources()
-      expect(sources2.find(s => s.platform === 'twitch')?.accountLabel).toBe('TwitchTesterB')
+      await waitFor(async () => {
+        const list = await followingService.listSources()
+        return list.find(s => s.platform === 'twitch')?.accountLabel === 'TwitchTesterB'
+      })
 
       // Logged-out following read surfaces `following-login-required` across worker IPC!
       authToken = null
@@ -576,6 +602,15 @@ describe('fy1.platform-twitch Real-Worker Pure-Core Integration', () => {
       manager.emitHostEvent('auth:changed', { platform: 'twitch', revision: 'rev-3', busy: false })
       await expect(followingService.read({ platform: 'twitch', refresh: true }, 1))
         .rejects.toMatchObject({ code: 'following-login-required' })
+
+      // Verify media vs api networkPurpose routing across every Twitch network call:
+      // PlaybackAccessToken & Usher MUST use 'media' (for Twitch/custom media proxy routing),
+      // while search, roomMetadata, and following stay on 'api'.
+      expect(recordedNetworkPurposes.playbackToken).toEqual(['media'])
+      expect(recordedNetworkPurposes.usher).toEqual(['media'])
+      expect(recordedNetworkPurposes.search).toEqual(['api'])
+      expect(recordedNetworkPurposes.roomMetadata).toEqual(['api'])
+      expect(recordedNetworkPurposes.following).toEqual(['api', 'api'])
 
       // 7. Verify pure-core invocation counters: pluginCalls > 0 and builtinCalls === 0 for EVERY capability!
       const stats = platformHost.getInvocationStats()
@@ -721,9 +756,14 @@ export function activate(ctx) {
       const afterReload = await platformHost.resolveStream('twitch', { input: 'https://www.twitch.tv/shroud', platform: 'twitch' })
       expect(afterReload).toMatchObject({ ok: true, stream: { platform: 'twitch', channel: 'shroud' } })
 
-      // 2. Crash sibling plugin worker -> Twitch worker remains healthy & resolves cleanly with zero crashCount!
+      // 2. Crash sibling plugin worker -> wait until PluginManager ACTUALLY observes the sibling crash,
+      //    then prove Twitch worker remained completely healthy with zero crashCount!
       await manager.invokePlugin('fy1.mocktv-sibling', 'crash-now', {})
-      await new Promise(r => setTimeout(r, 80))
+      const siblingAfterCrash = await waitFor(() => {
+        const entry = manager.snapshot().plugins.find(p => p.id === 'fy1.mocktv-sibling')
+        return entry && ((entry.crashCount ?? 0) > 0 || entry.hostState !== 'running') ? entry : null
+      })
+      expect(siblingAfterCrash.crashCount ?? 0).toBeGreaterThan(0)
 
       const afterCrash = await platformHost.resolveStream('twitch', { input: 'https://www.twitch.tv/shroud', platform: 'twitch' })
       expect(afterCrash).toMatchObject({
