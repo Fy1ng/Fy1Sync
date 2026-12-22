@@ -1,0 +1,28 @@
+{
+  "schemaVersion": 1,
+  "apiVersion": 1,
+  "id": "fy1.platform-youtube",
+  "name": "YouTube 平台插件",
+  "version": "1.0.0",
+  "description": "YouTube 独立平台插件：支持自适应与 HLS 多画质多编码直播流解析、直播聊天室弹幕、在线搜索、直播间资料刷新与订阅频道读取",
+  "author": "Fy1Sync",
+  "license": "GPL-3.0-or-later",
+  "backend": "backend.mjs",
+  "hostCapabilities": [
+    "platform.v1",
+    "net.request",
+    "auth.v1",
+    "tools.ytdlp"
+  ],
+  "platforms": [
+    {
+      "id": "youtube",
+      "label": "YouTube",
+      "domains": ["youtube.com", "*.youtube.com", "youtu.be"],
+      "mediaHosts": ["i.ytimg.com", "yt3.ggpht.com", "yt3.googleusercontent.com", "*.googlevideo.com"],
+      "referer": "https://www.youtube.com/",
+      "capabilities": ["stream", "danmaku", "search", "room-metadata", "following"],
+      "supportsRoomId": true
+    }
+  ]
+}
