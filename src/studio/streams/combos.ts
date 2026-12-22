@@ -16,7 +16,7 @@
  */
 
 import { parseDouyinInput } from '../../core/douyinInput'
-import { PLATFORM_LABEL, parseSourceInput } from '../../core/mediaSources'
+import { getPlatformLabel, parseSourceInput } from '../../core/mediaSources'
 import { isRtmpScheme } from '../../core/rtmpUrl'
 import { savedRoomInput } from '../../core/savedRoomIdentity'
 import { roomFromInput } from '../../core/sourceDanmaku'
@@ -152,7 +152,7 @@ export function sanitizeComboSource(raw: unknown): SanitizedComboSource | null {
   const streamerName = platform === 'direct' || platform === 'test' ? undefined : sanitizeStreamerName(value.streamerName)
   const displayRoom = platform === 'direct' || platform === 'test' ? undefined : sanitizeDisplayRoom(value.displayRoom)
   const rawLabel = typeof value.label === 'string' ? cleanLabel(value.label) : ''
-  const platformName = PLATFORM_LABEL[platform]
+  const platformName = getPlatformLabel(platform)
   const label = rawLabel || (streamerName ? formatPlatformDisplayName(platformName, streamerName) : null) || input.slice(0, 200)
   const quality = typeof value.quality === 'string' && value.quality.trim() && value.quality.length <= 128 && !/[\x00-\x1f\x7f]/.test(value.quality)
     ? value.quality.trim()
@@ -182,7 +182,7 @@ export function comboSourceFromDescriptor(descriptor: MediaDescriptor | null | u
     : descriptor.input
   const streamerName = platform === 'direct' || platform === 'test' ? undefined : sanitizeStreamerName(descriptor.streamerName)
   const displayRoom = platform === 'direct' || platform === 'test' ? undefined : sanitizeDisplayRoom(descriptor.displayRoom)
-  const platformName = PLATFORM_LABEL[platform]
+  const platformName = getPlatformLabel(platform)
   let preferredLabel = descriptor.label
   if (!(platform === 'direct' && descriptor.customLabel)) {
     if (streamerName) {
@@ -223,7 +223,7 @@ export function comboSourceFromSession(
       input,
       platform,
       label: stream.streamerName
-        ? (formatPlatformDisplayName(PLATFORM_LABEL[platform], sanitizeStreamerName(stream.streamerName)) ?? stream.label)
+        ? (formatPlatformDisplayName(getPlatformLabel(platform), sanitizeStreamerName(stream.streamerName)) ?? stream.label)
         : (stream.label || intent?.label || view.input),
       customLabel: platform === 'direct' && Boolean(stream.label && stream.label !== stream.channel) ? true : intent?.customLabel,
       quality: stream.quality ?? intent?.quality,

@@ -1,6 +1,8 @@
 import type {
+  PluginInputClassification,
   PluginLogEntry,
   PluginPackagePreview,
+  PluginPlatformCatalogEntry,
   PluginRuntimeSnapshot,
   PluginSummary,
 } from '../packages/plugin-sdk'
@@ -29,6 +31,8 @@ export interface PluginMethods {
   exitPluginSafeMode: { args: undefined; result: { restarting: boolean } }
   getPluginLogs: { args: { id?: string } | undefined; result: PluginLogEntry[] }
   pluginInvoke: { args: { pluginId: string; method: string; args?: unknown }; result: unknown }
+  getPlatformCatalog: { args: undefined; result: readonly PluginPlatformCatalogEntry[] }
+  classifyMediaInput: { args: { input: string }; result: PluginInputClassification }
 }
 
 export const PLUGIN_METHODS = [
@@ -46,4 +50,6 @@ export const PLUGIN_METHODS = [
   'exitPluginSafeMode',
   'getPluginLogs',
   'pluginInvoke',
+  'getPlatformCatalog',
+  'classifyMediaInput',
 ] as const satisfies readonly (keyof PluginMethods)[]

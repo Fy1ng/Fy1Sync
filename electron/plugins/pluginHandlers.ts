@@ -5,7 +5,7 @@ import { PluginManagerError } from './pluginManager'
 import { PluginManifestError } from './manifest'
 import { ZipExtractError } from './zipExtract'
 
-import type { PluginPackagePreview } from '../../packages/plugin-sdk'
+import type { PluginInputClassification, PluginPackagePreview, PluginPlatformCatalogEntry } from '../../packages/plugin-sdk'
 import type { PluginInstallActionResult, PluginPromptOpenResult } from '../pluginContracts'
 
 export interface PluginHandlersDeps {
@@ -17,6 +17,8 @@ export interface PluginHandlersDeps {
   getPendingPluginInstall?: (senderId?: number) => PluginPackagePreview | null
   confirmPendingPluginInstall?: (requestId: string, senderId?: number) => Promise<PluginInstallActionResult>
   dismissPendingPluginInstall?: (requestId: string, senderId?: number) => { cleared: boolean }
+  getPlatformCatalog?: () => readonly PluginPlatformCatalogEntry[]
+  classifyMediaInput?: (input: string) => Promise<PluginInputClassification> | PluginInputClassification
 }
 
 function makePluginApiError(code: string, message?: string, detail?: unknown): Error {
@@ -176,6 +178,24 @@ export function createPluginHandlers(deps: PluginHandlersDeps): FeatureHandlers 
         throw makePluginApiError(res.code, res.message, res.detail)
       }
       return res.value
+    },
+    getPlatformCatalog: (args) => {
+      if (args !== undefined) throw new FeatureApiError('invalid-arguments')
+      return deps.getPlatformCatalog?.() ?? deps.manager.snapshot().platforms ?? []
+    },
+    classifyMediaInput: async (args) => {
+      const obj = readOptionalObject(args)
+      if (typeof obj.input !== 'string' || obj.input.length > 8192) {
+        throw new FeatureApiError('invalid-arguments')
+      }
+      if (!deps.classifyMediaInput) {
+        return { matched: false }
+      }
+      try {
+        return await deps.classifyMediaInput(obj.input)
+      } catch (error) {
+        mapPluginError(error)
+      }
     },
   }
 }

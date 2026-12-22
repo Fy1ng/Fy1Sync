@@ -3,7 +3,16 @@ import type { MediaAccess } from '../mediaAccess'
 import { diagnosticDetails } from '../errorDetails'
 /** Shared shapes for platform stream resolution. */
 
-export type PlatformKind = 'youtube' | 'twitch' | 'douyu' | 'bilibili' | 'huya' | 'douyin' | 'direct'
+export type BuiltinPlatformKind = 'youtube' | 'twitch' | 'douyu' | 'bilibili' | 'huya' | 'douyin' | 'direct'
+export type PlatformKind = BuiltinPlatformKind | (string & {})
+
+export const BUILTIN_PLATFORM_KINDS = new Set<string>([
+  'youtube', 'twitch', 'douyu', 'bilibili', 'huya', 'douyin', 'direct',
+])
+
+export function isValidPlatformKind(value: unknown): value is PlatformKind {
+  return typeof value === 'string' && (BUILTIN_PLATFORM_KINDS.has(value) || /^[a-z][a-z0-9_-]{1,31}$/.test(value))
+}
 
 export type VideoCodec = 'hevc' | 'av1' | 'vp9'
 export type YouTubeLowBitrateCodec = 'av1' | 'vp9'
@@ -96,6 +105,7 @@ export type ResolveFailureCode =
   | 'login-required'
   | 'restricted'
   | 'needs-manual-url'
+  | 'plugin-required'
 
 export type ResolveFailure = {
   detail?: import('../../src/core/errorDetails').ErrorDetails
@@ -107,6 +117,8 @@ export type ResolveFailure = {
   message: string
   /** Actionable next step, shown verbatim in the UI. */
   hint?: string
+  /** Platform ID whose `.fy` plugin must be installed/enabled to handle this source. */
+  requiredPlatform?: string
   /** Main-only refreshed qualities when a requested tier disappeared from the room page. Strip before IPC. */
   availableQualities?: QualityOption[]
 }

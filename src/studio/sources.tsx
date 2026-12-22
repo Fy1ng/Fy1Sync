@@ -141,7 +141,7 @@ export const SOURCE_KINDS = '未添加'
 
 /** How a loaded source is named in the top bar and on the intake screen. */
 export function sourceTitle(descriptor: MediaDescriptor): string {
-  const platform = descriptor.platform ? PLATFORM_LABEL[descriptor.platform] : ''
+  const platform = descriptor.platform ? (PLATFORM_LABEL[descriptor.platform] ?? descriptor.platform) : ''
   if (descriptor.platform === 'direct' && descriptor.customLabel) {
     return descriptor.label
   }

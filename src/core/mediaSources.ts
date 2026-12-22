@@ -7,13 +7,17 @@
  * than handed to `<video>`, which would just fail silently.
  */
 
-import type { MediaDescriptor, MediaKind, PlatformId } from './types'
+import type { BuiltinPlatformId, MediaDescriptor, MediaKind, PlatformId } from './types'
 import { parseDouyinInput } from './douyinInput'
 import { isRtmpScheme, parseRtmpUrl } from './rtmpUrl'
 
-export const PLATFORM_LABEL: Record<PlatformId, string> = {
+export const PLATFORM_LABEL: Record<BuiltinPlatformId, string> & Record<string, string | undefined> = {
   youtube: 'YouTube', twitch: 'Twitch', douyu: '斗鱼', bilibili: '哔哩哔哩', huya: '虎牙', douyin: '抖音',
   direct: '直链', file: '本地文件', test: '测试片源',
+}
+
+export function getPlatformLabel(platform: PlatformId, dynamicLabels?: Readonly<Record<string, string>>): string {
+  return dynamicLabels?.[platform] ?? PLATFORM_LABEL[platform] ?? platform
 }
 
 export interface SourceClassification {

@@ -2,7 +2,8 @@ import { parseDouyinInput } from './douyinInput'
 import { sanitizeDisplayRoom } from './streamerName'
 import type { MediaDescriptor } from './types'
 
-export type RoomPlatform = 'douyu' | 'bilibili' | 'huya' | 'douyin'
+export type BuiltinRoomPlatform = 'douyu' | 'bilibili' | 'huya' | 'douyin'
+export type RoomPlatform = BuiltinRoomPlatform | (string & {})
 
 export function parseRoomInput(text: string): { room: string; platform: RoomPlatform | null } | null {
   const value = text.trim()

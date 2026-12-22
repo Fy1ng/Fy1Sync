@@ -1,13 +1,20 @@
 import path from 'node:path'
 import {
+  isValidPluginPlatformId,
   OPEN_PLUGIN_API_VERSION,
   OPEN_PLUGIN_SCHEMA_VERSION,
+  PLUGIN_PLATFORM_CAPABILITIES,
   type PluginManifest,
+  type PluginManifestPlatform,
+  type PluginPlatformCapability,
 } from '../../packages/plugin-sdk'
 
 const PLUGIN_ID_RE = /^[a-z0-9][a-z0-9._-]{1,63}$/
 const SEMVER_RE = /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-[0-9A-Za-z.-]{1,32})?$/
 const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/
+const HOST_PATTERN_RE = /^(?:\*\.)?[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/
+const CAPABILITY_NAME_RE = /^[a-z][a-z0-9._-]{1,47}$/
+const PLATFORM_CAPABILITY_SET: ReadonlySet<string> = new Set(PLUGIN_PLATFORM_CAPABILITIES)
 
 export class PluginManifestError extends Error {
   constructor(readonly code: string, message: string) {
@@ -60,6 +67,126 @@ function readOptionalText(raw: unknown, field: string, maxLen: number): string |
     throw new PluginManifestError('invalid-manifest', `插件清单字段 ${field} 超过长度上限`)
   }
   return trimmed
+}
+
+function parseHostPatternList(raw: unknown, field: string, maxItems: number): string[] | undefined {
+  if (raw === undefined) return undefined
+  if (!Array.isArray(raw) || raw.length > maxItems) {
+    throw new PluginManifestError('invalid-manifest', `插件清单字段 ${field} 必须是最多 ${maxItems} 项的数组`)
+  }
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const item of raw) {
+    if (typeof item !== 'string' || CONTROL_CHAR_RE.test(item)) {
+      throw new PluginManifestError('invalid-manifest', `插件清单字段 ${field} 包含无效域名项`)
+    }
+    const normalized = item.trim().toLowerCase()
+    if (!normalized || normalized.length > 253 || !HOST_PATTERN_RE.test(normalized)) {
+      throw new PluginManifestError('invalid-manifest', `插件清单字段 ${field} 域名格式无效: ${item}`)
+    }
+    if (!seen.has(normalized)) {
+      seen.add(normalized)
+      out.push(normalized)
+    }
+  }
+  return out
+}
+
+function parseManifestPlatforms(raw: unknown): PluginManifestPlatform[] | undefined {
+  if (raw === undefined) return undefined
+  if (!Array.isArray(raw) || raw.length > 16) {
+    throw new PluginManifestError('invalid-manifest', '插件清单字段 platforms 必须是最多 16 项的数组')
+  }
+  const seenIds = new Set<string>()
+  const out: PluginManifestPlatform[] = []
+  for (const item of raw) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      throw new PluginManifestError('invalid-manifest', '插件清单 platforms 中的每一项都必须是对象')
+    }
+    const rec = item as Record<string, unknown>
+    if (!isValidPluginPlatformId(rec.id)) {
+      throw new PluginManifestError('invalid-manifest', `插件声明的平台 ID 无效或使用了保留名: ${String(rec.id)}`)
+    }
+    if (seenIds.has(rec.id)) {
+      throw new PluginManifestError('invalid-manifest', `插件清单重复声明了平台 ID: ${rec.id}`)
+    }
+    seenIds.add(rec.id)
+    const label = readOptionalText(rec.label, `platforms[${rec.id}].label`, 40)
+    if (!label) {
+      throw new PluginManifestError('invalid-manifest', `插件声明的平台 ${rec.id} 缺少名称 label`)
+    }
+    const domains = parseHostPatternList(rec.domains, `platforms[${rec.id}].domains`, 32)
+    const mediaHosts = parseHostPatternList(rec.mediaHosts, `platforms[${rec.id}].mediaHosts`, 32)
+    const socketHosts = parseHostPatternList(rec.socketHosts, `platforms[${rec.id}].socketHosts`, 32)
+    let referer: string | undefined
+    if (rec.referer !== undefined) {
+      const rawRef = readOptionalText(rec.referer, `platforms[${rec.id}].referer`, 256)
+      if (rawRef) {
+        let parsedRef: URL
+        try {
+          parsedRef = new URL(rawRef)
+        } catch {
+          throw new PluginManifestError('invalid-manifest', `平台 ${rec.id} 的 referer 必须是有效的 http/https 链接`)
+        }
+        if (parsedRef.protocol !== 'https:' && parsedRef.protocol !== 'http:') {
+          throw new PluginManifestError('invalid-manifest', `平台 ${rec.id} 的 referer 仅支持 http/https 协议`)
+        }
+        referer = parsedRef.href
+      }
+    }
+    let capabilities: PluginPlatformCapability[] | undefined
+    if (rec.capabilities !== undefined) {
+      if (!Array.isArray(rec.capabilities) || rec.capabilities.length > PLUGIN_PLATFORM_CAPABILITIES.length) {
+        throw new PluginManifestError('invalid-manifest', `平台 ${rec.id} 的 capabilities 格式无效`)
+      }
+      const capSeen = new Set<PluginPlatformCapability>()
+      capabilities = []
+      for (const cap of rec.capabilities) {
+        if (typeof cap !== 'string' || !PLATFORM_CAPABILITY_SET.has(cap)) {
+          throw new PluginManifestError('invalid-manifest', `平台 ${rec.id} 声明了不支持的能力: ${String(cap)}`)
+        }
+        const typed = cap as PluginPlatformCapability
+        if (!capSeen.has(typed)) {
+          capSeen.add(typed)
+          capabilities.push(typed)
+        }
+      }
+    }
+    if (rec.supportsRoomId !== undefined && typeof rec.supportsRoomId !== 'boolean') {
+      throw new PluginManifestError('invalid-manifest', `平台 ${rec.id} 的 supportsRoomId 必须是布尔值`)
+    }
+    out.push({
+      id: rec.id,
+      label,
+      ...(domains && domains.length > 0 ? { domains } : {}),
+      ...(mediaHosts && mediaHosts.length > 0 ? { mediaHosts } : {}),
+      ...(socketHosts && socketHosts.length > 0 ? { socketHosts } : {}),
+      ...(referer ? { referer } : {}),
+      ...(capabilities && capabilities.length > 0 ? { capabilities } : {}),
+      ...(rec.supportsRoomId !== undefined ? { supportsRoomId: rec.supportsRoomId } : {}),
+    })
+  }
+  return out
+}
+
+function parseHostCapabilities(raw: unknown): string[] | undefined {
+  if (raw === undefined) return undefined
+  if (!Array.isArray(raw) || raw.length > 32) {
+    throw new PluginManifestError('invalid-manifest', '插件清单字段 hostCapabilities 必须是最多 32 项的数组')
+  }
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const item of raw) {
+    if (typeof item !== 'string' || !CAPABILITY_NAME_RE.test(item.trim())) {
+      throw new PluginManifestError('invalid-manifest', `插件清单 hostCapabilities 包含无效能力标识: ${String(item)}`)
+    }
+    const normalized = item.trim()
+    if (!seen.has(normalized)) {
+      seen.add(normalized)
+      out.push(normalized)
+    }
+  }
+  return out
 }
 
 export function parsePluginManifest(raw: unknown): PluginManifest {
@@ -138,6 +265,9 @@ export function parsePluginManifest(raw: unknown): PluginManifest {
     }
   }
 
+  const platforms = parseManifestPlatforms(obj.platforms)
+  const hostCapabilities = parseHostCapabilities(obj.hostCapabilities)
+
   if (!backend && !frontend && (!styles || styles.length === 0)) {
     throw new PluginManifestError('invalid-manifest', '插件清单至少需要声明 backend、frontend 或 styles 之一')
   }
@@ -155,6 +285,8 @@ export function parsePluginManifest(raw: unknown): PluginManifest {
     ...(backend ? { backend } : {}),
     ...(frontend ? { frontend } : {}),
     ...(styles && styles.length > 0 ? { styles } : {}),
+    ...(platforms && platforms.length > 0 ? { platforms } : {}),
+    ...(hostCapabilities && hostCapabilities.length > 0 ? { hostCapabilities } : {}),
   }
 }
 

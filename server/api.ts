@@ -194,10 +194,23 @@ export function sanitizedFailure(result: ResolveResult): ResolveResult {
   if (result.failure.code === 'needs-manual-url' && isYouTubeFormatFailure(reason)) {
     return { ok: false, failure: { code: 'needs-manual-url', reason, ...YOUTUBE_FORMAT_FAILURES[reason], detail } }
   }
+  if (result.failure.code === 'plugin-required') {
+    const requiredPlatform = result.failure.requiredPlatform
+    return {
+      ok: false,
+      failure: {
+        code: 'plugin-required',
+        ...(requiredPlatform ? { requiredPlatform } : {}),
+        message: result.failure.message || '该平台尚未安装或启用对应的平台插件',
+        hint: result.failure.hint || '请在「设置 > 插件」导入或启用对应平台的 .fy 插件包，也可粘贴视频直链',
+        ...(detail ? { detail } : {}),
+      },
+    }
+  }
   const network = streamFailureForCode(reason)
     ?? (result.failure.code === 'upstream-error' && result.failure.stage ? classifyNetworkFailure(undefined, result.failure.stage) : undefined)
   if (network) return resolvedFailure({ ...network, ...(result.failure.source ? { source: result.failure.source } : {}), detail })
-  const messages = {
+  const messages: Record<Exclude<import('./platforms/types').ResolveFailureCode, 'plugin-required'>, string> = {
     'unsupported-url': '无法识别该媒体地址或平台',
     'not-live': '直播当前未开始或受限制',
     'room-not-found': '未找到该直播间',

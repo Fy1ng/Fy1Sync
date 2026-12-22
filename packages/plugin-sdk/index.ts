@@ -12,6 +12,37 @@ export type PluginRuntimeState = 'enabled' | 'disabled' | 'error'
 export type PluginHostProcessState = 'idle' | 'starting' | 'running' | 'restarting' | 'faulted'
 export type PluginLogLevel = 'info' | 'warn' | 'error'
 
+export const PLUGIN_PLATFORM_CAPABILITIES = [
+  'stream',
+  'danmaku',
+  'danmaku-send',
+  'search',
+  'room-metadata',
+  'following',
+  'room-features',
+  'gift',
+] as const
+
+export type PluginPlatformCapability = typeof PLUGIN_PLATFORM_CAPABILITIES[number]
+
+export const RESERVED_PLATFORM_IDS = new Set(['direct', 'file', 'test'])
+export const PLUGIN_PLATFORM_ID_RE = /^[a-z][a-z0-9_-]{1,31}$/
+
+export function isValidPluginPlatformId(value: unknown): value is string {
+  return typeof value === 'string' && PLUGIN_PLATFORM_ID_RE.test(value) && !RESERVED_PLATFORM_IDS.has(value)
+}
+
+export interface PluginManifestPlatform {
+  readonly id: string
+  readonly label: string
+  readonly domains?: readonly string[]
+  readonly mediaHosts?: readonly string[]
+  readonly socketHosts?: readonly string[]
+  readonly referer?: string
+  readonly capabilities?: readonly PluginPlatformCapability[]
+  readonly supportsRoomId?: boolean
+}
+
 export interface PluginManifest {
   readonly schemaVersion: typeof OPEN_PLUGIN_SCHEMA_VERSION
   readonly apiVersion?: typeof OPEN_PLUGIN_API_VERSION
@@ -25,6 +56,8 @@ export interface PluginManifest {
   readonly backend?: string
   readonly frontend?: string
   readonly styles?: readonly string[]
+  readonly platforms?: readonly PluginManifestPlatform[]
+  readonly hostCapabilities?: readonly string[]
 }
 
 export interface PluginSummary {
@@ -44,9 +77,42 @@ export interface PluginSummary {
   readonly hasFrontend: boolean
   readonly frontendEntry?: string
   readonly styles: readonly string[]
+  readonly platforms?: readonly PluginManifestPlatform[]
+  readonly hostCapabilities?: readonly string[]
+  readonly hostState?: PluginHostProcessState
+  readonly crashCount?: number
   readonly lastError?: string
   readonly installedAt: number
   readonly updatedAt: number
+}
+
+export type PluginPlatformOwnerState = 'activating' | 'ready' | 'failed' | 'missing'
+
+export interface PluginPlatformCatalogEntry {
+  readonly id: string
+  readonly label: string
+  readonly ownerPluginId: string | null
+  readonly ownerGeneration: number | null
+  readonly source: 'plugin' | 'builtin'
+  readonly state: PluginPlatformOwnerState
+  readonly domains: readonly string[]
+  readonly mediaHosts: readonly string[]
+  readonly socketHosts?: readonly string[]
+  readonly referer?: string
+  readonly capabilities: readonly PluginPlatformCapability[]
+  readonly supportsRoomId?: boolean
+  readonly error?: string
+}
+
+export interface PluginInputClassification {
+  readonly matched: boolean
+  readonly platform?: string
+  readonly label?: string
+  readonly roomId?: string
+  readonly canonicalUrl?: string
+  readonly source?: 'plugin' | 'builtin'
+  readonly pluginRequired?: boolean
+  readonly error?: string
 }
 
 export interface PluginPackagePreview {
@@ -89,6 +155,8 @@ export interface PluginRuntimeSnapshot {
   readonly hostError?: string
   readonly crashCount: number
   readonly plugins: readonly PluginSummary[]
+  readonly platforms?: readonly PluginPlatformCatalogEntry[]
+  readonly builtinPlatformsEnabled?: boolean
 }
 
 export interface PluginEventPayload {
@@ -116,9 +184,22 @@ export interface PluginNetRequest {
   readonly url: string
   readonly method?: 'GET' | 'POST' | 'HEAD' | 'PUT' | 'DELETE'
   readonly headers?: Readonly<Record<string, string>>
-  readonly body?: string
+  /** UTF-8 string or raw binary payload (e.g. Huya WUP). */
+  readonly body?: string | Uint8Array
+  readonly responseType?: 'text' | 'bytes'
   readonly timeoutMs?: number
+  readonly maxBytes?: number
   readonly redirect?: 'follow' | 'manual'
+  /** Optional platform ID whose Main routing/proxy context should be used. */
+  readonly platform?: string
+  /** Optional network purpose: 'api' uses platform metadata context, 'media' uses media playback context. */
+  readonly networkPurpose?: 'api' | 'media'
+  /** Optional platform whose LoginManager cookies/auth should be injected right before dispatch. */
+  readonly authPlatform?: string
+  /** Optional expected auth revision; Main aborts before dispatch if account state changed. */
+  readonly authEpoch?: string | number
+  /** Optional parent MediaAccessScope handle ID returned by a prior Main media/page fetch. */
+  readonly mediaScopeId?: string
   /** Optional Douyu account ID whose cookies should be injected right before dispatch. */
   readonly douyuAccountId?: string
   /** Optional active write-lease ID; marks the lease submitted right before dispatch. */
@@ -133,7 +214,314 @@ export interface PluginNetResponse {
   readonly url: string
   readonly headers: Readonly<Record<string, string>>
   readonly bodyText: string
+  readonly bodyBytes?: Uint8Array
+  readonly setCookies?: readonly string[]
+  readonly mediaScopeId?: string
   readonly dispatched: boolean
+}
+
+export interface PluginNetStreamRequest {
+  readonly url: string
+  readonly method?: 'GET' | 'POST'
+  readonly headers?: Readonly<Record<string, string>>
+  readonly body?: string | Uint8Array
+  readonly platform?: string
+  readonly networkPurpose?: 'api' | 'media'
+  readonly authPlatform?: string
+  readonly authEpoch?: string | number
+  readonly timeoutMs?: number
+}
+
+export interface PluginNetStreamHandle {
+  readonly streamId: string
+  readonly status: number
+  readonly ok: boolean
+  readonly url: string
+  readonly headers: Readonly<Record<string, string>>
+  /** Pulls the next bounded chunk with host backpressure, or null on clean EOF. */
+  readChunk(): Promise<Uint8Array | null>
+  close(): void
+}
+
+export interface PluginNetSocketRequest {
+  readonly url: string
+  readonly platform?: string
+  readonly headers?: Readonly<Record<string, string>>
+  readonly authPlatform?: string
+  readonly protocols?: readonly string[]
+}
+
+export interface PluginNetSocketHandle {
+  readonly socketId: string
+  send(data: string | Uint8Array): void
+  close(code?: number, reason?: string): void
+  onOpen(listener: () => void): () => void
+  onMessage(listener: (data: string | Uint8Array) => void): () => void
+  onClose(listener: (event: { readonly code: number; readonly reason: string; readonly wasClean: boolean }) => void): () => void
+  onError(listener: (message: string) => void): () => void
+}
+
+export interface PluginPlatformAuthStatus {
+  readonly platform: string
+  readonly loggedIn: boolean
+  readonly busy: boolean
+  readonly revision: string
+  readonly nickname?: string
+  readonly uid?: string
+  readonly expiresAt?: number | null
+  readonly scopeUntrusted?: boolean
+  readonly missingCredentialFields?: readonly string[]
+}
+
+export interface PluginAuthContext {
+  getStatus(platform: string): Promise<PluginPlatformAuthStatus>
+  getCookieHeader(platform: string, url: string, options?: { readonly accountId?: string }): Promise<string | null>
+  getAuthorization(platform: string, url: string): Promise<string | null>
+  /** Escape hatch for platform-specific host-managed credentials (e.g. Huya send snapshot, Douyin signing material, YouTube read-only cookies). */
+  getPlatformCredentials<T = unknown>(platform: string, scope?: string): Promise<T | null>
+}
+
+export interface PluginYtDlpRunRequest {
+  readonly url: string
+  readonly platform?: string
+  readonly adaptive?: boolean
+  readonly anonymous?: boolean
+  readonly reuseHandleId?: string
+}
+
+export interface PluginYtDlpRunResult {
+  /** Opaque Main-side proof handle retaining WeakMap extraction/auth/route bindings. */
+  readonly handleId: string
+  readonly info: unknown
+}
+
+export interface PluginToolsContext {
+  runYtDlp(input: PluginYtDlpRunRequest, signal?: AbortSignal): Promise<PluginYtDlpRunResult>
+}
+
+/** Platform provider contracts registered by backend platform plugins. */
+
+export interface PluginStreamQualityOption {
+  readonly id: string
+  readonly label: string
+  readonly height?: number
+  readonly fps?: number
+  readonly adaptive?: boolean
+  readonly videoCodec?: 'hevc' | 'av1' | 'vp9'
+  readonly audioCodec?: 'eac3'
+  readonly hdr?: true
+  readonly vip?: true
+  readonly requiresLogin?: boolean
+}
+
+export interface PluginStreamResolveRequest {
+  readonly input: string
+  readonly platform: string
+  readonly quality?: string
+  readonly preferAdaptive?: boolean
+  readonly preferHighestQuality?: boolean
+  readonly compactStream?: boolean
+  readonly hlsOnly?: boolean
+  readonly preferLowBitrateCodec?: boolean
+  readonly preferHardwareCodecs?: boolean
+  readonly excludeVideoCodecs?: readonly ('av1' | 'vp9')[]
+  readonly excludeFormatIds?: readonly string[]
+  readonly disableDolby?: boolean
+  readonly excludeFormats?: readonly ('fmp4' | 'ts' | 'flv')[]
+  readonly requiredVideoCodec?: 'avc' | 'hevc'
+  readonly preferredVideoCodec?: 'avc' | 'hevc'
+  readonly requiredAudioCodec?: 'aac' | 'eac3'
+  readonly maxQuality?: number
+  readonly lineAttempt?: number
+  readonly excludeEndpoints?: readonly string[]
+  readonly confirmedRoom?: string
+  readonly extractionHandleId?: string
+  readonly hint?: Readonly<Record<string, unknown>>
+}
+
+export interface PluginResolvedStream {
+  readonly platform: string
+  readonly url: string
+  readonly kind: 'hls' | 'progressive'
+  readonly label: string
+  readonly streamerName?: string
+  readonly displayRoom?: string
+  readonly channel: string
+  readonly requiresProxy: boolean
+  readonly notes?: readonly string[]
+  readonly danmakuRoom?: string
+  readonly sourceRoom?: string
+  readonly qualities?: readonly PluginStreamQualityOption[]
+  readonly quality?: string
+  readonly videoCodec?: 'hevc' | 'av1' | 'vp9'
+  readonly audioCodec?: 'eac3'
+  readonly inputContainer?: 'fmp4' | 'ts' | 'flv'
+  readonly cdnLineCount?: number
+  readonly douyuWatchCdn?: string
+  readonly headers?: Readonly<Record<string, string>>
+  readonly audioUrl?: string
+  readonly adaptive?: {
+    readonly videoUrl: string
+    readonly audioUrl: string
+    readonly videoContainer: 'webm' | 'mp4'
+    readonly height: number
+  }
+  /** Optional Main-side MediaAccessScope handle established while fetching playlist/page. */
+  readonly mediaScopeId?: string
+  /** True when the resolved media URL is a child rendition of an established MediaAccessScope. */
+  readonly mediaIsChild?: boolean
+  /** Optional Main-side yt-dlp extraction proof handle for Main cache verification. */
+  readonly extractionHandleId?: string
+}
+
+export interface PluginStreamResolveFailure {
+  readonly code: 'unsupported-url' | 'not-live' | 'room-not-found' | 'upstream-error' | 'login-required' | 'restricted' | 'needs-manual-url' | 'plugin-required'
+  readonly message: string
+  readonly hint?: string
+  readonly reason?: string
+  readonly status?: number
+  readonly stage?: string
+  readonly source?: 'page' | 'media'
+  readonly detail?: unknown
+  readonly availableQualities?: readonly PluginStreamQualityOption[]
+  readonly requiredPlatform?: string
+}
+
+export type PluginStreamResolveResult =
+  | { readonly ok: true; readonly stream: PluginResolvedStream }
+  | { readonly ok: false; readonly failure: PluginStreamResolveFailure }
+
+export interface PluginRoomResolution {
+  readonly roomId: string
+  readonly canonicalRoom: string
+  readonly displayRoom?: string
+  readonly streamerName?: string
+  readonly url?: string
+}
+
+export interface PluginDanmakuSessionRequest {
+  readonly sessionId: string
+  readonly platform: string
+  readonly room: string
+}
+
+export interface PluginDanmakuSessionEmitter {
+  message(message: Record<string, unknown>, meta?: Record<string, unknown>): void
+  messageMeta?(meta: Record<string, unknown>): void
+  observedMessage(message: Record<string, unknown>): void
+  signal(signal: Record<string, unknown>): void
+  state(state: 'idle' | 'connecting' | 'connected' | 'reconnecting' | 'closed', detail?: string): void
+  extra?(event: string, data: unknown): void
+}
+
+export interface PluginPlatformSearchItem {
+  readonly id: string
+  readonly platform: string
+  readonly roomId: string
+  readonly displayRoom?: string
+  readonly url: string
+  readonly nickname: string
+  readonly title: string
+  readonly category?: string
+  readonly status: 'live' | 'replay' | 'offline'
+  readonly viewerCount: number | null
+  readonly viewerText?: string
+  /** Raw upstream image URL; Main registers it through SearchImageStore before exposing to Renderer. */
+  readonly rawCoverUrl?: string | null
+  readonly rawAvatarUrl?: string | null
+  readonly relevanceRank: number
+}
+
+export interface PluginPlatformRoomMetadata {
+  readonly roomId: string
+  readonly url: string
+  readonly nickname: string
+  readonly title: string
+  /** Raw upstream avatar/cover URLs; Main downloads & caches them through SavedRoomImages. */
+  readonly rawAvatarUrl?: string | null
+  readonly rawCoverUrl?: string | null
+  readonly status: 'live' | 'offline' | 'replay' | 'unknown'
+  readonly lastStartedAt: number | null
+  readonly startTimeSource?: 'platform' | 'observed' | null
+}
+
+export interface PluginPlatformFollowingSourceStatus {
+  readonly platform: string
+  readonly loggedIn: boolean
+  readonly busy: boolean
+  readonly feedScope: PluginFollowingFeedScope
+  readonly supportsLiveStatus: boolean
+  readonly scopeUntrusted?: boolean
+  readonly accountLabel?: string
+  readonly accounts?: readonly PluginFollowingAccountOption[]
+}
+
+export interface PluginPlatformFollowingChannel {
+  readonly id: string
+  readonly platform: string
+  readonly input: string
+  readonly roomId: string
+  readonly nickname: string
+  readonly title: string
+  readonly rawAvatarUrl?: string | null
+  readonly status: PluginFollowedChannelStatus
+  readonly startedAt?: number | null
+  readonly popularity?: number | null
+  readonly area?: string
+  readonly url?: string
+}
+
+export interface PluginPlatformFollowingReadResult {
+  readonly platform: string
+  readonly accountId?: string
+  readonly checkedAt: number
+  readonly coverage: PluginFollowingCoverage
+  readonly feedScope: PluginFollowingFeedScope
+  readonly supportsLiveStatus: boolean
+  readonly channels: readonly PluginPlatformFollowingChannel[]
+  readonly notice?: string | null
+}
+
+export interface PluginPlatformProvider {
+  readonly id: string
+  readonly label: string
+  readonly domains?: readonly string[]
+  readonly mediaHosts?: readonly string[]
+  readonly socketHosts?: readonly string[]
+  readonly referer?: string
+  readonly supportsRoomId?: boolean
+  readonly capabilities: readonly PluginPlatformCapability[]
+  matchInput?(input: string): Promise<{ readonly matched: boolean; readonly roomId?: string; readonly canonicalUrl?: string; readonly label?: string } | null> | { readonly matched: boolean; readonly roomId?: string; readonly canonicalUrl?: string; readonly label?: string } | null
+  resolveRoom?(input: string, signal: AbortSignal): Promise<PluginRoomResolution | null>
+  resolveStream?(req: PluginStreamResolveRequest, signal: AbortSignal): Promise<PluginStreamResolveResult>
+  danmaku?: {
+    openSession(req: PluginDanmakuSessionRequest, emit: PluginDanmakuSessionEmitter): Promise<void> | void
+    closeSession(sessionId: string): Promise<void> | void
+    querySession?(sessionId: string, kind: string, args?: unknown): Promise<unknown>
+  }
+  danmakuSend?: {
+    getState(req: { readonly room?: string; readonly refresh?: boolean }, signal: AbortSignal): Promise<unknown>
+    send(req: Record<string, unknown>, signal: AbortSignal): Promise<unknown>
+    getColors?(req: { readonly room: string }, signal: AbortSignal): Promise<unknown>
+    setColor?(req: { readonly room: string; readonly color: number }, signal: AbortSignal): Promise<unknown>
+  }
+  search?: {
+    search(req: { readonly query: string; readonly refresh?: boolean }, signal: AbortSignal): Promise<readonly PluginPlatformSearchItem[]>
+  }
+  roomMetadata?: {
+    collect(req: { readonly input: string; readonly roomId?: string; readonly url?: string }, signal: AbortSignal): Promise<PluginPlatformRoomMetadata>
+  }
+  following?: {
+    getSourceStatus?(signal: AbortSignal): Promise<PluginPlatformFollowingSourceStatus>
+    readFollowing(req: { readonly accountId?: string; readonly refresh?: boolean }, signal: AbortSignal): Promise<PluginPlatformFollowingReadResult>
+  }
+  roomFeatures?: {
+    handle(kind: string, args: unknown, signal: AbortSignal): Promise<unknown>
+  }
+}
+
+export interface PluginPlatformContext {
+  register(provider: PluginPlatformProvider): () => void
 }
 
 export interface DouyuWriteLeaseContext {
@@ -210,7 +598,12 @@ export interface PluginBackendContext {
   }
   readonly net: {
     request(input: PluginNetRequest, signal?: AbortSignal): Promise<PluginNetResponse>
+    openStream?(input: PluginNetStreamRequest, signal?: AbortSignal): Promise<PluginNetStreamHandle>
+    openSocket?(input: PluginNetSocketRequest): Promise<PluginNetSocketHandle>
   }
+  readonly auth?: PluginAuthContext
+  readonly tools?: PluginToolsContext
+  readonly platform?: PluginPlatformContext
   /** Transitional Douyu runtime bridge while core still hosts base Douyu login & room tasks. */
   readonly douyu: {
     getAccountsSnapshot(): Promise<DouyuVersionedAccountsSnapshot>

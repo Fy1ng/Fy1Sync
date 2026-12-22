@@ -61,7 +61,8 @@ export type MediaDescriptor = {
   customLabel?: boolean
 }
 
-export type PlatformId = 'youtube' | 'twitch' | 'douyu' | 'bilibili' | 'huya' | 'douyin' | 'direct' | 'file' | 'test'
+export type BuiltinPlatformId = 'youtube' | 'twitch' | 'douyu' | 'bilibili' | 'huya' | 'douyin' | 'direct' | 'file' | 'test'
+export type PlatformId = BuiltinPlatformId | (string & {})
 
 /** Public sender facts received from Douyu. */
 export interface DouyuSenderMetadata {

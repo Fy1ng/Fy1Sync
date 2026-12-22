@@ -280,9 +280,11 @@ export class NetworkPolicy {
     const platformNetwork = this.context(platform)
     const memo = new Map<string, Promise<NetworkRoute>>()
     const directCooldown = new Map<string, number>()
-    const platformProxy = platform === 'youtube' || platform === 'twitch'
-      ? activePlatformProxyUrl(media, platform)
-      : undefined
+    const platformProxy = platform === 'youtube'
+      ? activePlatformProxyUrl(media, 'youtube')
+      : platform === 'twitch'
+        ? activePlatformProxyUrl(media, 'twitch')
+        : undefined
     const baseRouteFor = (url: string): Promise<NetworkRoute> => {
       let route = memo.get(url)
       if (!route) {

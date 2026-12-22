@@ -50,7 +50,7 @@ export const FOCUS_AUTO_PAUSE_DELAY_MS = 4_000
 const FOCUS_PAUSE_MAX_REWIND_SECONDS = 8
 
 export function streamTitle(view: StreamSessionView): { platform: string | null; room: string } {
-  const platform = view.stream ? PLATFORM_LABEL[view.stream.platform] : null
+  const platform = view.stream ? (PLATFORM_LABEL[view.stream.platform] ?? view.stream.platform) : null
   const room = view.stream?.platform === 'direct'
     ? (view.stream.label || view.stream.channel || view.input)
     : (sanitizeStreamerName(view.stream?.streamerName)

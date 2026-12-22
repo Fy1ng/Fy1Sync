@@ -346,10 +346,11 @@ export class DouyuPluginBridge {
         requestTimeoutMs: timeoutMs,
       }
 
+      const requestBody = input.body instanceof Uint8Array ? new Uint8Array(input.body) : input.body
       const { response, finalUrl } = await safeFetch(parsedUrl.href, policy, {
         method: input.method ?? 'GET',
         headers,
-        ...(input.body !== undefined ? { body: input.body } : {}),
+        ...(requestBody !== undefined ? { body: requestBody } : {}),
         signal,
         ...(this.deps.fetchImpl ? { fetchImpl: this.deps.fetchImpl } : {}),
       })

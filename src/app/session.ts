@@ -2317,8 +2317,9 @@ export class Session {
       || this.huyaFallbackPromptValue?.sourceKey === sourceKey) return
     this.queriedHuyaPrompts.add(sourceKey)
     const generation = this.sourceGeneration[role]
+    const overseasPlatform: 'youtube' | 'twitch' = descriptor.platform === 'youtube' ? 'youtube' : 'twitch'
     void apiClient.feature('findHuyaOfficialStream', {
-      platform: descriptor.platform,
+      platform: overseasPlatform,
       input: descriptor.input,
       ...(descriptor.sourceChannel ? { channel: descriptor.sourceChannel } : {}),
     }).then(result => {

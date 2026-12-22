@@ -1755,7 +1755,7 @@ async function start(): Promise<void> {
           }
         }
         if (parsed.pathname === '/japi/prop/donate/mainsite/v5' && input.method === 'POST') {
-          const params = new URLSearchParams(input.body ?? '')
+          const params = new URLSearchParams(typeof input.body === 'string' ? input.body : '')
           const propId = params.get('propId') ?? ''
           const quantity = Number(params.get('propCount') ?? '0')
           const room = params.get('roomId') ?? ''

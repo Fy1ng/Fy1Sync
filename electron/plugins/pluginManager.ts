@@ -313,6 +313,8 @@ export class PluginManager {
         hasFrontend: Boolean(entry.manifest?.frontend),
         ...(entry.manifest?.frontend ? { frontendEntry: entry.manifest.frontend } : {}),
         styles: entry.manifest?.styles ? [...entry.manifest.styles] : [],
+        ...(entry.manifest?.platforms ? { platforms: entry.manifest.platforms } : {}),
+        ...(entry.manifest?.hostCapabilities ? { hostCapabilities: entry.manifest.hostCapabilities } : {}),
         ...(entry.lastError ? { lastError: entry.lastError } : {}),
         installedAt: entry.record.installedAt,
         updatedAt: entry.record.updatedAt,

@@ -1,4 +1,4 @@
-import { PLATFORM_LABEL, parseSourceInput } from '../core/mediaSources'
+import { getPlatformLabel, parseSourceInput } from '../core/mediaSources'
 import { isRtmpScheme } from '../core/rtmpUrl'
 import { savedRoomInput } from '../core/savedRoomIdentity'
 import { roomFromInput } from '../core/sourceDanmaku'
@@ -75,7 +75,7 @@ export function lastSource(descriptor: MediaDescriptor): LastSource | null {
     ? `https://www.youtube.com/channel/${descriptor.sourceRoom}/live` : descriptor.input
   const streamerName = platform === 'direct' || platform === 'test' ? undefined : sanitizeStreamerName(descriptor.streamerName)
   const displayRoom = platform === 'direct' || platform === 'test' ? undefined : sanitizeDisplayRoom(descriptor.displayRoom)
-  const platformName = PLATFORM_LABEL[platform]
+  const platformName = getPlatformLabel(platform)
   let preferredLabel = descriptor.label
   if (!(platform === 'direct' && descriptor.customLabel)) {
     if (streamerName) {
@@ -104,7 +104,7 @@ export function lastSourceDisplayTitle(entry: LastSource, savedNickname?: string
   if (entry.platform === 'direct' && entry.customLabel) {
     return entry.label || entry.input
   }
-  const platformName = PLATFORM_LABEL[entry.platform]
+  const platformName = getPlatformLabel(entry.platform)
   const streamer = sanitizeStreamerName(entry.streamerName) ?? sanitizeStreamerName(savedNickname)
   if (streamer) {
     return formatPlatformDisplayName(platformName, streamer) ?? streamer
