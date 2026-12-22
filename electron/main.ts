@@ -1896,6 +1896,7 @@ async function start(): Promise<void> {
     } : {}),
   })
   pluginNetworkBridge.setDouyuBridge(douyuPluginBridge)
+  pluginSocketBridge.setDouyuBridge(douyuPluginBridge)
   pluginManager = new PluginManager({
     userDataDir,
     workerEntryPath: join(__dirname, 'plugin-worker.cjs'),

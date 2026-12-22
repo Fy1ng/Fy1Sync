@@ -154,4 +154,93 @@ describe('DouyuWriteLeaseBroker', () => {
       f.dispose()
     }
   })
+
+  it('binds synchronous WebSocket writes atomically via dispatchBoundSync and holds the lane until finish()', async () => {
+    const f = makeFixture()
+    try {
+      const lease = await f.broker.acquire(1, { accountId: 'default', originRoom: '6657', rooms: ['6657'] })
+      if (lease.status !== 'granted') throw new Error('expected granted')
+
+      let written = 0
+      const dispatched = f.broker.dispatchBoundSync(lease.leaseId, 1, () => {
+        written += 1
+      })
+      expect(dispatched.ok).toBe(true)
+      if (!dispatched.ok) throw new Error('expected ok')
+      expect(written).toBe(1)
+      expect(f.broker.status(lease.operationId)).toMatchObject({
+        state: 'submitted',
+        submitted: true,
+        inFlight: 1,
+        settled: false,
+      })
+
+      // Cancelling AFTER dispatch records submitted=true and keeps the lane occupied until finish()!
+      const cancelled = f.broker.cancel(lease.operationId)
+      expect(cancelled).toEqual({ cancelled: true, submitted: true })
+      expect(f.broker.hasActiveWrites()).toBe(true)
+      const contender = await f.broker.acquire(1, { accountId: 'default', originRoom: '6657', rooms: ['6657'] })
+      expect(contender.status).toBe('busy')
+
+      // Idempotent finish() frees inFlight, emits onWriteSettled once, and settles the aborted lane.
+      dispatched.finish()
+      dispatched.finish()
+      expect(f.onWriteSettled).toHaveBeenCalledTimes(1)
+      expect(f.broker.hasActiveWrites()).toBe(false)
+      expect(f.broker.status(lease.operationId)).toMatchObject({
+        state: 'settled',
+        submitted: true,
+        inFlight: 0,
+        settled: true,
+      })
+
+      const next = await f.broker.acquire(1, { accountId: 'default', originRoom: '6657', rooms: ['6657'] })
+      expect(next.status).toBe('granted')
+    } finally {
+      f.dispose()
+    }
+  })
+
+  it('blocks dispatchBoundSync before writing when account readiness drops, room switches, or screen locks', async () => {
+    const f = makeFixture()
+    try {
+      // 1. Account readiness drops right before sync write.
+      const lease1 = await f.broker.acquire(1, { accountId: 'default', originRoom: '6657', rooms: ['6657'] })
+      if (lease1.status !== 'granted') throw new Error('expected granted')
+      f.setAccountReady(false)
+      const write1 = vi.fn()
+      expect(f.broker.dispatchBoundSync(lease1.leaseId, 1, write1)).toMatchObject({
+        ok: false,
+        code: 'account-changed',
+        dispatched: false,
+      })
+      expect(write1).not.toHaveBeenCalled()
+      await f.broker.release(lease1.leaseId, 1)
+
+      // 2. Room switch aborts the lane before sync write.
+      f.setAccountReady(true)
+      const lease2 = await f.broker.acquire(1, { accountId: 'default', originRoom: '6657', rooms: ['6657'] })
+      if (lease2.status !== 'granted') throw new Error('expected granted')
+      f.tasks.setRoom('9999')
+      const write2 = vi.fn()
+      expect(f.broker.dispatchBoundSync(lease2.leaseId, 1, write2)).toMatchObject({
+        ok: false,
+        dispatched: false,
+      })
+      expect(write2).not.toHaveBeenCalled()
+
+      // 3. Screen lock aborts the lane before sync write.
+      const lease3 = await f.broker.acquire(1, { accountId: 'default', originRoom: '9999', rooms: ['9999'] })
+      if (lease3.status !== 'granted') throw new Error('expected granted')
+      f.tasks.setRuntime({ foreground: true, locked: true, suspended: false })
+      const write3 = vi.fn()
+      expect(f.broker.dispatchBoundSync(lease3.leaseId, 1, write3)).toMatchObject({
+        ok: false,
+        dispatched: false,
+      })
+      expect(write3).not.toHaveBeenCalled()
+    } finally {
+      f.dispose()
+    }
+  })
 })

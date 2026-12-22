@@ -55,6 +55,7 @@ const MAX_LEDGER_ENTRIES = 200
 export class DouyuWriteLeaseBroker {
   private readonly byOperation = new Map<string, ActiveLease>()
   private readonly byLease = new Map<string, ActiveLease>()
+  private readonly settlingRuns = new Map<string, Promise<unknown>>()
   private readonly ledger = new Map<string, DouyuWriteLeaseStatus>()
   private readonly id: () => string
 
@@ -75,6 +76,9 @@ export class DouyuWriteLeaseBroker {
     workerGeneration: number,
     rawContext: DouyuWriteLeaseContext,
   ): Promise<DouyuWriteLeaseAcquireResult> {
+    if (this.settlingRuns.size > 0) {
+      await Promise.allSettled([...this.settlingRuns.values()])
+    }
     const operationId = this.id()
     const leaseId = this.id()
     const context: DouyuAccountOperationContext = {
@@ -249,6 +253,64 @@ export class DouyuWriteLeaseBroker {
     }
   }
 
+  /**
+   * Execute a single synchronous Main-side write (e.g. a WebSocket frame send) bound to an active lease.
+   * Atomically verifies lease liveness and account readiness, flips `submitted = true`, increments
+   * `inFlight`, executes `write()` synchronously, and returns an idempotent `finish()` callback
+   * that releases `inFlight` and settles the write lane once the transport closes.
+   */
+  dispatchBoundSync(
+    leaseId: string,
+    workerGeneration: number,
+    write: () => void,
+  ):
+    | { ok: true; dispatched: true; finish: () => void }
+    | { ok: false; code: string; message: string; dispatched: boolean } {
+    const record = this.byLease.get(leaseId)
+    if (!record || record.settled) {
+      return { ok: false, code: 'lease-expired', message: '写入租约已失效，请重新操作', dispatched: false }
+    }
+    if (record.workerGeneration !== workerGeneration) {
+      return { ok: false, code: 'stale-worker', message: '插件宿主已重启，请核对后重新操作', dispatched: false }
+    }
+    if (record.state !== 'granted' && record.state !== 'submitted') {
+      return { ok: false, code: 'lease-not-granted', message: '写入租约尚未就绪', dispatched: false }
+    }
+    if (record.aborted || record.workerReleased || record.laneSignal?.aborted || record.opAbort.signal.aborted) {
+      return { ok: false, code: 'lease-aborted', message: '写入操作已取消，未发送请求', dispatched: false }
+    }
+    if (!this.deps.isAccountReady(record.accountId)) {
+      return { ok: false, code: 'account-changed', message: '账号状态已变化，未发送请求', dispatched: false }
+    }
+
+    record.state = 'submitted'
+    record.submitted = true
+    record.inFlight += 1
+    this.recordLedger(record)
+
+    let finished = false
+    const finish = (error?: string) => {
+      if (finished) return
+      finished = true
+      if (error && !record.error) record.error = error
+      record.inFlight = Math.max(0, record.inFlight - 1)
+      this.recordLedger(record)
+      if (record.inFlight === 0) {
+        this.deps.onWriteSettled?.(record.accountId)
+        this.maybeSettleLane(record)
+      }
+    }
+
+    try {
+      write()
+      return { ok: true, dispatched: true, finish: () => finish() }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : '写入请求未确认完成'
+      finish(message)
+      return { ok: false, code: 'request-failed', message, dispatched: true }
+    }
+  }
+
   cancel(operationId: string): { cancelled: boolean; submitted: boolean } {
     const record = this.byOperation.get(operationId)
     if (!record) {
@@ -265,7 +327,12 @@ export class DouyuWriteLeaseBroker {
 
   async release(leaseId: string, workerGeneration: number): Promise<{ released: boolean; settled: boolean }> {
     const record = this.byLease.get(leaseId)
-    if (!record || record.workerGeneration !== workerGeneration) {
+    if (!record) {
+      const settling = this.settlingRuns.get(leaseId)
+      if (settling) await settling
+      return { released: false, settled: true }
+    }
+    if (record.workerGeneration !== workerGeneration) {
       return { released: false, settled: true }
     }
     record.workerReleased = true
@@ -310,7 +377,16 @@ export class DouyuWriteLeaseBroker {
     if (!record.workerReleased && !record.aborted && !record.laneSignal?.aborted) return
     const release = record.releaseLane
     record.releaseLane = undefined
+    const runPromise = record.runPromise
     this.finalizeRecord(record)
+    if (runPromise) {
+      const tracked = runPromise.finally(() => {
+        if (this.settlingRuns.get(record.leaseId) === tracked) {
+          this.settlingRuns.delete(record.leaseId)
+        }
+      })
+      this.settlingRuns.set(record.leaseId, tracked)
+    }
     release?.()
   }
 

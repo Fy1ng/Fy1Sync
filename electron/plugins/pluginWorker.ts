@@ -24,6 +24,7 @@ import type {
   PluginNetResponse,
   PluginNetSocketAuthGuard,
   PluginNetSocketHandle,
+  PluginNetSocketLeaseWriteResult,
   PluginNetSocketRequest,
   PluginNetSocketSendWithAuthResult,
   PluginNetStreamHandle,
@@ -377,6 +378,12 @@ function createContext(entry: LoadedPlugin, dataDir: string, manifest: PluginMan
               return { ok: false, code: 'socket-closed', message: '连接已关闭，未发送消息', dispatched: false }
             }
             return callHost<PluginNetSocketSendWithAuthResult>('socket-send-auth', { socketId, data, guard })
+          },
+          async sendWithLease(data: string | Uint8Array, leaseId: string): Promise<PluginNetSocketLeaseWriteResult> {
+            if (record.closed) {
+              return { ok: false, code: 'socket-closed', message: '连接已关闭，未发送请求', dispatched: false }
+            }
+            return callHost<PluginNetSocketLeaseWriteResult>('net.socketSendWithLease', { socketId, data, leaseId })
           },
           close(code?: number, reason?: string) {
             if (record.closed) return
