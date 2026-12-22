@@ -27,6 +27,7 @@
 </p>
 
 <p align="center">
+  <strong>简体中文</strong> · <a href="README.en.md">English</a><br>
   <a href="#为什么能提高国内直播清晰度">提高直播清晰度</a> ·
   <a href="#三步开始">三步开始</a> ·
   <a href="#能做什么">能做什么</a> ·
