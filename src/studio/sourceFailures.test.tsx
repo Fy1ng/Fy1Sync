@@ -563,4 +563,92 @@ describe('source failure explanations', () => {
       canRetryPlain: true,
     })
   })
+
+  it('waits for cold-start pluginHost catalog before classifying 7th platforms or checking pure-core plugin-required ahead of YouTube login', async () => {
+    let resolveCatalog!: (value: unknown) => void
+    const invoke = vi.fn((method: string) => {
+      if (method === 'getPluginsState') {
+        return new Promise((resolve) => { resolveCatalog = resolve })
+      }
+      if (method === 'resolve') {
+        return Promise.resolve({
+          ok: true,
+          value: {
+            ok: false,
+            failure: { code: 'not-live', message: 'MockTV 当前未开播' },
+          },
+        })
+      }
+      return Promise.resolve({ ok: true, value: { presets: [] } })
+    })
+    vi.stubGlobal('streamSyncer', {
+      invoke: invoke as unknown as StreamSyncerBridge['invoke'],
+      subscribeDanmaku: () => () => {},
+      subscribeFeatures: () => () => {},
+    } satisfies StreamSyncerBridge)
+
+    const loginStatusSpy = vi.spyOn(apiClient, 'loginStatus')
+    const resolveSpy = vi.spyOn(apiClient, 'resolve')
+
+    // Start pluginHost cold (getPluginsState still in flight).
+    pluginHost.start()
+    expect(pluginHost.hasPendingInit()).toBe(true)
+
+    const session = new Session({ createSampler: () => null })
+    sessions.push(session)
+    render(
+      <SessionProvider session={session}>
+        <SourceLoaderProvider onOpenSettings={vi.fn()}>
+          <Intake onClose={() => {}} onSchedule={() => {}} />
+        </SourceLoaderProvider>
+      </SessionProvider>,
+    )
+
+    // Submit both a YouTube URL (official) and a 7th-platform URL (commentary) BEFORE initial catalog arrives.
+    fireEvent.click(screen.getByRole('radio', { name: /画面/ }))
+    const field = screen.getByLabelText('直播间链接')
+    fireEvent.change(field, { target: { value: 'https://www.youtube.com/watch?v=abcdefghijk' } })
+    fireEvent.submit(field.closest('form')!)
+
+    fireEvent.click(screen.getByRole('radio', { name: /解说/ }))
+    fireEvent.change(field, { target: { value: 'https://live.mocktv.example/room99' } })
+    fireEvent.submit(field.closest('form')!)
+
+    // Neither loginStatus nor resolve may fire before the cold-start catalog settles!
+    expect(loginStatusSpy).not.toHaveBeenCalled()
+    expect(resolveSpy).not.toHaveBeenCalled()
+
+    resolveCatalog({
+      ok: true,
+      value: {
+        safeMode: false,
+        hostState: 'running',
+        crashCount: 0,
+        plugins: [],
+        builtinPlatformsEnabled: false,
+        platforms: [
+          {
+            id: 'mocktv',
+            label: 'MockTV',
+            ownerPluginId: 'fy1.mocktv',
+            ownerGeneration: 1,
+            source: 'plugin',
+            state: 'ready',
+            domains: ['live.mocktv.example'],
+            mediaHosts: [],
+            capabilities: ['stream'],
+          },
+        ],
+      },
+    })
+
+    // YouTube must surface plugin-required (never YouTube login); MockTV must resolve as 'mocktv' (never 'direct').
+    const alerts = await screen.findAllByRole('alert')
+    expect(alerts.some(el => el.textContent?.includes('YouTube 需要先安装或启用对应的 .fy 平台插件'))).toBe(true)
+    expect(loginStatusSpy).not.toHaveBeenCalled()
+    await waitFor(() => expect(resolveSpy).toHaveBeenCalledTimes(1))
+    expect(resolveSpy.mock.calls[0]?.[0]).toBe('https://live.mocktv.example/room99')
+    expect(resolveSpy.mock.calls[0]?.[1]).toBe('mocktv')
+    expect(resolveSpy.mock.calls[0]?.[2]).toBe('commentary')
+  })
 })

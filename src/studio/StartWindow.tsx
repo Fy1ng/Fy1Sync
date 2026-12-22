@@ -10,7 +10,7 @@ import { remembered } from '../app/remembered'
 import { useSession, useSessionSnapshot } from '../app/SessionContext'
 import { hasDirectOptions, hasExplicitDirectHeaders, validateDirectOptions, type DirectStreamOptions } from '../core/directStream'
 import { displayError } from '../core/errorDetails'
-import { parseSourceInput } from '../core/mediaSources'
+import { isExplicitDirectMediaInput, parseSourceInput } from '../core/mediaSources'
 import { isRtmpScheme } from '../core/rtmpUrl'
 import { parseRoomInput, type RoomPlatform } from '../core/sourceDanmaku'
 import { type MediaDescriptor, type SourceRole } from '../core/types'
@@ -94,6 +94,7 @@ function RemoteSourceLoaderProvider({ workspace, onOpenSettings, children }: {
   const workspaceRef = useRef(workspace)
   workspaceRef.current = workspace
   const asked = useRef<Partial<Record<SourceRole, { input: string; platform?: RoomPlatform; direct?: DirectStreamOptions }>>>({})
+  const localIntercepted = useRef<Partial<Record<SourceRole, { input: string; platform?: RoomPlatform; direct?: DirectStreamOptions }>>>({})
   const generations = useRef<Record<SourceRole, number>>({ official: 0, commentary: 0 })
   const loginGuards = useRef<Record<SourceRole, boolean>>({ official: false, commentary: false })
 
@@ -130,6 +131,7 @@ function RemoteSourceLoaderProvider({ workspace, onOpenSettings, children }: {
       const changed = prev.rev !== slot.sourceRevision || prev.url !== nextUrl
       prevRemoteSourceRef.current[role] = { rev: slot.sourceRevision, url: nextUrl }
       if (changed && localRef.current[role].problem) {
+        delete localIntercepted.current[role]
         patchLocal(role, { problem: null })
       }
     }
@@ -180,20 +182,36 @@ function RemoteSourceLoaderProvider({ workspace, onOpenSettings, children }: {
     const roomPlatform = typed?.platform ?? platform
     const roomInput = typed && roomPlatform === 'douyin' ? `https://live.douyin.com/${typed.room}`
       : typed && roomPlatform === 'huya' ? `https://www.huya.com/${typed.room}` : typed ? typed.room : input
-    const pluginSnapshot = pluginHost.getSnapshot()
-    const parsed = parseSourceInput(roomInput, pluginSnapshot.platforms)
+    let pluginSnapshot = pluginHost.getSnapshot()
+    let parsed = parseSourceInput(roomInput, pluginSnapshot.platforms)
     if (!parsed.ok) {
+      delete localIntercepted.current[role]
       patchLocal(role, { problem: { message: parsed.message, reason: parsed.reason, ok: false } })
       return false
     }
+    const generation = ++generations.current[role]
+    const shouldAwaitCatalog = !isExplicitDirectMediaInput(roomInput) && pluginHost.hasPendingInit()
+    if (shouldAwaitCatalog) {
+      patchLocal(role, { busy: true, problem: null })
+      pluginSnapshot = await pluginHost.whenReady()
+      if (generation !== generations.current[role]) return false
+      parsed = parseSourceInput(roomInput, pluginSnapshot.platforms)
+      if (!parsed.ok) {
+        delete localIntercepted.current[role]
+        patchLocal(role, { busy: false, problem: { message: parsed.message, reason: parsed.reason, ok: false } })
+        return false
+      }
+    }
     const resolvedPlatform = typed && roomPlatform === 'bilibili' ? 'bilibili' : parsed.platform
     const direct = resolvedPlatform === 'direct' && hasDirectOptions(validatedDirect) ? validatedDirect : undefined
-    asked.current[role] = { input, platform, ...(direct ? { direct } : {}) }
+    const entry = { input, platform, ...(direct ? { direct } : {}) }
+    asked.current[role] = entry
     if (isPlatformMissingPlugin(resolvedPlatform, pluginSnapshot)) {
-      patchLocal(role, { problem: buildPluginRequiredProblem(resolvedPlatform, pluginSnapshot) })
+      localIntercepted.current[role] = entry
+      patchLocal(role, { busy: false, problem: buildPluginRequiredProblem(resolvedPlatform, pluginSnapshot) })
       return false
     }
-    const generation = ++generations.current[role]
+    delete localIntercepted.current[role]
     patchLocal(role, { busy: true, problem: null })
     try {
       const result = await apiClient.feature('dispatchPlayerAction', {
@@ -205,16 +223,18 @@ function RemoteSourceLoaderProvider({ workspace, onOpenSettings, children }: {
       })
       if (generation !== generations.current[role]) return false
       if (!result.ok) {
+        localIntercepted.current[role] = entry
         patchLocal(role, {
           problem: result.code === 'plugin-required'
             ? buildPluginRequiredProblem(resolvedPlatform, pluginHost.getSnapshot(), result.message)
-            : { ...displayError(result, '无法打开播放窗口，请重试'), code: result.code, platform: resolvedPlatform },
+            : { ...displayError(result, result.message || '无法打开播放窗口，请重试'), code: result.code, platform: resolvedPlatform },
         })
         return false
       }
       return result.value.ok
     } catch (error) {
       if (generation === generations.current[role]) {
+        localIntercepted.current[role] = entry
         patchLocal(role, { problem: displayError(error, '无法打开播放窗口，请重试') })
       }
       return false
@@ -238,6 +258,7 @@ function RemoteSourceLoaderProvider({ workspace, onOpenSettings, children }: {
   }, [loadInput])
 
   const clearProblem = useCallback((role: SourceRole) => {
+    delete localIntercepted.current[role]
     patchLocal(role, { problem: null })
     if (workspaceRef.current.slots[role].problem) {
       void apiClient.feature('dispatchPlayerAction', { kind: 'clear-problem', role })
@@ -247,6 +268,7 @@ function RemoteSourceLoaderProvider({ workspace, onOpenSettings, children }: {
   const cancelLoad = useCallback((role: SourceRole) => {
     const wasBusy = localRef.current[role].busy || workspaceRef.current.slots[role].busy
     ++generations.current[role]
+    delete localIntercepted.current[role]
     patchLocal(role, { busy: false, problem: null })
     if (workspaceRef.current.playerOpen || wasBusy) {
       void apiClient.feature('dispatchPlayerAction', { kind: 'cancel-load', role })
@@ -259,6 +281,11 @@ function RemoteSourceLoaderProvider({ workspace, onOpenSettings, children }: {
     const canRetryWhileBusy = workspaceRef.current.playerOpen
       && (buffer?.state === 'reconnecting' || buffer?.state === 'failed')
     if (localRef.current[role].busy && !canRetryWhileBusy) return false
+    const intercepted = localIntercepted.current[role]
+    if (intercepted && localRef.current[role].problem) {
+      delete localIntercepted.current[role]
+      return loadInput(role, intercepted.input, intercepted.platform, ...(intercepted.direct ? [intercepted.direct] : []))
+    }
     if (workspaceRef.current.playerOpen) {
       const generation = ++generations.current[role]
       patchLocal(role, { busy: true, problem: null })
@@ -318,7 +345,9 @@ function RemoteSourceLoaderProvider({ workspace, onOpenSettings, children }: {
   const login = useCallback(async (role: SourceRole, overridePlatform?: LoginPlatform): Promise<void> => {
     const slot = workspaceRef.current.slots[role]
     const localProblem = localRef.current[role].problem
-    const localPlatform = isLoginPlatformKey(localProblem?.platform) ? localProblem.platform : null
+    const localPlatform = isLoginRetryableProblem(localProblem) && isLoginPlatformKey(localProblem?.platform)
+      ? localProblem.platform
+      : null
     const platform = overridePlatform ?? (localProblem ? localPlatform : slot.login)
     if (
       !platform
@@ -495,7 +524,7 @@ function RemoteSourceLoaderProvider({ workspace, onOpenSettings, children }: {
           ...(detail !== undefined ? { detail: detail as RoleProblem['detail'] } : {}),
         }
       }
-      const ownProblemPlatform = own.problem?.code !== 'plugin-required' && isLoginPlatformKey(own.problem?.platform)
+      const ownProblemPlatform = isLoginRetryableProblem(own.problem) && isLoginPlatformKey(own.problem?.platform)
         ? own.problem.platform
         : null
       const effectiveProblem = own.problem ?? remoteProblem

@@ -31,20 +31,34 @@ export function getPlatformLabel(platform: PlatformId, dynamicLabels?: Readonly<
   return PLATFORM_LABEL[platform] ?? platform
 }
 
+/** Normalize a DNS hostname allowing at most a single trailing root dot; rejects empty DNS labels. */
+function normalizeDnsHostname(raw: string): string | null {
+  const trimmed = raw.trim().toLowerCase()
+  if (!trimmed) return null
+  const stripped = trimmed.endsWith('.') ? trimmed.slice(0, -1) : trimmed
+  if (!stripped || stripped.startsWith('.') || stripped.endsWith('.') || stripped.includes('..')) {
+    return null
+  }
+  return stripped
+}
+
 /** Match a hostname against exact domains or `*.domain` subdomain wildcard patterns. */
 export function matchesPlatformDomain(hostname: string, patterns: readonly string[] | undefined): boolean {
-  const host = hostname.trim().toLowerCase().replace(/\.+$/u, '')
+  const host = normalizeDnsHostname(hostname)
   if (!host || !patterns || patterns.length === 0) return false
   for (const rawPattern of patterns) {
-    const pattern = rawPattern.trim().toLowerCase().replace(/\.+$/u, '')
-    if (!pattern) continue
-    if (pattern.startsWith('*.')) {
-      const suffix = pattern.slice(2)
+    const trimmed = rawPattern.trim().toLowerCase()
+    if (!trimmed) continue
+    if (trimmed.startsWith('*.')) {
+      const suffix = normalizeDnsHostname(trimmed.slice(2))
       if (suffix && host.endsWith(`.${suffix}`) && host.length > suffix.length + 1) {
         return true
       }
-    } else if (host === pattern) {
-      return true
+    } else {
+      const pattern = normalizeDnsHostname(trimmed)
+      if (pattern && host === pattern) {
+        return true
+      }
     }
   }
   return false
@@ -75,6 +89,21 @@ export type SourceParseResult = SourceClassification | SourceRejection
 const HLS_PATTERN = /\.(m3u8|m3u)(\?|$)/iu
 const DASH_PATTERN = /\.mpd(\?|$)/iu
 const PROGRESSIVE_PATTERN = /\.(mp4|m4v|m4s|webm|ogv|mov|mkv|flv|xs|ts|m2ts|aac)(\?|$)/iu
+
+/** True when `raw` is a local path, RTMP stream, or explicit direct-media extension URL. */
+export function isExplicitDirectMediaInput(raw: string): boolean {
+  const input = raw.trim()
+  if (!input) return false
+  if (input.startsWith('/') || isRtmpScheme(input)) return true
+  const withScheme = /^[a-z][a-z0-9+.-]*:\/\//iu.test(input) ? input : `https://${input}`
+  try {
+    const url = new URL(withScheme)
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') return false
+    return HLS_PATTERN.test(url.pathname) || PROGRESSIVE_PATTERN.test(url.pathname) || DASH_PATTERN.test(url.pathname)
+  } catch {
+    return false
+  }
+}
 
 export function parseSourceInput(
   raw: string,
@@ -153,36 +182,38 @@ export function parseSourceInput(
     }
   }
 
-  const host = url.hostname.toLowerCase().replace(/^www\./u, '').replace(/^m\./u, '')
+  const normalizedHostname = normalizeDnsHostname(url.hostname)
+  const rawHost = normalizedHostname ?? url.hostname.toLowerCase()
+  const host = rawHost.replace(/^www\./u, '').replace(/^m\./u, '')
 
-  if (/(^|\.)douyin\.com$/.test(host) || /(^|\.)amemv\.com$/.test(host)) {
+  if (normalizedHostname && (/(^|\.)douyin\.com$/.test(host) || /(^|\.)amemv\.com$/.test(host))) {
     return { ok: false, reason: 'unsupported-page', message: '请输入有效的抖音直播间地址或直播分享链接' }
   }
 
-  if (host === 'youtube.com' || host === 'youtu.be') {
+  if (normalizedHostname && (host === 'youtube.com' || host === 'youtu.be')) {
     return { ok: true, platform: 'youtube', kind: 'hls', url: url.href,
       needsResolve: true, suggestProxy: false, label: 'YouTube 直播' }
   }
 
-  if (host === 'live.bilibili.com') {
+  if (normalizedHostname && host === 'live.bilibili.com') {
     const room = firstPathSegment(url)
     if (!room || !/^\d+$/.test(room)) return { ok: false, reason: 'unsupported-page', message: '哔哩哔哩链接缺少房间号' }
     return { ok: true, platform: 'bilibili', kind: 'hls', url: `https://live.bilibili.com/${room}`,
       needsResolve: true, suggestProxy: false, label: `哔哩哔哩 / ${room}`, channel: room }
   }
 
-  if (host === 'huya.com') {
+  if (normalizedHostname && host === 'huya.com') {
     const room = /^\/([A-Za-z0-9_-]{1,64})\/?$/.exec(url.pathname)?.[1]
     if (!room || raw.length > 8192 || /[\x00-\x1f\x7f]/.test(raw)
       || url.username || url.password || url.port
-      || !['huya.com', 'www.huya.com', 'm.huya.com'].includes(url.hostname.toLowerCase())) {
+      || !['huya.com', 'www.huya.com', 'm.huya.com'].includes(normalizedHostname)) {
       return { ok: false, reason: 'unsupported-page', message: '虎牙链接里没有有效房间号' }
     }
     return { ok: true, platform: 'huya', kind: 'hls', url: `https://www.huya.com/${room}`, channel: room,
       needsResolve: true, suggestProxy: true, label: `虎牙 / ${room}` }
   }
 
-  if (host === 'twitch.tv' || host.endsWith('.twitch.tv')) {
+  if (normalizedHostname && (host === 'twitch.tv' || host.endsWith('.twitch.tv'))) {
     const channel = firstPathSegment(url)
     if (!channel) {
       return { ok: false, reason: 'unsupported-page', message: 'Twitch 链接里没有频道名' }
@@ -199,7 +230,7 @@ export function parseSourceInput(
     }
   }
 
-  if (host === 'douyu.com' || host.endsWith('.douyu.com')) {
+  if (normalizedHostname && (host === 'douyu.com' || host.endsWith('.douyu.com'))) {
     const room = url.searchParams.get('rid') ?? firstPathSegment(url)
     if (!room) {
       return { ok: false, reason: 'unsupported-page', message: '斗鱼链接里没有房间号' }

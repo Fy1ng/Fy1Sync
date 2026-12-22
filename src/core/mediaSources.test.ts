@@ -215,9 +215,20 @@ describe('dynamic plugin platform matching', () => {
     expect(matchesPlatformDomain('a.b.play.mocktv.example', ['*.play.mocktv.example'])).toBe(true)
     expect(matchesPlatformDomain('play.mocktv.example', ['*.play.mocktv.example'])).toBe(false)
     expect(matchesPlatformDomain('evilplay.mocktv.example', ['*.play.mocktv.example'])).toBe(false)
+    expect(matchesPlatformDomain('a..play.mocktv.example', ['*.play.mocktv.example'])).toBe(false)
+    expect(matchesPlatformDomain('live.mocktv.example..', ['live.mocktv.example'])).toBe(false)
     expect(matchesPlatformDomain('other.example', ['live.mocktv.example'])).toBe(false)
     expect(matchesPlatformDomain('', ['live.mocktv.example'])).toBe(false)
     expect(matchesPlatformDomain('live.mocktv.example', [])).toBe(false)
+  })
+
+  it('normalizes a single trailing DNS dot across built-in platforms and rejects empty DNS labels', () => {
+    expect(parseSourceInput('https://www.youtube.com./watch?v=abcdefghijk')).toMatchObject({ ok: true, platform: 'youtube' })
+    expect(parseSourceInput('https://live.bilibili.com./123456')).toMatchObject({ ok: true, platform: 'bilibili', channel: '123456' })
+    expect(parseSourceInput('https://www.douyu.com./6657')).toMatchObject({ ok: true, platform: 'douyu', channel: '6657' })
+    expect(parseSourceInput('https://www.twitch.tv./eslcs')).toMatchObject({ ok: true, platform: 'twitch', channel: 'eslcs' })
+    expect(parseSourceInput('https://www.huya.com./kpl')).toMatchObject({ ok: true, platform: 'huya', channel: 'kpl' })
+    expect(parseSourceInput('https://a..play.mocktv.example/room99', dynamicPlatforms)).toMatchObject({ ok: true, platform: 'direct' })
   })
 
   it('classifies dynamic plugin platform URLs instead of falling through to direct media', () => {

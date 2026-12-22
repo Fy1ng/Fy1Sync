@@ -279,6 +279,72 @@ describe('RendererPluginHost', () => {
       mocktv: 'MockTV',
       youtube: 'YouTube',
     })
+    expect(snap.initialized).toBe(true)
+  })
+
+  it('tracks initialized state and resolves whenReady() once initial getPluginsState settles or on bounded timeout', async () => {
+    let resolveState!: (value: unknown) => void
+    vi.stubGlobal('streamSyncer', {
+      invoke: vi.fn((method: string) => {
+        if (method === 'getPluginsState') {
+          return new Promise((resolve) => { resolveState = resolve })
+        }
+        throw new Error(`Unexpected bridge call: ${method}`)
+      }) as unknown as StreamSyncerBridge['invoke'],
+      subscribeDanmaku: () => () => {},
+      subscribeDouyuAccounts: () => () => {},
+      subscribeDouyuTasks: () => () => {},
+      subscribeFeatures: () => () => {},
+    } satisfies StreamSyncerBridge)
+
+    const host = new RendererPluginHost()
+    expect(host.getSnapshot().initialized).toBe(false)
+    expect(host.hasPendingInit()).toBe(false)
+
+    host.start()
+    expect(host.hasPendingInit()).toBe(true)
+
+    const readyPromise = host.whenReady(500)
+    resolveState({
+      ok: true,
+      value: {
+        safeMode: false,
+        hostState: 'running',
+        crashCount: 0,
+        plugins: [],
+        builtinPlatformsEnabled: false,
+        platforms: [
+          {
+            id: 'mocktv',
+            label: 'MockTV',
+            ownerPluginId: 'fy1.mocktv',
+            ownerGeneration: 1,
+            source: 'plugin',
+            state: 'ready',
+            domains: ['live.mocktv.example'],
+            mediaHosts: [],
+            capabilities: ['stream'],
+          },
+        ],
+      },
+    })
+
+    const snap = await readyPromise
+    expect(snap.initialized).toBe(true)
+    expect(host.hasPendingInit()).toBe(false)
+    expect(snap.builtinPlatformsEnabled).toBe(false)
+    expect(snap.platforms.map(p => p.id)).toEqual(['mocktv'])
+
+    // Timeout fallback when bridge hangs must resolve cleanly without throwing.
+    vi.stubGlobal('streamSyncer', {
+      invoke: vi.fn(() => new Promise(() => {})) as unknown as StreamSyncerBridge['invoke'],
+      subscribeDanmaku: () => () => {},
+      subscribeFeatures: () => () => {},
+    } satisfies StreamSyncerBridge)
+    const slowHost = new RendererPluginHost()
+    const timedOut = await slowHost.whenReady(20)
+    expect(timedOut.initialized).toBe(false)
+    expect(timedOut.platforms).toEqual([])
   })
 })
 

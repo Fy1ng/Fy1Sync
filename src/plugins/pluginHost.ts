@@ -91,6 +91,7 @@ export interface RegisteredGiftExtension {
 }
 
 export interface PluginHostViewSnapshot {
+  readonly initialized: boolean
   readonly runtime: PluginRuntimeSnapshot
   readonly platforms: readonly PluginPlatformCatalogEntry[]
   readonly builtinPlatformsEnabled: boolean
@@ -128,8 +129,17 @@ export type PluginModuleImporter = (url: string) => Promise<unknown>
 
 const defaultImporter: PluginModuleImporter = (url: string) => import(/* @vite-ignore */ url)
 
+function isPluginRuntimeSnapshot(value: unknown): value is PluginRuntimeSnapshot {
+  if (!value || typeof value !== 'object') return false
+  const rec = value as Record<string, unknown>
+  return typeof rec.safeMode === 'boolean' && Array.isArray(rec.plugins)
+}
+
 export class RendererPluginHost {
   private runtime: PluginRuntimeSnapshot = EMPTY_RUNTIME
+  private initialized = false
+  private initialRefreshPromise: Promise<void> | null = null
+  private readonly initWaiters = new Set<() => void>()
   private readonly mounted = new Map<string, MountedFrontend>()
   private readonly loadingGen = new Map<string, number>()
   private readonly reloading = new Set<string>()
@@ -168,24 +178,71 @@ export class RendererPluginHost {
     this.started = true
     installSharedPluginModules()
     this.unsubscribeFeatures = apiClient.subscribeFeatures((event) => {
-      if (event.topic === 'plugins-state' && event.data && typeof event.data === 'object') {
-        this.applyRuntimeSnapshot(event.data as PluginRuntimeSnapshot)
+      if (event.topic === 'plugins-state' && isPluginRuntimeSnapshot(event.data)) {
+        this.applyRuntimeSnapshot(event.data)
       } else if (event.topic === 'plugin-event' && event.data && typeof event.data === 'object') {
         this.dispatchPluginEvent(event.data as PluginEventPayload)
       }
     })
-    void this.refresh()
+    const pending = this.refresh()
+    if (!this.initialized) {
+      this.initialRefreshPromise = pending
+    }
   }
 
   async refresh(): Promise<void> {
     try {
       const res = await apiClient.feature('getPluginsState', undefined)
-      if (res.ok && res.value) {
+      if (res.ok && isPluginRuntimeSnapshot(res.value)) {
         this.applyRuntimeSnapshot(res.value)
       }
     } catch {
       // Ignore outside desktop environment (e.g. standalone unit test without bridge).
+    } finally {
+      this.markInitialized()
     }
+  }
+
+  /** True while cold-start initialization (`start()` / `refresh()`) is still in flight. */
+  hasPendingInit(): boolean {
+    return !this.initialized && this.initialRefreshPromise !== null
+  }
+
+  /**
+   * Resolves once the initial plugin/platform catalog has settled, or after `timeoutMs`
+   * without throwing so callers can proceed safely even if the bridge is slow/unavailable.
+   */
+  async whenReady(timeoutMs = 1_500): Promise<PluginHostViewSnapshot> {
+    if (this.initialized) return this.getSnapshot()
+    if (!this.initialRefreshPromise) {
+      this.initialRefreshPromise = this.refresh()
+    }
+    if (this.initialized) return this.getSnapshot()
+    await new Promise<void>((resolve) => {
+      let settled = false
+      const done = () => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        this.initWaiters.delete(done)
+        resolve()
+      }
+      const timer = setTimeout(done, Math.max(0, timeoutMs))
+      this.initWaiters.add(done)
+      void this.initialRefreshPromise?.finally(done)
+    })
+    return this.getSnapshot()
+  }
+
+  private markInitialized(): void {
+    const changed = !this.initialized
+    this.initialized = true
+    this.initialRefreshPromise = null
+    for (const resolve of [...this.initWaiters]) {
+      this.initWaiters.delete(resolve)
+      resolve()
+    }
+    if (changed) this.notify()
   }
 
   subscribe = (listener: () => void): (() => void) => {
@@ -196,6 +253,7 @@ export class RendererPluginHost {
   getSnapshot = (): PluginHostViewSnapshot => {
     if (!this.cachedSnapshot) {
       this.cachedSnapshot = {
+        initialized: this.initialized,
         runtime: this.runtime,
         platforms: this.runtime.platforms ? [...this.runtime.platforms] : [],
         builtinPlatformsEnabled: this.runtime.builtinPlatformsEnabled ?? true,
@@ -217,6 +275,12 @@ export class RendererPluginHost {
 
   applyRuntimeSnapshot(next: PluginRuntimeSnapshot): void {
     this.runtime = next
+    this.initialized = true
+    this.initialRefreshPromise = null
+    for (const resolve of [...this.initWaiters]) {
+      this.initWaiters.delete(resolve)
+      resolve()
+    }
     const desired = new Map<string, PluginSummary>()
     if (!next.safeMode) {
       for (const plugin of next.plugins) {
@@ -267,6 +331,12 @@ export class RendererPluginHost {
     this.unsubscribeFeatures?.()
     this.unsubscribeFeatures = null
     this.started = false
+    this.initialized = false
+    this.initialRefreshPromise = null
+    for (const resolve of [...this.initWaiters]) {
+      this.initWaiters.delete(resolve)
+      resolve()
+    }
     for (const id of [...this.mounted.keys()]) this.unmountFrontend(id)
     this.loadingGen.clear()
     this.reloading.clear()

@@ -1,8 +1,9 @@
 import react from '@vitejs/plugin-react'
 import { build } from 'vite'
+import ts from 'typescript'
 import { existsSync, realpathSync } from 'node:fs'
 import { cp, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises'
-import { isBuiltin } from 'node:module'
+import { builtinModules, isBuiltin } from 'node:module'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { crc32, deflateRawSync } from 'node:zlib'
@@ -12,6 +13,10 @@ const VALID_IDENT = /^[A-Za-z_$][A-Za-z0-9_$]*$/
 const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/
 
 export const ALLOWED_BACKEND_PACKAGES = Object.freeze(['parse5', 'entities', 'ws'])
+
+const NODE_BUILTIN_SPECS = new Set(
+  builtinModules.map(name => (name.startsWith('node:') ? name : `node:${name}`)),
+)
 
 const SHARED_RUNTIME_IDS = [
   'react',
@@ -37,6 +42,13 @@ const FRONTEND_ENTRY_CANDIDATES = [
   'src/frontend/index.js',
 ]
 
+const RESOLVE_EXTENSIONS = ['.ts', '.tsx', '.mts', '.mjs', '.js', '.cjs', '.json']
+const GLOBAL_REQUIRE_RECEIVERS = new Set(['globalThis', 'global', 'window', 'self', 'module'])
+
+function isAllowedNodeBuiltinSpec(spec) {
+  return typeof spec === 'string' && spec.startsWith('node:') && isBuiltin(spec) && NODE_BUILTIN_SPECS.has(spec)
+}
+
 function normalizeComparePath(filePath) {
   const normalized = path.resolve(filePath).replace(/\\/g, '/')
   return process.platform === 'win32' ? normalized.toLowerCase() : normalized
@@ -48,6 +60,38 @@ function tryRealComparePath(filePath) {
   } catch {
     return normalizeComparePath(filePath)
   }
+}
+
+/**
+ * Resolve the canonical realpath of `filePath`, handling both extensionless TS imports and
+ * symlinks/junctions anywhere along the ancestor chain.
+ */
+function resolveCanonicalComparePath(filePath) {
+  const abs = path.resolve(filePath)
+  if (existsSync(abs)) {
+    return tryRealComparePath(abs)
+  }
+  for (const ext of RESOLVE_EXTENSIONS) {
+    if (existsSync(abs + ext)) {
+      return tryRealComparePath(abs + ext)
+    }
+  }
+  for (const ext of RESOLVE_EXTENSIONS) {
+    const idxCandidate = path.join(abs, `index${ext}`)
+    if (existsSync(idxCandidate)) {
+      return tryRealComparePath(idxCandidate)
+    }
+  }
+  let current = abs
+  const tail = []
+  while (!existsSync(current)) {
+    const parent = path.dirname(current)
+    if (parent === current) return normalizeComparePath(abs)
+    tail.unshift(path.basename(current))
+    current = parent
+  }
+  const realBase = tryRealComparePath(current)
+  return tail.length === 0 ? realBase : normalizeComparePath(path.join(realBase, ...tail))
 }
 
 function isWithinDir(targetCmp, dirCmp) {
@@ -177,16 +221,16 @@ function fy1SharedModulesPlugin(shimMap) {
 /**
  * Build-time dependency boundary guard:
  * Rejects any import targeting core runtime directories (`electron/**`, `server/**`, `src/**`),
- * any local file escaping the plugin's own root (except `packages/plugin-sdk`), and any bare
- * npm specifier outside the target allowlist.
+ * any unapproved `node_modules` package (including plugin-local `node_modules`), any symlink/path
+ * escaping the plugin's canonical real root (except `packages/plugin-sdk` and allowed workspace
+ * packages), and any disallowed bare specifier.
  */
 function fy1PluginBoundaryGuardPlugin({ target, pluginSrcDir, repoRoot, allowedPackages }) {
   const allowedPkgSet = new Set(allowedPackages)
-  const pluginRoots = new Set([normalizeComparePath(pluginSrcDir), tryRealComparePath(pluginSrcDir)])
-  const sdkDir = path.join(repoRoot, 'packages', 'plugin-sdk')
-  const sdkRoots = new Set([normalizeComparePath(sdkDir), tryRealComparePath(sdkDir)])
-  const nodeModulesDir = path.join(repoRoot, 'node_modules')
-  const nodeModulesRoots = new Set([normalizeComparePath(nodeModulesDir), tryRealComparePath(nodeModulesDir)])
+  const pluginRealRoot = tryRealComparePath(pluginSrcDir)
+  const sdkRealRoot = tryRealComparePath(path.join(repoRoot, 'packages', 'plugin-sdk'))
+  const repoNodeModulesRealRoot = tryRealComparePath(path.join(repoRoot, 'node_modules'))
+  const pluginNodeModulesRealRoot = `${pluginRealRoot}/node_modules`
   const coreRoots = ['electron', 'server', 'src'].flatMap((dir) => {
     const abs = path.join(repoRoot, dir)
     return [
@@ -195,16 +239,12 @@ function fy1PluginBoundaryGuardPlugin({ target, pluginSrcDir, repoRoot, allowedP
     ]
   })
 
-  const matchesAnyRoot = (cmp, roots) => {
-    for (const root of roots) {
-      if (isWithinDir(cmp, root)) return true
-    }
-    return false
-  }
-
   const assertAllowedResolvedPath = (resolvedPath, rawSource, importer) => {
-    const candidates = [normalizeComparePath(resolvedPath), tryRealComparePath(resolvedPath)]
-    for (const cmp of candidates) {
+    const logicalCmp = normalizeComparePath(resolvedPath)
+    const canonicalCmp = resolveCanonicalComparePath(resolvedPath)
+
+    // 1. Block core runtime directories on both logical and canonical paths.
+    for (const cmp of [logicalCmp, canonicalCmp]) {
       for (const core of coreRoots) {
         if (isWithinDir(cmp, core.cmp)) {
           throw new Error(
@@ -214,12 +254,12 @@ function fy1PluginBoundaryGuardPlugin({ target, pluginSrcDir, repoRoot, allowedP
       }
     }
 
-    if (candidates.some(cmp => matchesAnyRoot(cmp, pluginRoots))) return
-    if (candidates.some(cmp => matchesAnyRoot(cmp, sdkRoots))) return
-
-    const inNodeModules = candidates.find(cmp => matchesAnyRoot(cmp, nodeModulesRoots))
-    if (inNodeModules) {
-      const pkgName = packageNameFromNodeModulesPath(inNodeModules)
+    // 2. Check ANY `node_modules` segment BEFORE allowing plugin root, so plugin-local
+    //    `node_modules/<unapproved-pkg>` cannot bypass the package allowlist.
+    const logicalPkg = packageNameFromNodeModulesPath(logicalCmp)
+    const canonicalPkg = packageNameFromNodeModulesPath(canonicalCmp)
+    if (logicalPkg !== null || canonicalPkg !== null) {
+      const pkgName = canonicalPkg ?? logicalPkg
       if (!pkgName || pkgName === 'electron') {
         throw new Error(
           `Plugin dependency boundary violation (${target}): forbidden package "${pkgName ?? rawSource}" (${resolvedPath}).`,
@@ -235,11 +275,23 @@ function fy1PluginBoundaryGuardPlugin({ target, pluginSrcDir, repoRoot, allowedP
           `Plugin dependency boundary violation (frontend): disallowed npm package "${pkgName}" from "${rawSource}".`,
         )
       }
-      return
+      // Enforce canonical realpath sits inside workspace `node_modules` (supporting Windows Junctions)
+      // or the plugin's own `node_modules` for allowlisted packages only.
+      if (isWithinDir(canonicalCmp, repoNodeModulesRealRoot) || isWithinDir(canonicalCmp, pluginNodeModulesRealRoot)) {
+        return
+      }
+      throw new Error(
+        `Plugin dependency boundary violation (${target}): package "${pkgName}" resolves outside allowed node_modules root (${canonicalCmp}).`,
+      )
     }
 
+    // 3. Enforce plugin root & SDK authorization strictly on canonical realpath so symlinks
+    //    inside the plugin directory cannot escape to arbitrary host paths.
+    if (isWithinDir(canonicalCmp, pluginRealRoot)) return
+    if (isWithinDir(canonicalCmp, sdkRealRoot)) return
+
     throw new Error(
-      `Plugin dependency boundary violation (${target}): "${rawSource}" (from ${importer ?? 'entry'}) escapes plugin directory "${pluginSrcDir}" to "${resolvedPath}".`,
+      `Plugin dependency boundary violation (${target}): "${rawSource}" (from ${importer ?? 'entry'}) escapes plugin directory "${pluginSrcDir}" to "${canonicalCmp}".`,
     )
   }
 
@@ -255,6 +307,11 @@ function fy1PluginBoundaryGuardPlugin({ target, pluginSrcDir, repoRoot, allowedP
         if (target === 'frontend') {
           throw new Error(
             `Plugin dependency boundary violation (frontend): Node builtin "${cleanSource}" is forbidden in frontend bundles.`,
+          )
+        }
+        if (!isAllowedNodeBuiltinSpec(cleanSource)) {
+          throw new Error(
+            `Plugin dependency boundary violation (backend): unknown Node builtin "${cleanSource}".`,
           )
         }
         return null
@@ -294,11 +351,16 @@ function fy1PluginBoundaryGuardPlugin({ target, pluginSrcDir, repoRoot, allowedP
       if (allowedPkgSet.has(pkgName)) return null
 
       if (isBuiltin(cleanSource)) {
-        const importerInNodeModules = cleanImporter
-          ? [normalizeComparePath(cleanImporter), tryRealComparePath(cleanImporter)].some(cmp => matchesAnyRoot(cmp, nodeModulesRoots))
+        const importerCanonical = cleanImporter ? resolveCanonicalComparePath(cleanImporter) : null
+        const importerInAllowedNodeModules = importerCanonical
+          ? isWithinDir(importerCanonical, repoNodeModulesRealRoot)
           : false
-        if (importerInNodeModules) {
-          return { id: `node:${cleanSource}`, external: true }
+        if (importerInAllowedNodeModules) {
+          const prefixed = `node:${cleanSource}`
+          if (!isAllowedNodeBuiltinSpec(prefixed)) {
+            throw new Error(`Plugin dependency boundary violation (backend): unknown Node builtin "${prefixed}".`)
+          }
+          return { id: prefixed, external: true }
         }
         throw new Error(
           `Plugin dependency boundary violation (backend): use explicit "node:${cleanSource}" prefix instead of bare "${cleanSource}".`,
@@ -425,7 +487,157 @@ export async function discoverPlugins(pluginsDir = path.join(defaultRepoRoot, 'p
   return discovered
 }
 
-/** Verify bundle isolation conditionally based on the entries declared in `manifest`. */
+function readStaticStringLiteral(node) {
+  if (!node) return null
+  if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) {
+    return node.text
+  }
+  return null
+}
+
+function readMemberPropertyName(expr) {
+  if (ts.isPropertyAccessExpression(expr)) {
+    return expr.name.text
+  }
+  if (ts.isElementAccessExpression(expr)) {
+    return readStaticStringLiteral(expr.argumentExpression)
+  }
+  return null
+}
+
+function isGlobalOrModuleRequireCall(callee) {
+  if (ts.isIdentifier(callee) && callee.text === 'require') return true
+  if (ts.isPropertyAccessExpression(callee) || ts.isElementAccessExpression(callee)) {
+    const prop = readMemberPropertyName(callee)
+    if (prop !== 'require') return false
+    const recv = callee.expression
+    return ts.isIdentifier(recv) && GLOBAL_REQUIRE_RECEIVERS.has(recv.text)
+  }
+  return false
+}
+
+function inspectBundleAst(fileName, code, mode) {
+  // mode: 'backend-esm' | 'backend-cjs' | 'frontend'
+  const sourceFile = ts.createSourceFile(fileName, code, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS)
+  const violations = []
+  const isBackend = mode === 'backend-esm' || mode === 'backend-cjs'
+  const isCjsBackend = mode === 'backend-cjs'
+
+  const checkSpecifier = (spec, kindLabel) => {
+    if (!isBackend) {
+      violations.push(`Plugin ${fileName} must have zero external ESM imports, found ${kindLabel} "${spec}"`)
+      return
+    }
+    if (!isAllowedNodeBuiltinSpec(spec)) {
+      violations.push(
+        `Plugin ${fileName} must only import node:* builtins via ${kindLabel}, found "${spec}"`,
+      )
+    }
+  }
+
+  const visit = (node) => {
+    if (ts.isImportDeclaration(node)) {
+      const spec = readStaticStringLiteral(node.moduleSpecifier)
+      if (spec === null) {
+        violations.push(`Plugin ${fileName} has non-literal import declaration`)
+      } else {
+        checkSpecifier(spec, 'import')
+        if (spec === 'node:module' && node.importClause?.namedBindings && ts.isNamedImports(node.importClause.namedBindings)) {
+          for (const el of node.importClause.namedBindings.elements) {
+            const importedName = (el.propertyName ?? el.name).text
+            if (importedName === 'createRequire') {
+              violations.push(`Plugin ${fileName} must not import createRequire from node:module`)
+            }
+          }
+        }
+      }
+    } else if (ts.isExportDeclaration(node) && node.moduleSpecifier) {
+      const spec = readStaticStringLiteral(node.moduleSpecifier)
+      if (spec === null) {
+        violations.push(`Plugin ${fileName} has non-literal re-export declaration`)
+      } else {
+        checkSpecifier(spec, 'export-from')
+        if (spec === 'node:module' && node.exportClause && ts.isNamedExports(node.exportClause)) {
+          for (const el of node.exportClause.elements) {
+            const exportedName = (el.propertyName ?? el.name).text
+            if (exportedName === 'createRequire') {
+              violations.push(`Plugin ${fileName} must not re-export createRequire from node:module`)
+            }
+          }
+        }
+      }
+    } else if (ts.isImportEqualsDeclaration(node) && ts.isExternalModuleReference(node.moduleReference)) {
+      const spec = readStaticStringLiteral(node.moduleReference.expression)
+      if (spec === null || !isCjsBackend) {
+        violations.push(`Plugin ${fileName} contains disallowed import-equals reference`)
+      } else {
+        checkSpecifier(spec, 'import-equals')
+      }
+    } else if (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) {
+      const prop = readMemberPropertyName(node)
+      if (prop === 'createRequire') {
+        violations.push(`Plugin ${fileName} must not reference createRequire`)
+      }
+    } else if (ts.isObjectBindingPattern(node)) {
+      for (const el of node.elements) {
+        const key = el.propertyName
+          ? (ts.isIdentifier(el.propertyName) ? el.propertyName.text : readStaticStringLiteral(el.propertyName))
+          : (ts.isIdentifier(el.name) ? el.name.text : null)
+        if (key === 'createRequire') {
+          violations.push(`Plugin ${fileName} must not destructure createRequire`)
+        }
+      }
+    } else if (ts.isCallExpression(node)) {
+      const callee = node.expression
+      if (callee.kind === ts.SyntaxKind.ImportKeyword) {
+        const spec = readStaticStringLiteral(node.arguments[0])
+        if (spec === null) {
+          violations.push(`Plugin ${fileName} must not use non-literal dynamic import()`)
+        } else if (!isBackend) {
+          violations.push(`Plugin ${fileName} must have zero external ESM imports, found dynamic import("${spec}")`)
+        } else {
+          checkSpecifier(spec, 'dynamic import')
+        }
+      } else if (ts.isIdentifier(callee) && callee.text === 'createRequire') {
+        violations.push(`Plugin ${fileName} must not call createRequire()`)
+      } else if (isGlobalOrModuleRequireCall(callee)) {
+        const spec = readStaticStringLiteral(node.arguments[0])
+        if (!isCjsBackend) {
+          violations.push(`Plugin ${fileName} must not call require() in ${mode} bundle`)
+        } else if (spec === null) {
+          violations.push(`Plugin ${fileName} must not use non-literal require()`)
+        } else {
+          checkSpecifier(spec, 'require')
+        }
+      } else if (ts.isPropertyAccessExpression(callee) || ts.isElementAccessExpression(callee)) {
+        const prop = readMemberPropertyName(callee)
+        if (prop === 'getBuiltinModule') {
+          const spec = readStaticStringLiteral(node.arguments[0])
+          if (!isBackend) {
+            violations.push(`Plugin ${fileName} must not call getBuiltinModule()`)
+          } else if (spec === null) {
+            violations.push(`Plugin ${fileName} must not use non-literal process.getBuiltinModule()`)
+          } else if (!isAllowedNodeBuiltinSpec(spec)) {
+            violations.push(`Plugin ${fileName} process.getBuiltinModule() must target a valid node:* builtin, found "${spec}"`)
+          }
+        }
+      }
+    }
+    ts.forEachChild(node, visit)
+  }
+
+  visit(sourceFile)
+
+  if (!isBackend && /\bAsyncLocalStorage\b|__vite-browser-external|__commonJSMin/.test(code)) {
+    violations.push(`Plugin ${fileName} leaked a Node builtin or backend-only module stub`)
+  }
+
+  if (violations.length > 0) {
+    throw new Error(violations.join('; '))
+  }
+}
+
+/** Verify bundle isolation conditionally based on the entries declared in `manifest` via TS AST inspection. */
 export async function verifyBundleIsolation(outDir, manifest) {
   const effectiveManifest = manifest ?? JSON.parse(await readFile(path.join(outDir, 'plugin.json'), 'utf8'))
   const { backend, frontend } = readManifestEntries(effectiveManifest)
@@ -433,27 +645,14 @@ export async function verifyBundleIsolation(outDir, manifest) {
   if (backend) {
     const backendPath = path.join(outDir, ...backend.split('/'))
     const backendCode = await readFile(backendPath, 'utf8')
-    const staticImports = [...backendCode.matchAll(/\b(?:import|from)\s*['"]([^'"]+)['"]/g)].map(m => m[1])
-    const dynamicImports = [...backendCode.matchAll(/\bimport\s*\(\s*['"]([^'"]+)['"]\s*\)/g)].map(m => m[1])
-    const illegalBackend = [...staticImports, ...dynamicImports].filter(spec => !spec.startsWith('node:'))
-    if (illegalBackend.length > 0) {
-      throw new Error(`Plugin ${backend} must only import node:* builtins, found: ${illegalBackend.join(', ')}`)
-    }
+    const mode = backend.toLowerCase().endsWith('.cjs') ? 'backend-cjs' : 'backend-esm'
+    inspectBundleAst(backend, backendCode, mode)
   }
 
   if (frontend) {
     const frontendPath = path.join(outDir, ...frontend.split('/'))
     const frontendCode = await readFile(frontendPath, 'utf8')
-    const fromImports = [...frontendCode.matchAll(/\bfrom\s*['"]([^'"]+)['"]/g)].map(m => m[1])
-    const bareSideEffectImports = [...frontendCode.matchAll(/^\s*import\s*['"]([^'"]+)['"]/gm)].map(m => m[1])
-    const dynamicImports = [...frontendCode.matchAll(/\bimport\s*\(\s*['"]([^'"]+)['"]\s*\)/g)].map(m => m[1])
-    const frontendImports = [...fromImports, ...bareSideEffectImports, ...dynamicImports]
-    if (frontendImports.length > 0) {
-      throw new Error(`Plugin ${frontend} must have zero external ESM imports, found: ${frontendImports.join(', ')}`)
-    }
-    if (/\bAsyncLocalStorage\b|__vite-browser-external|__commonJSMin/.test(frontendCode)) {
-      throw new Error(`Plugin ${frontend} leaked a Node builtin or backend-only module stub`)
-    }
+    inspectBundleAst(frontend, frontendCode, 'frontend')
   }
 }
 
@@ -472,12 +671,13 @@ export async function buildPlugin(options = {}) {
   await rm(outDir, { recursive: true, force: true })
   await mkdir(outDir, { recursive: true })
 
-  // 1. Build backend ESM bundle only when declared in plugin.json.
+  // 1. Build backend bundle only when declared in plugin.json (CJS for `.cjs`, ESM for `.mjs`/`.js`).
   if (backend) {
     const backendEntry = resolveFirstExisting(pluginSrcDir, BACKEND_ENTRY_CANDIDATES)
     if (!backendEntry) {
       throw new Error(`Plugin "${manifest.id ?? dirName}" declares backend "${backend}" but no source entry was found in ${path.join(pluginSrcDir, 'src', 'backend')}`)
     }
+    const backendFormat = backend.toLowerCase().endsWith('.cjs') ? 'cjs' : 'es'
     await build({
       configFile: false,
       root: repoRoot,
@@ -502,7 +702,7 @@ export async function buildPlugin(options = {}) {
         rollupOptions: {
           external: [/^node:/],
           output: {
-            format: 'es',
+            format: backendFormat,
             entryFileNames: backend,
             codeSplitting: false,
           },

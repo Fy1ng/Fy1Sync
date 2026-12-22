@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
@@ -304,6 +304,149 @@ test('verifyBundleIsolation rejects leaked bare backend imports and external fro
     await writeFile(path.join(frontendBadDir, 'plugin.json'), JSON.stringify(frontendManifest), 'utf8')
     await writeFile(path.join(frontendBadDir, 'frontend.mjs'), `import React from 'react'\nexport function activate() { return React }\n`, 'utf8')
     await assert.rejects(() => verifyBundleIsolation(frontendBadDir, frontendManifest), /zero external ESM imports/)
+
+    // [B1] Non-literal dynamic import(), createRequire, process.getBuiltinModule, and nonexistent node: builtin must all be rejected.
+    const dynamicImportDir = path.join(tmpDir, 'backend-dyn-import')
+    await mkdir(dynamicImportDir, { recursive: true })
+    await writeFile(path.join(dynamicImportDir, 'plugin.json'), JSON.stringify(backendManifest), 'utf8')
+    await writeFile(path.join(dynamicImportDir, 'backend.mjs'), `export async function activate(name) { return import(name) }\n`, 'utf8')
+    await assert.rejects(() => verifyBundleIsolation(dynamicImportDir, backendManifest), /dynamic import|non-literal/i)
+
+    const createReqDir = path.join(tmpDir, 'backend-create-require')
+    await mkdir(createReqDir, { recursive: true })
+    await writeFile(path.join(createReqDir, 'plugin.json'), JSON.stringify(backendManifest), 'utf8')
+    await writeFile(
+      path.join(createReqDir, 'backend.mjs'),
+      `import { createRequire as makeReq } from 'node:module'\nexport function activate() { const r = makeReq(import.meta.url); return r('electron') }\n`,
+      'utf8',
+    )
+    await assert.rejects(() => verifyBundleIsolation(createReqDir, backendManifest), /createRequire/i)
+
+    const fakeBuiltinDir = path.join(tmpDir, 'backend-fake-builtin')
+    await mkdir(fakeBuiltinDir, { recursive: true })
+    await writeFile(path.join(fakeBuiltinDir, 'plugin.json'), JSON.stringify(backendManifest), 'utf8')
+    await writeFile(path.join(fakeBuiltinDir, 'backend.mjs'), `import { x } from 'node:not-a-real-builtin-xyz'\nexport function activate() { return x }\n`, 'utf8')
+    await assert.rejects(() => verifyBundleIsolation(fakeBuiltinDir, backendManifest), /not-a-real-builtin-xyz|builtin/i)
+
+    const getBuiltinDynDir = path.join(tmpDir, 'backend-get-builtin-dyn')
+    await mkdir(getBuiltinDynDir, { recursive: true })
+    await writeFile(path.join(getBuiltinDynDir, 'plugin.json'), JSON.stringify(backendManifest), 'utf8')
+    await writeFile(path.join(getBuiltinDynDir, 'backend.mjs'), `export function activate(name) { return process.getBuiltinModule(name) }\n`, 'utf8')
+    await assert.rejects(() => verifyBundleIsolation(getBuiltinDynDir, backendManifest), /getBuiltinModule/i)
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true })
+  }
+})
+
+test('boundary guard rejects plugin-local unapproved node_modules and symlinks escaping plugin root', async () => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'fy1sync-plugin-b2-'))
+  try {
+    // 1. Plugin-local node_modules/<unapproved-pkg> must be rejected even though it sits inside pluginSrcDir.
+    const localNmDir = path.join(tmpDir, 'local-nm-plugin')
+    await mkdir(path.join(localNmDir, 'src', 'backend'), { recursive: true })
+    await mkdir(path.join(localNmDir, 'node_modules', 'unapproved-evil-pkg'), { recursive: true })
+    await writeFile(
+      path.join(localNmDir, 'node_modules', 'unapproved-evil-pkg', 'index.js'),
+      'export const stolen = "nope"\n',
+      'utf8',
+    )
+    await writeFile(
+      path.join(localNmDir, 'plugin.json'),
+      JSON.stringify({ schemaVersion: 1, id: 'fy1.local-nm', name: 'Local NM', version: '1.0.0', backend: 'backend.mjs' }),
+      'utf8',
+    )
+    await writeFile(
+      path.join(localNmDir, 'src', 'backend', 'index.ts'),
+      `import { stolen } from '../../node_modules/unapproved-evil-pkg/index.js'\nexport function activate() { return stolen }\n`,
+      'utf8',
+    )
+    await assert.rejects(
+      () => buildPlugin({
+        pluginSrcDir: localNmDir,
+        outDir: path.join(tmpDir, 'out', 'local-nm'),
+        archivePath: path.join(tmpDir, 'out', 'local-nm.fy'),
+        repoRoot,
+      }),
+      /boundary violation/i,
+    )
+
+    // 2. Symlink inside plugin directory pointing outside plugin root must be rejected via canonical realpath.
+    const outsideDir = path.join(tmpDir, 'outside-secret')
+    await mkdir(outsideDir, { recursive: true })
+    await writeFile(path.join(outsideDir, 'secret.ts'), 'export const secret = 123\n', 'utf8')
+
+    const symlinkPluginDir = path.join(tmpDir, 'symlink-plugin')
+    await mkdir(path.join(symlinkPluginDir, 'src', 'backend'), { recursive: true })
+    await writeFile(
+      path.join(symlinkPluginDir, 'plugin.json'),
+      JSON.stringify({ schemaVersion: 1, id: 'fy1.symlink', name: 'Symlink', version: '1.0.0', backend: 'backend.mjs' }),
+      'utf8',
+    )
+    // Use a directory junction on Windows (works without admin privileges) or symlink on POSIX.
+    await symlink(outsideDir, path.join(symlinkPluginDir, 'src', 'backend', 'linked-outside'), process.platform === 'win32' ? 'junction' : 'dir')
+    await writeFile(
+      path.join(symlinkPluginDir, 'src', 'backend', 'index.ts'),
+      `import { secret } from './linked-outside/secret'\nexport function activate() { return secret }\n`,
+      'utf8',
+    )
+    await assert.rejects(
+      () => buildPlugin({
+        pluginSrcDir: symlinkPluginDir,
+        outDir: path.join(tmpDir, 'out', 'symlink-plugin'),
+        archivePath: path.join(tmpDir, 'out', 'symlink-plugin.fy'),
+        repoRoot,
+      }),
+      /boundary violation/i,
+    )
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true })
+  }
+})
+
+test('builds both .cjs and .mjs backend plugins with matching module formats that execute activate() cleanly in Node', async () => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'fy1sync-plugin-cjs-mjs-'))
+  try {
+    for (const ext of ['cjs', 'mjs']) {
+      const pluginSrcDir = path.join(tmpDir, `sample-${ext}`)
+      await mkdir(path.join(pluginSrcDir, 'src', 'backend'), { recursive: true })
+      const backendFile = `backend.${ext}`
+      await writeFile(
+        path.join(pluginSrcDir, 'plugin.json'),
+        JSON.stringify({
+          schemaVersion: 1,
+          apiVersion: 1,
+          id: `fy1.sample-${ext}`,
+          name: `Sample ${ext}`,
+          version: '1.0.0',
+          backend: backendFile,
+        }),
+        'utf8',
+      )
+      await writeFile(
+        path.join(pluginSrcDir, 'src', 'backend', 'index.ts'),
+        `import { createHash } from 'node:crypto'\nexport function activate(ctx: { record: (v: string) => void }) {\n  ctx.record('${ext}:' + createHash('sha256').update('ok').digest('hex').slice(0, 6))\n}\n`,
+        'utf8',
+      )
+      const outDir = path.join(tmpDir, 'out', `sample-${ext}`)
+      const archivePath = path.join(tmpDir, 'out', `sample-${ext}.fy`)
+      const result = await buildPlugin({ pluginSrcDir, outDir, archivePath, repoRoot })
+      assert.deepEqual(result.files, [backendFile, 'plugin.json'])
+
+      const builtCode = await readFile(path.join(outDir, backendFile), 'utf8')
+      if (ext === 'cjs') {
+        assert.match(builtCode, /require\(["']node:crypto["']\)/)
+      } else {
+        assert.match(builtCode, /from\s+["']node:crypto["']/)
+      }
+
+      const mod = await import(pathToFileURL(path.join(outDir, backendFile)).href)
+      const activate = typeof mod.activate === 'function' ? mod.activate : mod.default?.activate
+      assert.equal(typeof activate, 'function', `built ${backendFile} must export runnable activate()`)
+      const recorded = []
+      activate({ record: (val) => recorded.push(val) })
+      assert.equal(recorded.length, 1)
+      assert.ok(recorded[0].startsWith(`${ext}:`))
+    }
   } finally {
     await rm(tmpDir, { recursive: true, force: true })
   }

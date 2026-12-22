@@ -12,7 +12,7 @@ import { useRemembered } from '../app/remembered'
 import { useSession, useSessionSnapshot } from '../app/SessionContext'
 import { youtubeResolveQuality } from '../app/settings'
 import { hasDirectOptions, hasExplicitDirectHeaders, validateDirectOptions, type DirectStreamOptions } from '../core/directStream'
-import { getPlatformLabel, parseSourceInput, PLATFORM_LABEL, toDescriptor } from '../core/mediaSources'
+import { getPlatformLabel, isExplicitDirectMediaInput, parseSourceInput, PLATFORM_LABEL, toDescriptor, type SourceClassification } from '../core/mediaSources'
 import { getDynamicPlatformLabels, pluginHost, usePluginHost, type PluginHostViewSnapshot } from '../plugins/pluginHost'
 import { parseDouyinInput } from '../core/douyinInput'
 import { isRtmpScheme } from '../core/rtmpUrl'
@@ -541,17 +541,20 @@ export function SourceLoaderProvider({ children, onOpenSettings, onSourceAttachi
     const roomPlatform = typed?.platform ?? platform
     const roomInput = typed && roomPlatform === 'douyin' ? `https://live.douyin.com/${typed.room}`
       : typed && roomPlatform === 'huya' ? `https://www.huya.com/${typed.room}` : typed ? typed.room : input
-    const pluginSnapshot = pluginHost.getSnapshot()
-    let parsed = parseSourceInput(roomInput, pluginSnapshot.platforms)
-    if (!parsed.ok) {
-      patch(role, { problem: { message: parsed.message, reason: parsed.reason, ok: false }, login: null })
+    let pluginSnapshot = pluginHost.getSnapshot()
+    const initialParsed = parseSourceInput(roomInput, pluginSnapshot.platforms)
+    if (!initialParsed.ok) {
+      patch(role, { problem: { message: initialParsed.message, reason: initialParsed.reason, ok: false }, login: null })
       return false
     }
-    const direct = parsed.platform === 'direct' ? validatedDirect : undefined
+    const applyBilibiliRoomOverride = (candidate: SourceClassification): SourceClassification => (
+      typed && roomPlatform === 'bilibili'
+        ? { ...candidate, platform: 'bilibili', label: `${PLATFORM_LABEL.bilibili} ${typed.room}` }
+        : candidate
+    )
+    let parsed: SourceClassification = applyBilibiliRoomOverride(initialParsed)
+    let direct = parsed.platform === 'direct' ? validatedDirect : undefined
     asked.current[role] = { input, platform, ...(direct ? { direct } : {}) }
-    if (typed && roomPlatform === 'bilibili') {
-      parsed = { ...parsed, platform: 'bilibili', label: `${PLATFORM_LABEL.bilibili} ${typed.room}` }
-    }
     if (!parsed.needsResolve) {
       const base = toDescriptor(parsed)
       return loadDescriptor(role, direct?.label ? { ...base, label: direct.label, customLabel: true } : base)
@@ -561,8 +564,23 @@ export function SourceLoaderProvider({ children, onOpenSettings, onSourceAttachi
     loads.current[role] = request
     patch(role, { busy: true, staleBuffer: session.snapshot.buffers[role], problem: null, notes: [], login: null, qualityDowngrade: null })
     let generation = session.beginSourceChange(role)
-    const platformOf = parsed.platform
+    let platformOf = parsed.platform
     try {
+      // On cold start, wait briefly for the initial plugin/platform catalog before classifying
+      // dynamic platforms or checking pure-core missing-plugin status.
+      if (!isExplicitDirectMediaInput(roomInput) && pluginHost.hasPendingInit()) {
+        pluginSnapshot = await pluginHost.whenReady()
+        if (generation !== session.sourceRevision(role) || loads.current[role] !== request) return false
+        const reparsed = parseSourceInput(roomInput, pluginSnapshot.platforms)
+        if (!reparsed.ok) {
+          patch(role, { problem: { message: reparsed.message, reason: reparsed.reason, ok: false }, login: null })
+          return false
+        }
+        parsed = applyBilibiliRoomOverride(reparsed)
+        direct = parsed.platform === 'direct' ? validatedDirect : undefined
+        asked.current[role] = { input, platform, ...(direct ? { direct } : {}) }
+        platformOf = parsed.platform
+      }
       // Pure-core / missing-plugin check must precede YouTube pre-login, tool checks, and resolution.
       if (isPlatformMissingPlugin(platformOf, pluginSnapshot)) {
         patch(role, {
