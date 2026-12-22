@@ -295,9 +295,16 @@ export class PluginNetworkBridge {
     authPlatform: string | undefined,
     authEpoch: string | number | undefined,
     douyuAccountId: string | undefined,
-  ): Promise<Record<string, string>> {
+    authCheckOnly?: boolean,
+  ): Promise<{ headers: Record<string, string>; beforeRequest?: () => void }> {
     const headers: Record<string, string> = { ...(rawHeaders ?? {}) }
-    if (!authPlatform) return headers
+    if (authCheckOnly && (!authPlatform || authEpoch === undefined)) {
+      throw Object.assign(new Error('authCheckOnly 必须同时提供 authPlatform 和 authEpoch'), {
+        code: 'invalid-arguments',
+        dispatched: false,
+      })
+    }
+    if (!authPlatform) return { headers }
     const auth = this.deps.authBridge
     if (!auth) throw new Error('宿主鉴权桥接不可用')
     const checkEpoch = () => {
@@ -308,6 +315,7 @@ export class PluginNetworkBridge {
       }
     }
     checkEpoch()
+    if (authCheckOnly) return { headers, beforeRequest: checkEpoch }
     if (authPlatform === 'twitch') {
       const hasAuth = Object.keys(headers).some(k => k.toLowerCase() === 'authorization')
       if (!hasAuth) {
@@ -315,7 +323,7 @@ export class PluginNetworkBridge {
         checkEpoch()
         if (token) headers.authorization = token
       }
-      return headers
+      return { headers, beforeRequest: checkEpoch }
     }
     const cookie = await auth.getCookieHeader(authPlatform, url.href, douyuAccountId ? { accountId: douyuAccountId } : undefined)
     checkEpoch()
@@ -327,7 +335,7 @@ export class PluginNetworkBridge {
         ? compactBilibiliOutboundCookieHeader(cookie)
         : cookie
     }
-    return headers
+    return { headers, beforeRequest: checkEpoch }
   }
 
   abortRequest(ownerKey: string, requestId: string): void {
@@ -357,12 +365,13 @@ export class PluginNetworkBridge {
       }
 
       // Verify authEpoch & inject auth BEFORE offline or real dispatch!
-      const headers = await this.prepareHeadersAndAuth(
+      const { headers, beforeRequest } = await this.prepareHeadersAndAuth(
         input.headers,
         parsedUrl,
         input.authPlatform,
         input.authEpoch,
         input.douyuAccountId,
+        input.authCheckOnly,
       )
 
       const bodyBytesInput = toUint8Array(input.body)
@@ -388,6 +397,7 @@ export class PluginNetworkBridge {
       }
 
       if (this.offlineNetHandler) {
+        beforeRequest?.()
         const intercepted = await this.offlineNetHandler(normalizedInput, controller.signal)
         if (intercepted) {
           return {
@@ -429,6 +439,7 @@ export class PluginNetworkBridge {
         ...(requestBody !== undefined ? { body: requestBody } : {}),
         signal: controller.signal,
         network,
+        ...(beforeRequest ? { beforeRequest } : {}),
         ...(mediaAccess ? { mediaAccess } : {}),
         ...(this.deps.fetchImpl ? { fetchImpl: this.deps.fetchImpl } : {}),
         ...(this.deps.resolve ? { resolve: this.deps.resolve } : {}),
@@ -510,7 +521,7 @@ export class PluginNetworkBridge {
     }
 
     try {
-      const headers = await this.prepareHeadersAndAuth(
+      const { headers, beforeRequest } = await this.prepareHeadersAndAuth(
         input.headers,
         parsedUrl,
         input.authPlatform,
@@ -528,6 +539,7 @@ export class PluginNetworkBridge {
       const streamId = randomUUID()
 
       if (this.offlineStreamHandler) {
+        beforeRequest?.()
         const mocked = await this.offlineStreamHandler(normalizedInput, controller.signal)
         if (mocked) {
           let nextSourceChunk: () => Promise<Uint8Array | null>
@@ -610,6 +622,7 @@ export class PluginNetworkBridge {
         ...(requestBody !== undefined ? { body: requestBody } : {}),
         signal: controller.signal,
         network,
+        ...(beforeRequest ? { beforeRequest } : {}),
         ...(mediaAccess ? { mediaAccess } : {}),
         ...(this.deps.fetchImpl ? { fetchImpl: this.deps.fetchImpl } : {}),
         ...(this.deps.resolve ? { resolve: this.deps.resolve } : {}),

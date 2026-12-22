@@ -1,0 +1,34 @@
+{
+  "schemaVersion": 1,
+  "apiVersion": 1,
+  "id": "fy1.platform-douyin",
+  "name": "抖音平台插件",
+  "version": "1.0.0",
+  "description": "抖音独立平台插件：支持直播流解析（页面/API/分享短链与多画质切换）、Protobuf 实时弹幕接收、签名弹幕发送、直播间资料刷新、关注开播列表与普通福袋读取",
+  "author": "Fy1Sync",
+  "license": "GPL-3.0-or-later",
+  "backend": "backend.mjs",
+  "hostCapabilities": [
+    "platform.v1",
+    "net.request",
+    "net.socket",
+    "auth.v1"
+  ],
+  "platforms": [
+    {
+      "id": "douyin",
+      "label": "抖音",
+      "domains": ["live.douyin.com", "v.douyin.com", "*.douyin.com"],
+      "mediaHosts": ["*.douyinpic.com", "*.douyincdn.com", "*.byteimg.com", "*.bytecdn.cn"],
+      "socketHosts": [
+        "webcast5-ws-web-lf.douyin.com",
+        "webcast5-ws-web-hl.douyin.com",
+        "webcast5-ws-web-lq.douyin.com",
+        "*.douyin.com"
+      ],
+      "referer": "https://live.douyin.com/",
+      "capabilities": ["stream", "danmaku", "danmaku-send", "room-metadata", "following", "room-features"],
+      "supportsRoomId": true
+    }
+  ]
+}

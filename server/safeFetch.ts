@@ -703,6 +703,7 @@ export async function safeFetch(
         signal.removeEventListener('abort', abort)
         if (!pooled) await dispatcher.destroy().catch(() => {})
         signal.throwIfAborted()
+        if (!requestStarted && !attemptSignal.aborted) throw error
         if (directFallback && (requestStarted || attemptSignal.aborted)) { route.onFallback?.(); continue }
         if (route.kind !== 'direct' && hasNext && isProxyConnectFailure(error)) continue
         if (route.kind === 'direct' || error instanceof Error && error.name === 'AdaptivePullError') throw error
