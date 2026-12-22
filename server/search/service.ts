@@ -20,6 +20,7 @@ import {
   SEARCH_PLATFORMS,
   type LiveSearchItem,
   type LiveSearchPlatform,
+  type LiveSearchPlatformErrorCode,
   type LiveSearchPlatformState,
   type LiveSearchResponse,
   type LiveSearchStatus,
@@ -27,6 +28,24 @@ import {
 
 const CACHE_TTL_MS = 45_000
 const MAX_CACHE_ENTRIES = 64
+const VALID_SEARCH_ERROR_CODES = new Set<LiveSearchPlatformErrorCode>([
+  'proxy-required',
+  'rate-limited',
+  'timeout',
+  'unavailable',
+])
+
+function normalizeSearchProviderError(error: unknown): SearchProviderError {
+  if (error instanceof SearchProviderError) return error
+  const rawCode = error && typeof error === 'object' ? (error as { code?: unknown }).code : undefined
+  if (typeof rawCode === 'string' && VALID_SEARCH_ERROR_CODES.has(rawCode as LiveSearchPlatformErrorCode)) {
+    const message = error instanceof Error && error.message.trim()
+      ? error.message.trim()
+      : '搜索暂不可用，请稍后重试'
+    return new SearchProviderError(rawCode as LiveSearchPlatformErrorCode, message, error)
+  }
+  return new SearchProviderError('unavailable', '搜索暂不可用，请稍后重试', error)
+}
 
 type CacheEntry = {
   items: LiveSearchItem[]
@@ -272,9 +291,7 @@ export class LiveSearchService {
           }
         } catch (error) {
           if (this.lifetime.signal.aborted) throw error
-          const normalized = error instanceof SearchProviderError
-            ? error
-            : new SearchProviderError('unavailable', '搜索暂不可用，请稍后重试', error)
+          const normalized = normalizeSearchProviderError(error)
           return {
             state: {
               platform,

@@ -1557,7 +1557,11 @@ export class PlatformHostRouter {
       throw new Error(`${owner.descriptor.label} 插件未提供直播搜索能力`)
     }
     const res = await this.transport.callPlatform(owner.pluginId, owner.generation, platformId, 'search.search', req, signal)
-    if (!res.ok) throw new Error(res.message || '搜索失败')
+    if (!res.ok) {
+      const err = new Error(res.message || '搜索失败') as Error & { code?: string }
+      if (res.code) err.code = res.code
+      throw err
+    }
     return { handled: true, items: Array.isArray(res.value) ? res.value as readonly PluginPlatformSearchItem[] : [] }
   }
 

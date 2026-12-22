@@ -5,6 +5,7 @@ import { readBilibiliRoomIdentity, type BilibiliCookieHeader } from '../server/p
 import { readBilibiliEmoteCatalog } from '../server/platforms/bilibiliEmotes'
 import { bilibiliWatchEvidenceStatus } from '../server/platforms/bilibiliRoomInsights'
 import { BilibiliLotteryGateway, bilibiliLotteryOfficialUrl } from '../server/platforms/bilibiliLottery'
+import type { BilibiliLotterySnapshot } from '../src/core/bilibiliLottery'
 import { BilibiliLotteryService } from './bilibiliLottery'
 import { readDouyinLottery, douyinLotteryOfficialUrl } from '../server/douyin/douyinLotteryReader'
 import type { ProxyConfig } from '../server/config'
@@ -35,7 +36,21 @@ export function registerPlatformRoomFeatures(options: PlatformRoomOptions) {
     proxy: options.proxy, network: () => options.network('bilibili'), cookieHeader: options.bilibiliCookieHeader,
   })
   const lottery = new BilibiliLotteryService({
-    read: (room, signal) => options.enabled ? gateway.read(room, signal) : Promise.reject(new FeatureApiError('not-available')),
+    read: async (room, signal) => {
+      if (!options.enabled) throw new FeatureApiError('not-available')
+      if (options.platformHost && (options.platformHost.isPluginOwned('bilibili') || !options.platformHost.builtinPlatformsEnabled)) {
+        const delegated = await options.platformHost.handleRoomFeature(
+          'bilibili',
+          'bilibili-lottery-read',
+          { input: room },
+          signal,
+        )
+        if (delegated.handled) return delegated.value as BilibiliLotterySnapshot
+        throw new FeatureApiError('plugin-required')
+      }
+      options.platformHost?.recordBuiltinCall('bilibili', 'room-features')
+      return gateway.read(room, signal)
+    },
     openExternal: options.openExternal,
   })
   let selected: string | null = null
@@ -67,10 +82,6 @@ export function registerPlatformRoomFeatures(options: PlatformRoomOptions) {
     readBilibiliLottery: async (args, context) => {
       const source = sourceRoom(args.slot, 'bilibili')
       if (source.sourceRoom !== args.input) throw new FeatureApiError('room-changed')
-      if (options.platformHost && (options.platformHost.isPluginOwned('bilibili') || !options.platformHost.builtinPlatformsEnabled)) {
-        const delegated = await options.platformHost.handleRoomFeature('bilibili', 'readBilibiliLottery', args, selectedLifetime.signal)
-        if (delegated.handled) return delegated.value as Awaited<ReturnType<typeof lotteryHandlers.readBilibiliLottery>>
-      }
       const result = await lotteryHandlers.readBilibiliLottery(args, context)
       if (sourceRoom(args.slot, 'bilibili').sourceRoom !== args.input || (result.room && result.room !== args.input)) throw new FeatureApiError('room-changed')
       return result
@@ -93,6 +104,7 @@ export function registerPlatformRoomFeatures(options: PlatformRoomOptions) {
         const delegated = await options.platformHost.handleRoomFeature('bilibili', 'getBilibiliWatchEvidence', { room: target }, signal)
         if (delegated.handled) return delegated.value as ReturnType<typeof bilibiliWatchEvidenceStatus>
       }
+      options.platformHost?.recordBuiltinCall('bilibili', 'room-features')
       const [identity, account] = await Promise.all([readBilibiliRoomIdentity(target, signal), options.bilibiliAccount()])
       signal.throwIfAborted()
       if (identity.room !== target) throw new FeatureApiError('room-changed')
@@ -106,6 +118,7 @@ export function registerPlatformRoomFeatures(options: PlatformRoomOptions) {
         const delegated = await options.platformHost.handleRoomFeature('bilibili', 'getBilibiliEmoteCatalog', { room: target }, signal)
         if (delegated.handled) return delegated.value as Awaited<ReturnType<typeof readBilibiliEmoteCatalog>>
       }
+      options.platformHost?.recordBuiltinCall('bilibili', 'room-features')
       const account = await options.bilibiliAccount()
       signal.throwIfAborted()
       if (!account) throw new FeatureApiError('login-required')
