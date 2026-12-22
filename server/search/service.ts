@@ -1,6 +1,9 @@
 import { randomBytes } from 'node:crypto'
+import { types as utilTypes } from 'node:util'
+import { FeatureApiError } from '../featureApiError'
 import { networkContext, type NetworkContext } from '../networkPolicy'
 import type { Resolver } from '../safeFetch'
+import type { PlatformHostRouter } from '../../electron/plugins/platformHost'
 import { SearchImageStore } from './imageStore'
 import {
   BilibiliSearchSession,
@@ -39,6 +42,8 @@ export type PlatformSearchRunner = (
 
 export interface LiveSearchServiceOptions {
   images?: SearchImageStore
+  platformHost?: PlatformHostRouter
+  builtinPlatformsEnabled?: boolean
   bilibiliCookieHeader?: (url: string) => Promise<string>
   fetchImpl?: typeof fetch
   resolve?: Resolver
@@ -46,6 +51,58 @@ export interface LiveSearchServiceOptions {
   now?: () => number
   runner?: PlatformSearchRunner
   cacheTtlMs?: number
+}
+
+const MAX_QUERY_LENGTH = 100
+const INVALID_CONTROL_RE = /[\x00-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069]/
+
+function parseRequestWithAllowedPlatforms(raw: unknown, allowedPlatforms: readonly string[]): { query: string; platforms?: LiveSearchPlatform[]; refresh?: boolean } {
+  if (!raw || typeof raw !== 'object' || utilTypes.isProxy(raw) || Array.isArray(raw)
+    || ![Object.prototype, null].includes(Object.getPrototypeOf(raw) as object | null)) {
+    throw new FeatureApiError('invalid-arguments')
+  }
+  const allowedKeys = new Set(['query', 'platforms', 'refresh'])
+  for (const key of Reflect.ownKeys(raw)) {
+    if (typeof key !== 'string' || !allowedKeys.has(key)) {
+      throw new FeatureApiError('invalid-arguments')
+    }
+    const descriptor = Object.getOwnPropertyDescriptor(raw, key)
+    if (!descriptor || !('value' in descriptor)) {
+      throw new FeatureApiError('invalid-arguments')
+    }
+  }
+  const rec = raw as Record<string, unknown>
+  if (typeof rec.query !== 'string' || INVALID_CONTROL_RE.test(rec.query)) {
+    throw new FeatureApiError('invalid-arguments')
+  }
+  const query = rec.query.trim()
+  if (!query || query.length > MAX_QUERY_LENGTH) {
+    throw new FeatureApiError('invalid-arguments')
+  }
+  const allowedSet = new Set<string>([...SEARCH_PLATFORMS, ...allowedPlatforms])
+  let platforms: LiveSearchPlatform[] | undefined
+  if (rec.platforms !== undefined) {
+    if (!Array.isArray(rec.platforms) || rec.platforms.length === 0 || rec.platforms.length > Math.max(SEARCH_PLATFORMS.length, allowedSet.size)) {
+      throw new FeatureApiError('invalid-arguments')
+    }
+    const seen = new Set<string>()
+    platforms = []
+    for (const entry of rec.platforms) {
+      if (typeof entry !== 'string' || !allowedSet.has(entry) || seen.has(entry)) {
+        throw new FeatureApiError('invalid-arguments')
+      }
+      seen.add(entry)
+      platforms.push(entry)
+    }
+  }
+  if (rec.refresh !== undefined && typeof rec.refresh !== 'boolean') {
+    throw new FeatureApiError('invalid-arguments')
+  }
+  return {
+    query,
+    ...(platforms ? { platforms } : {}),
+    ...(rec.refresh === true ? { refresh: true } : {}),
+  }
 }
 
 const STATUS_WEIGHT: Record<LiveSearchStatus, number> = {
@@ -96,6 +153,7 @@ export class LiveSearchService {
   private readonly now: () => number
   private readonly cacheTtlMs: number
   private readonly providerDeps: SearchProviderDeps
+  private readonly releaseOwnerWatcher?: () => void
 
   constructor(private readonly options: LiveSearchServiceOptions = {}) {
     this.images = options.images ?? new SearchImageStore({
@@ -103,6 +161,13 @@ export class LiveSearchService {
       resolve: options.resolve,
       networkFor: options.networkFor
         ? platform => (platform === 'douyin' ? networkContext('douyin') : options.networkFor!(platform))
+        : undefined,
+      platformPolicy: options.platformHost
+        ? platform => {
+            const mediaHosts = options.platformHost!.getMediaHosts(platform)
+            const referer = options.platformHost!.getReferer(platform)
+            return mediaHosts.length > 0 ? { mediaHosts, ...(referer ? { referer } : {}) } : null
+          }
         : undefined,
     })
     this.now = options.now ?? Date.now
@@ -116,12 +181,45 @@ export class LiveSearchService {
       now: this.now,
       douyuDeviceId: this.douyuDeviceId,
     }
+    if (options.platformHost) {
+      const syncPolicy = (platformId: string) => {
+        const mediaHosts = options.platformHost!.getMediaHosts(platformId)
+        const referer = options.platformHost!.getReferer(platformId)
+        this.images.setPlatformMediaPolicy(
+          platformId,
+          mediaHosts.length > 0 ? { mediaHosts, ...(referer ? { referer } : {}) } : null,
+        )
+      }
+      for (const entry of options.platformHost.getPlatformCatalog()) {
+        if (entry.source === 'plugin') syncPolicy(entry.id)
+      }
+      this.releaseOwnerWatcher = options.platformHost.onPlatformOwnerChanged(({ platformId }) => {
+        syncPolicy(platformId)
+        this.invalidatePlatform(platformId)
+      })
+    }
+  }
+
+  invalidatePlatform(platform?: LiveSearchPlatform): void {
+    if (!platform) {
+      this.cache.clear()
+      return
+    }
+    const prefix = `${platform}\0`
+    for (const key of [...this.cache.keys()]) {
+      if (key.startsWith(prefix)) this.cache.delete(key)
+    }
   }
 
   async search(raw: unknown): Promise<LiveSearchResponse> {
     this.lifetime.signal.throwIfAborted()
-    const request = parseLiveSearchRequest(raw)
-    const targetPlatforms: readonly LiveSearchPlatform[] = request.platforms ?? SEARCH_PLATFORMS
+    const availableSearchPlatforms = this.options.platformHost
+      ? this.options.platformHost.listSearchPlatforms()
+      : (this.options.builtinPlatformsEnabled === false ? [] : [...SEARCH_PLATFORMS])
+    const request = this.options.platformHost
+      ? parseRequestWithAllowedPlatforms(raw, availableSearchPlatforms)
+      : parseLiveSearchRequest(raw)
+    const targetPlatforms: readonly LiveSearchPlatform[] = request.platforms ?? availableSearchPlatforms
     const normalizedQuery = normalizeCacheQuery(request.query)
     const startedAt = this.now()
 
@@ -172,6 +270,7 @@ export class LiveSearchService {
   }
 
   dispose(): void {
+    this.releaseOwnerWatcher?.()
     this.lifetime.abort()
     this.cache.clear()
     this.inflight.clear()
@@ -224,7 +323,7 @@ export class LiveSearchService {
     const gen = ++this.nextGen
     const active = this.activeKeys.get(key)
     this.activeKeys.set(key, { latestGen: gen, count: (active?.count ?? 0) + 1 })
-    const work = this.executePlatform(platform, query, this.lifetime.signal)
+    const work = this.executePlatform(platform, query, refresh, this.lifetime.signal)
       .then(items => {
         if (!this.lifetime.signal.aborted && this.activeKeys.get(key)?.latestGen === gen) {
           this.writeCache(key, items)
@@ -243,14 +342,44 @@ export class LiveSearchService {
     return work
   }
 
-  private executePlatform(
+  private async executePlatform(
     platform: LiveSearchPlatform,
     query: string,
+    refresh: boolean,
     signal: AbortSignal,
   ): Promise<LiveSearchItem[]> {
+    const platformHost = this.options.platformHost
+    const builtinEnabled = this.options.builtinPlatformsEnabled ?? platformHost?.builtinPlatformsEnabled ?? true
+
+    if (platformHost && (platformHost.isPluginOwned(platform) || !builtinEnabled)) {
+      const delegated = await platformHost.search(platform, { query, refresh }, signal)
+      if (delegated.handled) {
+        return delegated.items.map((item, idx) => ({
+          id: item.id,
+          platform: item.platform,
+          roomId: item.roomId,
+          ...(item.displayRoom ? { displayRoom: item.displayRoom } : {}),
+          url: item.url,
+          nickname: item.nickname,
+          title: item.title,
+          ...(item.category ? { category: item.category } : {}),
+          status: item.status,
+          viewerCount: item.viewerCount,
+          ...(item.viewerText ? { viewerText: item.viewerText } : {}),
+          coverUrl: item.rawCoverUrl ? this.images.register(item.platform, item.rawCoverUrl) : null,
+          avatarUrl: item.rawAvatarUrl ? this.images.register(item.platform, item.rawAvatarUrl) : null,
+          relevanceRank: typeof item.relevanceRank === 'number' ? item.relevanceRank : idx,
+        }))
+      }
+    }
+
     if (this.options.runner) {
       return this.options.runner(platform, query, signal)
     }
+    if (!builtinEnabled) {
+      throw new SearchProviderError('unavailable', '该平台尚未安装或启用对应的平台插件')
+    }
+    platformHost?.recordBuiltinCall(platform, 'search')
     switch (platform) {
       case 'douyu':
         return searchDouyu(query, this.providerDeps, signal)
@@ -262,6 +391,8 @@ export class LiveSearchService {
         return searchTwitch(query, this.providerDeps, signal)
       case 'youtube':
         return searchYouTube(query, this.providerDeps, signal)
+      default:
+        throw new SearchProviderError('unavailable', '暂不支持该平台搜索')
     }
   }
 }

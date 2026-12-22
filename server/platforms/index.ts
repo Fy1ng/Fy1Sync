@@ -10,6 +10,13 @@ import { resolveTwitch, parseTwitchChannel } from './twitch'
 import { resolveYouTube, parseYouTubeUrl } from './youtube'
 import { failure, type PlatformKind, type ResolveResult, type ResolverDeps } from './types'
 import { mediaUrlCredentials } from '../mediaCredentials'
+import { pluginRequiredFailure, type PlatformHostRouter } from '../../electron/plugins/platformHost'
+
+export interface ResolveStreamHostOptions {
+  readonly platformHost?: PlatformHostRouter
+  readonly builtinPlatformsEnabled?: boolean
+  readonly signal?: AbortSignal
+}
 
 export type { PlatformKind, QualityOption, ResolveResult, ResolvedStream, ResolverDeps, VideoCodec, YouTubeLowBitrateCodec } from './types'
 export { parseBilibiliRoom, parseDouyuRoom, parseHuyaRoom, parseTwitchChannel, parseYouTubeUrl }
@@ -17,7 +24,12 @@ export { parseBilibiliRoom, parseDouyuRoom, parseHuyaRoom, parseTwitchChannel, p
 const MEDIA_EXTENSIONS = ['.m3u8', '.m3u', '.mp4', '.m4v', '.m4s', '.flv', '.xs', '.webm', '.mov', '.mkv', '.ts', '.m2ts', '.aac']
 
 /** Which resolver an input belongs to. `explicit` lets the UI override the guess. */
-export function detectPlatform(input: string, explicit?: PlatformKind): PlatformKind | null {
+export function detectPlatform(
+  input: string,
+  explicit?: PlatformKind,
+  platformHost?: PlatformHostRouter,
+): PlatformKind | null {
+  if (platformHost) return platformHost.detectPlatform(input, explicit)
   if (explicit) return explicit
   const trimmed = input.trim()
   if (trimmed.length === 0) return null
@@ -57,8 +69,44 @@ export async function resolveStream(
   input: string,
   deps: ResolverDeps,
   explicit?: PlatformKind,
+  hostOptions?: ResolveStreamHostOptions,
 ): Promise<ResolveResult> {
-  const platform = detectPlatform(input, explicit)
+  const platformHost = hostOptions?.platformHost
+  const platform = detectPlatform(input, explicit, platformHost)
+  const builtinEnabled = hostOptions?.builtinPlatformsEnabled ?? platformHost?.builtinPlatformsEnabled ?? true
+
+  if (platform && platform !== 'direct') {
+    if (platformHost && (platformHost.isPluginOwned(platform) || !builtinEnabled)) {
+      const delegated = await platformHost.resolveStream(platform, {
+        input,
+        platform,
+        ...(deps.quality !== undefined ? { quality: deps.quality } : {}),
+        ...(deps.preferAdaptive !== undefined ? { preferAdaptive: deps.preferAdaptive } : {}),
+        ...(deps.preferHighestQuality !== undefined ? { preferHighestQuality: deps.preferHighestQuality } : {}),
+        ...(deps.compactStream !== undefined ? { compactStream: deps.compactStream } : {}),
+        ...(deps.hlsOnly !== undefined ? { hlsOnly: deps.hlsOnly } : {}),
+        ...(deps.preferLowBitrateCodec !== undefined ? { preferLowBitrateCodec: deps.preferLowBitrateCodec } : {}),
+        ...(deps.preferHardwareCodecs !== undefined ? { preferHardwareCodecs: deps.preferHardwareCodecs } : {}),
+        ...(deps.excludeVideoCodecs?.length ? { excludeVideoCodecs: [...deps.excludeVideoCodecs] } : {}),
+        ...(deps.excludeFormatIds?.length ? { excludeFormatIds: [...deps.excludeFormatIds] } : {}),
+        ...(deps.disableDolby !== undefined ? { disableDolby: deps.disableDolby } : {}),
+        ...(deps.excludeFormats?.size ? { excludeFormats: [...deps.excludeFormats] } : {}),
+        ...(deps.requiredVideoCodec ? { requiredVideoCodec: deps.requiredVideoCodec } : {}),
+        ...(deps.preferredVideoCodec ? { preferredVideoCodec: deps.preferredVideoCodec } : {}),
+        ...(deps.requiredAudioCodec ? { requiredAudioCodec: deps.requiredAudioCodec } : {}),
+        ...(deps.maxQuality !== undefined ? { maxQuality: deps.maxQuality } : {}),
+        ...(deps.lineAttempt !== undefined ? { lineAttempt: deps.lineAttempt } : {}),
+        ...(deps.excludeEndpoints?.size ? { excludeEndpoints: [...deps.excludeEndpoints] } : {}),
+        ...(deps.douyuRoomIdentity?.room ? { confirmedRoom: deps.douyuRoomIdentity.room } : {}),
+      }, hostOptions?.signal)
+      if (delegated) return delegated
+    }
+    if (!builtinEnabled) {
+      return pluginRequiredFailure(platform)
+    }
+    platformHost?.recordBuiltinCall(platform, 'stream')
+  }
+
   switch (platform) {
     case 'youtube':
       return resolveYouTube(input, deps)

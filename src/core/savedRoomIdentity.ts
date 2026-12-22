@@ -40,6 +40,15 @@ export function savedRoomKey(platform: string, input: string): string {
       return `youtube:${id ? `video:${id}` : path.startsWith('/@') ? path.toLowerCase() : path}`
     } catch { /* Validation belongs to the store and collector. */ }
   }
+  if (!['douyu', 'bilibili', 'huya', 'douyin', 'twitch', 'youtube', 'direct'].includes(platform)) {
+    try {
+      const url = new URL(/^https?:\/\//i.test(normalized) ? normalized : `https://${normalized}`)
+      const cleanPath = url.pathname.replace(/\/+$/, '')
+      return `${platform}:${url.hostname.toLowerCase()}${cleanPath}`
+    } catch {
+      return `${platform}:${normalized.toLowerCase()}`
+    }
+  }
   return `${platform}:${normalized}`
 }
 

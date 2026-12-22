@@ -1,0 +1,218 @@
+import { randomUUID } from 'node:crypto'
+import { hostAllowed } from '../../server/config'
+import { createNetworkSocket } from '../../server/danmaku/networkSocket'
+import type { NetworkWebSocketLike } from '../../server/danmaku/types'
+import { networkContext, type NetworkContext } from '../../server/networkPolicy'
+import type { PlatformKind } from '../../server/platforms/types'
+import type { Resolver } from '../../server/safeFetch'
+import type { PluginNetSocketRequest } from '../../packages/plugin-sdk'
+import type { PluginAuthBridge } from './authBridge'
+
+const MAX_SOCKETS_PER_OWNER = 32
+
+export type PluginSocketWireEvent =
+  | { readonly socketId: string; readonly kind: 'open' }
+  | { readonly socketId: string; readonly kind: 'message'; readonly data: string | Uint8Array }
+  | { readonly socketId: string; readonly kind: 'close'; readonly code: number; readonly reason: string; readonly wasClean: boolean }
+  | { readonly socketId: string; readonly kind: 'error'; readonly message: string }
+
+export type PluginOfflineSocketHandler = (
+  input: PluginNetSocketRequest,
+  meta: { readonly pluginId: string; readonly generation: number; readonly allowedHosts: readonly string[] },
+) => Promise<NetworkWebSocketLike | null> | NetworkWebSocketLike | null
+
+export interface PluginSocketBridgeDeps {
+  authBridge?: PluginAuthBridge
+  network?: (platform: PlatformKind | null) => NetworkContext
+  resolve?: Resolver
+  offlineSocketHandler?: PluginOfflineSocketHandler
+}
+
+interface ManagedSocket {
+  readonly socketId: string
+  readonly ownerKey: string
+  readonly pluginId: string
+  readonly generation: number
+  readonly socket: NetworkWebSocketLike
+  closed: boolean
+}
+
+function normalizeSocketData(raw: unknown): string | Uint8Array {
+  if (typeof raw === 'string') return raw
+  if (raw instanceof Uint8Array) return new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength)
+  if (ArrayBuffer.isView(raw)) return new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength)
+  if (raw instanceof ArrayBuffer) return new Uint8Array(raw)
+  return String(raw ?? '')
+}
+
+/**
+ * Main-process WebSocket bridge for platform plugins.
+ * Routes all sockets through `createNetworkSocket` (enforcing plugin-declared `socketHosts`
+ * and Main's proxy/CA policy) and tags every socket with `{ pluginId, generation }`.
+ */
+export class PluginSocketBridge {
+  private readonly sockets = new Map<string, ManagedSocket>()
+  private offlineHandler?: PluginOfflineSocketHandler
+  private disposed = false
+
+  constructor(private readonly deps: PluginSocketBridgeDeps = {}) {
+    this.offlineHandler = deps.offlineSocketHandler
+  }
+
+  setOfflineHandler(handler?: PluginOfflineSocketHandler): void {
+    this.offlineHandler = handler
+  }
+
+  async openSocket(
+    ownerKey: string,
+    pluginId: string,
+    generation: number,
+    input: PluginNetSocketRequest,
+    allowedHosts: readonly string[],
+    emit: (event: PluginSocketWireEvent) => void,
+    onCreated?: (socketId: string) => void,
+  ): Promise<{ readonly socketId: string }> {
+    if (this.disposed) throw new Error('插件网络桥接已关闭')
+    let ownerCount = 0
+    for (const s of this.sockets.values()) {
+      if (s.ownerKey === ownerKey) ownerCount += 1
+    }
+    if (ownerCount >= MAX_SOCKETS_PER_OWNER) {
+      throw new Error('插件 WebSocket 连接数已达上限')
+    }
+    if (!allowedHosts.length) {
+      throw new Error('插件未在 manifest.platforms[*].socketHosts 中声明允许的 WebSocket 域名')
+    }
+    let parsedUrl: URL
+    try {
+      parsedUrl = new URL(input.url)
+    } catch {
+      throw new Error('弹幕连接地址不在允许范围内')
+    }
+    if (
+      (parsedUrl.protocol !== 'wss:' && parsedUrl.protocol !== 'ws:')
+      || parsedUrl.username || parsedUrl.password || parsedUrl.hash
+      || input.url.length > 32_768
+      || /[\x00-\x20\x7f]/.test(input.url)
+      || !hostAllowed(parsedUrl.hostname, allowedHosts)
+    ) {
+      throw new Error('弹幕连接地址不在允许范围内')
+    }
+
+    const headers: Record<string, string> = { ...(input.headers ?? {}) }
+    if (input.authPlatform && this.deps.authBridge) {
+      const hasCookie = Object.keys(headers).some(k => k.toLowerCase() === 'cookie')
+      if (!hasCookie) {
+        const cookie = await this.deps.authBridge.getCookieHeader(input.authPlatform, input.url)
+        if (cookie) headers.cookie = cookie
+      }
+    }
+
+    let socket: NetworkWebSocketLike | null = null
+    if (this.offlineHandler) {
+      socket = await this.offlineHandler({ ...input, headers }, { pluginId, generation, allowedHosts })
+    }
+    if (!socket) {
+      const platform = (input.platform ?? 'direct') as PlatformKind
+      const network = this.deps.network?.(platform) ?? networkContext(platform)
+      socket = createNetworkSocket(input.url, platform, {
+        network,
+        resolve: this.deps.resolve,
+        allowedHosts,
+        allowCustomHeaders: true,
+        ...(Object.keys(headers).length > 0 ? { headers } : {}),
+        ...(input.protocols?.length ? { protocols: input.protocols } : {}),
+      })
+    }
+
+    const socketId = randomUUID()
+    const managed: ManagedSocket = {
+      socketId,
+      ownerKey,
+      pluginId,
+      generation,
+      socket,
+      closed: false,
+    }
+    this.sockets.set(socketId, managed)
+    socket.binaryType = 'arraybuffer'
+    // Notify caller synchronously BEFORE registering event listeners so the worker always receives
+    // `opened` prior to any immediate `open` / `message` / `close` events.
+    onCreated?.(socketId)
+
+    socket.addEventListener('open', () => {
+      if (managed.closed || this.sockets.get(socketId) !== managed) return
+      emit({ socketId, kind: 'open' })
+    })
+    socket.addEventListener('message', (event: { data?: unknown }) => {
+      if (managed.closed || this.sockets.get(socketId) !== managed) return
+      emit({ socketId, kind: 'message', data: normalizeSocketData(event?.data) })
+    })
+    socket.addEventListener('error', (event: { message?: unknown }) => {
+      if (managed.closed || this.sockets.get(socketId) !== managed) return
+      const message = typeof event?.message === 'string' && event.message ? event.message : 'WebSocket 连接出错'
+      emit({ socketId, kind: 'error', message })
+    })
+    socket.addEventListener('close', (event: { code?: unknown; reason?: unknown; wasClean?: unknown }) => {
+      if (this.sockets.get(socketId) === managed) {
+        this.sockets.delete(socketId)
+      }
+      if (managed.closed) return
+      managed.closed = true
+      emit({
+        socketId,
+        kind: 'close',
+        code: typeof event?.code === 'number' ? event.code : 1006,
+        reason: typeof event?.reason === 'string' ? event.reason : '',
+        wasClean: event?.wasClean === true,
+      })
+    })
+
+    return { socketId }
+  }
+
+  send(ownerKey: string, socketId: string, data: string | Uint8Array): void {
+    const managed = this.sockets.get(socketId)
+    if (!managed || managed.ownerKey !== ownerKey || managed.closed) return
+    const payload = typeof data === 'string' ? data : new Uint8Array(data)
+    managed.socket.send(payload)
+  }
+
+  close(ownerKey: string, socketId: string, code?: number, reason?: string): void {
+    const managed = this.sockets.get(socketId)
+    if (!managed || managed.ownerKey !== ownerKey) return
+    this.sockets.delete(socketId)
+    if (managed.closed) return
+    managed.closed = true
+    try {
+      managed.socket.close(code, reason)
+    } catch {
+      // Teardown is idempotent.
+    }
+  }
+
+  onWorkerExit(ownerKey: string): void {
+    for (const [socketId, managed] of [...this.sockets.entries()]) {
+      if (managed.ownerKey !== ownerKey) continue
+      this.close(ownerKey, socketId, 1001, 'plugin-worker-exited')
+    }
+  }
+
+  activeSocketCount(ownerKey?: string): number {
+    if (!ownerKey) return this.sockets.size
+    let count = 0
+    for (const s of this.sockets.values()) {
+      if (s.ownerKey === ownerKey) count += 1
+    }
+    return count
+  }
+
+  dispose(): void {
+    if (this.disposed) return
+    this.disposed = true
+    for (const [socketId, managed] of [...this.sockets.entries()]) {
+      this.close(managed.ownerKey, socketId, 1001, 'host-disposed')
+    }
+    this.sockets.clear()
+  }
+}

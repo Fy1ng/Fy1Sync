@@ -66,6 +66,13 @@ export function sourceDanmakuRoom(source: MediaDescriptor | null): { key: string
   if (platform === 'douyu' && danmakuRoom && /^[1-9]\d{0,11}$/.test(danmakuRoom)) {
     return { key: danmakuRoom, name: displayName ?? danmakuRoom, platform }
   }
+  if (platform && /^[a-z][a-z0-9_-]{1,31}$/.test(platform) && !['direct', 'file', 'test', 'douyu', 'huya', 'bilibili', 'douyin'].includes(platform)) {
+    const rawKey = danmakuRoom ?? sourceRoom
+    if (!rawKey) return null
+    const room = rawKey.startsWith(`${platform}:`) ? rawKey.slice(platform.length + 1) : rawKey
+    if (!room || /[\x00-\x1f\x7f]/.test(room) || room.length > 128) return null
+    return { key: `${platform}:${room}`, name: displayName ?? room, platform }
+  }
   return null
 }
 
@@ -79,6 +86,15 @@ export function parseDanmakuRoomInput(
 ): { key: string; name: string; platform: RoomPlatform; douyuLookup?: string } | null {
   const value = raw.trim()
   if (!value || value.length > 4096 || /[\x00-\x1f\x7f]/.test(value)) return null
+
+  const genericPrefixed = /^([a-z][a-z0-9_-]{1,31}):([A-Za-z0-9_.-]{1,128})$/.exec(value)
+  if (genericPrefixed) {
+    const prefix = genericPrefixed[1]!
+    const room = genericPrefixed[2]!
+    if (!['http', 'https', 'direct', 'file', 'test', 'douyu', 'bilibili', 'huya', 'douyin'].includes(prefix)) {
+      return { key: `${prefix}:${room}`, name: room, platform: prefix }
+    }
+  }
 
   const typed = parseRoomInput(value)
   if (typed) {

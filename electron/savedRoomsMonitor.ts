@@ -56,6 +56,20 @@ export class SavedRoomsMonitor {
     this.schedule(0)
   }
 
+  /** Reset backoff timers for a platform when its plugin is installed/re-enabled so monitoring resumes promptly. */
+  resumePlatform(platform: string): void {
+    if (this.lifetime.signal.aborted) return
+    let touched = false
+    for (const room of this.options.store.peek()) {
+      if (room.platform !== platform) continue
+      const key = this.key(room)
+      this.nextAt.set(key, 0)
+      this.failures.delete(key)
+      touched = true
+    }
+    if (touched) this.schedule(0)
+  }
+
   async refresh(args?: { id?: string }, automatic = false): Promise<SavedRoom[]> {
     if (this.lifetime.signal.aborted) return this.options.store.list()
     const currentRooms = this.options.store.peek()

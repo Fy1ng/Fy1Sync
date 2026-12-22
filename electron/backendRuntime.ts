@@ -13,7 +13,7 @@ import type { DanmakuFeatures } from './danmakuFeatures'
 import type { DouyuAccountManager } from './douyuAccounts'
 import type { DouyuTaskManager } from './douyuTasks'
 import type { DanmakuRelay } from '../server/danmaku/relay'
-import { isReadOnlyDanmakuPlatform, isReadOnlyDanmakuRoom } from '../server/danmaku/types'
+import type { PlatformHostRouter } from './plugins/platformHost'
 import { DouyuModeration } from '../server/douyu/moderation'
 import type { DouyuMessageSender } from '../server/douyu/messageSender'
 import { DouyuInsightsGateway } from '../server/douyu/insightsGateway'
@@ -88,6 +88,7 @@ export interface BackendRuntimeOptions {
   followingAuth?: FollowingServiceAuthDeps
   followingOfflineFixture?: FollowingServiceOptions['offlineFixture']
   onboardingBootstrap?: OnboardingBootstrap
+  platformHost?: PlatformHostRouter
   onDiagnostic?: (event: string, error?: unknown, fields?: Record<string, unknown>) => void
 }
 
@@ -101,13 +102,18 @@ export function createBackendRuntime(options: BackendRuntimeOptions) {
   const liveSearch = new LiveSearchService({
     bilibiliCookieHeader: options.bilibiliCookieHeader,
     runner: options.liveSearchRunner,
+    platformHost: options.platformHost,
   })
+  const isPluginPlatform = options.platformHost
+    ? (platform: string) => Boolean(options.platformHost?.hasPlatform(platform))
+    : undefined
   let savedRooms: SavedRoomsStore
   try {
-    savedRooms = new SavedRoomsStore(options.userDataDir)
+    savedRooms = new SavedRoomsStore(options.userDataDir, { ...(isPluginPlatform ? { isPluginPlatform } : {}) })
   } catch (error) {
     options.onDiagnostic?.('saved-rooms-store-degraded', error)
     savedRooms = new SavedRoomsStore(options.userDataDir, {
+      ...(isPluginPlatform ? { isPluginPlatform } : {}),
       store: { load: () => undefined, save: () => { throw new Error('storage-unavailable') } },
     })
   }
@@ -141,7 +147,7 @@ export function createBackendRuntime(options: BackendRuntimeOptions) {
   }
   const openSavedRoomPanels = new Set<number>()
   const savedRoomsMonitor = new SavedRoomsMonitor({ store: savedRooms,
-    collect: options.roomMetadataCollector ?? createRoomMetadataCollector({ ...options, resolveRoom: options.resolveRoom }), enabled: options.roomMetadataEnabled,
+    collect: options.roomMetadataCollector ?? createRoomMetadataCollector({ ...options, resolveRoom: options.resolveRoom, platformHost: options.platformHost }), enabled: options.roomMetadataEnabled,
     live: event => {
       api.publish({ topic: 'saved-room-live', data: event })
       if (savedRoomSystemNotice === true) {
@@ -178,7 +184,7 @@ export function createBackendRuntime(options: BackendRuntimeOptions) {
   const cookieHeader = (id: string, url: string) => accounts().cookieHeader(id, url)
   const withAccount = options.accounts ? createFeatureAccountGuard(options.accounts, lifetime.signal)
     : async <T>(_id: string, _run: (signal: AbortSignal) => T | Promise<T>): Promise<T> => { throw new FeatureApiError('not-available') }
-  const streams = new StreamSessions(options.acquisition, options.maxExtraStreams)
+  const streams = new StreamSessions(options.acquisition, options.maxExtraStreams, undefined, { platformHost: options.platformHost })
   const cast = options.buffer
     ? new CastManager({
       userDataDir: options.userDataDir,
@@ -271,6 +277,7 @@ export function createBackendRuntime(options: BackendRuntimeOptions) {
         }
       : undefined,
     images: liveSearch.images,
+    platformHost: options.platformHost,
     offlineFixture: options.followingOfflineFixture,
   })
   const gatewayCoordinator = options.gatewayCoordinator ?? new DouyuGatewayCoordinator()
@@ -637,16 +644,23 @@ export function createBackendRuntime(options: BackendRuntimeOptions) {
     if (pipOwner !== null && pipOwner !== current) watch.releaseSender(pipOwner)
     pipOwner = current
   }))
+  if (options.platformHost) {
+    releases.push(options.platformHost.onPlatformOwnerChanged(event => {
+      if (event.state === 'ready') {
+        savedRoomsMonitor.resumePlatform(event.platformId)
+      }
+    }))
+  }
   releases.push(options.relay.observe(event => {
-    // Other platforms never enter Douyu delivery tracking, history, catalogs or statistics.
-    if (isReadOnlyDanmakuPlatform(event.platform)) return
-    if (event.type === 'message' && (isReadOnlyDanmakuPlatform(event.message.platform) || isReadOnlyDanmakuRoom(event.message.room))) return
-    if (event.type === 'state' && isReadOnlyDanmakuRoom(event.room)) return
+    // Only confirmed Douyu events enter Douyu delivery tracking, history, catalogs or statistics.
+    if (event.platform !== 'douyu') return
+    if (event.type === 'message' && ((event.message.platform !== undefined && event.message.platform !== 'douyu') || event.message.room.includes(':'))) return
+    if (event.type === 'state' && event.room.includes(':')) return
     if (event.type === 'message') { options.danmaku.observe(event.message); insights.observe(event.message) }
     else if (event.type === 'signal') {
       const signal = event.signal
-      if (signal.platform === 'huya' || signal.platform === 'bilibili') return
-      insights.signal(signal)
+      if (signal.platform !== undefined && signal.platform !== 'douyu') return
+      insights.signal(signal as import('../server/douyu/insightsTypes').DouyuRoomSignal)
       if (signal.kind === 'live') updateWatchContext()
     }
     else {
@@ -709,7 +723,7 @@ export function createBackendRuntime(options: BackendRuntimeOptions) {
     stopCasting: (): Promise<void> => cast ? cast.stop().then(() => undefined) : Promise.resolve(),
     observeFixtureLotteryConnection: (target: string, connected: boolean) => lottery.connection(target, connected),
     observeFixture: (message: Parameters<DanmakuFeatures['observe']>[0]) => {
-      if (isReadOnlyDanmakuPlatform(message.platform) || isReadOnlyDanmakuRoom(message.room)) return
+      if ((message.platform !== undefined && message.platform !== 'douyu') || message.room.includes(':')) return
       options.danmaku.observe(message); insights.observe(message)
     },
     async dispose() {

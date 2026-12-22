@@ -1,7 +1,8 @@
 /**
- * Single UtilityProcess Node backend runtime for Fy1Sync open plugins.
- * Runs full Node.js ESM/CJS plugin modules in a dedicated child process so plugins
- * enjoy unrestricted capability while live playback and hot-reload stay isolated.
+ * UtilityProcess Node backend runtime for Fy1Sync open plugins.
+ * Each enabled backend plugin runs in its own isolated UtilityProcess so a crash,
+ * hot-reload, or disable of plugin A never disrupts plugin B's live streams,
+ * danmaku sessions, sockets, or in-flight RPCs.
  */
 
 import fs from 'node:fs'
@@ -17,10 +18,21 @@ import type {
   DouyuWriteLeaseStatus,
   PluginBackendContext,
   PluginBackendModule,
+  PluginDanmakuSessionEmitter,
   PluginManifest,
   PluginNetRequest,
   PluginNetResponse,
+  PluginNetSocketHandle,
+  PluginNetSocketRequest,
+  PluginNetStreamHandle,
+  PluginNetStreamRequest,
+  PluginPlatformAuthStatus,
+  PluginPlatformProvider,
+  PluginStreamResolveRequest,
+  PluginYtDlpRunRequest,
+  PluginYtDlpRunResult,
 } from '../../packages/plugin-sdk'
+import type { PlatformCallOperation, PluginPlatformDescriptor } from './platformHost'
 
 interface WorkerParentPort {
   postMessage(message: unknown): void
@@ -33,6 +45,32 @@ type MainToWorkerMessage =
   | { type: 'invoke'; requestId: string; pluginId: string; method: string; args: unknown }
   | { type: 'host-event'; topic: string; data: unknown }
   | { type: 'host-reply'; requestId: string; ok: boolean; value?: unknown; code?: string; message?: string; dispatched?: boolean }
+  | { type: 'platform-call'; requestId: string; platformId: string; operation: PlatformCallOperation; args: unknown }
+  | { type: 'platform-cancel'; requestId: string }
+  | { type: 'platform-danmaku-open'; requestId: string; platformId: string; sessionId: string; room: string }
+  | { type: 'platform-danmaku-close'; requestId: string; platformId: string; sessionId: string }
+  | { type: 'platform-danmaku-query'; requestId: string; platformId: string; sessionId: string; kind: string; args?: unknown }
+  | {
+      type: 'host-stream-chunk'
+      requestId: string
+      ok: boolean
+      opened?: { streamId: string; status: number; ok: boolean; url: string; headers: Record<string, string> }
+      done?: boolean
+      chunk?: Uint8Array
+      code?: string
+      message?: string
+    }
+  | {
+      type: 'host-ws-event'
+      requestId?: string
+      socketId?: string
+      kind: 'opened' | 'open' | 'message' | 'close' | 'error' | 'open-error'
+      data?: string | Uint8Array
+      code?: number
+      reason?: string
+      wasClean?: boolean
+      message?: string
+    }
   | { type: 'shutdown'; requestId: string }
 
 interface LoadedPlugin {
@@ -40,6 +78,18 @@ interface LoadedPlugin {
   readonly module: PluginBackendModule
   readonly handlers: Map<string, (args: unknown) => Promise<unknown> | unknown>
   readonly hostListeners: Map<string, Set<(data: unknown) => void>>
+  readonly platforms: Map<string, PluginPlatformProvider>
+  readonly danmakuSessions: Map<string, { platformId: string; provider: PluginPlatformProvider }>
+}
+
+interface WorkerSocketRecord {
+  readonly socketId: string
+  closed: boolean
+  opened: boolean
+  readonly openListeners: Set<() => void>
+  readonly messageListeners: Set<(data: string | Uint8Array) => void>
+  readonly closeListeners: Set<(event: { readonly code: number; readonly reason: string; readonly wasClean: boolean }) => void>
+  readonly errorListeners: Set<(message: string) => void>
 }
 
 const port = (process as unknown as { parentPort?: WorkerParentPort }).parentPort
@@ -48,10 +98,27 @@ if (!port) {
 }
 
 const plugins = new Map<string, LoadedPlugin>()
+const platformsById = new Map<string, { pluginId: string; provider: PluginPlatformProvider }>()
+const activePlatformControllers = new Map<string, AbortController>()
+
 const pendingHostCalls = new Map<string, {
   resolve: (value: unknown) => void
   reject: (error: Error) => void
 }>()
+
+const pendingStreamRequests = new Map<string, {
+  resolve: (msg: Extract<MainToWorkerMessage, { type: 'host-stream-chunk' }>) => void
+  reject: (error: Error) => void
+}>()
+
+const pendingSocketOpens = new Map<string, {
+  resolve: (socketId: string) => void
+  reject: (error: Error) => void
+}>()
+
+const activeSockets = new Map<string, WorkerSocketRecord>()
+const activeStreamIds = new Set<string>()
+const leaseSignalCleanups = new Map<string, () => void>()
 
 function post(message: unknown): void {
   port!.postMessage(message)
@@ -66,6 +133,62 @@ function callHost<T = unknown>(method: string, args?: unknown): Promise<T> {
     })
     post({ type: 'host-call', requestId, method, args })
   })
+}
+
+function sendStreamRpc(
+  payload: Record<string, unknown>,
+  signal?: AbortSignal,
+): Promise<Extract<MainToWorkerMessage, { type: 'host-stream-chunk' }>> {
+  if (signal?.aborted) {
+    return Promise.reject(Object.assign(new Error('流式请求已取消'), { code: 'aborted' }))
+  }
+  const requestId = randomUUID()
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      pendingStreamRequests.delete(requestId)
+      reject(Object.assign(new Error('流式请求已取消'), { code: 'aborted' }))
+    }
+    signal?.addEventListener('abort', onAbort, { once: true })
+    pendingStreamRequests.set(requestId, {
+      resolve: msg => {
+        signal?.removeEventListener('abort', onAbort)
+        resolve(msg)
+      },
+      reject: err => {
+        signal?.removeEventListener('abort', onAbort)
+        reject(err)
+      },
+    })
+    post({ ...payload, requestId })
+  })
+}
+
+function toSerializableDescriptor(provider: PluginPlatformProvider): PluginPlatformDescriptor {
+  return {
+    id: provider.id,
+    label: provider.label,
+    domains: provider.domains ? [...provider.domains] : [],
+    mediaHosts: provider.mediaHosts ? [...provider.mediaHosts] : [],
+    socketHosts: provider.socketHosts ? [...provider.socketHosts] : [],
+    ...(provider.referer ? { referer: provider.referer } : {}),
+    ...(provider.supportsRoomId !== undefined ? { supportsRoomId: provider.supportsRoomId } : {}),
+    capabilities: [...provider.capabilities],
+    methods: {
+      matchInput: typeof provider.matchInput === 'function',
+      resolveRoom: typeof provider.resolveRoom === 'function',
+      resolveStream: typeof provider.resolveStream === 'function',
+      danmaku: Boolean(provider.danmaku && typeof provider.danmaku.openSession === 'function'),
+      danmakuQuery: Boolean(provider.danmaku && typeof provider.danmaku.querySession === 'function'),
+      danmakuSend: Boolean(provider.danmakuSend && typeof provider.danmakuSend.send === 'function'),
+      danmakuSendColors: Boolean(provider.danmakuSend && typeof provider.danmakuSend.getColors === 'function'),
+      danmakuSendSetColor: Boolean(provider.danmakuSend && typeof provider.danmakuSend.setColor === 'function'),
+      search: Boolean(provider.search && typeof provider.search.search === 'function'),
+      roomMetadata: Boolean(provider.roomMetadata && typeof provider.roomMetadata.collect === 'function'),
+      following: Boolean(provider.following && typeof provider.following.readFollowing === 'function'),
+      followingStatus: Boolean(provider.following && typeof provider.following.getSourceStatus === 'function'),
+      roomFeatures: Boolean(provider.roomFeatures && typeof provider.roomFeatures.handle === 'function'),
+    },
+  }
 }
 
 function createPluginStorage(dataDir: string): PluginBackendContext['storage'] {
@@ -113,8 +236,6 @@ function createPluginStorage(dataDir: string): PluginBackendContext['storage'] {
     },
   }
 }
-
-const leaseSignalCleanups = new Map<string, () => void>()
 
 function createContext(entry: LoadedPlugin, dataDir: string, manifest: PluginManifest): PluginBackendContext {
   const { pluginId } = entry
@@ -164,6 +285,153 @@ function createContext(entry: LoadedPlugin, dataDir: string, manifest: PluginMan
           return await callHost<PluginNetResponse>('net.request', { ...input, requestId })
         } finally {
           signal?.removeEventListener('abort', onAbort)
+        }
+      },
+      async openStream(input: PluginNetStreamRequest, signal?: AbortSignal): Promise<PluginNetStreamHandle> {
+        const openedMsg = await sendStreamRpc({ type: 'host-stream-open', input }, signal)
+        if (!openedMsg.ok || !openedMsg.opened) {
+          const err = new Error(openedMsg.message ?? '无法打开流式连接') as Error & { code?: string }
+          err.code = openedMsg.code ?? 'stream-open-failed'
+          throw err
+        }
+        const { streamId, status, ok, url, headers } = openedMsg.opened
+        activeStreamIds.add(streamId)
+        let closed = false
+        let onAbort: (() => void) | undefined
+        const close = () => {
+          if (closed) return
+          closed = true
+          activeStreamIds.delete(streamId)
+          if (signal && onAbort) signal.removeEventListener('abort', onAbort)
+          post({ type: 'host-stream-close', streamId })
+        }
+        if (signal) {
+          onAbort = () => close()
+          if (signal.aborted) close()
+          else signal.addEventListener('abort', onAbort, { once: true })
+        }
+        return {
+          streamId,
+          status,
+          ok,
+          url,
+          headers,
+          async readChunk(): Promise<Uint8Array | null> {
+            if (closed || signal?.aborted) return null
+            const reply = await sendStreamRpc({ type: 'host-stream-pull', streamId }, signal)
+            if (!reply.ok) {
+              close()
+              throw Object.assign(new Error(reply.message ?? '读取流式分片失败'), { code: reply.code ?? 'stream-read-failed' })
+            }
+            if (reply.done || !reply.chunk) {
+              closed = true
+              activeStreamIds.delete(streamId)
+              if (signal && onAbort) signal.removeEventListener('abort', onAbort)
+              return null
+            }
+            return reply.chunk instanceof Uint8Array ? reply.chunk : new Uint8Array(reply.chunk)
+          },
+          close,
+        }
+      },
+      async openSocket(input: PluginNetSocketRequest): Promise<PluginNetSocketHandle> {
+        const requestId = randomUUID()
+        const socketId = await new Promise<string>((resolve, reject) => {
+          pendingSocketOpens.set(requestId, { resolve, reject })
+          post({ type: 'host-ws-open', requestId, input })
+        })
+        let rec = activeSockets.get(socketId)
+        if (!rec) {
+          rec = {
+            socketId,
+            closed: false,
+            opened: false,
+            openListeners: new Set(),
+            messageListeners: new Set(),
+            closeListeners: new Set(),
+            errorListeners: new Set(),
+          }
+          activeSockets.set(socketId, rec)
+        }
+        const record = rec
+        return {
+          socketId,
+          send(data: string | Uint8Array) {
+            if (record.closed) return
+            post({ type: 'host-ws-send', socketId, data })
+          },
+          close(code?: number, reason?: string) {
+            if (record.closed) return
+            record.closed = true
+            activeSockets.delete(socketId)
+            post({ type: 'host-ws-close', socketId, ...(code !== undefined ? { code } : {}), ...(reason !== undefined ? { reason } : {}) })
+          },
+          onOpen(listener) {
+            if (record.opened) {
+              queueMicrotask(() => {
+                if (!record.closed) {
+                  try { listener() } catch { /* Isolate listener errors. */ }
+                }
+              })
+            }
+            record.openListeners.add(listener)
+            return () => { record.openListeners.delete(listener) }
+          },
+          onMessage(listener) {
+            record.messageListeners.add(listener)
+            return () => { record.messageListeners.delete(listener) }
+          },
+          onClose(listener) {
+            record.closeListeners.add(listener)
+            return () => { record.closeListeners.delete(listener) }
+          },
+          onError(listener) {
+            record.errorListeners.add(listener)
+            return () => { record.errorListeners.delete(listener) }
+          },
+        }
+      },
+    },
+    auth: {
+      getStatus: (platform) => callHost<PluginPlatformAuthStatus>('auth.getStatus', { platform }),
+      getCookieHeader: (platform, url, options) => callHost<string | null>('auth.getCookieHeader', { platform, url, options }),
+      getAuthorization: (platform, url) => callHost<string | null>('auth.getAuthorization', { platform, url }),
+      getPlatformCredentials: <T = unknown>(platform: string, scope?: string) =>
+        callHost<T | null>('auth.getPlatformCredentials', { platform, scope }),
+    },
+    tools: {
+      async runYtDlp(input: PluginYtDlpRunRequest, signal?: AbortSignal): Promise<PluginYtDlpRunResult> {
+        if (signal?.aborted) {
+          throw Object.assign(new Error('yt-dlp 请求已取消'), { code: 'cancelled' })
+        }
+        const requestId = randomUUID()
+        const onAbort = () => {
+          void callHost('tools.abortYtDlp', { requestId }).catch(() => {})
+        }
+        signal?.addEventListener('abort', onAbort, { once: true })
+        try {
+          return await callHost<PluginYtDlpRunResult>('tools.runYtDlp', { input, requestId })
+        } finally {
+          signal?.removeEventListener('abort', onAbort)
+        }
+      },
+    },
+    platform: {
+      register(provider: PluginPlatformProvider) {
+        if (!provider || typeof provider.id !== 'string' || !provider.id) {
+          throw new Error('无效的平台提供者')
+        }
+        entry.platforms.set(provider.id, provider)
+        platformsById.set(provider.id, { pluginId, provider })
+        post({ type: 'platform-register', descriptor: toSerializableDescriptor(provider) })
+        return () => {
+          if (entry.platforms.get(provider.id) === provider) {
+            entry.platforms.delete(provider.id)
+          }
+          if (platformsById.get(provider.id)?.provider === provider) {
+            platformsById.delete(provider.id)
+          }
+          post({ type: 'platform-unregister', platformId: provider.id })
         }
       },
     },
@@ -229,6 +497,8 @@ async function handleLoad(msg: Extract<MainToWorkerMessage, { type: 'load' }>): 
       module: mod as PluginBackendModule,
       handlers: new Map(),
       hostListeners: new Map(),
+      platforms: new Map(),
+      danmakuSessions: new Map(),
     }
     plugins.set(msg.pluginId, entry)
     try {
@@ -236,6 +506,13 @@ async function handleLoad(msg: Extract<MainToWorkerMessage, { type: 'load' }>): 
       const ctx = createContext(entry, msg.dataDir, msg.manifest)
       await entry.module.activate(ctx)
     } catch (error) {
+      for (const platformId of [...entry.platforms.keys()]) {
+        if (platformsById.get(platformId)?.pluginId === msg.pluginId) {
+          platformsById.delete(platformId)
+          post({ type: 'platform-unregister', platformId })
+        }
+      }
+      entry.platforms.clear()
       plugins.delete(msg.pluginId)
       throw error
     }
@@ -257,6 +534,28 @@ async function unloadPlugin(pluginId: string): Promise<void> {
   plugins.delete(pluginId)
   entry.handlers.clear()
   entry.hostListeners.clear()
+  for (const [sessionId, info] of [...entry.danmakuSessions.entries()]) {
+    entry.danmakuSessions.delete(sessionId)
+    try { await info.provider.danmaku?.closeSession(sessionId) } catch { /* Best-effort teardown. */ }
+  }
+  for (const platformId of [...entry.platforms.keys()]) {
+    if (platformsById.get(platformId)?.pluginId === pluginId) {
+      platformsById.delete(platformId)
+    }
+    post({ type: 'platform-unregister', platformId })
+  }
+  entry.platforms.clear()
+  for (const controller of activePlatformControllers.values()) controller.abort()
+  activePlatformControllers.clear()
+  for (const streamId of [...activeStreamIds]) {
+    activeStreamIds.delete(streamId)
+    post({ type: 'host-stream-close', streamId })
+  }
+  for (const [socketId, rec] of [...activeSockets.entries()]) {
+    rec.closed = true
+    activeSockets.delete(socketId)
+    post({ type: 'host-ws-close', socketId, code: 1001, reason: 'plugin-unloaded' })
+  }
   if (typeof entry.module.deactivate === 'function') {
     try {
       await entry.module.deactivate()
@@ -299,6 +598,255 @@ async function handleInvoke(msg: Extract<MainToWorkerMessage, { type: 'invoke' }
   }
 }
 
+async function handlePlatformCall(msg: Extract<MainToWorkerMessage, { type: 'platform-call' }>): Promise<void> {
+  const bound = platformsById.get(msg.platformId)
+  if (!bound) {
+    post({
+      type: 'platform-reply',
+      requestId: msg.requestId,
+      ok: false,
+      code: 'platform-not-registered',
+      message: `平台 ${msg.platformId} 未在插件进程中注册`,
+    })
+    return
+  }
+  const { provider } = bound
+  const controller = new AbortController()
+  activePlatformControllers.set(msg.requestId, controller)
+  const args = (msg.args && typeof msg.args === 'object' ? msg.args : {}) as Record<string, unknown>
+
+  try {
+    let value: unknown
+    switch (msg.operation) {
+      case 'matchInput':
+        if (!provider.matchInput) throw Object.assign(new Error('平台未实现 matchInput'), { code: 'not-available' })
+        value = await provider.matchInput(String(args.input ?? ''))
+        break
+      case 'resolveRoom':
+        if (!provider.resolveRoom) throw Object.assign(new Error('平台未实现 resolveRoom'), { code: 'not-available' })
+        value = await provider.resolveRoom(String(args.input ?? ''), controller.signal)
+        break
+      case 'resolveStream':
+        if (!provider.resolveStream) throw Object.assign(new Error('平台未实现 resolveStream'), { code: 'not-available' })
+        value = await provider.resolveStream(args as unknown as PluginStreamResolveRequest, controller.signal)
+        break
+      case 'danmakuSend.getState':
+        if (!provider.danmakuSend?.getState) throw Object.assign(new Error('平台未实现弹幕发送状态查询'), { code: 'not-available' })
+        value = await provider.danmakuSend.getState(args as { room?: string; refresh?: boolean }, controller.signal)
+        break
+      case 'danmakuSend.send':
+        if (!provider.danmakuSend?.send) throw Object.assign(new Error('平台未实现弹幕发送'), { code: 'not-available' })
+        value = await provider.danmakuSend.send(args, controller.signal)
+        break
+      case 'danmakuSend.getColors':
+        if (!provider.danmakuSend?.getColors) throw Object.assign(new Error('平台未实现弹幕颜色查询'), { code: 'not-available' })
+        value = await provider.danmakuSend.getColors(args as { room: string }, controller.signal)
+        break
+      case 'danmakuSend.setColor':
+        if (!provider.danmakuSend?.setColor) throw Object.assign(new Error('平台未实现弹幕颜色设置'), { code: 'not-available' })
+        value = await provider.danmakuSend.setColor(args as { room: string; color: number }, controller.signal)
+        break
+      case 'search.search':
+        if (!provider.search?.search) throw Object.assign(new Error('平台未实现搜索'), { code: 'not-available' })
+        value = await provider.search.search(args as { query: string; refresh?: boolean }, controller.signal)
+        break
+      case 'roomMetadata.collect':
+        if (!provider.roomMetadata?.collect) throw Object.assign(new Error('平台未实现房间资料读取'), { code: 'not-available' })
+        value = await provider.roomMetadata.collect(args as { input: string; roomId?: string; url?: string }, controller.signal)
+        break
+      case 'following.getSourceStatus':
+        if (!provider.following?.getSourceStatus) throw Object.assign(new Error('平台未实现关注状态查询'), { code: 'not-available' })
+        value = await provider.following.getSourceStatus(controller.signal)
+        break
+      case 'following.readFollowing':
+        if (!provider.following?.readFollowing) throw Object.assign(new Error('平台未实现关注读取'), { code: 'not-available' })
+        value = await provider.following.readFollowing(args as { accountId?: string; refresh?: boolean }, controller.signal)
+        break
+      case 'roomFeatures.handle':
+        if (!provider.roomFeatures?.handle) throw Object.assign(new Error('平台未实现房间扩展能力'), { code: 'not-available' })
+        value = await provider.roomFeatures.handle(String(args.kind ?? ''), args.args, controller.signal)
+        break
+      default:
+        throw Object.assign(new Error(`未知平台操作: ${String(msg.operation)}`), { code: 'not-available' })
+    }
+    post({ type: 'platform-reply', requestId: msg.requestId, ok: true, value })
+  } catch (error) {
+    const err = error as Error & { code?: string; detail?: unknown }
+    post({
+      type: 'platform-reply',
+      requestId: msg.requestId,
+      ok: false,
+      code: controller.signal.aborted ? 'cancelled' : (typeof err?.code === 'string' && err.code ? err.code : 'plugin-error'),
+      message: error instanceof Error ? error.message : String(error),
+      ...(err?.detail !== undefined ? { detail: err.detail } : {}),
+    })
+  } finally {
+    activePlatformControllers.delete(msg.requestId)
+  }
+}
+
+async function handleDanmakuOpen(msg: Extract<MainToWorkerMessage, { type: 'platform-danmaku-open' }>): Promise<void> {
+  const bound = platformsById.get(msg.platformId)
+  const loaded = bound ? plugins.get(bound.pluginId) : undefined
+  if (!bound || !loaded || !bound.provider.danmaku) {
+    post({
+      type: 'platform-reply',
+      requestId: msg.requestId,
+      ok: false,
+      code: 'not-available',
+      message: '平台插件未提供弹幕接收能力',
+    })
+    return
+  }
+  const emit: PluginDanmakuSessionEmitter = {
+    message(message, meta) {
+      post({ type: 'platform-danmaku-event', sessionId: msg.sessionId, kind: 'message', payload: message, ...(meta ? { meta } : {}) })
+    },
+    messageMeta(meta) {
+      post({ type: 'platform-danmaku-event', sessionId: msg.sessionId, kind: 'messageMeta', payload: meta })
+    },
+    observedMessage(message) {
+      post({ type: 'platform-danmaku-event', sessionId: msg.sessionId, kind: 'observedMessage', payload: message })
+    },
+    signal(signal) {
+      post({ type: 'platform-danmaku-event', sessionId: msg.sessionId, kind: 'signal', payload: signal })
+    },
+    state(state, detail) {
+      post({ type: 'platform-danmaku-event', sessionId: msg.sessionId, kind: 'state', payload: { state, ...(detail !== undefined ? { detail } : {}) } })
+    },
+    extra(event, data) {
+      post({ type: 'platform-danmaku-event', sessionId: msg.sessionId, kind: 'extra', payload: { event, data } })
+    },
+  }
+  loaded.danmakuSessions.set(msg.sessionId, { platformId: msg.platformId, provider: bound.provider })
+  try {
+    await bound.provider.danmaku.openSession({ sessionId: msg.sessionId, platform: msg.platformId, room: msg.room }, emit)
+    post({ type: 'platform-reply', requestId: msg.requestId, ok: true, value: { opened: true } })
+  } catch (error) {
+    loaded.danmakuSessions.delete(msg.sessionId)
+    post({
+      type: 'platform-reply',
+      requestId: msg.requestId,
+      ok: false,
+      code: 'danmaku-open-failed',
+      message: error instanceof Error ? error.message : String(error),
+    })
+  }
+}
+
+async function handleDanmakuClose(msg: Extract<MainToWorkerMessage, { type: 'platform-danmaku-close' }>): Promise<void> {
+  const bound = platformsById.get(msg.platformId)
+  const loaded = bound ? plugins.get(bound.pluginId) : undefined
+  loaded?.danmakuSessions.delete(msg.sessionId)
+  try {
+    await bound?.provider.danmaku?.closeSession(msg.sessionId)
+  } catch { /* Teardown is idempotent. */ }
+  post({ type: 'platform-reply', requestId: msg.requestId, ok: true, value: { closed: true } })
+}
+
+async function handleDanmakuQuery(msg: Extract<MainToWorkerMessage, { type: 'platform-danmaku-query' }>): Promise<void> {
+  const bound = platformsById.get(msg.platformId)
+  if (!bound?.provider.danmaku?.querySession) {
+    post({ type: 'platform-reply', requestId: msg.requestId, ok: false, code: 'not-available', message: '未提供会话查询接口' })
+    return
+  }
+  try {
+    const value = await bound.provider.danmaku.querySession(msg.sessionId, msg.kind, msg.args)
+    post({ type: 'platform-reply', requestId: msg.requestId, ok: true, value })
+  } catch (error) {
+    post({
+      type: 'platform-reply',
+      requestId: msg.requestId,
+      ok: false,
+      code: 'plugin-error',
+      message: error instanceof Error ? error.message : String(error),
+    })
+  }
+}
+
+function handleSocketWireEvent(msg: Extract<MainToWorkerMessage, { type: 'host-ws-event' }>): void {
+  if (msg.kind === 'opened' && msg.requestId && msg.socketId) {
+    const pending = pendingSocketOpens.get(msg.requestId)
+    if (pending) {
+      pendingSocketOpens.delete(msg.requestId)
+      if (!activeSockets.has(msg.socketId)) {
+        activeSockets.set(msg.socketId, {
+          socketId: msg.socketId,
+          closed: false,
+          opened: false,
+          openListeners: new Set(),
+          messageListeners: new Set(),
+          closeListeners: new Set(),
+          errorListeners: new Set(),
+        })
+      }
+      pending.resolve(msg.socketId)
+    }
+    return
+  }
+  if (msg.kind === 'open-error' && msg.requestId) {
+    const pending = pendingSocketOpens.get(msg.requestId)
+    if (pending) {
+      pendingSocketOpens.delete(msg.requestId)
+      pending.reject(new Error(msg.message ?? 'WebSocket 连接打开失败'))
+    }
+    return
+  }
+  if (!msg.socketId) return
+  let rec = activeSockets.get(msg.socketId)
+  if (!rec && msg.kind === 'open') {
+    rec = {
+      socketId: msg.socketId,
+      closed: false,
+      opened: true,
+      openListeners: new Set(),
+      messageListeners: new Set(),
+      closeListeners: new Set(),
+      errorListeners: new Set(),
+    }
+    activeSockets.set(msg.socketId, rec)
+    return
+  }
+  if (!rec || rec.closed) return
+  if (msg.kind === 'open') {
+    rec.opened = true
+    for (const listener of [...rec.openListeners]) {
+      try { listener() } catch { /* Isolate listener errors. */ }
+    }
+    return
+  }
+  if (msg.kind === 'message') {
+    const data = typeof msg.data === 'string'
+      ? msg.data
+      : msg.data instanceof Uint8Array
+        ? msg.data
+        : new Uint8Array(msg.data ?? [])
+    for (const listener of [...rec.messageListeners]) {
+      try { listener(data) } catch { /* Isolate listener errors. */ }
+    }
+    return
+  }
+  if (msg.kind === 'error') {
+    const message = msg.message ?? 'WebSocket 连接出错'
+    for (const listener of [...rec.errorListeners]) {
+      try { listener(message) } catch { /* Isolate listener errors. */ }
+    }
+    return
+  }
+  if (msg.kind === 'close') {
+    rec.closed = true
+    activeSockets.delete(msg.socketId)
+    const event = {
+      code: typeof msg.code === 'number' ? msg.code : 1006,
+      reason: typeof msg.reason === 'string' ? msg.reason : '',
+      wasClean: msg.wasClean === true,
+    }
+    for (const listener of [...rec.closeListeners]) {
+      try { listener(event) } catch { /* Isolate listener errors. */ }
+    }
+  }
+}
+
 port.on('message', (event) => {
   const msg = event?.data as MainToWorkerMessage | undefined
   if (!msg || typeof msg !== 'object') return
@@ -318,6 +866,19 @@ port.on('message', (event) => {
     return
   }
 
+  if (msg.type === 'host-stream-chunk') {
+    const pending = pendingStreamRequests.get(msg.requestId)
+    if (!pending) return
+    pendingStreamRequests.delete(msg.requestId)
+    pending.resolve(msg)
+    return
+  }
+
+  if (msg.type === 'host-ws-event') {
+    handleSocketWireEvent(msg)
+    return
+  }
+
   if (msg.type === 'host-event') {
     for (const entry of plugins.values()) {
       const listeners = entry.hostListeners.get(msg.topic)
@@ -326,6 +887,34 @@ port.on('message', (event) => {
         try { listener(msg.data) } catch { /* Isolate listener errors. */ }
       }
     }
+    return
+  }
+
+  if (msg.type === 'platform-call') {
+    void handlePlatformCall(msg)
+    return
+  }
+
+  if (msg.type === 'platform-cancel') {
+    const controller = activePlatformControllers.get(msg.requestId)
+    if (controller) {
+      controller.abort()
+    }
+    return
+  }
+
+  if (msg.type === 'platform-danmaku-open') {
+    void handleDanmakuOpen(msg)
+    return
+  }
+
+  if (msg.type === 'platform-danmaku-close') {
+    void handleDanmakuClose(msg)
+    return
+  }
+
+  if (msg.type === 'platform-danmaku-query') {
+    void handleDanmakuQuery(msg)
     return
   }
 

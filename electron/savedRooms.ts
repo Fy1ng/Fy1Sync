@@ -5,7 +5,8 @@ import { parseSourceInput } from '../src/core/mediaSources'
 import { parseDouyinInput } from '../src/core/douyinInput'
 import { isRtmpScheme } from '../src/core/rtmpUrl'
 import type { ImportSavedRoomsResult, SavedRoom, SavedRoomMetadata, SaveRoomInput } from './featureContracts'
-import { isFollowingPlatform, type FollowingPlatform } from '../server/following/types'
+import { isFollowingPlatform } from '../server/following/types'
+import { isValidPluginPlatformId } from '../packages/plugin-sdk'
 import { savedRoomCanonicalKey, savedRoomInput, savedRoomKey } from '../src/core/savedRoomIdentity'
 import { PrivateJsonStore } from './privateJsonStore'
 
@@ -28,6 +29,7 @@ export interface SavedRoomsOptions {
   }
   notificationStore?: SavedRoomNotificationsStore
   orderStore?: Storage<SavedRoomOrder>
+  isPluginPlatform?: (platform: string) => boolean
   now?: () => number
   id?: () => string
 }
@@ -64,7 +66,7 @@ const MAX_IMPORT_ITEMS = 200
 const YOUTUBE_CHANNEL_PATH_RE = /^\/channel\/(UC[A-Za-z0-9_-]{22})(?:\/live)?$/
 const YOUTUBE_HANDLE_PATH_RE = /^\/(@[^/?#\s]{1,100})(?:\/live)?$/
 
-function canonicalImportSource(platform: FollowingPlatform, rawInput: string): string | null {
+function canonicalImportSource(platform: string, rawInput: string): string | null {
   const trimmed = rawInput.trim()
   if (!trimmed || trimmed.length > 500 || /[\x00-\x1f\x7f-\x9f\u2028\u2029]/.test(trimmed)) return null
   if (/^(?:[\\/]|\.{1,2}[\\/]|~[\\/]|[a-z]:[\\/])/i.test(trimmed)) return null
@@ -76,6 +78,13 @@ function canonicalImportSource(platform: FollowingPlatform, rawInput: string): s
       || parsedUrl.search || parsedUrl.hash) {
       return null
     }
+  }
+  if (!isFollowingPlatform(platform)) {
+    if (!isValidPluginPlatformId(platform) || !/^https:\/\//i.test(trimmed)) return null
+    try {
+      const parsed = new URL(trimmed)
+      return parsed.protocol === 'https:' && !parsed.username && !parsed.password && !parsed.port ? parsed.href : null
+    } catch { return null }
   }
   if (platform === 'douyin') {
     const selected = parseDouyinInput(trimmed.replace(/^(?:douyin|抖音)\s*[:：]?\s*/i, ''))
@@ -119,10 +128,18 @@ function cleanImportLabel(raw: unknown): string | null {
   return cleaned || null
 }
 
-function content(raw: unknown, options: { stripLegacyRtmpHeaders?: boolean } = {}): SaveRoomInput {
+function content(
+  raw: unknown,
+  options: { stripLegacyRtmpHeaders?: boolean; fromDisk?: boolean; isPluginPlatform?: (platform: string) => boolean } = {},
+): SaveRoomInput {
   const value = fields(raw, ['role', 'input', 'platform', 'label', 'headers'])
+  const isBuiltinPlatform = typeof value.platform === 'string' && PLATFORMS.has(value.platform)
+  const isOpenPluginPlatform = typeof value.platform === 'string'
+    && !isBuiltinPlatform
+    && isValidPluginPlatformId(value.platform)
+    && (options.fromDisk === true || options.isPluginPlatform?.(value.platform) === true)
   if ((value.role !== 'official' && value.role !== 'commentary')
-    || typeof value.platform !== 'string' || !PLATFORMS.has(value.platform)
+    || typeof value.platform !== 'string' || (!isBuiltinPlatform && !isOpenPluginPlatform)
     || !text(value.input, value.platform === 'direct' ? 4096 : 500)
     || !text(value.label, 100)) {
     throw new SavedRoomsError('invalid-arguments')
@@ -156,9 +173,11 @@ function content(raw: unknown, options: { stripLegacyRtmpHeaders?: boolean } = {
     || (/^[a-z][a-z0-9+.-]*:/i.test(input) && !/^(?:https?|rtmps?):\/\//i.test(input))) {
     throw new SavedRoomsError('invalid-arguments')
   }
-  const parsed = parseSourceInput(savedRoomInput(value.platform, input))
-  if (!parsed.ok || parsed.platform !== value.platform || !PLATFORMS.has(parsed.platform)) {
-    throw new SavedRoomsError('invalid-arguments')
+  if (isBuiltinPlatform) {
+    const parsed = parseSourceInput(savedRoomInput(value.platform, input))
+    if (!parsed.ok || parsed.platform !== value.platform || !PLATFORMS.has(parsed.platform)) {
+      throw new SavedRoomsError('invalid-arguments')
+    }
   }
   return {
     role: value.role,
@@ -188,7 +207,7 @@ function storedRooms(raw: unknown): { rooms: SavedRoom[]; legacyOrder?: boolean 
       platform: record.platform,
       label: record.label,
       ...(record.headers !== undefined ? { headers: record.headers } : {}),
-    }, { stripLegacyRtmpHeaders: true })
+    }, { stripLegacyRtmpHeaders: true, fromDisk: true })
     const key = JSON.stringify([source.role, source.platform, source.input])
     if (!text(record.id, 160) || ids.has(record.id) || sources.has(key)
       || typeof record.savedAt !== 'number' || !Number.isSafeInteger(record.savedAt) || record.savedAt < 0) throw new Error()
@@ -252,11 +271,13 @@ export class SavedRoomsStore {
   private customOrder = false
   private needsMigration = false
   private readonly orderStore?: Storage<SavedRoomOrder>
+  private readonly isPluginPlatform?: (platform: string) => boolean
   private readonly now: () => number
   private readonly id: () => string
 
   constructor(root: string, options: SavedRoomsOptions = {}) {
     this.store = options.store ?? new PrivateJsonStore<SavedRoomsStorage>(root, 'rooms/saved.json')
+    this.isPluginPlatform = options.isPluginPlatform
     this.now = options.now ?? Date.now
     this.id = options.id ?? randomUUID
     try {
@@ -337,7 +358,7 @@ export class SavedRoomsStore {
   }
 
   save(input: unknown): SavedRoom {
-    const source = content(input)
+    const source = content(input, { isPluginPlatform: this.isPluginPlatform })
     const key = savedRoomKey(source.platform, source.input)
     const existing = this.rooms.find(room => room.role === source.role && room.platform === source.platform
       && (savedRoomKey(room.platform, room.input) === key || savedRoomCanonicalKey(room) === key))
@@ -387,7 +408,7 @@ export class SavedRoomsStore {
       existingKeys.add(`${room.platform}\0${savedRoomCanonicalKey(room)}`)
     }
 
-    const validCandidates: Array<{ platform: FollowingPlatform; input: string; label: string }> = []
+    const validCandidates: Array<{ platform: string; input: string; label: string }> = []
     let skippedExistingCount = 0
     let invalidCount = 0
     for (let index = 0; index < envelope.items.length; index++) {
@@ -402,23 +423,25 @@ export class SavedRoomsStore {
         invalidCount++
         continue
       }
-      if (!isFollowingPlatform(item.platform) || typeof item.input !== 'string') {
+      const allowedPlatform = isFollowingPlatform(item.platform)
+        || (typeof item.platform === 'string' && isValidPluginPlatformId(item.platform) && this.isPluginPlatform?.(item.platform) === true)
+      if (!allowedPlatform || typeof item.input !== 'string') {
         invalidCount++
         continue
       }
-      const canonical = canonicalImportSource(item.platform, item.input)
+      const canonical = canonicalImportSource(item.platform as string, item.input)
       const label = cleanImportLabel(item.label)
       if (!canonical || !label) {
         invalidCount++
         continue
       }
-      const key = `${item.platform}\0${savedRoomKey(item.platform, canonical)}`
+      const key = `${item.platform as string}\0${savedRoomKey(item.platform as string, canonical)}`
       if (existingKeys.has(key)) {
         skippedExistingCount++
         continue
       }
       existingKeys.add(key)
-      validCandidates.push({ platform: item.platform, input: canonical, label })
+      validCandidates.push({ platform: item.platform as string, input: canonical, label })
     }
 
     const remainingCapacity = Math.max(0, MAX_SAVED_ROOMS - this.rooms.length)

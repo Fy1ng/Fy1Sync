@@ -2,7 +2,9 @@ import type { BrowserWindow, IpcMain, IpcMainInvokeEvent, WebContents } from 'el
 import { DEBUG_BUILD } from '../src/core/buildMode'
 import type { DesktopService } from '../server/api'
 import { parseDouyuRoom } from '../server/platforms'
-import { danmakuRoom, isReadOnlyDanmakuRoom } from '../server/danmaku/types'
+import { danmakuRoom } from '../server/danmaku/types'
+import { ERROR_TEXT } from '../server/featureApiError'
+import type { PlatformHostRouter } from './plugins/platformHost'
 import { bilibiliMessageRoom } from '../src/core/bilibiliMessage'
 import { huyaMessageRoom } from '../src/core/huyaMessage'
 import type { FeatureEvent } from './featureContracts'
@@ -30,6 +32,7 @@ export interface IpcHandlerOptions {
   onWindowReleased?: (senderId: number) => void
   resolveBilibiliRoom?: (room: string) => Promise<string>
   onMainRoomChanged?: (room: string | null) => void
+  platformHost?: PlatformHostRouter
 }
 export type IpcWindowRole = 'player' | 'start' | 'restricted'
 interface WindowEntry { contents: WebContents; role: IpcWindowRole; generation: number; navigating: boolean; unregister: () => void; detach: () => void }
@@ -240,7 +243,7 @@ export function installIpcHandlers(ipc: Pick<IpcMain, 'handle' | 'removeHandler'
       next = entry.room
     }
     if (next !== selectedRoom) { selectedRoom = next; options.onMainRoomChanged?.(next) }
-    if (isReadOnlyDanmakuRoom(next)) next = null
+    if (next !== null && danmakuRoom(next).platform !== 'douyu') next = null
     if (next === taskRoom) return
     service.setDouyuRoom?.(next)
     taskRoom = next
@@ -341,11 +344,23 @@ export function installIpcHandlers(ipc: Pick<IpcMain, 'handle' | 'removeHandler'
       const field = args && typeof args === 'object' && !Array.isArray(args)
         ? Object.getOwnPropertyDescriptor(args, 'room') : undefined
       const room = field && 'value' in field ? field.value : undefined
+      const isGenericPluginSend = method === 'sendPlatformMessage'
+        && typeof room === 'string'
+        && room.includes(':')
+        && (() => {
+          const parsedRoom = danmakuRoom(room)
+          return parsedRoom.platform !== 'douyu'
+            && parsedRoom.platform !== 'bilibili'
+            && Boolean(options.platformHost?.isPluginOwned(parsedRoom.platform))
+            && parsedRoom.room.length > 0
+            && parsedRoom.room.length <= 128
+            && !/[\x00-\x1f\x7f/\\?#]/.test(parsedRoom.room)
+        })()
       const validRoom = isDouyin
         ? typeof room === 'string' && /^douyin:[1-9]\d{0,19}$/.test(room)
         : isHuya
           ? huyaMessageRoom(room)
-          : bilibiliMessageRoom(room)
+          : (bilibiliMessageRoom(room) || isGenericPluginSend)
       if (!validRoom) {
         return {
           ok: false,
@@ -423,7 +438,15 @@ export function installIpcHandlers(ipc: Pick<IpcMain, 'handle' | 'removeHandler'
       const field = args && typeof args === 'object' && !Array.isArray(args) && Reflect.ownKeys(args).length === 1
         ? Object.getOwnPropertyDescriptor(args, 'room') : undefined
       const room = field && 'value' in field ? field.value : undefined
-      if (typeof room !== 'string' || !/^(?:douyin:[1-9]\d{0,19}|huya:[A-Za-z0-9_-]{1,64}|(?:bilibili:)?[1-9]\d{0,11})$/.test(room)) return { ok: false, code: 'invalid-arguments', message: '重连房间参数无效' }
+      const validBuiltinReconnect = typeof room === 'string' && /^(?:douyin:[1-9]\d{0,19}|huya:[A-Za-z0-9_-]{1,64}|(?:bilibili:)?[1-9]\d{0,11})$/.test(room)
+      const validPluginReconnect = typeof room === 'string' && room.includes(':') && (() => {
+        const parsedRoom = danmakuRoom(room)
+        return Boolean(options.platformHost?.hasPlatform(parsedRoom.platform))
+          && parsedRoom.room.length > 0
+          && parsedRoom.room.length <= 128
+          && !/[\x00-\x1f\x7f/\\?#]/.test(parsedRoom.room)
+      })()
+      if (!validBuiltinReconnect && !validPluginReconnect) return { ok: false, code: 'invalid-arguments', message: '重连房间参数无效' }
       if (!allowRoom(owner, room)) return denied()
       if (![...subscriptions.values()].some(entry => entry.owner === owner && entry.room === room)) {
         return { ok: false, code: 'room-not-subscribed', message: '请先在当前窗口订阅该弹幕房间' }
@@ -469,13 +492,29 @@ export function installIpcHandlers(ipc: Pick<IpcMain, 'handle' | 'removeHandler'
   ipc.handle('stream-syncer:subscribe', async (event, room: unknown, subscriptionId: unknown) => {
     const owner = sender(event)
     if (!owner) return denied()
-    const huya = typeof room === 'string' && room.startsWith('huya:')
-    const bilibili = typeof room === 'string' && room.startsWith('bilibili:')
-    const douyin = typeof room === 'string' && room.startsWith('douyin:')
-    const input = typeof room === 'string' ? (huya || douyin || bilibili || room.startsWith('douyu:') ? room.slice(room.indexOf(':') + 1) : room) : ''
-    const parsed = douyin ? (/^[1-9][0-9]{0,19}$/.test(input) ? `douyin:${input}` : null)
-      : bilibili ? (/^[1-9]\d{0,11}$/.test(input) && options.resolveBilibiliRoom ? `bilibili:${input}` : null)
-        : huya ? (/^[A-Za-z0-9_-]{1,64}$/.test(input) ? `huya:${input}` : null) : parseDouyuRoom(input)
+    const rawRoom = typeof room === 'string' ? room : ''
+    const colon = rawRoom.indexOf(':')
+    const explicitPrefix = colon > 0 ? rawRoom.slice(0, colon) : null
+    const explicitRest = colon > 0 ? rawRoom.slice(colon + 1) : rawRoom
+    const pluginOwnedExplicit = Boolean(
+      explicitPrefix
+      && options.platformHost?.isPluginOwned(explicitPrefix)
+      && explicitPrefix !== 'http'
+      && explicitPrefix !== 'https',
+    )
+    const huya = !pluginOwnedExplicit && rawRoom.startsWith('huya:')
+    const bilibili = !pluginOwnedExplicit && rawRoom.startsWith('bilibili:')
+    const douyin = !pluginOwnedExplicit && rawRoom.startsWith('douyin:')
+    const input = pluginOwnedExplicit
+      ? explicitRest
+      : (huya || douyin || bilibili || rawRoom.startsWith('douyu:') ? rawRoom.slice(rawRoom.indexOf(':') + 1) : rawRoom)
+    const validPluginRoomInput = (value: string) =>
+      value.length > 0 && value.length <= 128 && !/[\x00-\x1f\x7f\s/\\?#]/.test(value)
+    const parsed = pluginOwnedExplicit
+      ? (validPluginRoomInput(input) ? (explicitPrefix === 'douyu' ? input : `${explicitPrefix}:${input}`) : null)
+      : douyin ? (/^[1-9][0-9]{0,19}$/.test(input) ? `douyin:${input}` : null)
+        : bilibili ? (/^[1-9]\d{0,11}$/.test(input) && (options.resolveBilibiliRoom || options.platformHost?.isPluginOwned('bilibili')) ? `bilibili:${input}` : null)
+          : huya ? (/^[A-Za-z0-9_-]{1,64}$/.test(input) ? `huya:${input}` : null) : parseDouyuRoom(input)
     if (!validId(subscriptionId) || typeof room !== 'string' || room.length > 8192 || !parsed) {
       return { ok: false, code: 'bad-room', message: '房间号或订阅标识无效' }
     }
@@ -499,7 +538,23 @@ export function installIpcHandlers(ipc: Pick<IpcMain, 'handle' | 'removeHandler'
     }
     try {
       let canonical: string
-      if (douyin) {
+      const targetPlatform = pluginOwnedExplicit
+        ? explicitPrefix!
+        : (douyin ? 'douyin' : bilibili ? 'bilibili' : huya ? 'huya' : 'douyu')
+      const pluginRoom = options.platformHost
+        ? await options.platformHost.resolveRoom(targetPlatform, input, entry.controller.signal)
+        : { handled: false as const }
+      if (!current()) { discard(); return cancelled() }
+      if (pluginRoom.handled) {
+        if (!pluginRoom.ok) {
+          discard()
+          return { ok: false, code: pluginRoom.code, message: pluginRoom.message }
+        }
+        canonical = pluginRoom.resolution.canonicalRoom
+      } else if (options.platformHost && !options.platformHost.builtinPlatformsEnabled) {
+        discard()
+        return { ok: false, code: 'plugin-required', message: ERROR_TEXT['plugin-required'] }
+      } else if (douyin) {
         // A web room id is stable across live sessions. The client resolves its current session.
         canonical = `douyin:${input}`
       } else if (bilibili) {
