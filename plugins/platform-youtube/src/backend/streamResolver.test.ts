@@ -1,20 +1,25 @@
 import { describe, expect, it, vi } from 'vitest'
-import type { PluginYtDlpRunRequest, PluginYtDlpRunResult } from '../../../../packages/plugin-sdk'
+import type { PluginPlatformAuthStatus, PluginYtDlpRunRequest, PluginYtDlpRunResult } from '../../../../packages/plugin-sdk'
 import {
   classifyYouTubeRefusal,
   resolveYouTubeStream,
   selectYouTubeFormat,
+  selectYouTubeResolveTarget,
   YOUTUBE_FORMAT_FAILURES,
   YOUTUBE_REFUSALS,
+  YouTubeAuthGuard,
   youtubeAdaptiveFormats,
   youtubeFormats,
   youtubeSeparatedHlsFormats,
-  YouTubeSwitchCache,
 } from './streamResolver'
+
+const CHANNEL_ID = 'UC1234567890123456789012'
+const VIDEO_A = 'videoA12345'
+const VIDEO_B = 'videoB67890'
 
 const LIVE_HLS_FIXTURE = {
   id: 'abcdefghijk',
-  channel_id: 'UC1234567890123456789012',
+  channel_id: CHANNEL_ID,
   channel: 'ESL Counter-Strike',
   is_live: true,
   live_status: 'is_live',
@@ -30,7 +35,7 @@ const LIVE_HLS_FIXTURE = {
 
 const ADAPTIVE_FIXTURE = {
   id: 'abcdefghijk',
-  channel_id: 'UC1234567890123456789012',
+  channel_id: CHANNEL_ID,
   channel: 'ESL Counter-Strike',
   is_live: true,
   live_status: 'is_live',
@@ -61,6 +66,22 @@ const MULTI_CODEC_INFO = {
     { format_id: '398', protocol: 'https', ext: 'mp4', height: 720, fps: 60, tbr: 1400, vcodec: 'av01.0.05M.08', acodec: 'none', url: 'https://rr1.googlevideo.com/videoplayback?itag=398' },
     { format_id: '302', protocol: 'https', ext: 'webm', height: 720, fps: 60, tbr: 1900, vcodec: 'vp9', acodec: 'none', url: 'https://rr1.googlevideo.com/videoplayback?itag=302' },
   ],
+}
+
+function makeStreamInfo(videoId: string, tag: string) {
+  return {
+    id: videoId,
+    channel_id: CHANNEL_ID,
+    channel: 'ESL Counter-Strike',
+    is_live: true,
+    live_status: 'is_live',
+    formats: [
+      { format_id: '301', protocol: 'm3u8_native', ext: 'mp4', height: 1080, fps: 60, vcodec: 'avc1.4D402A', acodec: 'mp4a.40.2', tbr: 5552, url: `https://manifest.googlevideo.com/${tag}/301.m3u8` },
+      { format_id: '300', protocol: 'm3u8_native', ext: 'mp4', height: 720, fps: 60, vcodec: 'avc1.4D4020', acodec: 'mp4a.40.2', tbr: 2922, url: `https://manifest.googlevideo.com/${tag}/300.m3u8` },
+      { format_id: '140', protocol: 'https', ext: 'm4a', vcodec: 'none', acodec: 'mp4a.40.2', tbr: 128, url: `https://rr1---sn-${tag}.googlevideo.com/videoplayback?itag=140&tag=${tag}` },
+      { format_id: '308', protocol: 'https', ext: 'webm', height: 1440, fps: 60, vcodec: 'vp9', acodec: 'none', tbr: 9000, url: `https://rr1---sn-${tag}.googlevideo.com/videoplayback?itag=308&tag=${tag}` },
+    ],
+  }
 }
 
 describe('YouTube stream resolution & format selection', () => {
@@ -101,7 +122,7 @@ describe('YouTube stream resolution & format selection', () => {
       quality: '301',
       channel: 'abcdefghijk',
       danmakuRoom: 'youtube:abcdefghijk',
-      sourceRoom: 'UC1234567890123456789012',
+      sourceRoom: CHANNEL_ID,
       streamerName: 'ESL Counter-Strike',
       label: 'YouTube ESL Counter-Strike',
       extractionHandleId: 'handle-live-1',
@@ -112,6 +133,206 @@ describe('YouTube stream resolution & format selection', () => {
     })
     expect(result.stream.qualities).toHaveLength(6)
     expect(JSON.stringify(result.stream)).not.toMatch(/TOP_SECRET_COOKIE|SECRET_AUTH|secret-visitor|http_headers/)
+  })
+
+  it('never lets a channel confirmedRoom (sourceRoom) overwrite an explicit video input', async () => {
+    // Direct unit check on target selection across all explicit video input forms.
+    for (const explicitInput of [
+      `https://www.youtube.com/watch?v=${VIDEO_A}`,
+      `https://youtu.be/${VIDEO_A}`,
+      `https://www.youtube.com/live/${VIDEO_A}`,
+      `youtube:${VIDEO_A}`,
+      `yt:${VIDEO_A}`,
+    ]) {
+      const target = selectYouTubeResolveTarget({ input: explicitInput, confirmedRoom: CHANNEL_ID })
+      expect(target).toMatchObject({
+        kind: 'video',
+        videoId: VIDEO_A,
+        canonicalUrl: `https://www.youtube.com/watch?v=${VIDEO_A}`,
+      })
+    }
+
+    // Channel handle input MAY adopt stable channel-ID confirmedRoom.
+    expect(selectYouTubeResolveTarget({
+      input: 'https://www.youtube.com/@eslcs',
+      confirmedRoom: CHANNEL_ID,
+    })).toMatchObject({
+      kind: 'channel',
+      channelId: CHANNEL_ID,
+      canonicalUrl: `https://www.youtube.com/channel/${CHANNEL_ID}/live`,
+    })
+
+    // End-to-end stream resolution with concurrent streams A (watch?v=videoA) vs B (/channel/UC.../live).
+    const requestedUrls: string[] = []
+    const runYtDlp = vi.fn(async (req: PluginYtDlpRunRequest): Promise<PluginYtDlpRunResult> => {
+      requestedUrls.push(req.url)
+      if (req.url === `https://www.youtube.com/watch?v=${VIDEO_A}`) {
+        return { handleId: 'h-video-a', info: makeStreamInfo(VIDEO_A, 'streama') }
+      }
+      return { handleId: 'h-video-b', info: makeStreamInfo(VIDEO_B, 'streamb') }
+    })
+
+    const switched = await resolveYouTubeStream(
+      {
+        input: `https://www.youtube.com/watch?v=${VIDEO_A}`,
+        confirmedRoom: CHANNEL_ID,
+        platform: 'youtube',
+        quality: '1440p60',
+      },
+      { tools: { runYtDlp } },
+    )
+    expect(requestedUrls).toEqual([`https://www.youtube.com/watch?v=${VIDEO_A}`])
+    expect(switched).toMatchObject({
+      ok: true,
+      stream: {
+        channel: VIDEO_A,
+        sourceRoom: CHANNEL_ID,
+        quality: '308',
+        extractionHandleId: 'h-video-a',
+        adaptive: { videoUrl: expect.stringContaining('streama') },
+      },
+    })
+  })
+
+  it('never unilaterally sends reuseHandleId on normal calls so proxy changes, channel rollovers, and 403 retries always re-extract fresh URLs', async () => {
+    const seenRequests: PluginYtDlpRunRequest[] = []
+    let seq = 0
+
+    // (a) Proxy / route change & (c) 403 force-retry on the same video URL:
+    // Every call must trigger a fresh runYtDlp with reuseHandleId === undefined and return the fresh signed URLs.
+    const runYtDlp = vi.fn(async (req: PluginYtDlpRunRequest): Promise<PluginYtDlpRunResult> => {
+      seenRequests.push(req)
+      seq += 1
+      if (req.url === `https://www.youtube.com/channel/${CHANNEL_ID}/live`) {
+        // (b) Channel rollover: stream rolls over from VIDEO_A to VIDEO_B on the same /channel/UC.../live URL.
+        const currentVideo = seq === 3 ? VIDEO_A : VIDEO_B
+        return { handleId: `handle-${seq}`, info: makeStreamInfo(currentVideo, `roll-${seq}`) }
+      }
+      return { handleId: `handle-${seq}`, info: makeStreamInfo(VIDEO_A, `route-${seq}`) }
+    })
+
+    const r1 = await resolveYouTubeStream(
+      { input: `https://www.youtube.com/watch?v=${VIDEO_A}`, platform: 'youtube' },
+      { tools: { runYtDlp } },
+    )
+    // Simulated proxy switch / IP-bound 403 retry on the exact same URL:
+    const r2 = await resolveYouTubeStream(
+      { input: `https://www.youtube.com/watch?v=${VIDEO_A}`, platform: 'youtube' },
+      { tools: { runYtDlp } },
+    )
+    expect(r1).toMatchObject({ ok: true, stream: { url: 'https://manifest.googlevideo.com/route-1/301.m3u8', extractionHandleId: 'handle-1' } })
+    expect(r2).toMatchObject({ ok: true, stream: { url: 'https://manifest.googlevideo.com/route-2/301.m3u8', extractionHandleId: 'handle-2' } })
+    expect(seenRequests[0]?.reuseHandleId).toBeUndefined()
+    expect(seenRequests[1]?.reuseHandleId).toBeUndefined()
+
+    // (b) Channel stream rollover on /channel/UC.../live:
+    const roll1 = await resolveYouTubeStream(
+      { input: `https://www.youtube.com/channel/${CHANNEL_ID}/live`, platform: 'youtube' },
+      { tools: { runYtDlp } },
+    )
+    const roll2 = await resolveYouTubeStream(
+      { input: `https://www.youtube.com/channel/${CHANNEL_ID}/live`, platform: 'youtube' },
+      { tools: { runYtDlp } },
+    )
+    expect(roll1).toMatchObject({ ok: true, stream: { channel: VIDEO_A, url: 'https://manifest.googlevideo.com/roll-3/301.m3u8', extractionHandleId: 'handle-3' } })
+    expect(roll2).toMatchObject({ ok: true, stream: { channel: VIDEO_B, url: 'https://manifest.googlevideo.com/roll-4/301.m3u8', extractionHandleId: 'handle-4' } })
+    expect(seenRequests[2]?.reuseHandleId).toBeUndefined()
+    expect(seenRequests[3]?.reuseHandleId).toBeUndefined()
+
+    // Explicit Main-authorized extractionHandleId IS forwarded when provided on the request.
+    await resolveYouTubeStream(
+      { input: `https://www.youtube.com/watch?v=${VIDEO_A}`, platform: 'youtube', extractionHandleId: 'main-authorized-handle' },
+      { tools: { runYtDlp } },
+    )
+    expect(seenRequests[4]?.reuseHandleId).toBe('main-authorized-handle')
+  })
+
+  it('closes the async gap when auth:changed fires while the final getStatus() is suspended, and enforces busy & status-failure checks', async () => {
+    const authGuard = new YouTubeAuthGuard()
+    let statusCall = 0
+    let resolveSuspendedStatus!: (st: PluginPlatformAuthStatus) => void
+    const suspendedPromise = new Promise<PluginPlatformAuthStatus>(resolve => {
+      resolveSuspendedStatus = resolve
+    })
+
+    const pendingResolve = resolveYouTubeStream(
+      { input: `https://youtu.be/${VIDEO_A}`, platform: 'youtube' },
+      {
+        authGuard,
+        tools: {
+          runYtDlp: async () => ({ handleId: 'h-stale', info: makeStreamInfo(VIDEO_A, 'stale') }),
+        },
+        auth: {
+          getStatus: async () => {
+            statusCall += 1
+            if (statusCall === 1) {
+              return { platform: 'youtube', loggedIn: true, busy: false, revision: 'rev-1' }
+            }
+            return suspendedPromise
+          },
+        },
+      },
+    )
+
+    // Wait until the final getStatus() call is actually suspended.
+    await vi.waitFor(() => expect(statusCall).toBe(2))
+    // Host emits auth:changed WHILE the final getStatus() is in flight!
+    authGuard.onAuthChanged()
+    // Suspended getStatus() resolves with the OLD revision ('rev-1')!
+    resolveSuspendedStatus({ platform: 'youtube', loggedIn: true, busy: false, revision: 'rev-1' })
+
+    const gapResult = await pendingResolve
+    expect(gapResult).toMatchObject({
+      ok: false,
+      failure: { code: 'upstream-error', reason: 'auth-changed' },
+    })
+
+    // busy === true BEFORE extraction -> rejected cleanly without invoking runYtDlp!
+    const runBeforeBusy = vi.fn(async () => ({ handleId: 'h-never', info: LIVE_HLS_FIXTURE }))
+    const busyBefore = await resolveYouTubeStream(
+      { input: `https://youtu.be/${VIDEO_A}`, platform: 'youtube' },
+      {
+        authGuard,
+        tools: { runYtDlp: runBeforeBusy },
+        auth: {
+          getStatus: async () => ({ platform: 'youtube', loggedIn: true, busy: true, revision: 'rev-2' }),
+        },
+      },
+    )
+    expect(runBeforeBusy).not.toHaveBeenCalled()
+    expect(busyBefore).toMatchObject({ ok: false, failure: { code: 'upstream-error', reason: 'auth-busy' } })
+
+    // busy === true AFTER extraction -> rejected cleanly!
+    let busyCall = 0
+    const busyAfter = await resolveYouTubeStream(
+      { input: `https://youtu.be/${VIDEO_A}`, platform: 'youtube' },
+      {
+        authGuard,
+        tools: { runYtDlp: async () => ({ handleId: 'h-busy-after', info: LIVE_HLS_FIXTURE }) },
+        auth: {
+          getStatus: async () => {
+            busyCall += 1
+            return { platform: 'youtube', loggedIn: true, busy: busyCall === 2, revision: 'rev-2' }
+          },
+        },
+      },
+    )
+    expect(busyAfter).toMatchObject({ ok: false, failure: { code: 'upstream-error', reason: 'auth-busy' } })
+
+    // Auth status fetch error -> fails cleanly (NEVER silently downgrades to anonymous)!
+    const runOnErr = vi.fn(async () => ({ handleId: 'h-err', info: LIVE_HLS_FIXTURE }))
+    const statusErr = await resolveYouTubeStream(
+      { input: `https://youtu.be/${VIDEO_A}`, platform: 'youtube' },
+      {
+        authGuard,
+        tools: { runYtDlp: runOnErr },
+        auth: {
+          getStatus: async () => { throw new Error('auth bridge disconnected') },
+        },
+      },
+    )
+    expect(runOnErr).not.toHaveBeenCalled()
+    expect(statusErr).toMatchObject({ ok: false, failure: { code: 'upstream-error', reason: 'auth-unavailable' } })
   })
 
   it('orders adaptive formats above HLS, defaults to HLS <=1080p, and selects VP9/AV1 adaptive when requested', async () => {
@@ -184,79 +405,7 @@ describe('YouTube stream resolution & format selection', () => {
     expect(hlsExcluded).toMatchObject({ ok: true, stream: { quality: '301' } })
   })
 
-  it('reuses switch-cache handleId on same auth revision and invalidates immediately on auth:changed or revision bump', async () => {
-    const switchCache = new YouTubeSwitchCache()
-    let revision = 'rev-1'
-    let handleSeq = 0
-    const seenRequests: PluginYtDlpRunRequest[] = []
-
-    const runYtDlp = vi.fn(async (req: PluginYtDlpRunRequest): Promise<PluginYtDlpRunResult> => {
-      seenRequests.push(req)
-      if (req.reuseHandleId) {
-        return { handleId: req.reuseHandleId, info: ADAPTIVE_FIXTURE }
-      }
-      handleSeq += 1
-      return { handleId: `handle-${handleSeq}`, info: ADAPTIVE_FIXTURE }
-    })
-    const auth = {
-      getStatus: vi.fn(async () => ({ platform: 'youtube', loggedIn: true, busy: false, revision })),
-    }
-
-    // 1. Cold resolve -> creates handle-1 and caches it.
-    const r1 = await resolveYouTubeStream(
-      { input: 'https://youtu.be/abcdefghijk', platform: 'youtube', quality: 'auto' },
-      { tools: { runYtDlp }, auth, switchCache },
-    )
-    expect(r1).toMatchObject({ ok: true, stream: { quality: '301', extractionHandleId: 'handle-1' } })
-    expect(seenRequests[0]?.reuseHandleId).toBeUndefined()
-    expect(switchCache.size()).toBe(1)
-
-    // 2. Quality switch on same revision -> passes reuseHandleId: 'handle-1'!
-    const r2 = await resolveYouTubeStream(
-      { input: 'https://www.youtube.com/watch?v=abcdefghijk', platform: 'youtube', quality: '1440p60' },
-      { tools: { runYtDlp }, auth, switchCache },
-    )
-    expect(r2).toMatchObject({ ok: true, stream: { quality: '308', extractionHandleId: 'handle-1' } })
-    expect(seenRequests[1]?.reuseHandleId).toBe('handle-1')
-
-    // 3. Explicit auth:changed invalidation clears cache immediately.
-    switchCache.invalidateAuth()
-    expect(switchCache.size()).toBe(0)
-    const r3 = await resolveYouTubeStream(
-      { input: 'https://youtu.be/abcdefghijk', platform: 'youtube', quality: '720p60' },
-      { tools: { runYtDlp }, auth, switchCache },
-    )
-    expect(r3).toMatchObject({ ok: true, stream: { quality: '300', extractionHandleId: 'handle-2' } })
-    expect(seenRequests[2]?.reuseHandleId).toBeUndefined()
-
-    // 4. Auth revision changes even without explicit event -> cache key misses & re-extracts!
-    revision = 'rev-2'
-    const r4 = await resolveYouTubeStream(
-      { input: 'https://youtu.be/abcdefghijk', platform: 'youtube', quality: '1080p60' },
-      { tools: { runYtDlp }, auth, switchCache },
-    )
-    expect(r4).toMatchObject({ ok: true, stream: { quality: '301', extractionHandleId: 'handle-3' } })
-    expect(seenRequests[3]?.reuseHandleId).toBeUndefined()
-
-    // 5. Mid-flight auth change during extraction -> rejected with auth-changed & never cached!
-    const midFlightRes = await resolveYouTubeStream(
-      { input: 'https://youtu.be/12345678901', platform: 'youtube' },
-      {
-        tools: {
-          runYtDlp: async () => {
-            revision = 'rev-3'
-            return { handleId: 'handle-stale', info: ADAPTIVE_FIXTURE }
-          },
-        },
-        auth,
-        switchCache,
-      },
-    )
-    expect(midFlightRes).toMatchObject({ ok: false, failure: { code: 'upstream-error', reason: 'auth-changed' } })
-    expect(switchCache.size()).toBe(0)
-  })
-
-  it('falls back once to non-adaptive extraction on recoverable adaptive error, and skips fallback on terminal refusals', async () => {
+  it('falls back once to non-adaptive extraction on recoverable adaptive error without reuseHandleId, and skips fallback on terminal refusals', async () => {
     const calls: PluginYtDlpRunRequest[] = []
     const fallbackRunner = vi.fn(async (req: PluginYtDlpRunRequest): Promise<PluginYtDlpRunResult> => {
       calls.push(req)
@@ -269,6 +418,7 @@ describe('YouTube stream resolution & format selection', () => {
       { tools: { runYtDlp: fallbackRunner } },
     )
     expect(calls.map(c => c.adaptive)).toEqual([true, false])
+    expect(calls.every(c => c.reuseHandleId === undefined)).toBe(true)
     expect(recovered).toMatchObject({ ok: true, stream: { quality: '301', extractionHandleId: 'handle-hls-fb' } })
 
     // Terminal refusal MUST NOT invoke non-adaptive fallback.

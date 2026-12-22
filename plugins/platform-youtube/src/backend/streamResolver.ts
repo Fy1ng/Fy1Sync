@@ -2,14 +2,16 @@
  * YouTube live stream resolver for the standalone YouTube plugin.
  * Full behavioral parity with Fy1Sync's `server/platforms/youtube.ts` plus:
  * - Main-side `ctx.tools.runYtDlp` invocation preserving opaque `extractionHandleId`
- * - Switch-cache reuse (`reuseHandleId`) keyed by canonical target + auth revision + adaptive mode
- * - Immediate invalidation on `auth:changed` host events or live auth revision change
+ * - Explicit video identity preservation (channel `confirmedRoom` never overwrites an explicit video URL)
+ * - No unilateral plugin-local `reuseHandleId` caching (Main remains the sole authorized cache owner)
+ * - Strict before/after auth status + synchronous `auth:changed` generation & `busy` verification
  * - Non-adaptive fallback when adaptive extraction fails with a recoverable error or missing formats
  * - Complete refusal classification without leaking cookies, tokens, or signed URLs
  */
 
 import type {
   PluginAuthContext,
+  PluginPlatformAuthStatus,
   PluginResolvedStream,
   PluginStreamQualityOption,
   PluginStreamResolveFailure,
@@ -29,10 +31,7 @@ import {
   YOUTUBE_PLATFORM_LABEL,
   YOUTUBE_VIDEO_ID_RE,
 } from './constants'
-import { parseYouTubeTarget } from './urlParser'
-
-export const DEFAULT_SWITCH_CACHE_TTL_MS = 15 * 60_000
-const MAX_SWITCH_CACHE_ENTRIES = 32
+import { parseYouTubeTarget, type ParsedYouTubeTarget } from './urlParser'
 
 export type YouTubeCodecName = 'av1' | 'vp9' | 'h264'
 export type YouTubeLowBitrateCodec = 'av1' | 'vp9'
@@ -99,89 +98,27 @@ export const YOUTUBE_FORMAT_FAILURES = {
 
 export type YouTubeFormatFailure = keyof typeof YOUTUBE_FORMAT_FAILURES
 
-interface SwitchCacheEntry {
-  readonly handleId: string
-  readonly authRevision: string
-  readonly expiresAt: number
-}
-
 /**
- * Bounded LRU switch-cache holding Main-side opaque `handleId` tokens keyed by
- * `(canonicalUrl, authRevision, adaptive)`. Invalidated immediately on `auth:changed`.
+ * Monotonic auth-change generation tracker incremented synchronously whenever the host
+ * emits `auth:changed` for YouTube (or globally). Closes the async gap between
+ * `await ctx.auth.getStatus('youtube')` settling and returning a resolved stream.
  */
-export class YouTubeSwitchCache {
-  private readonly entries = new Map<string, SwitchCacheEntry>()
+export class YouTubeAuthGuard {
   private authGeneration = 0
-
-  constructor(private readonly ttlMs = DEFAULT_SWITCH_CACHE_TTL_MS) {}
-
-  static key(canonicalUrl: string, authRevision: string, adaptive: boolean): string {
-    return `${canonicalUrl}\0${authRevision}\0${adaptive ? 'adaptive' : 'hls'}`
-  }
 
   getAuthGeneration(): number {
     return this.authGeneration
   }
 
-  get(canonicalUrl: string, authRevision: string, adaptive: boolean, now = Date.now()): string | undefined {
-    const key = YouTubeSwitchCache.key(canonicalUrl, authRevision, adaptive)
-    const entry = this.entries.get(key)
-    if (!entry) return undefined
-    if (now >= entry.expiresAt || entry.authRevision !== authRevision) {
-      this.entries.delete(key)
-      return undefined
-    }
-    // Refresh LRU order.
-    this.entries.delete(key)
-    this.entries.set(key, entry)
-    return entry.handleId
-  }
-
-  set(canonicalUrl: string, authRevision: string, adaptive: boolean, handleId: string, now = Date.now()): void {
-    const key = YouTubeSwitchCache.key(canonicalUrl, authRevision, adaptive)
-    // Evict stale-revision entries for the same canonicalUrl & mode.
-    const modeSuffix = `\0${adaptive ? 'adaptive' : 'hls'}`
-    const urlPrefix = `${canonicalUrl}\0`
-    for (const existingKey of [...this.entries.keys()]) {
-      if (existingKey !== key && existingKey.startsWith(urlPrefix) && existingKey.endsWith(modeSuffix)) {
-        this.entries.delete(existingKey)
-      }
-    }
-    if (this.entries.has(key)) {
-      this.entries.delete(key)
-    } else if (this.entries.size >= MAX_SWITCH_CACHE_ENTRIES) {
-      const oldest = this.entries.keys().next().value
-      if (oldest !== undefined) this.entries.delete(oldest)
-    }
-    this.entries.set(key, {
-      handleId,
-      authRevision,
-      expiresAt: now + this.ttlMs,
-    })
-  }
-
-  invalidateUrl(canonicalUrl: string): void {
-    const prefix = `${canonicalUrl}\0`
-    for (const key of [...this.entries.keys()]) {
-      if (key.startsWith(prefix)) this.entries.delete(key)
-    }
-  }
-
-  invalidateAuth(): void {
+  onAuthChanged(): void {
     this.authGeneration += 1
-    this.entries.clear()
-  }
-
-  size(): number {
-    return this.entries.size
   }
 }
 
 export interface YouTubeStreamResolverDeps {
   readonly tools?: Pick<PluginToolsContext, 'runYtDlp'>
   readonly auth?: Pick<PluginAuthContext, 'getStatus'>
-  readonly switchCache?: YouTubeSwitchCache
-  readonly now?: () => number
+  readonly authGuard?: YouTubeAuthGuard
 }
 
 function posNumber(value: unknown): number {
@@ -780,13 +717,79 @@ function selectAndBuildStream(
   return buildResolved(selected, qualities)
 }
 
-async function readAuthRevision(auth: YouTubeStreamResolverDeps['auth']): Promise<string> {
-  if (!auth) return 'anon'
+/**
+ * Select the authoritative YouTube resolve target:
+ * - An explicit video input (`watch?v=...`, `youtu.be/<id>`, `/live/<id>`, `youtube:<11-char>`)
+ *   is ALWAYS preserved and MUST NEVER be overwritten by a channel-ID `confirmedRoom` (`sourceRoom`).
+ * - A channel input (`/@handle`, `/c/...`, `/channel/UC...`) may adopt a channel-kind `confirmedRoom`
+ *   for stable channel resolution across handle renames.
+ */
+export function selectYouTubeResolveTarget(req: Pick<PluginStreamResolveRequest, 'input' | 'confirmedRoom'>): ParsedYouTubeTarget | null {
+  const inputTarget = parseYouTubeTarget(req.input, { allowBareId: true })
+  if (inputTarget?.kind === 'video') {
+    return inputTarget
+  }
+  const confirmedTarget = req.confirmedRoom
+    ? parseYouTubeTarget(req.confirmedRoom, { allowBareId: true })
+    : null
+  if (inputTarget?.kind === 'channel') {
+    return confirmedTarget?.kind === 'channel' ? confirmedTarget : inputTarget
+  }
+  return confirmedTarget
+}
+
+async function readStrictAuthStatus(
+  auth: Pick<PluginAuthContext, 'getStatus'>,
+  signal?: AbortSignal,
+): Promise<{ readonly ok: true; readonly status: PluginPlatformAuthStatus } | { readonly ok: false; readonly failure: PluginStreamResolveFailure }> {
+  if (signal?.aborted) {
+    return {
+      ok: false,
+      failure: { code: 'upstream-error', stage: 'resolve', reason: 'cancelled', message: '取流操作已取消' },
+    }
+  }
   try {
     const status = await auth.getStatus(YOUTUBE_PLATFORM_ID)
-    return `${status.revision}:${status.loggedIn ? '1' : '0'}`
-  } catch {
-    return 'anon'
+    if (signal?.aborted) {
+      return {
+        ok: false,
+        failure: { code: 'upstream-error', stage: 'resolve', reason: 'cancelled', message: '取流操作已取消' },
+      }
+    }
+    if (!status || typeof status.revision !== 'string' || typeof status.loggedIn !== 'boolean' || typeof status.busy !== 'boolean') {
+      return {
+        ok: false,
+        failure: {
+          code: 'upstream-error',
+          stage: 'resolve',
+          reason: 'auth-unavailable',
+          message: '无法确认 YouTube 登录状态，请重试',
+        },
+      }
+    }
+    if (status.busy) {
+      return {
+        ok: false,
+        failure: {
+          code: 'upstream-error',
+          stage: 'resolve',
+          reason: 'auth-busy',
+          message: 'YouTube 账号正在登录或退出，请稍后重试',
+        },
+      }
+    }
+    return { ok: true, status }
+  } catch (error) {
+    return {
+      ok: false,
+      failure: {
+        code: 'upstream-error',
+        stage: 'resolve',
+        reason: signal?.aborted ? 'cancelled' : 'auth-unavailable',
+        message: signal?.aborted ? '取流操作已取消' : '无法确认 YouTube 登录状态，请重试',
+        detail: sanitizeDiagnosticDetail(error),
+      },
+    }
   }
 }
 
@@ -795,8 +798,7 @@ export async function resolveYouTubeStream(
   deps: YouTubeStreamResolverDeps,
   signal?: AbortSignal,
 ): Promise<PluginStreamResolveResult> {
-  const rawInput = req.confirmedRoom || req.input
-  const target = parseYouTubeTarget(rawInput, { allowBareId: true })
+  const target = selectYouTubeResolveTarget(req)
   if (!target) {
     return {
       ok: false,
@@ -819,19 +821,32 @@ export async function resolveYouTubeStream(
     }
   }
 
-  const now = deps.now ?? Date.now
-  const cache = deps.switchCache
+  const authGuard = deps.authGuard
   const canonicalUrl = target.canonicalUrl
   const adaptiveRequested = req.hlsOnly !== true
 
-  const genBefore = cache?.getAuthGeneration() ?? 0
-  const authRevBefore = await readAuthRevision(deps.auth)
-  if (signal?.aborted) {
+  const genBefore = authGuard?.getAuthGeneration() ?? 0
+  let statusBefore: PluginPlatformAuthStatus | null = null
+  if (deps.auth) {
+    const checked = await readStrictAuthStatus(deps.auth, signal)
+    if (!checked.ok) {
+      return { ok: false, failure: checked.failure }
+    }
+    statusBefore = checked.status
+    if ((authGuard?.getAuthGeneration() ?? 0) !== genBefore) {
+      return {
+        ok: false,
+        failure: { code: 'upstream-error', stage: 'resolve', reason: 'auth-changed', message: '账号状态已变更，请重试' },
+      }
+    }
+  } else if (signal?.aborted) {
     return { ok: false, failure: { code: 'upstream-error', stage: 'resolve', reason: 'cancelled', message: '取流操作已取消' } }
   }
 
-  const cachedHandleId = cache?.get(canonicalUrl, authRevBefore, adaptiveRequested, now())
-    ?? (req.extractionHandleId && req.extractionHandleId.trim() ? req.extractionHandleId.trim() : undefined)
+  // Only forward an explicitly Main-authorized handle; NEVER unilaterally reuse a plugin-local cached handle.
+  const explicitHandleId = req.extractionHandleId && req.extractionHandleId.trim()
+    ? req.extractionHandleId.trim()
+    : undefined
 
   let ytResult: PluginYtDlpRunResult | null = null
   let effectiveAdaptive = adaptiveRequested
@@ -842,20 +857,23 @@ export async function resolveYouTubeStream(
       url: canonicalUrl,
       platform: YOUTUBE_PLATFORM_ID,
       adaptive: adaptiveRequested,
-      ...(cachedHandleId ? { reuseHandleId: cachedHandleId } : {}),
+      ...(explicitHandleId ? { reuseHandleId: explicitHandleId } : {}),
     }, signal)
   } catch (error) {
     const classified = classifyYtDlpError(error, signal)
     primaryFailure = classified.failure
     // Non-adaptive fallback when adaptive extraction fails with a non-terminal error.
-    if (adaptiveRequested && classified.fallbackEligible && !signal?.aborted) {
+    if (
+      adaptiveRequested
+      && classified.fallbackEligible
+      && !signal?.aborted
+      && (authGuard?.getAuthGeneration() ?? 0) === genBefore
+    ) {
       try {
-        const fallbackHandleId = cache?.get(canonicalUrl, authRevBefore, false, now())
         ytResult = await deps.tools.runYtDlp({
           url: canonicalUrl,
           platform: YOUTUBE_PLATFORM_ID,
           adaptive: false,
-          ...(fallbackHandleId ? { reuseHandleId: fallbackHandleId } : {}),
         }, signal)
         effectiveAdaptive = false
         primaryFailure = null
@@ -879,14 +897,15 @@ export async function resolveYouTubeStream(
 
   let resolved = selectAndBuildStream(canonicalUrl, ytResult.info, ytResult.handleId, req)
 
-  // If adaptive extraction returned a live broadcast with no usable formats (and wasn't a reused handle),
-  // attempt one non-adaptive HLS fallback before reporting format failure.
+  // If adaptive extraction returned a live broadcast with no usable formats (and wasn't an explicit reused handle),
+  // attempt one fresh non-adaptive HLS fallback before reporting format failure.
   if (
     !resolved.ok
     && resolved.failure.code === 'needs-manual-url'
     && effectiveAdaptive
-    && !cachedHandleId
+    && !explicitHandleId
     && !signal?.aborted
+    && (authGuard?.getAuthGeneration() ?? 0) === genBefore
   ) {
     try {
       const fallbackResult = await deps.tools.runYtDlp({
@@ -908,11 +927,34 @@ export async function resolveYouTubeStream(
     }
   }
 
-  // Re-verify auth revision & host auth:changed generation before committing to switch-cache.
-  const genAfter = cache?.getAuthGeneration() ?? 0
-  const authRevAfter = await readAuthRevision(deps.auth)
-  if (genAfter !== genBefore || authRevAfter !== authRevBefore) {
-    cache?.invalidateAuth()
+  // Final auth verification: await getStatus first, then SYNCHRONOUSLY check authGeneration,
+  // busy state, revision, loggedIn, and abort signal so an auth:changed event arriving while
+  // getStatus was suspended can never slip past.
+  if (signal?.aborted) {
+    return { ok: false, failure: { code: 'upstream-error', stage: 'resolve', reason: 'cancelled', message: '取流操作已取消' } }
+  }
+  if (deps.auth && statusBefore) {
+    const checkedAfter = await readStrictAuthStatus(deps.auth, signal)
+    const genAfter = authGuard?.getAuthGeneration() ?? 0
+    if (!checkedAfter.ok) {
+      return { ok: false, failure: checkedAfter.failure }
+    }
+    if (
+      genAfter !== genBefore
+      || checkedAfter.status.revision !== statusBefore.revision
+      || checkedAfter.status.loggedIn !== statusBefore.loggedIn
+    ) {
+      return {
+        ok: false,
+        failure: {
+          code: 'upstream-error',
+          stage: 'resolve',
+          reason: 'auth-changed',
+          message: '账号状态已变更，请重试',
+        },
+      }
+    }
+  } else if ((authGuard?.getAuthGeneration() ?? 0) !== genBefore) {
     return {
       ok: false,
       failure: {
@@ -922,10 +964,6 @@ export async function resolveYouTubeStream(
         message: '账号状态已变更，请重试',
       },
     }
-  }
-
-  if (resolved.ok && ytResult.handleId) {
-    cache?.set(canonicalUrl, authRevAfter, effectiveAdaptive, ytResult.handleId, now())
   }
 
   return resolved

@@ -397,6 +397,97 @@ describe('InnerTube live chat parsing & session polling', () => {
     expect(pollCount).toBe(1)
     expect(messages).toHaveLength(1)
   })
+
+  it('transitions reconnecting -> connected when live chat resumes after a 400/404 continuation re-bootstrap', async () => {
+    const states: string[] = []
+    const messages: PluginYouTubeChatMessage[] = []
+    let bootstrapCount = 0
+    let pollStep = 0
+
+    const manager = new YouTubeChatSessionManager({
+      minPollIntervalMs: 10,
+      wait: async (_ms, signal) => {
+        if (signal.aborted) throw new Error('aborted')
+      },
+      net: {
+        request: async (req) => {
+          if (req.method === 'GET') {
+            bootstrapCount += 1
+            return {
+              status: 200,
+              ok: true,
+              url: req.url,
+              headers: { 'content-type': 'text/html' },
+              bodyText: makeWatchPageHtml({ liveToken: `LIVE-CONT-${bootstrapCount}` }),
+              dispatched: true,
+            }
+          }
+          pollStep += 1
+          if (pollStep === 1) {
+            return okJson({
+              continuationContents: {
+                liveChatContinuation: {
+                  continuations: [{ timedContinuationData: { continuation: 'STALE-CONT', timeoutMs: 10 } }],
+                  actions: [{
+                    addChatItemAction: {
+                      item: {
+                        liveChatTextMessageRenderer: {
+                          id: 'before-400',
+                          authorName: { simpleText: 'ViewerA' },
+                          message: { runs: [{ text: 'before expiry' }] },
+                        },
+                      },
+                    },
+                  }],
+                },
+              },
+            })
+          }
+          if (pollStep === 2) {
+            // Expired continuation triggers 400 -> reconnecting -> watch-page re-bootstrap!
+            return okJson({ error: 'invalid continuation' }, req.url, 400)
+          }
+          // Poll 3 succeeds with fresh continuation from re-bootstrap, then ends.
+          const body = JSON.parse(String(req.body ?? '{}')) as { continuation?: string }
+          expect(body.continuation).toBe('LIVE-CONT-2')
+          return okJson({
+            continuationContents: {
+              liveChatContinuation: {
+                continuations: [],
+                actions: [{
+                  addChatItemAction: {
+                    item: {
+                      liveChatTextMessageRenderer: {
+                        id: 'after-rebootstrap',
+                        authorName: { simpleText: 'ViewerB' },
+                        message: { runs: [{ text: 'resumed cleanly' }] },
+                      },
+                    },
+                  },
+                }],
+              },
+            },
+          })
+        },
+      },
+    })
+
+    manager.openSession(
+      { sessionId: 'sess-rebootstrap', platform: 'youtube', room: 'abcdefghijk' },
+      {
+        message: (msg) => messages.push(msg as unknown as PluginYouTubeChatMessage),
+        observedMessage: () => {},
+        signal: () => {},
+        state: (state) => states.push(state),
+      },
+    )
+
+    await vi.waitFor(() => expect(states.at(-1)).toBe('closed'))
+    expect(bootstrapCount).toBe(2)
+    expect(states).toEqual(['connecting', 'connected', 'reconnecting', 'connected', 'closed'])
+    expect(messages.map(m => m.id)).toEqual(['before-400', 'after-rebootstrap'])
+    expect(manager.activeSessionCount()).toBe(0)
+  })
 })
 
 describe('Ported Data API v3 YouTubeChatReplay & readYouTubeLiveChat', () => {

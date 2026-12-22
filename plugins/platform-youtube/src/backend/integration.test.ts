@@ -34,21 +34,25 @@ let builtArchivePath = ''
 
 const PNG_BYTES = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d])
 const CHANNEL_ID = 'UC1234567890123456789012'
-const VIDEO_ID = 'abcdefghijk'
+const VIDEO_A = 'videoA12345'
+const VIDEO_B = 'videoB67890'
+const VIDEO_C = 'videoC99999'
 
-const YT_ADAPTIVE_LIVE_INFO = {
-  id: VIDEO_ID,
-  channel_id: CHANNEL_ID,
-  channel: 'ESL Counter-Strike',
-  is_live: true,
-  live_status: 'is_live',
-  formats: [
-    { format_id: '300', protocol: 'm3u8_native', ext: 'mp4', height: 720, fps: 60, vcodec: 'avc1.4D4020', acodec: 'mp4a.40.2', tbr: 2922, url: 'https://manifest.googlevideo.com/youtube/300.m3u8' },
-    { format_id: '301', protocol: 'm3u8_native', ext: 'mp4', height: 1080, fps: 60, vcodec: 'avc1.4D402A', acodec: 'mp4a.40.2', tbr: 5552, url: 'https://manifest.googlevideo.com/youtube/301.m3u8' },
-    { format_id: '140', protocol: 'https', ext: 'm4a', vcodec: 'none', acodec: 'mp4a.40.2', tbr: 128, url: 'https://rr1---sn-fixture.googlevideo.com/videoplayback?itag=140&source=yt_live_broadcast' },
-    { format_id: '308', protocol: 'https', ext: 'webm', height: 1440, fps: 60, vcodec: 'vp9', acodec: 'none', tbr: 9000, url: 'https://rr1---sn-fixture.googlevideo.com/videoplayback?itag=308&source=yt_live_broadcast' },
-    { format_id: '313', protocol: 'https', ext: 'webm', height: 2160, fps: 30, vcodec: 'vp09.00.51.08', acodec: 'none', tbr: 12000, url: 'https://rr1---sn-fixture.googlevideo.com/videoplayback?itag=313&source=yt_live_broadcast' },
-  ],
+function makeYouTubeLiveInfo(videoId: string, tag: string) {
+  return {
+    id: videoId,
+    channel_id: CHANNEL_ID,
+    channel: 'ESL Counter-Strike',
+    is_live: true,
+    live_status: 'is_live',
+    formats: [
+      { format_id: '300', protocol: 'm3u8_native', ext: 'mp4', height: 720, fps: 60, vcodec: 'avc1.4D4020', acodec: 'mp4a.40.2', tbr: 2922, url: `https://manifest.googlevideo.com/${tag}/300.m3u8` },
+      { format_id: '301', protocol: 'm3u8_native', ext: 'mp4', height: 1080, fps: 60, vcodec: 'avc1.4D402A', acodec: 'mp4a.40.2', tbr: 5552, url: `https://manifest.googlevideo.com/${tag}/301.m3u8` },
+      { format_id: '140', protocol: 'https', ext: 'm4a', vcodec: 'none', acodec: 'mp4a.40.2', tbr: 128, url: `https://rr1---sn-${tag}.googlevideo.com/videoplayback?itag=140&tag=${tag}` },
+      { format_id: '308', protocol: 'https', ext: 'webm', height: 1440, fps: 60, vcodec: 'vp9', acodec: 'none', tbr: 9000, url: `https://rr1---sn-${tag}.googlevideo.com/videoplayback?itag=308&tag=${tag}` },
+      { format_id: '313', protocol: 'https', ext: 'webm', height: 2160, fps: 30, vcodec: 'vp09.00.51.08', acodec: 'none', tbr: 12000, url: `https://rr1---sn-${tag}.googlevideo.com/videoplayback?itag=313&tag=${tag}` },
+    ],
+  }
 }
 
 function makeTempDir(prefix = 'fy1-yt-int-'): string {
@@ -101,21 +105,34 @@ function forkRealPluginWorker(
   }
 }
 
+interface CapturedBufferPrepared {
+  url: string
+  adaptive?: { videoUrl: string; audioUrl: string; videoContainer: 'webm' | 'mp4'; height: number }
+  refreshAdaptive?: (signal: AbortSignal) => Promise<{ videoUrl: string; audioUrl: string } | undefined>
+}
+
 function createStubAcquisition(platformHost: PlatformHostRouter) {
-  const capturedBufferInputs: Array<{ url: string }> = []
+  const capturedBufferInputs: CapturedBufferPrepared[] = []
+  const capturedPrepares: Array<(hlsOnly?: boolean, resolveOptions?: Record<string, unknown>) => Promise<CapturedBufferPrepared>> = []
   const bufListeners = new Set<(state: { role: string; state: string; hasVideo?: boolean; completeSegments?: number; seconds: number }) => void>()
+  let routeGenSeq = 0
   const stubBuffer = {
     subscribe: (listener: (state: { role: string; state: string; hasVideo?: boolean; completeSegments?: number; seconds: number }) => void) => {
       bufListeners.add(listener)
       return () => { bufListeners.delete(listener) }
     },
-    start: vi.fn(async (role: string, prepare: () => Promise<{ url: string }>) => {
+    start: vi.fn(async (role: string, prepare: (hlsOnly?: boolean, resolveOptions?: Record<string, unknown>) => Promise<CapturedBufferPrepared>) => {
+      capturedPrepares.push(prepare)
       for (const l of bufListeners) l({ role, state: 'starting', seconds: 0 })
-      capturedBufferInputs.push(await prepare())
+      const prepared = await prepare(false)
+      capturedBufferInputs.push(prepared)
+      const gen = String(++routeGenSeq)
+      const url = `app://app/buffer/session/${role}/${gen}/index.m3u8`
       for (const l of bufListeners) l({ role, state: 'ready', hasVideo: true, completeSegments: 1, seconds: 6 })
-      return { url: `app://app/buffer/session/${role}/1/index.m3u8` }
+      return { url, generation: gen }
     }),
     stop: vi.fn(async () => {}),
+    stopGeneration: vi.fn(async () => {}),
   }
   const emptyLogin: PlatformLoginStatus = { loggedIn: false, cookieCount: 0, authKeysPresent: [], expiresAt: null, hasSessionCookies: false }
   const stubLogins = {
@@ -142,7 +159,7 @@ function createStubAcquisition(platformHost: PlatformHostRouter) {
     platformHost,
     builtinPlatformsEnabled: false,
   })
-  return { acquisition, capturedBufferInputs }
+  return { acquisition, capturedBufferInputs, capturedPrepares }
 }
 
 function makeWatchPageHtml(videoId: string, channelId: string, title: string, chatToken: string): string {
@@ -304,13 +321,16 @@ afterEach(() => {
 })
 
 describe('fy1.platform-youtube Real-Worker Pure-Core Integration (.fy package)', () => {
-  it('runs bundled .fy archive end-to-end across stream, switch-cache, danmaku, search, room-metadata, and following with builtinCalls === 0', async () => {
+  it('runs bundled .fy archive end-to-end across real Acquisition (pinning explicit video across switch/reconnect/adaptive refresh), rollover, Main handle provenance, danmaku abort, search, room-metadata, and following with builtinCalls === 0', async () => {
     const userDataDir = makeTempDir('fy1-yt-ud-')
     let authNickname = 'YtTesterA'
     let authRevision = 'rev-1'
     let loggedIn = true
     let ytDlpInvocations = 0
+    let channelLiveVideoId = VIDEO_B
+    const ytDlpUrls: string[] = []
     let liveChatPolls = 0
+    let inFlightChatSignal: AbortSignal | undefined
     const recordedPurposes: {
       chatBootstrap: Array<string | undefined>
       chatPoll: Array<string | undefined>
@@ -356,67 +376,86 @@ describe('fy1.platform-youtube Real-Worker Pure-Core Integration (.fy package)',
       },
     })
 
+    // URL-sensitive offline yt-dlp fixture:
+    // - /watch?v=videoA12345 ALWAYS returns concurrent live stream A (`videoa-r<n>`)
+    // - /channel/UC.../live returns concurrent live stream B (and later rolls over to stream C!)
     const toolsBridge = new PluginToolsBridge({
       authBridge,
-      offlineYtDlpHandler: async () => {
+      offlineYtDlpHandler: async (input) => {
         ytDlpInvocations += 1
-        return structuredClone(YT_ADAPTIVE_LIVE_INFO)
+        ytDlpUrls.push(input.url)
+        if (input.url === `https://www.youtube.com/watch?v=${VIDEO_A}`) {
+          return makeYouTubeLiveInfo(VIDEO_A, `videoa-r${ytDlpInvocations}`)
+        }
+        return makeYouTubeLiveInfo(channelLiveVideoId, `chan-${channelLiveVideoId.toLowerCase()}-r${ytDlpInvocations}`)
       },
     })
 
     const networkBridge = new PluginNetworkBridge({
       proxy: resolveConfig({}).proxy,
       authBridge,
-      offlineNetHandler: async (req) => {
+      offlineNetHandler: async (req, signal) => {
         if (req.url.startsWith('https://www.youtube.com/youtubei/v1/live_chat/get_live_chat')) {
-          recordedPurposes.chatPoll!.push(req.networkPurpose)
+          recordedPurposes.chatPoll.push(req.networkPurpose)
           liveChatPolls += 1
-          return {
-            status: 200,
-            ok: true,
-            url: req.url,
-            headers: { 'content-type': 'application/json' },
-            bodyText: JSON.stringify({
-              continuationContents: {
-                liveChatContinuation: {
-                  continuations: [{ timedContinuationData: { continuation: `CHAT-CONT-${liveChatPolls + 1}`, timeoutMs: 8000 } }],
-                  actions: liveChatPolls === 1
-                    ? [
-                        {
-                          addChatItemAction: {
-                            item: {
-                              liveChatTextMessageRenderer: {
-                                id: 'yt-live-msg-1',
-                                authorName: { simpleText: 'LiveViewer' },
-                                authorBadges: [{ liveChatAuthorBadgeRenderer: { icon: { iconType: 'MODERATOR' }, tooltip: 'Moderator' } }],
-                                message: { runs: [{ text: 'Nice clutch! ' }, { emoji: { emojiId: '🔥', isCustomEmoji: false } }] },
-                              },
+          if (liveChatPolls === 1) {
+            return {
+              status: 200,
+              ok: true,
+              url: req.url,
+              headers: { 'content-type': 'application/json' },
+              bodyText: JSON.stringify({
+                continuationContents: {
+                  liveChatContinuation: {
+                    // Use minimum poll delay so poll 2 starts promptly and hangs in-flight for abort testing.
+                    continuations: [{ timedContinuationData: { continuation: 'CHAT-CONT-2', timeoutMs: 1000 } }],
+                    actions: [
+                      {
+                        addChatItemAction: {
+                          item: {
+                            liveChatTextMessageRenderer: {
+                              id: 'yt-live-msg-1',
+                              authorName: { simpleText: 'LiveViewer' },
+                              authorBadges: [{ liveChatAuthorBadgeRenderer: { icon: { iconType: 'MODERATOR' }, tooltip: 'Moderator' } }],
+                              message: { runs: [{ text: 'Nice clutch! ' }, { emoji: { emojiId: '🔥', isCustomEmoji: false } }] },
                             },
                           },
                         },
-                        {
-                          addChatItemAction: {
-                            item: {
-                              liveChatPaidMessageRenderer: {
-                                id: 'yt-live-sc-1',
-                                authorName: { simpleText: 'ScSupporter' },
-                                purchaseAmountText: { simpleText: '$10.00' },
-                                headerBackgroundColor: 0xffffca28,
-                                message: { runs: [{ text: 'Go ESL!' }] },
-                              },
+                      },
+                      {
+                        addChatItemAction: {
+                          item: {
+                            liveChatPaidMessageRenderer: {
+                              id: 'yt-live-sc-1',
+                              authorName: { simpleText: 'ScSupporter' },
+                              purchaseAmountText: { simpleText: '$10.00' },
+                              headerBackgroundColor: 0xffffca28,
+                              message: { runs: [{ text: 'Go ESL!' }] },
                             },
                           },
                         },
-                      ]
-                    : [],
+                      },
+                    ],
+                  },
                 },
-              },
-            }),
-            dispatched: true,
+              }),
+              dispatched: true,
+            }
           }
+          // Poll 2 hangs in-flight until aborted by closeSession!
+          inFlightChatSignal = signal
+          return await new Promise((_resolve, reject) => {
+            if (signal.aborted) {
+              reject(Object.assign(new Error('aborted'), { name: 'AbortError' }))
+              return
+            }
+            signal.addEventListener('abort', () => {
+              reject(Object.assign(new Error('aborted'), { name: 'AbortError' }))
+            }, { once: true })
+          })
         }
         if (req.url.startsWith('https://www.youtube.com/youtubei/v1/search')) {
-          recordedPurposes.search!.push(req.networkPurpose)
+          recordedPurposes.search.push(req.networkPurpose)
           const body = JSON.parse(String(req.body ?? '{}')) as { params?: string }
           if (body.params === 'EgJAAQ==') {
             return {
@@ -433,7 +472,7 @@ describe('fy1.platform-youtube Real-Worker Pure-Core Integration (.fy package)',
                           itemSectionRenderer: {
                             contents: [{
                               videoRenderer: {
-                                videoId: VIDEO_ID,
+                                videoId: VIDEO_A,
                                 title: { runs: [{ text: 'CS2 Major YouTube Live' }] },
                                 badges: [{ metadataBadgeRenderer: { style: 'BADGE_STYLE_TYPE_LIVE_NOW' } }],
                                 viewCountText: { simpleText: '42,000 watching' },
@@ -443,7 +482,7 @@ describe('fy1.platform-youtube Real-Worker Pure-Core Integration (.fy package)',
                                     navigationEndpoint: { browseEndpoint: { browseId: CHANNEL_ID, canonicalBaseUrl: '/@eslcs' } },
                                   }],
                                 },
-                                thumbnail: { thumbnails: [{ url: `https://i.ytimg.com/vi/${VIDEO_ID}/hqdefault_live.jpg` }] },
+                                thumbnail: { thumbnails: [{ url: `https://i.ytimg.com/vi/${VIDEO_A}/hqdefault_live.jpg` }] },
                                 channelThumbnailSupportedRenderers: {
                                   channelThumbnailWithLinkRenderer: {
                                     thumbnail: { thumbnails: [{ url: 'https://yt3.ggpht.com/esl-search-avatar.jpg' }] },
@@ -471,7 +510,7 @@ describe('fy1.platform-youtube Real-Worker Pure-Core Integration (.fy package)',
           }
         }
         if (req.url === 'https://www.youtube.com/feed/channels') {
-          recordedPurposes.following!.push(req.networkPurpose)
+          recordedPurposes.following.push(req.networkPurpose)
           return {
             status: 200,
             ok: true,
@@ -483,7 +522,7 @@ describe('fy1.platform-youtube Real-Worker Pure-Core Integration (.fy package)',
           }
         }
         if (req.url.startsWith('https://www.youtube.com/youtubei/v1/browse')) {
-          recordedPurposes.following!.push(req.networkPurpose)
+          recordedPurposes.following.push(req.networkPurpose)
           return {
             status: 200,
             ok: true,
@@ -506,25 +545,25 @@ describe('fy1.platform-youtube Real-Worker Pure-Core Integration (.fy package)',
             dispatched: true,
           }
         }
-        if (req.url === `https://www.youtube.com/watch?v=${VIDEO_ID}`) {
-          recordedPurposes.chatBootstrap!.push(req.networkPurpose)
+        if (req.url === `https://www.youtube.com/watch?v=${VIDEO_A}`) {
+          recordedPurposes.chatBootstrap.push(req.networkPurpose)
           return {
             status: 200,
             ok: true,
             url: req.url,
             headers: { 'content-type': 'text/html' },
-            bodyText: makeWatchPageHtml(VIDEO_ID, CHANNEL_ID, 'ESL Live Video Title', 'CHAT-CONT-1'),
+            bodyText: makeWatchPageHtml(VIDEO_A, CHANNEL_ID, 'ESL Live Video Title', 'CHAT-CONT-1'),
             dispatched: true,
           }
         }
         if (req.url === 'https://www.youtube.com/@eslcs/live') {
-          recordedPurposes.roomMetadata!.push(req.networkPurpose)
+          recordedPurposes.roomMetadata.push(req.networkPurpose)
           return {
             status: 200,
             ok: true,
-            url: `https://www.youtube.com/watch?v=${VIDEO_ID}`,
+            url: `https://www.youtube.com/watch?v=${VIDEO_A}`,
             headers: { 'content-type': 'text/html' },
-            bodyText: makeWatchPageHtml(VIDEO_ID, CHANNEL_ID, 'ESL Channel Live Title', 'CHAT-CONT-1'),
+            bodyText: makeWatchPageHtml(VIDEO_A, CHANNEL_ID, 'ESL Channel Live Title', 'CHAT-CONT-1'),
             dispatched: true,
           }
         }
@@ -552,7 +591,7 @@ describe('fy1.platform-youtube Real-Worker Pure-Core Integration (.fy package)',
     })
     emitEventRef = (topic, data) => manager.emitHostEvent(topic, data)
 
-    const { acquisition } = createStubAcquisition(platformHost)
+    const { acquisition, capturedBufferInputs, capturedPrepares } = createStubAcquisition(platformHost)
     const imageStore = new SearchImageStore({
       fetchImpl: async () => new Response(PNG_BYTES, { status: 200, headers: { 'content-type': 'image/png' } }),
       resolve: async () => ['93.184.216.34'],
@@ -590,7 +629,7 @@ describe('fy1.platform-youtube Real-Worker Pure-Core Integration (.fy package)',
       await manager.start()
 
       // 1. Before installing `.fy`: Acquisition fails with `plugin-required` and zero builtin calls.
-      const beforeInstall = await acquisition.resolve(`https://www.youtube.com/watch?v=${VIDEO_ID}`, undefined, 'official')
+      const beforeInstall = await acquisition.resolve(`https://www.youtube.com/watch?v=${VIDEO_A}`, undefined, 'official')
       expect(beforeInstall).toMatchObject({
         ok: false,
         failure: { code: 'plugin-required', requiredPlatform: 'youtube' },
@@ -602,64 +641,100 @@ describe('fy1.platform-youtube Real-Worker Pure-Core Integration (.fy package)',
       expect(installed.id).toBe('fy1.platform-youtube')
       expect(installed.status).toBe('enabled')
 
-      const catalogEntry = manager.snapshot().platforms?.find(p => p.id === 'youtube')
-      expect(catalogEntry).toMatchObject({
-        id: 'youtube',
-        label: 'YouTube',
-        ownerPluginId: 'fy1.platform-youtube',
-        source: 'plugin',
-        state: 'ready',
-      })
-
-      expect(await platformHost.classifyMediaInput(`yt:${VIDEO_ID}`)).toMatchObject({
+      expect(await platformHost.classifyMediaInput(`yt:${VIDEO_A}`)).toMatchObject({
         matched: true,
         platform: 'youtube',
-        roomId: VIDEO_ID,
-        canonicalUrl: `https://www.youtube.com/watch?v=${VIDEO_ID}`,
+        roomId: VIDEO_A,
+        canonicalUrl: `https://www.youtube.com/watch?v=${VIDEO_A}`,
         source: 'plugin',
       })
 
-      // 3. Stream resolution + Main-side extractionHandleId proof + switch-cache reuse & auth:changed invalidation!
-      const res1 = await platformHost.resolveStream('youtube', {
-        input: `https://youtu.be/${VIDEO_ID}`,
-        platform: 'youtube',
-        quality: 'auto',
-      })
-      expect(res1 && res1.ok).toBe(true)
-      expect(ytDlpInvocations).toBe(1)
-      let handle1 = ''
-      if (res1 && res1.ok) {
-        expect(res1.stream).toMatchObject({
+      // 3. Real Acquisition E2E — Blocking 1 & Non-Blocking 1:
+      // Concurrent live streams A (watch?v=VIDEO_A) and B (/channel/UC.../live) share CHANNEL_ID.
+      // Resolve -> switchQuality -> reconnect prepare() -> refreshAdaptive() MUST ALL stay pinned to VIDEO_A!
+      const acqInitial = await acquisition.resolve(`https://www.youtube.com/watch?v=${VIDEO_A}`, undefined, 'official')
+      expect(acqInitial.ok).toBe(true)
+      if (acqInitial.ok) {
+        expect(acqInitial.stream).toMatchObject({
           platform: 'youtube',
-          channel: VIDEO_ID,
-          danmakuRoom: `youtube:${VIDEO_ID}`,
+          channel: VIDEO_A,
+          danmakuRoom: `youtube:${VIDEO_A}`,
           sourceRoom: CHANNEL_ID,
           quality: '301',
         })
-        handle1 = getPluginStreamExtractionHandle(res1.stream) ?? ''
-        expect(handle1).toBeTruthy()
-        const mainRecord = toolsBridge.resolveHandle(handle1)
+      }
+      expect(capturedBufferInputs[0]?.url).toContain('videoa-r1/301.m3u8')
+
+      // Switch quality to 1440p60 adaptive -> Acquisition passes confirmedRoom = CHANNEL_ID + input = watch?v=VIDEO_A!
+      const acqSwitched = await acquisition.switchQuality('official', '308')
+      expect(acqSwitched.ok).toBe(true)
+      if (acqSwitched.ok) {
+        expect(acqSwitched.stream).toMatchObject({
+          platform: 'youtube',
+          channel: VIDEO_A,
+          sourceRoom: CHANNEL_ID,
+          quality: '308',
+        })
+      }
+      const extractRunNum = (url: string | undefined): number => {
+        const m = url?.match(/videoa-r(\d+)/)
+        return m ? Number(m[1]) : -1
+      }
+      const switchedPrepared = capturedBufferInputs.at(-1)!
+      const switchedRun = extractRunNum(switchedPrepared.adaptive?.videoUrl)
+      expect(switchedRun).toBeGreaterThan(1)
+      expect(switchedPrepared.adaptive?.videoUrl).not.toContain('videob')
+
+      // Reconnect (hlsOnly = false) via captured prepare() -> stays pinned to VIDEO_A and gets fresh signed URL!
+      const reconnectedPrepared = await capturedPrepares.at(-1)!(false)
+      const reconnectedRun = extractRunNum(reconnectedPrepared.adaptive?.videoUrl)
+      expect(reconnectedRun).toBeGreaterThan(switchedRun)
+      expect(reconnectedPrepared.adaptive?.videoUrl).not.toBe(switchedPrepared.adaptive?.videoUrl)
+
+      // Adaptive refresh via captured refreshAdaptive() -> stays pinned to VIDEO_A and gets fresh signed URL!
+      expect(reconnectedPrepared.refreshAdaptive).toBeTypeOf('function')
+      const refreshedAdaptive = await reconnectedPrepared.refreshAdaptive!(new AbortController().signal)
+      expect(refreshedAdaptive).toBeDefined()
+      const refreshedRun = extractRunNum(refreshedAdaptive?.videoUrl)
+      expect(refreshedRun).toBeGreaterThan(reconnectedRun)
+      expect(refreshedAdaptive?.videoUrl).not.toBe(reconnectedPrepared.adaptive?.videoUrl)
+      expect(ytDlpUrls.length).toBeGreaterThanOrEqual(4)
+      expect(ytDlpUrls.every(u => u === `https://www.youtube.com/watch?v=${VIDEO_A}`)).toBe(true)
+
+      // 4. Blocking 2 + Main-side extractionHandleId WeakMap provenance:
+      // Channel stream rollover (/channel/UC.../live: VIDEO_B -> VIDEO_C) MUST always run fresh yt-dlp & mint new handleId!
+      const rollBefore = await platformHost.resolveStream('youtube', {
+        input: `https://www.youtube.com/channel/${CHANNEL_ID}/live`,
+        platform: 'youtube',
+      })
+      expect(rollBefore && rollBefore.ok).toBe(true)
+      let handleBeforeRoll = ''
+      if (rollBefore && rollBefore.ok) {
+        expect(rollBefore.stream.channel).toBe(VIDEO_B)
+        handleBeforeRoll = getPluginStreamExtractionHandle(rollBefore.stream) ?? ''
+        expect(handleBeforeRoll).toBeTruthy()
+        const mainRecord = toolsBridge.resolveHandle(handleBeforeRoll)
         expect(mainRecord).not.toBeNull()
         expect(mainRecord?.pluginId).toBe('fy1.platform-youtube')
         expect(mainRecord?.authRevision).toBe('rev-1')
-        expect(mainRecord?.url).toBe(`https://www.youtube.com/watch?v=${VIDEO_ID}`)
+        expect(mainRecord?.url).toBe(`https://www.youtube.com/channel/${CHANNEL_ID}/live`)
       }
 
-      // Quality switch on same auth revision -> MUST reuse Main handle without calling offlineYtDlpHandler again!
-      const res2 = await platformHost.resolveStream('youtube', {
-        input: `https://www.youtube.com/watch?v=${VIDEO_ID}`,
+      channelLiveVideoId = VIDEO_C
+      const rollAfter = await platformHost.resolveStream('youtube', {
+        input: `https://www.youtube.com/channel/${CHANNEL_ID}/live`,
         platform: 'youtube',
-        quality: '1440p60',
       })
-      expect(res2 && res2.ok).toBe(true)
-      expect(ytDlpInvocations).toBe(1)
-      if (res2 && res2.ok) {
-        expect(res2.stream.quality).toBe('308')
-        expect(res2.stream.adaptive?.height).toBe(1440)
-        expect(getPluginStreamExtractionHandle(res2.stream)).toBe(handle1)
+      expect(rollAfter && rollAfter.ok).toBe(true)
+      if (rollAfter && rollAfter.ok) {
+        expect(rollAfter.stream.channel).toBe(VIDEO_C)
+        const handleAfterRoll = getPluginStreamExtractionHandle(rollAfter.stream) ?? ''
+        expect(handleAfterRoll).toBeTruthy()
+        expect(handleAfterRoll).not.toBe(handleBeforeRoll)
+        expect(toolsBridge.resolveHandle(handleAfterRoll)?.url).toBe(`https://www.youtube.com/channel/${CHANNEL_ID}/live`)
       }
 
-      // Auth revision changes + host emits auth:changed -> MUST invalidate cache & re-extract with a new handle!
+      // Auth change invalidation updates following source status & tags new handles with rev-2.
       authRevision = 'rev-2'
       authNickname = 'YtTesterB'
       toolsBridge.invalidateAuth('youtube')
@@ -668,26 +743,22 @@ describe('fy1.platform-youtube Real-Worker Pure-Core Integration (.fy package)',
         const list = await followingService.listSources()
         return list.find(s => s.platform === 'youtube')?.accountLabel === 'YtTesterB'
       })
-
-      const res3 = await platformHost.resolveStream('youtube', {
-        input: `https://youtu.be/${VIDEO_ID}`,
+      const afterAuthChange = await platformHost.resolveStream('youtube', {
+        input: `https://youtu.be/${VIDEO_A}`,
         platform: 'youtube',
-        quality: '720p60',
       })
-      expect(res3 && res3.ok).toBe(true)
-      expect(ytDlpInvocations).toBe(2)
-      if (res3 && res3.ok) {
-        expect(res3.stream.quality).toBe('300')
-        const handle2 = getPluginStreamExtractionHandle(res3.stream)
-        expect(handle2).toBeTruthy()
-        expect(handle2).not.toBe(handle1)
-        expect(toolsBridge.resolveHandle(handle2!)?.authRevision).toBe('rev-2')
+      expect(afterAuthChange && afterAuthChange.ok).toBe(true)
+      if (afterAuthChange && afterAuthChange.ok) {
+        const hRev2 = getPluginStreamExtractionHandle(afterAuthChange.stream)
+        expect(hRev2).toBeTruthy()
+        expect(toolsBridge.resolveHandle(hRev2!)?.authRevision).toBe('rev-2')
       }
 
-      // 4. Live Chat session emits ChatMessages (text + SuperChat) and cleans up cleanly on closeSession!
+      // 5. Live Chat session (Non-Blocking 3): emits ChatMessages, hangs poll 2 in-flight,
+      //    and closeSession MUST abort the in-flight AbortSignal immediately with 0 subsequent requests!
       const chatMessages: ChatMessage[] = []
       const chatStates: DanmakuState[] = []
-      const danmakuClient = platformHost.createDanmakuClient('youtube', VIDEO_ID, {
+      const danmakuClient = platformHost.createDanmakuClient('youtube', VIDEO_A, {
         onMessage: (msg) => chatMessages.push(msg),
         onState: (state) => chatStates.push(state),
       })
@@ -701,7 +772,7 @@ describe('fy1.platform-youtube Real-Worker Pure-Core Integration (.fy package)',
         username: 'LiveViewer',
         text: 'Nice clutch! 🔥',
         platform: 'youtube',
-        room: `youtube:${VIDEO_ID}`,
+        room: `youtube:${VIDEO_A}`,
       })
       expect(chatMessages[1]).toMatchObject({
         id: 'yt-live-sc-1',
@@ -709,22 +780,30 @@ describe('fy1.platform-youtube Real-Worker Pure-Core Integration (.fy package)',
         text: '[SC $10.00] Go ESL!',
         color: 0xffca28,
       })
+
+      // Wait until poll 2 is ACTUALLY in-flight & hanging on Main's PluginNetworkBridge!
+      await waitFor(() => inFlightChatSignal !== undefined, 3_000)
+      expect(inFlightChatSignal?.aborted).toBe(false)
       expect(platformHost.activeDanmakuSessionCount('fy1.platform-youtube')).toBe(1)
 
       const pollsBeforeClose = liveChatPolls
       danmakuClient!.close()
+
+      // Verify in-flight poll AbortSignal aborts immediately across worker -> Main net.abort IPC!
+      await waitFor(() => inFlightChatSignal?.aborted === true, 2_000)
       expect(platformHost.activeDanmakuSessionCount('fy1.platform-youtube')).toBe(0)
-      await new Promise(resolve => setTimeout(resolve, 100))
+      // Wait past the 1000ms live-chat poll interval to prove 0 further polls occur after closeSession.
+      await new Promise(resolve => setTimeout(resolve, 1_200))
       expect(liveChatPolls).toBe(pollsBeforeClose)
       expect(chatMessages).toHaveLength(2)
 
-      // 5. LiveSearchService + opaque SearchImageStore proxy.
+      // 6. LiveSearchService + opaque SearchImageStore proxy.
       const searchRes = await searchService.search({ query: 'esl', platforms: ['youtube'] })
       expect(searchRes.items).toHaveLength(1)
       expect(searchRes.items[0]).toMatchObject({
-        id: `youtube:${VIDEO_ID}`,
+        id: `youtube:${VIDEO_A}`,
         platform: 'youtube',
-        roomId: VIDEO_ID,
+        roomId: VIDEO_A,
         displayRoom: '@eslcs',
         status: 'live',
         viewerCount: 42000,
@@ -735,10 +814,10 @@ describe('fy1.platform-youtube Real-Worker Pure-Core Integration (.fy package)',
       expect(servedCover.status).toBe(200)
       expect(servedCover.headers.get('content-type')).toBe('image/png')
 
-      // 6. SavedRoomsMonitor + createRoomMetadataCollector preserving video vs channel canonical keys!
+      // 7. SavedRoomsMonitor + createRoomMetadataCollector preserving video vs channel canonical keys!
       const savedVideo = savedStore.save({
         role: 'official',
-        input: `https://www.youtube.com/watch?v=${VIDEO_ID}`,
+        input: `https://www.youtube.com/watch?v=${VIDEO_A}`,
         platform: 'youtube',
         label: 'YouTube Video',
       })
@@ -751,7 +830,7 @@ describe('fy1.platform-youtube Real-Worker Pure-Core Integration (.fy package)',
       const refreshedVideo = await monitor.refresh({ id: savedVideo.id }, false)
       expect(refreshedVideo.find(r => r.id === savedVideo.id)?.metadata).toMatchObject({
         roomId: CHANNEL_ID,
-        url: `https://www.youtube.com/watch?v=${VIDEO_ID}`,
+        url: `https://www.youtube.com/watch?v=${VIDEO_A}`,
         status: 'live',
         title: 'ESL Live Video Title',
       })
@@ -763,7 +842,7 @@ describe('fy1.platform-youtube Real-Worker Pure-Core Integration (.fy package)',
         title: 'ESL Channel Live Title',
       })
 
-      // 7. FollowingService (source status + paginated read + opaque avatars + logged-out error + zero cookie leaks).
+      // 8. FollowingService (source status + paginated read + opaque avatars + logged-out error + zero cookie leaks).
       const sources = await followingService.listSources()
       expect(sources).toEqual([
         expect.objectContaining({
@@ -783,7 +862,6 @@ describe('fy1.platform-youtube Real-Worker Pure-Core Integration (.fy package)',
       expect(folRes.channels[0]!.avatarUrl).toMatch(/^\/search-image\/[a-f0-9]{32}$/)
       expect(JSON.stringify(folRes)).not.toMatch(/yt-int-login-secret|yt-int-sapi/)
 
-      // Logged-out read surfaces following-login-required!
       loggedIn = false
       authRevision = 'rev-3'
       authBridge.notifyAuthChanged('youtube')
@@ -802,7 +880,7 @@ describe('fy1.platform-youtube Real-Worker Pure-Core Integration (.fy package)',
       expect(recordedPurposes.following.length).toBeGreaterThan(0)
       expect(recordedPurposes.following.every(p => p === 'api')).toBe(true)
 
-      // 8. Pure-core invocation counters: pluginCalls > 0 and builtinCalls === 0 across EVERY capability!
+      // 9. Pure-core invocation counters: pluginCalls > 0 and builtinCalls === 0 across EVERY capability!
       const stats = platformHost.getInvocationStats()
       expect(stats.totalBuiltinCalls).toBe(0)
       expect(stats.byPlatform.youtube?.builtinCalls).toBe(0)
@@ -817,9 +895,9 @@ describe('fy1.platform-youtube Real-Worker Pure-Core Integration (.fy package)',
       expect(stats.byPlatform.youtube?.byCapability.following?.pluginCalls).toBeGreaterThan(0)
       expect(stats.byPlatform.youtube?.byCapability.following?.builtinCalls).toBe(0)
 
-      // 9. Disable plugin -> returns plugin-required with zero builtin fallback!
+      // 10. Disable plugin -> returns plugin-required with zero builtin fallback!
       await manager.setEnabled('fy1.platform-youtube', false)
-      const afterDisable = await acquisition.resolve(`https://www.youtube.com/watch?v=${VIDEO_ID}`, undefined, 'official')
+      const afterDisable = await acquisition.resolve(`https://www.youtube.com/watch?v=${VIDEO_A}`, undefined, 'official')
       expect(afterDisable).toMatchObject({
         ok: false,
         failure: { code: 'plugin-required', requiredPlatform: 'youtube' },

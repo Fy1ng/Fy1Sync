@@ -385,6 +385,7 @@ export class YouTubeChatSessionManager {
     const maxRetries = this.deps.maxRetries ?? MAX_INNERTUBE_RETRIES
     const seenIds = new Set<string>()
     let connected = false
+    let inReconnectingState = false
 
     const rememberId = (id: string): boolean => {
       if (seenIds.has(id)) return false
@@ -439,6 +440,7 @@ export class YouTubeChatSessionManager {
           return
         }
         retries++
+        inReconnectingState = true
         emit.state('reconnecting', bootRes.detail)
         if (!await pause(Math.min(2_000 * 2 ** (retries - 1), MAX_POLL_INTERVAL_MS))) return
       } catch {
@@ -448,6 +450,7 @@ export class YouTubeChatSessionManager {
           return
         }
         retries++
+        inReconnectingState = true
         emit.state('reconnecting', '正在重新连接 YouTube 直播聊天…')
         if (!await pause(Math.min(2_000 * 2 ** (retries - 1), MAX_POLL_INTERVAL_MS))) return
       }
@@ -458,6 +461,7 @@ export class YouTubeChatSessionManager {
     // Emit any initial actions present on popout bootstrap immediately.
     if (bootstrap.initialActions && bootstrap.initialActions.length > 0) {
       connected = true
+      inReconnectingState = false
       emit.state('connected')
       if (dispatchActions(bootstrap.initialActions)) {
         this.finishSession(session, emit, 'closed', '这场 YouTube 直播聊天已结束')
@@ -504,6 +508,7 @@ export class YouTubeChatSessionManager {
           return
         }
         retries++
+        inReconnectingState = true
         emit.state('reconnecting', 'YouTube 直播聊天网络波动，正在重试…')
         if (!await pause(Math.min(2_000 * 2 ** (retries - 1), MAX_POLL_INTERVAL_MS))) return
         continue
@@ -520,6 +525,7 @@ export class YouTubeChatSessionManager {
         // Continuation token may have expired; re-bootstrap once before failing.
         if (!rebootstrapped) {
           rebootstrapped = true
+          inReconnectingState = true
           emit.state('reconnecting', '正在刷新 YouTube 直播聊天会话…')
           try {
             const refreshed = await this.bootstrapWatchPage(bootstrapUrl, explicitVideoId, signal)
@@ -546,6 +552,7 @@ export class YouTubeChatSessionManager {
           return
         }
         retries++
+        inReconnectingState = true
         const retryAfter = parseRetryAfterHeader(pollRes.headers, now()) ?? 0
         const delay = Math.min(Math.max(retryAfter, 2_000 * 2 ** (retries - 1)), MAX_POLL_INTERVAL_MS)
         emit.state('reconnecting', 'YouTube 直播聊天正在重试…')
@@ -562,16 +569,16 @@ export class YouTubeChatSessionManager {
           return
         }
         retries++
+        inReconnectingState = true
         emit.state('reconnecting', 'YouTube 直播聊天返回异常，正在重试…')
         if (!await pause(Math.min(2_000 * 2 ** (retries - 1), MAX_POLL_INTERVAL_MS))) return
         continue
       }
 
       const liveChatCont = asRecord(asRecord(payload.continuationContents).liveChatContinuation)
-      if (!connected) {
+      if (!connected || inReconnectingState) {
         connected = true
-        emit.state('connected')
-      } else if (retries > 0) {
+        inReconnectingState = false
         emit.state('connected')
       }
       retries = 0

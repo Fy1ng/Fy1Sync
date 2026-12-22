@@ -20,7 +20,7 @@ import {
 import { getYouTubeFollowingStatus, readYouTubeFollowing } from './followingProvider'
 import { collectYouTubeRoomMetadata } from './roomMetadata'
 import { searchYouTubeLive } from './searchProvider'
-import { resolveYouTubeStream, YouTubeSwitchCache } from './streamResolver'
+import { resolveYouTubeStream, YouTubeAuthGuard } from './streamResolver'
 import { matchYouTubeInput, resolveYouTubeRoom } from './urlParser'
 
 export { readYouTubeLiveChat, youtubeVideoTarget, YOUTUBE_CHAT_STATUS_TEXT, YOUTUBE_CHAT_WRITE_CAPABILITIES } from './chatClient'
@@ -35,12 +35,12 @@ interface CachedAuthStatus {
 
 let activeDisposers: Array<() => void> = []
 let activeChatSessions: YouTubeChatSessionManager | null = null
-let activeSwitchCache: YouTubeSwitchCache | null = null
+let activeAuthGuard: YouTubeAuthGuard | null = null
 let cachedAuthStatus: CachedAuthStatus | null = null
 
 function clearAuthScopedCaches(): void {
   cachedAuthStatus = null
-  activeSwitchCache?.invalidateAuth()
+  activeAuthGuard?.onAuthChanged()
 }
 
 function readAuthChangedPlatform(data: unknown): string | null {
@@ -52,15 +52,15 @@ function readAuthChangedPlatform(data: unknown): string | null {
 export function createYouTubePlatformProvider(
   ctx: PluginBackendContext,
   options?: {
-    readonly switchCache?: YouTubeSwitchCache
+    readonly authGuard?: YouTubeAuthGuard
     readonly chatSessions?: YouTubeChatSessionManager
   },
 ): {
   readonly provider: PluginPlatformProvider
-  readonly switchCache: YouTubeSwitchCache
+  readonly authGuard: YouTubeAuthGuard
   readonly chatSessions: YouTubeChatSessionManager
 } {
-  const switchCache = options?.switchCache ?? new YouTubeSwitchCache()
+  const authGuard = options?.authGuard ?? new YouTubeAuthGuard()
   const chatSessions = options?.chatSessions ?? new YouTubeChatSessionManager({ net: ctx.net })
 
   const getCachedOrFreshStatus = async (): Promise<PluginPlatformAuthStatus> => {
@@ -68,8 +68,11 @@ export function createYouTubePlatformProvider(
     if (cachedAuthStatus && now - cachedAuthStatus.fetchedAt < AUTH_STATUS_CACHE_TTL_MS) {
       return cachedAuthStatus.status
     }
+    const genBefore = authGuard.getAuthGeneration()
     const status = await ctx.auth!.getStatus(YOUTUBE_PLATFORM_ID)
-    cachedAuthStatus = { status, fetchedAt: now }
+    if (authGuard.getAuthGeneration() === genBefore && !status.busy) {
+      cachedAuthStatus = { status, fetchedAt: Date.now() }
+    }
     return status
   }
 
@@ -93,7 +96,7 @@ export function createYouTubePlatformProvider(
         {
           tools: ctx.tools,
           auth: ctx.auth,
-          switchCache,
+          authGuard,
         },
         signal,
       )
@@ -147,7 +150,7 @@ export function createYouTubePlatformProvider(
     },
   }
 
-  return { provider, switchCache, chatSessions }
+  return { provider, authGuard, chatSessions }
 }
 
 export function activate(ctx: PluginBackendContext): void {
@@ -156,8 +159,8 @@ export function activate(ctx: PluginBackendContext): void {
     throw new Error('当前宿主版本不支持 platform.v1 平台插件注册能力')
   }
 
-  const { provider, switchCache, chatSessions } = createYouTubePlatformProvider(ctx)
-  activeSwitchCache = switchCache
+  const { provider, authGuard, chatSessions } = createYouTubePlatformProvider(ctx)
+  activeAuthGuard = authGuard
   activeChatSessions = chatSessions
 
   const unsubAuth = ctx.onHostEvent('auth:changed', (data) => {
@@ -185,5 +188,5 @@ export function deactivate(): void {
   activeChatSessions?.closeAll()
   activeChatSessions = null
   clearAuthScopedCaches()
-  activeSwitchCache = null
+  activeAuthGuard = null
 }
