@@ -3,7 +3,9 @@ import { describe, expect, it } from 'vitest'
 import type {
   PluginNetRequest,
   PluginNetResponse,
+  PluginNetSocketAuthGuard,
   PluginNetSocketHandle,
+  PluginNetSocketSendWithAuthResult,
   PluginNetStreamHandle,
 } from '../../../../packages/plugin-sdk'
 import {
@@ -177,11 +179,32 @@ class FakeSocketHandle implements PluginNetSocketHandle {
   private readonly errHandlers = new Set<(message: string) => void>()
   private readonly closeHandlers = new Set<(event: { readonly code: number; readonly reason: string; readonly wasClean: boolean }) => void>()
 
-  constructor(private readonly onSend?: (data: string | Uint8Array, handle: FakeSocketHandle) => void) {}
+  constructor(
+    private readonly onSend?: (data: string | Uint8Array, handle: FakeSocketHandle) => void,
+    private readonly onSendWithAuth?: (
+      data: string | Uint8Array,
+      guard: PluginNetSocketAuthGuard,
+      handle: FakeSocketHandle,
+    ) => Promise<PluginNetSocketSendWithAuthResult> | PluginNetSocketSendWithAuthResult,
+  ) {}
 
   send(data: string | Uint8Array): void {
     this.sent.push(data)
     this.onSend?.(data, this)
+  }
+
+  async sendWithAuth(
+    data: string | Uint8Array,
+    guard: PluginNetSocketAuthGuard,
+  ): Promise<PluginNetSocketSendWithAuthResult> {
+    if (this.closed) {
+      return { ok: false, code: 'socket-closed', message: '连接已关闭，未发送消息', dispatched: false }
+    }
+    if (this.onSendWithAuth) {
+      return await this.onSendWithAuth(data, guard, this)
+    }
+    this.send(data)
+    return { ok: true, dispatched: true }
   }
 
   close(code = 1000, reason = ''): void {
@@ -997,7 +1020,8 @@ describe('Huya sendRoomParser & HuyaMessageSender', () => {
     expect(matchPalette.options.find(o => o.value === 0xff3366)?.unlocked).toBe(false)
     roomIsMatch = false
 
-    // 8. verify-cookie failure revokes auth & bumps accountEpoch
+    // 8. verify-cookie failure revokes local verified session WITHOUT locally incrementing public accountEpoch,
+    //    allowing a subsequent valid send to recover cleanly without re-login!
     nowMs += 20_000
     sendStatus = 0
     sendToast = undefined
@@ -1009,7 +1033,20 @@ describe('Huya sendRoomParser & HuyaMessageSender', () => {
       expectedEpoch: st.accountEpoch,
     })
     expect(revoked).toMatchObject({ status: 'waiting-user', diagnostic: { reason: 'verify-cookie-failed' } })
-    expect(revoked.accountEpoch).toBeGreaterThan(st.accountEpoch)
+    expect(revoked.accountEpoch).toBe(st.accountEpoch)
+    expect(sender.verifiedIdentity()).toBeNull()
+
+    // Immediate recovery once verify succeeds again (no re-login required, epoch stays aligned with Main)
+    verifyValidate = 0
+    nowMs += 10_000
+    const recovered = await sender.send({
+      room: 'huya:660000',
+      text: '加油BLG',
+      expectedUid: '42000',
+      expectedEpoch: st.accountEpoch,
+    })
+    expect(recovered).toMatchObject({ status: 'accepted', accountEpoch: st.accountEpoch })
+    expect(recovered.echoKey).toBeTruthy()
 
     // 9. Untrusted cookie scope -> loggedIn: true, canSend: false
     credSnapshot = { ...credSnapshot, scopeTrusted: false, credentialRevision: 2 }
@@ -1209,5 +1246,131 @@ describe('Huya sendRoomParser & HuyaMessageSender', () => {
     expect(lateSendHandle.sent).toHaveLength(0)
 
     sender.dispose()
+  })
+
+  it('hydrates higher authoritative accountEpoch on direct first send without self-cancelling, and fails closed without cooldown when sendWithAuth rejects or is absent', async () => {
+    const nowMs = 1_750_000_000_000
+    const credSnapshot: HuyaSendCredentialSnapshot = {
+      checkLoginHeader: 'udb_uid=42000; udb_biztoken=BIZ_TOKEN',
+      sendHeader: 'udb_uid=42000; udb_biztoken=BIZ_TOKEN; guid=g1',
+      hasCheckAuth: true,
+      hasSendAuth: true,
+      scopeTrusted: true,
+      cookieUid: '42000',
+      expiresAtMs: nowMs + 3_600_000,
+      credentialRevision: 7,
+      fileRevision: 1,
+    }
+    let rejectWithAuthChanged = false
+    let omitSendWithAuth = false
+    let sendMessageWrites = 0
+    let seenGuard: PluginNetSocketAuthGuard | null = null
+
+    const makeSender = () => new HuyaMessageSender({
+      now: () => nowMs,
+      disablePublicProfileLookup: true,
+      auth: {
+        async getStatus() {
+          return { platform: 'huya', loggedIn: true, busy: false, revision: 'rev-9', accountEpoch: 9 }
+        },
+        async getCookieHeader() { return credSnapshot.checkLoginHeader },
+        async getPlatformCredentials() { return credSnapshot as never },
+      },
+      net: {
+        async request(input): Promise<PluginNetResponse> {
+          if (input.url.includes('do=checkLogin')) {
+            return { status: 200, ok: true, url: input.url, headers: {}, bodyText: JSON.stringify({ isLogined: true, uid: '42000', userNick: '虎牙老铁' }), dispatched: true }
+          }
+          if (input.url === 'https://www.huya.com/660000') {
+            return { status: 200, ok: true, url: input.url, headers: {}, bodyText: buildRoomHtml({ room: 660000, uid: 888001, topSid: 10010, subSid: 20020 }), dispatched: true }
+          }
+          throw new Error(`Unexpected request: ${input.url}`)
+        },
+        async openSocket() {
+          const handle = new FakeSocketHandle(
+            (raw, h) => {
+              const bytes = raw instanceof Uint8Array ? raw : new Uint8Array(0)
+              const meta = extractWsWupRequestMeta(bytes)
+              if (meta.cmd === HUYA_WS_CMD.VERIFY_COOKIE_REQ) {
+                setImmediate(() => h.emitMessage(buildVerifyCookieRspFrame(0)))
+              } else if (meta.cmd === HUYA_WS_CMD.WUP_REQ && meta.func === 'sendMessage' && meta.requestId !== undefined) {
+                sendMessageWrites++
+                const rsp = new HuyaTarsWriter()
+                rsp.head(0, 10); rsp.int(0, 0)
+                rsp.head(1, 10)
+                rsp.head(0, 10); rsp.int64(0, 42000n); rsp.string(2, '虎牙老铁'); rsp.head(0, 11)
+                rsp.int64(1, 10010n); rsp.int64(2, 20020n); rsp.string(3, '首次直发'); rsp.int64(11, 888001n); rsp.string(20, 'first-msg-9')
+                rsp.head(0, 11); rsp.head(0, 11)
+                setImmediate(() => h.emitMessage(buildWsWupRspFrame({ requestId: meta.requestId!, servant: 'liveui', func: 'sendMessage', tRsp: rsp.finish() })))
+              }
+            },
+            (data, guard, h) => {
+              seenGuard = guard
+              if (rejectWithAuthChanged) {
+                return { ok: false, code: 'auth-changed', message: '账号状态已变化，未发送消息', dispatched: false }
+              }
+              h.send(data)
+              return { ok: true, dispatched: true }
+            },
+          )
+          if (omitSendWithAuth) {
+            (handle as unknown as { sendWithAuth?: unknown }).sendWithAuth = undefined
+          }
+          setImmediate(() => handle.emitOpen())
+          return handle
+        },
+      },
+    })
+
+    // 1. Fresh unhydrated sender receives direct first send() with authoritative epoch 9 (no prior state()/syncEpochFromHost)
+    const freshSender = makeSender()
+    const directRes = await freshSender.send({
+      room: 'huya:660000',
+      text: '首次直发',
+      expectedUid: '42000',
+      expectedEpoch: 9,
+    })
+    expect(directRes).toMatchObject({ status: 'accepted', accountEpoch: 9 })
+    expect(seenGuard).toEqual({ platform: 'huya', authEpoch: 'rev-9', accountEpoch: 9, credentialRevision: 7 })
+    expect(sendMessageWrites).toBe(1)
+    freshSender.dispose()
+
+    // 2. When Main's sendWithAuth rejects with auth-changed -> 0 frames written, 0 cooldown consumed, next send works immediately!
+    sendMessageWrites = 0
+    rejectWithAuthChanged = true
+    const toctouSender = makeSender()
+    const rejected = await toctouSender.send({
+      room: 'huya:660000',
+      text: '首次直发',
+      expectedUid: '42000',
+      expectedEpoch: 9,
+    })
+    expect(rejected).toMatchObject({ status: 'failed', accountEpoch: 9, nextAllowedAt: null })
+    expect(sendMessageWrites).toBe(0)
+
+    rejectWithAuthChanged = false
+    const immediateRetry = await toctouSender.send({
+      room: 'huya:660000',
+      text: '首次直发',
+      expectedUid: '42000',
+      expectedEpoch: 9,
+    })
+    expect(immediateRetry).toMatchObject({ status: 'accepted', accountEpoch: 9 })
+    expect(sendMessageWrites).toBe(1)
+    toctouSender.dispose()
+
+    // 3. When host socket lacks sendWithAuth -> fail closed with 0 frames written and 0 cooldown consumed
+    sendMessageWrites = 0
+    omitSendWithAuth = true
+    const legacySender = makeSender()
+    const failClosed = await legacySender.send({
+      room: 'huya:660000',
+      text: '首次直发',
+      expectedUid: '42000',
+      expectedEpoch: 9,
+    })
+    expect(failClosed).toMatchObject({ status: 'failed', nextAllowedAt: null })
+    expect(sendMessageWrites).toBe(0)
+    legacySender.dispose()
   })
 })

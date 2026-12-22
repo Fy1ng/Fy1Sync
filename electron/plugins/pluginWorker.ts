@@ -22,8 +22,10 @@ import type {
   PluginManifest,
   PluginNetRequest,
   PluginNetResponse,
+  PluginNetSocketAuthGuard,
   PluginNetSocketHandle,
   PluginNetSocketRequest,
+  PluginNetSocketSendWithAuthResult,
   PluginNetStreamHandle,
   PluginNetStreamRequest,
   PluginPlatformAuthStatus,
@@ -366,6 +368,15 @@ function createContext(entry: LoadedPlugin, dataDir: string, manifest: PluginMan
           send(data: string | Uint8Array) {
             if (record.closed) return
             post({ type: 'host-ws-send', socketId, data })
+          },
+          async sendWithAuth(
+            data: string | Uint8Array,
+            guard: PluginNetSocketAuthGuard,
+          ): Promise<PluginNetSocketSendWithAuthResult> {
+            if (record.closed) {
+              return { ok: false, code: 'socket-closed', message: '连接已关闭，未发送消息', dispatched: false }
+            }
+            return callHost<PluginNetSocketSendWithAuthResult>('socket-send-auth', { socketId, data, guard })
           },
           close(code?: number, reason?: string) {
             if (record.closed) return

@@ -830,6 +830,7 @@ async function start(): Promise<void> {
   }
   let publishHuyaAccount: ((event: { accountEpoch: number }) => void) | undefined
   let platformHostRef: PlatformHostRouter | undefined
+  let pluginAuthBridgeRef: PluginAuthBridge | undefined
   const builtinPlatformsEnabled = process.env.STREAM_SYNC_DISABLE_BUILTIN_PLATFORMS !== '1'
   const isHuyaPluginAuthoritative = () => Boolean(platformHostRef?.isPluginOwned('huya') || !builtinPlatformsEnabled)
   const browserImportFixtures = !app.isPackaged && offlineE2e ? new BrowserImportFixtures() : null
@@ -858,6 +859,7 @@ async function start(): Promise<void> {
     readCredentials: () => logins.readHuyaSendCredentials(),
     currentCredentialRevision: () => logins.credentialRevision('huya'),
     onAccountChange: event => {
+      pluginAuthBridgeRef?.syncExternalAccountEpoch('huya', event.accountEpoch)
       if (!isHuyaPluginAuthoritative()) publishHuyaAccount?.(event)
     },
     onVerifiedNickname: (uid, nickname, credRev) => logins.updateVerifiedHuyaNickname(uid, nickname, credRev),
@@ -990,6 +992,7 @@ async function start(): Promise<void> {
     douyuAccounts,
     emitHostEvent: (topic, data) => pluginManager?.emitHostEvent(topic, data),
   })
+  pluginAuthBridgeRef = pluginAuthBridge
   const notifyPluginAuthChanged = (platform: string, detail?: Record<string, unknown>) => {
     pluginToolsBridge?.invalidateAuth(platform)
     const accountEpoch = pluginAuthBridge.notifyAuthChanged(platform, detail)

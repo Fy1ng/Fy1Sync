@@ -1464,4 +1464,287 @@ describe('fy1.platform-huya Real-Worker Pure-Core Integration', () => {
       platformHost.dispose()
     }
   }, 45_000)
+
+  it('enforces single-authority accountEpoch across built-in sync + verify-failure recovery + direct post-reload send, consistent authBridge getStatus snapshots, and atomic Main-side socket.sendWithAuth TOCTOU blocking', async () => {
+    const userDataDir = makeTempDir('fy1-huya-toctou-')
+    const startSec = Math.floor(Date.now() / 1000) - 60
+
+    // Part A: Verify PluginAuthBridge.getStatus never mixes stale pre-await loggedIn=true with newer post-await busy/epoch
+    let releaseLocalStatus: (() => void) | null = null
+    let loginsBusy = false
+    let loginsRev = 'rev-a'
+    const emptyLogin = { loggedIn: false, cookieCount: 0, authKeysPresent: [] as string[], expiresAt: null, hasSessionCookies: false }
+    const consistencyBridge = new PluginAuthBridge({
+      logins: {
+        localLoginStatus: async () => {
+          await new Promise<void>(resolve => { releaseLocalStatus = resolve })
+          return {
+            youtube: { ...emptyLogin }, twitch: { ...emptyLogin }, douyu: { ...emptyLogin },
+            bilibili: { ...emptyLogin }, douyin: { ...emptyLogin },
+            huya: { loggedIn: true, cookieCount: 2, authKeysPresent: ['udb_uid', 'udb_biztoken'], expiresAt: null, hasSessionCookies: true, nickname: 'OldNick' },
+          }
+        },
+        loginInProgress: () => loginsBusy,
+        readRevision: () => loginsRev,
+        credentialRevision: () => 1,
+        cookieHeader: async () => '',
+        twitchAuthorization: async () => '',
+        readHuyaSendCredentials: async () => ({
+          checkLoginHeader: '', sendHeader: '', hasCheckAuth: false, hasSendAuth: false,
+          scopeTrusted: false, cookieUid: null, expiresAtMs: null, credentialRevision: 1, fileRevision: 1,
+        }),
+        douyinSigningMaterial: async () => null,
+        withYoutubeReadOnlyCookies: async <T>(cb: (cookies: unknown[]) => Promise<T> | T) => cb([]),
+      } as unknown as NonNullable<ConstructorParameters<typeof PluginAuthBridge>[0]>['logins'],
+    })
+    const pendingConsistentStatus = consistencyBridge.getStatus('huya')
+    await waitFor(() => releaseLocalStatus !== null)
+    // Auth changes mid-flight while localLoginStatus is awaiting!
+    loginsBusy = true
+    loginsRev = 'rev-b'
+    const bumpedEpoch = consistencyBridge.notifyAuthChanged('huya', { busy: true })
+    expect(bumpedEpoch).toBe(2)
+    releaseLocalStatus!()
+    const snapshot = await pendingConsistentStatus
+    expect(snapshot).toMatchObject({
+      platform: 'huya',
+      loggedIn: false,
+      busy: true,
+      revision: 'rev-b',
+      accountEpoch: 2,
+    })
+    consistencyBridge.dispose()
+
+    // Part B: Real isolated worker tests for external built-in epoch sync, verify-fail recovery, and Main-side sendWithAuth TOCTOU
+    let liveBusy = false
+    let liveRev = 'rev-11'
+    let liveCredRev = 20
+    let credReadCount = 0
+    let toctouHook: (() => void) | null = null
+    let verifyValidate = 0
+    let sendFramesWritten = 0
+
+    let managerRef: PluginManager | null = null
+    const authBridge = new PluginAuthBridge({
+      emitHostEvent: (topic, data) => managerRef?.emitHostEvent(topic, data),
+      offlineAuthHandler: {
+        getStatus: async (platform) => platform === 'huya'
+          ? { platform: 'huya', loggedIn: !liveBusy, busy: liveBusy, revision: liveRev, nickname: '虎牙老铁', uid: '42000' }
+          : null,
+        getRevisionSync: (platform) => platform === 'huya'
+          ? { revision: liveRev, busy: liveBusy }
+          : null,
+        getCredentialRevisionSync: (platform) => platform === 'huya' ? liveCredRev : null,
+        getCookieHeader: async (platform) => platform === 'huya' ? 'udb_uid=42000; udb_biztoken=SECRET_BIZ' : null,
+        getPlatformCredentials: async (platform): Promise<HuyaSendCredentialSnapshot | null> => {
+          if (platform !== 'huya') return null
+          credReadCount++
+          const result: HuyaSendCredentialSnapshot = {
+            checkLoginHeader: 'udb_uid=42000; udb_biztoken=SECRET_BIZ',
+            sendHeader: 'udb_uid=42000; udb_biztoken=SECRET_BIZ; guid=guid-toctou',
+            hasCheckAuth: true,
+            hasSendAuth: true,
+            scopeTrusted: true,
+            cookieUid: '42000',
+            expiresAtMs: Date.now() + 3_600_000,
+            credentialRevision: liveCredRev,
+            fileRevision: 1,
+            savedIdentity: { username: '虎牙老铁', uid: '42000', nicknameVerified: true },
+          }
+          // After worker receives its 2nd credential read (inside `beforeWrite`), mutate live Main auth state
+          // BEFORE the worker's `socket-send-auth` IPC arrives at Main!
+          if (toctouHook && credReadCount % 2 === 0) {
+            const hook = toctouHook
+            toctouHook = null
+            hook()
+          }
+          return result
+        },
+      },
+    })
+
+    const networkBridge = new PluginNetworkBridge({
+      proxy: resolveConfig({}).proxy,
+      authBridge,
+      offlineNetHandler: async (req): Promise<PluginNetResponse | null> => {
+        if (req.url === 'https://www.huya.com/660000') {
+          return {
+            status: 200,
+            ok: true,
+            url: req.url,
+            headers: { 'content-type': 'text/html' },
+            bodyText: buildHuyaRoomPage({ room: 660000, presenterUid: 888001, signable: true, startSec }),
+            dispatched: true,
+          }
+        }
+        if (req.url.includes('do=checkLogin')) {
+          return {
+            status: 200,
+            ok: true,
+            url: req.url,
+            headers: { 'content-type': 'application/json' },
+            bodyText: JSON.stringify({ isLogined: true, uid: '42000', userNick: '虎牙老铁' }),
+            dispatched: true,
+          }
+        }
+        return null
+      },
+    })
+
+    const socketBridge = new PluginSocketBridge({
+      authBridge,
+      offlineSocketHandler: (req) => {
+        if (!req.url.startsWith('wss://cdnws.api.huya.com')) return null
+        return new MockNetworkWebSocket((bytes, ws) => {
+          const info = inspectWsFrame(bytes)
+          if (info.cmd === HUYA_WS_CMD.VERIFY_COOKIE_REQ) {
+            setTimeout(() => ws.emit('message', { data: buildVerifyCookieRsp(verifyValidate) }), 0)
+            return
+          }
+          if (info.cmd === HUYA_WS_CMD.WUP_REQ && info.requestId !== undefined && info.func === 'sendMessage') {
+            sendFramesWritten++
+            const rsp = new HuyaTarsWriter()
+            rsp.head(0, 10); rsp.int(0, 0)
+            rsp.head(1, 10)
+            rsp.head(0, 10); rsp.int64(0, 42000n); rsp.string(2, '虎牙老铁'); rsp.head(0, 11)
+            rsp.int64(1, 10010n); rsp.int64(2, 20020n); rsp.string(3, '原子校验弹幕'); rsp.int64(11, 888001n); rsp.string(20, `toctou-msg-${sendFramesWritten}`)
+            rsp.head(0, 11); rsp.head(0, 11)
+            setTimeout(() => ws.emit('message', { data: buildWsWupRsp(info.requestId!, 'liveui', 'sendMessage', rsp.finish()) }), 0)
+          }
+        })
+      },
+    })
+
+    const toolsBridge = new PluginToolsBridge({ authBridge })
+    const platformHost = new PlatformHostRouter({
+      builtinPlatformsEnabled: false,
+      networkBridge,
+      toolsBridge,
+    })
+    const manager = new PluginManager({
+      userDataDir,
+      workerEntryPath: builtWorkerPath,
+      platformHost,
+      networkBridge,
+      socketBridge,
+      authBridge,
+      toolsBridge,
+      builtinPlatformsEnabled: false,
+      forkWorker: (entry) => forkRealPluginWorker(entry),
+    })
+    managerRef = manager
+
+    try {
+      await manager.start()
+
+      // 1. Built-in sender advanced accountEpoch to 11 before hot-swap -> authBridge syncs without regression!
+      authBridge.syncExternalAccountEpoch('huya', 11)
+      expect(authBridge.getAccountEpochSync('huya')).toBe(11)
+
+      await manager.loadDevDirectory(builtHuyaDir)
+
+      // 2. Reload plugin and send DIRECTLY (without calling getState first) -> hydrates epoch 11 without self-cancelling!
+      await manager.reloadPlugin('fy1.platform-huya')
+      const firstDirect = await platformHost.callDanmakuSend('huya', 'danmakuSend.send', {
+        room: 'huya:660000',
+        text: '原子校验弹幕',
+        expectedUid: '42000',
+        expectedEpoch: 11,
+      })
+      expect(firstDirect).toMatchObject({
+        handled: true,
+        ok: true,
+        value: { status: 'accepted', accountEpoch: 11 },
+      })
+      expect(sendFramesWritten).toBe(1)
+
+      // 3. Reload to clear 5s cooldown, then verify WS verify failure does NOT locally bump accountEpoch AND recovers cleanly!
+      await manager.reloadPlugin('fy1.platform-huya')
+      verifyValidate = -1
+      const verifyFailed = await platformHost.callDanmakuSend('huya', 'danmakuSend.send', {
+        room: 'huya:660000',
+        text: '原子校验弹幕',
+        expectedUid: '42000',
+        expectedEpoch: 11,
+      })
+      expect(verifyFailed).toMatchObject({
+        handled: true,
+        ok: true,
+        value: { status: 'waiting-user', accountEpoch: 11, diagnostic: { reason: 'verify-cookie-failed' } },
+      })
+      expect(authBridge.getAccountEpochSync('huya')).toBe(11)
+      expect(sendFramesWritten).toBe(1)
+
+      // Recovery on the very next send without re-login!
+      verifyValidate = 0
+      const recovered = await platformHost.callDanmakuSend('huya', 'danmakuSend.send', {
+        room: 'huya:660000',
+        text: '原子校验弹幕',
+        expectedUid: '42000',
+        expectedEpoch: 11,
+      })
+      expect(recovered).toMatchObject({
+        handled: true,
+        ok: true,
+        value: { status: 'accepted', accountEpoch: 11 },
+      })
+      expect(sendFramesWritten).toBe(2)
+
+      // 4a. True Main-side TOCTOU (busy flips true AFTER worker's last credential RPC returns, BEFORE Main runs socket-send-auth!)
+      await manager.reloadPlugin('fy1.platform-huya')
+      credReadCount = 0
+      toctouHook = () => { liveBusy = true }
+      const blockedByBusy = await platformHost.callDanmakuSend('huya', 'danmakuSend.send', {
+        room: 'huya:660000',
+        text: '原子校验弹幕',
+        expectedUid: '42000',
+        expectedEpoch: 11,
+      })
+      expect(blockedByBusy).toMatchObject({
+        handled: true,
+        ok: true,
+        value: { status: 'failed', accountEpoch: 11, nextAllowedAt: null },
+      })
+      expect(sendFramesWritten).toBe(2) // ZERO frames written on socket!
+
+      // 4b. True Main-side TOCTOU (credentialRevision bumps AFTER worker's last credential RPC returns, BEFORE Main runs socket-send-auth!)
+      liveBusy = false
+      credReadCount = 0
+      toctouHook = () => { liveCredRev = 21 }
+      const blockedByCredRev = await platformHost.callDanmakuSend('huya', 'danmakuSend.send', {
+        room: 'huya:660000',
+        text: '原子校验弹幕',
+        expectedUid: '42000',
+        expectedEpoch: 11,
+      })
+      expect(blockedByCredRev).toMatchObject({
+        handled: true,
+        ok: true,
+        value: { status: 'failed', accountEpoch: 11, nextAllowedAt: null },
+      })
+      expect(sendFramesWritten).toBe(2) // STILL ZERO frames written!
+
+      // 4c. Because zero cooldown was consumed, an immediate subsequent valid send succeeds right away!
+      const afterToctouSuccess = await platformHost.callDanmakuSend('huya', 'danmakuSend.send', {
+        room: 'huya:660000',
+        text: '原子校验弹幕',
+        expectedUid: '42000',
+        expectedEpoch: 11,
+      })
+      expect(afterToctouSuccess).toMatchObject({
+        handled: true,
+        ok: true,
+        value: { status: 'accepted', accountEpoch: 11 },
+      })
+      expect(sendFramesWritten).toBe(3)
+      await waitFor(() => socketBridge.activeSocketCount() === 0)
+    } finally {
+      await manager.dispose()
+      networkBridge.dispose()
+      socketBridge.dispose()
+      authBridge.dispose()
+      toolsBridge.dispose()
+      platformHost.dispose()
+    }
+  }, 45_000)
 })

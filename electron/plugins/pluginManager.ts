@@ -31,6 +31,7 @@ import type {
   PluginLogLevel,
   PluginManifest,
   PluginNetRequest,
+  PluginNetSocketAuthGuard,
   PluginNetSocketRequest,
   PluginNetStreamRequest,
   PluginPackagePreview,
@@ -1857,6 +1858,23 @@ export class PluginManager {
             bridge?.abortNetRequest(generation, args.requestId)
           }
           reply({ ok: true, value: null })
+          return
+        }
+        case 'socket-send-auth': {
+          const socketBridge = this.options.socketBridge
+          if (!socketBridge || typeof args.socketId !== 'string' || !args.guard || typeof args.guard !== 'object') {
+            reply({
+              ok: true,
+              value: { ok: false, code: 'auth-unavailable', message: 'WebSocket 鉴权发送桥接不可用', dispatched: false },
+            })
+            return
+          }
+          const raw = args.data
+          const data = raw instanceof Uint8Array || typeof raw === 'string'
+            ? raw
+            : (ArrayBuffer.isView(raw) ? new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength) : String(raw ?? ''))
+          const value = socketBridge.sendWithAuth(ownerKey, args.socketId, data, args.guard as PluginNetSocketAuthGuard)
+          reply({ ok: true, value })
           return
         }
         case 'auth.getStatus': {

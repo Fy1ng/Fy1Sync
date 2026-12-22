@@ -5,7 +5,11 @@ import type { NetworkWebSocketLike } from '../../server/danmaku/types'
 import { networkContext, type NetworkContext } from '../../server/networkPolicy'
 import type { PlatformKind } from '../../server/platforms/types'
 import type { Resolver } from '../../server/safeFetch'
-import type { PluginNetSocketRequest } from '../../packages/plugin-sdk'
+import type {
+  PluginNetSocketAuthGuard,
+  PluginNetSocketRequest,
+  PluginNetSocketSendWithAuthResult,
+} from '../../packages/plugin-sdk'
 import type { PluginAuthBridge } from './authBridge'
 
 const MAX_SOCKETS_PER_OWNER = 32
@@ -176,6 +180,44 @@ export class PluginSocketBridge {
     if (!managed || managed.ownerKey !== ownerKey || managed.closed) return
     const payload = typeof data === 'string' ? data : new Uint8Array(data)
     managed.socket.send(payload)
+  }
+
+  /**
+   * Atomically verify live Main auth state (busy, revision, accountEpoch, credentialRevision)
+   * right before writing a WebSocket frame, eliminating worker -> Main IPC TOCTOU races.
+   */
+  sendWithAuth(
+    ownerKey: string,
+    socketId: string,
+    data: string | Uint8Array,
+    guard: PluginNetSocketAuthGuard,
+  ): PluginNetSocketSendWithAuthResult {
+    const managed = this.sockets.get(socketId)
+    if (!managed || managed.ownerKey !== ownerKey || managed.closed) {
+      return { ok: false, code: 'socket-closed', message: '连接已关闭，未发送消息', dispatched: false }
+    }
+    if (!this.deps.authBridge || !guard || typeof guard.platform !== 'string' || !guard.platform || typeof guard.authEpoch !== 'string') {
+      return { ok: false, code: 'auth-unavailable', message: '鉴权桥接不可用，未发送消息', dispatched: false }
+    }
+    const sync = this.deps.authBridge.getRevisionSync(guard.platform)
+    if (sync.busy || String(sync.revision) !== String(guard.authEpoch)) {
+      return { ok: false, code: 'auth-changed', message: '账号状态已变化，未发送消息', dispatched: false }
+    }
+    if (
+      guard.accountEpoch !== undefined
+      && this.deps.authBridge.getAccountEpochSync(guard.platform) !== guard.accountEpoch
+    ) {
+      return { ok: false, code: 'auth-changed', message: '账号状态已变化，未发送消息', dispatched: false }
+    }
+    if (guard.credentialRevision !== undefined) {
+      const liveCredRev = this.deps.authBridge.getCredentialRevisionSync(guard.platform)
+      if (liveCredRev !== undefined && liveCredRev !== guard.credentialRevision) {
+        return { ok: false, code: 'auth-changed', message: '账号状态已变化，未发送消息', dispatched: false }
+      }
+    }
+    const payload = typeof data === 'string' ? data : new Uint8Array(data)
+    managed.socket.send(payload)
+    return { ok: true, dispatched: true }
   }
 
   close(ownerKey: string, socketId: string, code?: number, reason?: string): void {

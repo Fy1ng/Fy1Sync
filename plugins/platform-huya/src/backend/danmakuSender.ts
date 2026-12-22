@@ -13,6 +13,7 @@ import type {
   PluginAuthContext,
   PluginNetRequest,
   PluginNetResponse,
+  PluginNetSocketAuthGuard,
   PluginNetSocketHandle,
   PluginNetSocketRequest,
 } from '../../../../packages/plugin-sdk'
@@ -557,6 +558,7 @@ interface VerifiedSessionEntry {
   accountEpoch: number
   revision: number
   authGeneration: number
+  localRevocationGen: number
   credentialRevision: number
   authentication: string
   effectiveExpiresAt: number
@@ -639,7 +641,9 @@ export class HuyaMessageSender {
   private active: AbortController | null = null
   private revision = 0
   private authGeneration = 0
+  private localRevocationGen = 0
   private accountEpoch = 1
+  private accountEpochHydrated = false
   private requestCounter = 0
   private nextAllowedAt: number | null = null
   private readonly now: () => number
@@ -687,6 +691,7 @@ export class HuyaMessageSender {
     if (
       entry.revision !== this.revision
       || entry.authGeneration !== this.authGeneration
+      || entry.localRevocationGen !== this.localRevocationGen
       || entry.accountEpoch !== this.accountEpoch
       || this.loginBusyHint
       || (this.latestCredentialRevision !== null && entry.credentialRevision !== this.latestCredentialRevision)
@@ -703,7 +708,6 @@ export class HuyaMessageSender {
   }
 
   private revokeAuth(options: {
-    bumpEpoch?: boolean
     targetEpoch?: number
     abortActiveSend?: boolean
     skipOwner?: ReadingStateOwner
@@ -723,21 +727,29 @@ export class HuyaMessageSender {
       this.readingState = null
     }
     this.authGeneration++
+    this.localRevocationGen++
+    // Public `accountEpoch` is strictly Main-owned; never locally increment it inside the plugin.
     if (options.targetEpoch !== undefined && Number.isSafeInteger(options.targetEpoch) && options.targetEpoch >= 1) {
+      this.accountEpochHydrated = true
       if (options.targetEpoch > this.accountEpoch) {
         this.accountEpoch = options.targetEpoch
       }
-    } else if (options.bumpEpoch) {
-      this.accountEpoch++
     }
     if (options.abortActiveSend) {
       this.active?.abort()
     }
   }
 
-  /** Adopt a higher Main-owned authoritative accountEpoch without losing monotonicity. */
+  /** Adopt Main-owned authoritative accountEpoch; initial hydration never self-cancels an active first call. */
   private syncAuthoritativeEpoch(epoch: unknown): void {
     if (typeof epoch !== 'number' || !Number.isSafeInteger(epoch) || epoch < 1) return
+    if (!this.accountEpochHydrated) {
+      this.accountEpochHydrated = true
+      if (epoch > this.accountEpoch) {
+        this.accountEpoch = epoch
+      }
+      return
+    }
     if (epoch <= this.accountEpoch) return
     const hadSessionState = Boolean(
       this.verified
@@ -780,7 +792,7 @@ export class HuyaMessageSender {
       && detail.accountEpoch >= 1
       ? detail.accountEpoch
       : undefined
-    this.revokeAuth({ bumpEpoch: true, targetEpoch, abortActiveSend: true })
+    this.revokeAuth({ targetEpoch, abortActiveSend: true })
   }
 
   dispose(): void {
@@ -1054,7 +1066,7 @@ export class HuyaMessageSender {
               message: '登录虎牙后可发送弹幕',
             }
         if (hadVerified || this.cachedState || this.lastAuthenticated || this.readingState) {
-          this.revokeAuth({ bumpEpoch: hadVerified })
+          this.revokeAuth()
           result.accountEpoch = this.accountEpoch
         }
         return result
@@ -1062,7 +1074,7 @@ export class HuyaMessageSender {
 
       const authenticationKey = snapshot.authenticationKey
       if (this.lastVerifiedFingerprint && this.lastVerifiedFingerprint !== authenticationKey) {
-        this.revokeAuth({ bumpEpoch: true })
+        this.revokeAuth()
       }
       revision = this.revision
       authGeneration = this.authGeneration
@@ -1212,7 +1224,6 @@ export class HuyaMessageSender {
     }
 
     if (identity.status === 'anonymous') {
-      const hadVerified = Boolean(this.verified || this.lastVerifiedFingerprint)
       const expiredResult: HuyaSendState = {
         loggedIn: false,
         canSend: false,
@@ -1222,7 +1233,7 @@ export class HuyaMessageSender {
         message: '虎牙登录状态已失效，请重新登录',
         detail: diagnosticDetails(identity.detail),
       }
-      this.revokeAuth({ bumpEpoch: hadVerified, skipOwner: owner })
+      this.revokeAuth({ skipOwner: owner })
       expiredResult.accountEpoch = this.accountEpoch
       return {
         state: expiredResult,
@@ -1289,7 +1300,7 @@ export class HuyaMessageSender {
         detail: diagnosticDetails({ code: snapshot.wsCookieTooLarge ? 'huya-cookie-too-large' : 'huya-send-cookie-unavailable' }),
       }
       if (hadVerified) {
-        this.revokeAuth({ bumpEpoch: true, skipOwner: owner })
+        this.revokeAuth({ skipOwner: owner })
         restrictedResult.accountEpoch = this.accountEpoch
       } else if (isOwnerCurrent()) {
         this.cachedState = {
@@ -1327,6 +1338,7 @@ export class HuyaMessageSender {
       accountEpoch: this.accountEpoch,
       revision: owner.revision,
       authGeneration: owner.authGeneration,
+      localRevocationGen: this.localRevocationGen,
       credentialRevision: owner.credentialRevision,
       authentication: owner.authentication,
       effectiveExpiresAt: verifiedExpiresAt,
@@ -1782,7 +1794,7 @@ export class HuyaMessageSender {
       assertCurrent()
       if (wsResult.stage === 'verify-failed') {
         if (revision === this.revision && authGeneration === this.authGeneration && this.isCredentialRevisionCurrent(snapshot.credentialRevision)) {
-          this.revokeAuth({ bumpEpoch: true })
+          this.revokeAuth()
         }
         return buildDefaultHuyaColorPalette(room, {
           notice: '虎牙登录状态已失效，请重新登录',
@@ -1821,6 +1833,7 @@ export class HuyaMessageSender {
       text: string
       fontColor: number
       requestId: number
+      authGuard: PluginNetSocketAuthGuard
     },
     signal: AbortSignal,
     check: () => void,
@@ -1835,7 +1848,8 @@ export class HuyaMessageSender {
     const wsAbort = new AbortController()
     const wsSignal = AbortSignal.any([signal, wsAbort.signal])
     let settled = false
-    let phase: 'connecting' | 'verifying' | 'confirming' | 'sending' = 'connecting'
+    let phase: 'connecting' | 'verifying' | 'confirming' | 'awaiting-dispatch' | 'sending' = 'connecting'
+    let earlySendReply: Extract<HuyaSendFrame, { kind: 'send-message' }> | null = null
     let cleanupAbort = () => {}
     let timer: ReturnType<typeof setTimeout> | undefined
     const unsubs: Array<() => void> = []
@@ -1843,6 +1857,10 @@ export class HuyaMessageSender {
 
     try {
       check()
+      if (typeof socket.sendWithAuth !== 'function') {
+        throw Object.assign(new Error('宿主不支持原子鉴权 WebSocket 发送'), { code: 'huya-ws-error' })
+      }
+      const sendWithAuth = socket.sendWithAuth.bind(socket)
       return await new Promise((resolve, reject) => {
         const fail = (error: unknown) => {
           if (settled) return
@@ -1908,8 +1926,6 @@ export class HuyaMessageSender {
                 await beforeWrite(wsSignal)
                 if (settled || wsSignal.aborted) return
                 check()
-                phase = 'sending'
-                resetTimer()
                 const packet = encodeHuyaSendMessageRequest({
                   uid: params.uid,
                   cookie: params.cookie,
@@ -1921,15 +1937,45 @@ export class HuyaMessageSender {
                   fontColor: params.fontColor,
                   requestId: params.requestId,
                 })
-                onDispatch()
-                socket.send(packet)
+                phase = 'awaiting-dispatch'
+                const dispatchPromise = sendWithAuth(packet, params.authGuard)
+                // Consume cooldown ONLY if Main atomically confirms bytes were written on the wire.
+                let recordedDispatch = false
+                const recordDispatchOnce = () => {
+                  if (recordedDispatch) return
+                  recordedDispatch = true
+                  onDispatch()
+                }
+                void dispatchPromise.then(
+                  (res) => { if (res.ok && res.dispatched) recordDispatchOnce() },
+                  () => {},
+                )
+                const sendRes = await abortable(dispatchPromise, wsSignal)
+                if (!sendRes.ok || !sendRes.dispatched) {
+                  const code = sendRes.code === 'auth-changed' ? 'huya-account-changed' : 'huya-ws-closed'
+                  fail(Object.assign(new Error(sendRes.message || '账号状态已变化，未发送消息'), { code, phase }))
+                  return
+                }
+                recordDispatchOnce()
+                if (settled) return
+                phase = 'sending'
+                resetTimer()
+                if (earlySendReply) {
+                  const buffered = earlySendReply
+                  earlySendReply = null
+                  finish({ stage: 'sent', frame: buffered })
+                }
               } catch (error) {
                 fail(error)
               }
             })()
             return
           }
-          if (phase === 'sending' && frame.kind === 'send-message' && frame.requestId === params.requestId) {
+          if ((phase === 'sending' || phase === 'awaiting-dispatch') && frame.kind === 'send-message' && frame.requestId === params.requestId) {
+            if (phase === 'awaiting-dispatch') {
+              earlySendReply = frame
+              return
+            }
             finish({ stage: 'sent', frame })
           }
         }))
@@ -2030,7 +2076,7 @@ export class HuyaMessageSender {
       if (identity.status === 'anonymous') {
         let revokedBySend = false
         if (revision === this.revision && authGeneration === this.authGeneration && this.isCredentialRevisionCurrent(snapshot.credentialRevision)) {
-          this.revokeAuth({ bumpEpoch: true })
+          this.revokeAuth()
           revokedBySend = true
         }
         return makeOutcome(
@@ -2088,6 +2134,7 @@ export class HuyaMessageSender {
         accountEpoch: sendEpoch,
         revision,
         authGeneration,
+        localRevocationGen: this.localRevocationGen,
         credentialRevision: snapshot.credentialRevision,
         authentication: snapshot.authenticationKey,
         effectiveExpiresAt: verifiedExpiresAt,
@@ -2114,10 +2161,28 @@ export class HuyaMessageSender {
         }
       }
 
+      if (startStatusRevision === null) {
+        return makeOutcome('waiting-user', '暂时无法确认虎牙账号状态，请刷新后重试。', sendEpoch, this.currentNextAllowedAt(), { code: 'huya-state-error' })
+      }
+
       const uid = BigInt(sendUid)
       const requestId = this.nextRequestId()
       const result = await this.dispatchOverWebSocket(
-        { uid, cookie: wsCookie, guid: cookieGuid(wsCookie), room, text, fontColor, requestId },
+        {
+          uid,
+          cookie: wsCookie,
+          guid: cookieGuid(wsCookie),
+          room,
+          text,
+          fontColor,
+          requestId,
+          authGuard: {
+            platform: HUYA_PLATFORM_ID,
+            authEpoch: startStatusRevision,
+            accountEpoch: sendEpoch,
+            credentialRevision: snapshot.credentialRevision,
+          },
+        },
         signal,
         check,
         async (wsSignal) => {
@@ -2129,7 +2194,7 @@ export class HuyaMessageSender {
               if (
                 freshStatus.busy
                 || !freshStatus.loggedIn
-                || (startStatusRevision !== null && freshStatus.revision !== startStatusRevision)
+                || freshStatus.revision !== startStatusRevision
                 || (freshStatus.accountEpoch !== undefined && freshStatus.accountEpoch !== sendEpoch)
               ) {
                 if (freshStatus.accountEpoch !== undefined) {
@@ -2157,7 +2222,6 @@ export class HuyaMessageSender {
           check()
         },
         () => {
-          check()
           this.nextAllowedAt = this.now() + HUYA_SEND_COOLDOWN_MS
           dispatched = true
         },
@@ -2166,7 +2230,7 @@ export class HuyaMessageSender {
       if (result.stage === 'verify-failed') {
         let revokedBySend = false
         if (revision === this.revision && authGeneration === this.authGeneration && this.isCredentialRevisionCurrent(snapshot.credentialRevision)) {
-          this.revokeAuth({ bumpEpoch: true })
+          this.revokeAuth()
           revokedBySend = true
         }
         return makeOutcome(
@@ -2212,7 +2276,7 @@ export class HuyaMessageSender {
         if (/登录/.test(toast)) {
           let revokedBySend = false
           if (revision === this.revision && authGeneration === this.authGeneration && this.isCredentialRevisionCurrent(snapshot.credentialRevision)) {
-            this.revokeAuth({ bumpEpoch: true })
+            this.revokeAuth()
             revokedBySend = true
           }
           const reason = revokedBySend ? 'send-auth-rejected' as const : 'platform-rejected' as const
