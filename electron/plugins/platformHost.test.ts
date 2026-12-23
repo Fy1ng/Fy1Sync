@@ -7225,4 +7225,195 @@ export function activate(ctx) {
     expect('dispatched' in rawAuthErr).toBe(false)
     authFailBridge.dispose()
   }, 15_000)
+
+  it('isolates concurrent real-Worker Douyu stream resolves for the same uncached room so aborting caller 1 never cancels caller 2', async () => {
+    const userDataDir = makeTempDir('fy1-b1-douyu-same-ud-')
+    const douyuPluginDir = makeTempDir('fy1-b1-douyu-plugin-')
+    const douyuManifest = JSON.parse(
+      fs.readFileSync(path.join(REPO_ROOT, 'plugins', 'platform-douyu', 'plugin.json'), 'utf8'),
+    ) as Record<string, unknown>
+
+    // Build live `plugins/platform-douyu/src/backend/index.ts` directly so edits & mutations are exercised immediately in a real Worker.
+    await viteBuild({
+      configFile: false,
+      logLevel: 'silent',
+      root: REPO_ROOT,
+      ssr: { noExternal: true },
+      build: {
+        ssr: path.join(REPO_ROOT, 'plugins', 'platform-douyu', 'src', 'backend', 'index.ts'),
+        outDir: douyuPluginDir,
+        emptyOutDir: false,
+        minify: false,
+        sourcemap: false,
+        target: 'node24',
+        rollupOptions: {
+          external: ['electron', /^node:/],
+          output: { format: 'es', entryFileNames: 'backend.mjs', codeSplitting: false },
+        },
+      },
+    })
+    fs.writeFileSync(
+      path.join(douyuPluginDir, 'plugin.json'),
+      JSON.stringify({ ...douyuManifest, backend: 'backend.mjs' }, null, 2),
+      'utf8',
+    )
+
+    const routeLog: Array<{ url: string; routeTag: string }> = []
+    const makeTaggedNetwork = (routeTag: string, signal?: AbortSignal) => ({
+      signal,
+      route: async (url: string) => {
+        routeLog.push({ url, routeTag })
+        return { kind: 'direct' as const }
+      },
+    })
+
+    const ctrl1 = new AbortController()
+    const ctrl2 = new AbortController()
+    const ctrl3 = new AbortController()
+    const ctrl4 = new AbortController()
+    const netDefault = makeTaggedNetwork('default')
+    const net1 = makeTaggedNetwork('route-1', ctrl1.signal)
+    const net2 = makeTaggedNetwork('route-2', ctrl2.signal)
+    const net3 = makeTaggedNetwork('route-3', ctrl3.signal)
+    const net4 = makeTaggedNetwork('route-4', ctrl4.signal)
+
+    const room288016Signals: AbortSignal[] = []
+    let markBoth288016Entered!: () => void
+    const both288016Entered = new Promise<void>(r => { markBoth288016Entered = r })
+    let releaseSecond288016!: () => void
+    const second288016Gate = new Promise<void>(r => { releaseSecond288016 = r })
+
+    const room288017Signals: AbortSignal[] = []
+    let markBoth288017Entered!: () => void
+    const both288017Entered = new Promise<void>(r => { markBoth288017Entered = r })
+
+    const roomHtml = (rid: number) =>
+      `<script id="vike_pageContext" type="application/json">${JSON.stringify({
+        pageProps: { room: { roomInfo: { roomInfo: { rid, vipId: rid, nickname: `主播${rid}` } } } },
+      })}</script>`
+
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+      const reqSignal = init?.signal ?? undefined
+      if (url === 'https://m.douyu.com/288016') {
+        const idx = room288016Signals.length
+        if (reqSignal) room288016Signals.push(reqSignal)
+        if (room288016Signals.length === 2) markBoth288016Entered()
+        if (idx === 0) {
+          return await new Promise<Response>((_resolve, reject) => {
+            const onAbort = () => reject(reqSignal?.reason ?? new DOMException('aborted', 'AbortError'))
+            if (reqSignal?.aborted) { onAbort(); return }
+            reqSignal?.addEventListener('abort', onAbort, { once: true })
+          })
+        }
+        await second288016Gate
+        if (reqSignal?.aborted) throw reqSignal.reason ?? new DOMException('aborted', 'AbortError')
+        return new Response(roomHtml(288016), { status: 200, headers: { 'content-type': 'text/html' } })
+      }
+      if (url.includes('/wgapi/livenc/liveweb/websec/getEncryption')) {
+        return new Response(JSON.stringify({
+          error: 0,
+          data: { rand_str: 'seed', key: 'key', enc_time: 1, is_special: 0, enc_data: 'encrypted' },
+        }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      if (url.includes('/lapi/live/getH5PlayV1/288016')) {
+        return new Response(JSON.stringify({
+          error: 0,
+          data: {
+            rtmp_url: 'https://hls3a.douyucdn.cn/live',
+            rtmp_live: '288016.m3u8',
+            rate: 0,
+            multirates: [{ rate: 0, name: '原画' }],
+          },
+        }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      if (url === 'https://m.douyu.com/288017') {
+        if (reqSignal) room288017Signals.push(reqSignal)
+        if (room288017Signals.length === 2) markBoth288017Entered()
+        return await new Promise<Response>((_resolve, reject) => {
+          const onAbort = () => reject(reqSignal?.reason ?? new DOMException('aborted', 'AbortError'))
+          if (reqSignal?.aborted) { onAbort(); return }
+          reqSignal?.addEventListener('abort', onAbort, { once: true })
+        })
+      }
+      throw new Error(`Unexpected Douyu fetch URL: ${url}`)
+    }
+
+    const authBridge = new PluginAuthBridge({})
+    const networkBridge = new PluginNetworkBridge({
+      proxy: resolveConfig({}).proxy,
+      authBridge,
+      network: () => netDefault,
+      mediaNetwork: () => netDefault,
+      fetchImpl,
+      resolve: async () => ['93.184.216.34'],
+    })
+    const toolsBridge = new PluginToolsBridge({ authBridge })
+    const platformHost = new PlatformHostRouter({
+      builtinPlatformsEnabled: false,
+      networkBridge,
+      toolsBridge,
+    })
+    const manager = new PluginManager({
+      userDataDir,
+      workerEntryPath: builtWorkerPath,
+      platformHost,
+      networkBridge,
+      authBridge,
+      toolsBridge,
+      builtinPlatformsEnabled: false,
+      forkWorker: (entry) => forkRealPluginWorker(entry),
+    })
+
+    try {
+      await manager.start()
+      const loaded = await manager.loadDevDirectory(douyuPluginDir)
+      expect(loaded.status).toBe('enabled')
+
+      // Case 1: TWO concurrent playback resolves for the SAME uncached Douyu room (288016)
+      // must NOT coalesce onto Caller 1's parentCallId/network.signal!
+      const p1 = platformHost.resolveStream('douyu', { input: '288016', platform: 'douyu' }, ctrl1.signal, { network: net1 })
+      const p2 = platformHost.resolveStream('douyu', { input: '288016', platform: 'douyu' }, ctrl2.signal, { network: net2 })
+
+      await both288016Entered
+      expect(room288016Signals).toHaveLength(2)
+      const roomRoutes = routeLog.filter(e => e.url === 'https://m.douyu.com/288016').map(e => e.routeTag).sort()
+      expect(roomRoutes).toEqual(['route-1', 'route-2'])
+
+      // Aborting Caller 1 cancels ONLY Caller 1; Caller 2's fetch stays alive and completes cleanly!
+      ctrl1.abort(new Error('cancel-slot-1'))
+      const res1 = await p1
+      expect(res1?.ok).toBe(false)
+      expect(room288016Signals[0]?.aborted).toBe(true)
+      expect(room288016Signals[1]?.aborted).toBe(false)
+
+      releaseSecond288016()
+      const res2 = await p2
+      expect(res2).toMatchObject({
+        ok: true,
+        stream: {
+          platform: 'douyu',
+          url: 'https://hls3a.douyucdn.cn/live/288016.m3u8',
+        },
+      })
+
+      // Case 2: When ALL callers for an uncached room (288017) abort, every upstream fetch aborts cleanly!
+      const p3 = platformHost.resolveStream('douyu', { input: '288017', platform: 'douyu' }, ctrl3.signal, { network: net3 })
+      const p4 = platformHost.resolveStream('douyu', { input: '288017', platform: 'douyu' }, ctrl4.signal, { network: net4 })
+      await both288017Entered
+      expect(room288017Signals).toHaveLength(2)
+
+      ctrl3.abort(new Error('cancel-slot-3'))
+      ctrl4.abort(new Error('cancel-slot-4'))
+      const [res3, res4] = await Promise.all([p3, p4])
+      expect(res3?.ok).toBe(false)
+      expect(res4?.ok).toBe(false)
+      expect(room288017Signals.every(s => s.aborted)).toBe(true)
+    } finally {
+      await manager.dispose()
+      networkBridge.dispose()
+      toolsBridge.dispose()
+      platformHost.dispose()
+    }
+  }, 25_000)
 })

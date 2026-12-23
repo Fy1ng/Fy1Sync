@@ -1439,8 +1439,15 @@ describe('Huya dynamic Player IPC authorization and H2 navigation lock', () => {
     const { PlatformHostRouter } = await import('./plugins/platformHost')
 
     // 1. Missing/disabled platform-bilibili -> valid `bilibili:25` returns `plugin-required` (NOT `bad-room`),
-    // while malformed `bilibili:abc` still fails format validation with `bad-room`!
+    // while malformed `bilibili:abc` fails format validation with `bad-room` and 0 resolveRoom calls!
     const missingHost = new PlatformHostRouter()
+    const missingResolveRoomSpy = vi.fn(async () => ({ ok: false as const, code: 'not-available', message: 'unexpected' }))
+    missingHost.bindTransport({
+      callPlatform: missingResolveRoomSpy,
+      openDanmakuSession: async () => ({ ok: true, value: {} }),
+      closeDanmakuSession: async () => {},
+      queryDanmakuSession: async () => ({ ok: true, value: null }),
+    })
     const missingFixture = fixture({ platformHost: missingHost })
     try {
       expect(await missingFixture.call('subscribe', 'bilibili:25', '1')).toMatchObject({
@@ -1451,6 +1458,7 @@ describe('Huya dynamic Player IPC authorization and H2 navigation lock', () => {
         ok: false,
         code: 'bad-room',
       })
+      expect(missingResolveRoomSpy).not.toHaveBeenCalled()
       expect(missingFixture.subscribe).not.toHaveBeenCalled()
     } finally {
       missingFixture.installed.dispose()
@@ -1458,7 +1466,8 @@ describe('Huya dynamic Player IPC authorization and H2 navigation lock', () => {
     }
 
     // 2. While static catalog is still preparing (`deferCatalogReady: true`), `bilibili:25` waits for catalog
-    // readiness and normalizes through the installed Bilibili plugin!
+    // readiness and normalizes through the installed Bilibili plugin, while `bilibili:abc` is rejected immediately
+    // with `bad-room` and 0 plugin `resolveRoom` calls in BOTH catalog-pending AND plugin-ready states!
     const deferredHost = new PlatformHostRouter({ deferCatalogReady: true, readyTimeoutMs: 5_000 })
     const resolveRoomSpy = vi.fn(async (_pluginId: string, _gen: number, platformId: string, op: string, args: unknown) => {
       if (platformId === 'bilibili' && op === 'resolveRoom' && (args as { input?: string })?.input === '25') {
@@ -1475,11 +1484,25 @@ describe('Huya dynamic Player IPC authorization and H2 navigation lock', () => {
       closeDanmakuSession: async () => {},
       queryDanmakuSession: async () => ({ ok: true, value: null }),
     })
+    let markCatalogWaiting!: () => void
+    const catalogWaiting = new Promise<void>(resolve => { markCatalogWaiting = resolve })
+    const origWhenCatalogPrepared = deferredHost.whenCatalogPrepared.bind(deferredHost)
+    vi.spyOn(deferredHost, 'whenCatalogPrepared').mockImplementation((sig, ms) => {
+      markCatalogWaiting()
+      return origWhenCatalogPrepared(sig, ms)
+    })
     const deferredFixture = fixture({ platformHost: deferredHost })
     try {
+      // Malformed room rejected while catalog is pending — 0 resolveRoom calls!
+      expect(await deferredFixture.call('subscribe', 'bilibili:abc', '2')).toMatchObject({
+        ok: false,
+        code: 'bad-room',
+      })
+      expect(resolveRoomSpy).not.toHaveBeenCalled()
+
       const pendingSub = deferredFixture.call('subscribe', 'bilibili:25', '1')
-      // Still waiting on catalog preparation — not rejected early as bad-room!
-      await new Promise(r => setTimeout(r, 25))
+      // Deterministically wait until IPC handler enters `platformHost.whenCatalogPrepared(...)`!
+      await catalogWaiting
       expect(resolveRoomSpy).not.toHaveBeenCalled()
 
       deferredHost.beginPluginActivation('fy1.platform-bilibili', 1, [{
@@ -1520,6 +1543,13 @@ describe('Huya dynamic Player IPC authorization and H2 navigation lock', () => {
       })
       expect(resolveRoomSpy).toHaveBeenCalledTimes(1)
       expect(deferredFixture.subscribe).toHaveBeenLastCalledWith('bilibili:21452505', expect.any(Object))
+
+      // Malformed room STILL rejected as `bad-room` with 0 additional plugin resolveRoom calls when plugin is ready!
+      expect(await deferredFixture.call('subscribe', 'bilibili:abc', '3')).toMatchObject({
+        ok: false,
+        code: 'bad-room',
+      })
+      expect(resolveRoomSpy).toHaveBeenCalledTimes(1)
     } finally {
       deferredFixture.installed.dispose()
       deferredHost.dispose()

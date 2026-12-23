@@ -360,17 +360,73 @@ describe('desktop main-process service', () => {
         privateTarget.dispose()
       }
 
-      // 2. End-to-end through service.invoke('resolve'): a redirect to an unlisted public host
-      // MUST be blocked by safeFetch's allow list without issuing a second request!
-      const restrictedHost = setup({ proxy: { ...proxy, hosts: ['8.8.8.8'] } })
+      // 2. End-to-end through service.invoke('resolve') -> PlatformHostRouter -> PluginNetworkBridge -> safeFetch:
+      // register an API-purpose plugin using automatic redirect (NOT redirect:'manual') with restricted `proxy.hosts`.
+      const { PluginNetworkBridge } = await import('../electron/plugins/networkBridge')
+      const restrictedProxy: ProxyConfig = { ...proxy, hosts: ['allowed.example'] }
+      const allowFetch = vi.fn<typeof fetch>()
+      const allowNetBridge = new PluginNetworkBridge({
+        proxy: restrictedProxy,
+        fetchImpl: allowFetch,
+        resolve: async () => ['93.184.216.34'],
+      })
+      const allowHost = createStubPlatformHost({
+        allowtest: {
+          id: 'allowtest',
+          label: 'AllowTest',
+          domains: ['entry.example'],
+          capabilities: ['stream'],
+          async resolveStream() {
+            const resp = await allowNetBridge.request('fy1.allowtest', 1, {
+              url: 'https://entry.example/resolve',
+              platform: 'allowtest',
+            })
+            const data = JSON.parse(resp.bodyText) as { url: string }
+            return {
+              ok: true,
+              stream: {
+                platform: 'allowtest',
+                url: data.url,
+                kind: 'hls',
+                label: 'AllowTest Live',
+                channel: 'room',
+                requiresProxy: false,
+              },
+            }
+          },
+        },
+      })
+      const allowService = setup({ proxy: restrictedProxy, platformHost: allowHost, fetchImpl: allowFetch })
       try {
-        fetchImpl.mockResolvedValueOnce(new Response(null, { status: 302, headers: { location: 'https://evil.example/steal' } }))
-        expect(value(await restrictedHost.invoke('resolve', { input: '288016', platform: 'douyu' })))
+        // Positive control: 302 redirect to a hostname in `proxy.hosts` (`allowed.example`) succeeds!
+        allowFetch
+          .mockResolvedValueOnce(new Response(null, { status: 302, headers: { location: 'https://allowed.example/play' } }))
+          .mockResolvedValueOnce(new Response(JSON.stringify({ url: 'https://8.8.8.8/live.m3u8' }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          }))
+        expect(value(await allowService.invoke('resolve', { input: 'https://entry.example/room', platform: 'allowtest' })))
+          .toMatchObject({ ok: true, stream: { platform: 'allowtest', label: 'AllowTest Live' } })
+        expect(allowFetch).toHaveBeenCalledTimes(2)
+        expect(String(allowFetch.mock.calls[1]?.[0])).toBe('https://allowed.example/play')
+
+        // Negative control: 302 redirect to an unlisted public hostname (`evil.example`) MUST be rejected
+        // by safeFetch's hostname allow list BEFORE a second upstream fetch is ever attempted!
+        allowFetch.mockClear()
+        allowFetch
+          .mockResolvedValueOnce(new Response(null, { status: 302, headers: { location: 'https://evil.example/steal' } }))
+          .mockResolvedValueOnce(new Response(JSON.stringify({ url: 'https://8.8.8.8/evil.m3u8' }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          }))
+        expect(value(await allowService.invoke('resolve', { input: 'https://entry.example/room', platform: 'allowtest' })))
           .toMatchObject({ ok: false, failure: { code: 'upstream-error' } })
-        expect(fetchImpl).toHaveBeenCalledOnce()
-        expect(String(fetchImpl.mock.calls[0]?.[0])).not.toContain('evil.example')
+        expect(allowFetch).toHaveBeenCalledOnce()
+        expect(String(allowFetch.mock.calls[0]?.[0])).toBe('https://entry.example/resolve')
       } finally {
-        restrictedHost.dispose()
+        allowService.dispose()
+        allowHost.dispose()
+        allowNetBridge.dispose()
       }
 
       // 3. Direct API policy allowlist enforced by createResolverDeps before any upstream fetch.

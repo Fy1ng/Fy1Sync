@@ -496,11 +496,16 @@ export function installIpcHandlers(ipc: Pick<IpcMain, 'handle' | 'removeHandler'
     const colon = rawRoom.indexOf(':')
     const explicitPrefix = colon > 0 ? rawRoom.slice(0, colon) : null
     const explicitRest = colon > 0 ? rawRoom.slice(colon + 1) : rawRoom
+    const coreRoomPrefix = explicitPrefix === 'http'
+      || explicitPrefix === 'https'
+      || explicitPrefix === 'huya'
+      || explicitPrefix === 'bilibili'
+      || explicitPrefix === 'douyin'
+      || explicitPrefix === 'douyu'
     const pluginOwnedExplicit = Boolean(
       explicitPrefix
-      && options.platformHost?.isPluginOwned(explicitPrefix)
-      && explicitPrefix !== 'http'
-      && explicitPrefix !== 'https',
+      && !coreRoomPrefix
+      && options.platformHost?.isPluginOwned(explicitPrefix),
     )
     const huya = !pluginOwnedExplicit && rawRoom.startsWith('huya:')
     const bilibili = !pluginOwnedExplicit && rawRoom.startsWith('bilibili:')
@@ -511,7 +516,7 @@ export function installIpcHandlers(ipc: Pick<IpcMain, 'handle' | 'removeHandler'
     const validPluginRoomInput = (value: string) =>
       value.length > 0 && value.length <= 128 && !/[\x00-\x1f\x7f\s/\\?#]/.test(value)
     const parsed = pluginOwnedExplicit
-      ? (validPluginRoomInput(input) ? (explicitPrefix === 'douyu' ? input : `${explicitPrefix}:${input}`) : null)
+      ? (validPluginRoomInput(input) ? `${explicitPrefix}:${input}` : null)
       : douyin ? (/^[1-9][0-9]{0,19}$/.test(input) ? `douyin:${input}` : null)
         : bilibili ? (/^[1-9]\d{0,11}$/.test(input) && (options.resolveBilibiliRoom || options.platformHost) ? `bilibili:${input}` : null)
           : huya ? (/^[A-Za-z0-9_-]{1,64}$/.test(input) ? `huya:${input}` : null) : parseDouyuRoom(input)

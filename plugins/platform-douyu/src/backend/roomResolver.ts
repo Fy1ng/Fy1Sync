@@ -296,6 +296,15 @@ export class DouyuRoomResolver {
     }
     this.cache.delete(cacheKey)
 
+    if (networkPurpose === 'media') {
+      // Do not coalesce uncached playback lookups across callers: each playback slot owns
+      // its own parentCallId / network.signal across Worker IPC, so sharing Caller 1's
+      // in-flight fetch would cancel Caller 2 when Caller 1 aborts.
+      const gen = ++this.lookupSeq
+      this.recordKeyGeneration(cacheKey, gen)
+      return this.fetchAndParse(parsed, networkPurpose, signal, cacheKey, gen)
+    }
+
     const pendingKey = `${networkPurpose}:${cacheKey}`
     let entry = this.pending.get(pendingKey)
     if (!entry) {

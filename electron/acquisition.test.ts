@@ -6239,4 +6239,105 @@ describe('audit regressions: signal isolation, release hygiene, YouTube fallback
       hMixedTs.acquisition.dispose()
     }
   })
+
+  it('rejects stale YouTube cache reuse when plugin returns a different or missing extractionHandleId (NB1)', async () => {
+    const { createStubPlatformHost } = await import('./plugins/testPluginHost')
+    const { PluginToolsBridge } = await import('./plugins/toolsBridge')
+
+    const makeInfo = () => ({
+      is_live: true,
+      id: 'abcdefghijk',
+      live_status: 'is_live',
+      formats: [
+        { format_id: '301', protocol: 'm3u8_native', height: 1080, fps: 60, vcodec: 'avc1.64002a', acodec: 'mp4a.40.2', url: 'https://media.googlevideo.com/1080.m3u8' },
+        { format_id: '300', protocol: 'm3u8_native', height: 720, fps: 60, vcodec: 'avc1.64002a', acodec: 'mp4a.40.2', url: 'https://media.googlevideo.com/720.m3u8' },
+      ],
+    })
+
+    const runCase = async (mode: 'match' | 'different' | 'missing') => {
+      const toolsBridge = new PluginToolsBridge({
+        runYtDlp: async () => makeInfo(),
+      })
+      const initialHandle = (await toolsBridge.runYtDlp('fy1.platform-youtube', 1, {
+        url: 'https://www.youtube.com/watch?v=abcdefghijk',
+        platform: 'youtube',
+      })).handleId
+      const freshHandle = (await toolsBridge.runYtDlp('fy1.platform-youtube', 1, {
+        url: 'https://www.youtube.com/watch?v=abcdefghijk',
+        platform: 'youtube',
+      })).handleId
+      expect(freshHandle).not.toBe(initialHandle)
+
+      let totalCalls = 0
+      const resolveCalls: Array<{ quality?: string; extractionHandleId?: string }> = []
+      const platformHost = createStubPlatformHost({
+        youtube: {
+          id: 'youtube',
+          label: 'YouTube',
+          domains: ['youtube.com', 'www.youtube.com', 'youtu.be'],
+          capabilities: ['stream'],
+          async resolveStream(req) {
+            totalCalls += 1
+            resolveCalls.push({ quality: req.quality, extractionHandleId: req.extractionHandleId })
+            const isInitial = totalCalls === 1
+            const returnedHandle = isInitial
+              ? initialHandle
+              : req.extractionHandleId
+                ? (mode === 'match' ? initialHandle : mode === 'different' ? freshHandle : undefined)
+                : freshHandle
+            const q = req.quality === '300' ? '300' : '301'
+            return {
+              ok: true,
+              stream: {
+                platform: 'youtube',
+                url: q === '300' ? 'https://media.googlevideo.com/720.m3u8' : 'https://media.googlevideo.com/1080.m3u8',
+                kind: 'hls',
+                label: 'YouTube Live',
+                channel: 'abcdefghijk',
+                requiresProxy: false,
+                quality: q,
+                qualities: [
+                  { id: '301', label: '1080p60', height: 1080, fps: 60 },
+                  { id: '300', label: '720p60', height: 720, fps: 60 },
+                ],
+                ...(returnedHandle ? { extractionHandleId: returnedHandle } : {}),
+              },
+            }
+          },
+        },
+      }, { toolsBridge })
+
+      const h = harness({ platformHost })
+      try {
+        expect((await h.acquisition.resolve('https://www.youtube.com/watch?v=abcdefghijk', 'youtube', 'official', '301', false)).ok).toBe(true)
+        expect(resolveCalls).toEqual([{ quality: '301', extractionHandleId: undefined }])
+
+        resolveCalls.length = 0
+        expect((await h.acquisition.switchQuality('official', '300')).ok).toBe(true)
+        return { resolveCalls, initialHandle }
+      } finally {
+        h.acquisition.dispose()
+        platformHost.dispose()
+        toolsBridge.dispose()
+      }
+    }
+
+    // Positive control: matching extractionHandleId counts as a cache hit (single resolveStream call, no re-extraction).
+    const matched = await runCase('match')
+    expect(matched.resolveCalls).toEqual([{ quality: '300', extractionHandleId: matched.initialHandle }])
+
+    // Mismatched extractionHandleId: MUST NOT count as an old cache hit -> clears cache and performs fresh extraction!
+    const different = await runCase('different')
+    expect(different.resolveCalls).toEqual([
+      { quality: '300', extractionHandleId: different.initialHandle },
+      { quality: '300', extractionHandleId: undefined },
+    ])
+
+    // Missing extractionHandleId: MUST NOT count as an old cache hit -> clears cache and performs fresh extraction!
+    const missing = await runCase('missing')
+    expect(missing.resolveCalls).toEqual([
+      { quality: '300', extractionHandleId: missing.initialHandle },
+      { quality: '300', extractionHandleId: undefined },
+    ])
+  })
 })
