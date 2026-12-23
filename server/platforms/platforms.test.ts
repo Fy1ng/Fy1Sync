@@ -263,15 +263,19 @@ describe('detectPlatform', () => {
 })
 
 describe('looksLikeDirectMedia', () => {
-  it('requires an http(s) scheme with media extension or valid rtmp(s) URL', () => {
+  it('recognises http(s) and bare-domain playable direct media URLs or valid rtmp(s) URLs while excluding DASH and YouTube/Douyin pages', () => {
     expect(looksLikeDirectMedia('https://a.example/x.m3u8')).toBe(true)
     expect(looksLikeDirectMedia('https://a.example/x.mp4?token=1')).toBe(true)
+    expect(looksLikeDirectMedia('https://live-hls.twitch.tv/stream.m3u8')).toBe(true)
     expect(looksLikeDirectMedia('rtmp://127.0.0.1/live/stream')).toBe(true)
     expect(looksLikeDirectMedia('rtmps://pull.example.com/live/stream')).toBe(true)
     expect(looksLikeDirectMedia('rtmp://127.0.0.1/live')).toBe(false)
     expect(looksLikeDirectMedia('\nrtmp://127.0.0.1/live/stream')).toBe(false)
-    expect(looksLikeDirectMedia('a.example/x.mp4')).toBe(false)
+    expect(looksLikeDirectMedia('a.example/x.mp4')).toBe(true)
     expect(looksLikeDirectMedia('https://a.example/x')).toBe(false)
+    expect(looksLikeDirectMedia('https://example.com/manifest.mpd')).toBe(false)
+    expect(looksLikeDirectMedia('https://www.youtube.com/@example.ts')).toBe(false)
+    expect(looksLikeDirectMedia('https://live.douyin.com/123.mp4')).toBe(false)
     expect(looksLikeDirectMedia('file:///c:/x.mp4')).toBe(false)
   })
 })

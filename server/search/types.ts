@@ -9,6 +9,7 @@ export type LiveSearchPlatformErrorCode =
   | 'rate-limited'
   | 'timeout'
   | 'unavailable'
+  | 'plugin-required'
 
 export interface LiveSearchItem {
   id: string

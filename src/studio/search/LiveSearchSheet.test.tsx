@@ -1,9 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { LiveSearchSheet } from './LiveSearchSheet'
 import { apiClient } from '../../app/apiClient'
 import { SessionProvider } from '../../app/SessionContext'
 import type { Session } from '../../app/session'
+import { pluginHost } from '../../plugins/pluginHost'
 import { LoaderContext, type Loader } from '../sources'
 import type { LiveSearchResponse } from '../../../electron/featureContracts'
 
@@ -89,6 +90,7 @@ describe('LiveSearchSheet', () => {
 
   afterEach(() => {
     cleanup()
+    pluginHost.resetForTest()
     vi.restoreAllMocks()
   })
 
@@ -390,5 +392,416 @@ describe('LiveSearchSheet', () => {
 
     resolvers.forEach(resolve => resolve(false))
     await waitFor(() => expect(btnA).not.toBeDisabled())
+  })
+
+  it('[Track4] derives searchable platforms dynamically from pluginHost: hides disabled Twitch, resets active filter, updates hint, supports 7th search plugin, and handles 0 search plugins cleanly', async () => {
+    const makeEntry = (id: string, label: string, caps: readonly ('stream' | 'search')[], state: 'dormant' | 'ready' | 'missing' = 'dormant') => ({
+      id,
+      label,
+      ownerPluginId: state === 'missing' ? null : `fy1.platform-${id}`,
+      ownerGeneration: state === 'missing' ? null : 0,
+      source: state === 'missing' ? 'builtin' as const : 'plugin' as const,
+      state,
+      domains: [],
+      mediaHosts: [],
+      capabilities: state === 'missing' ? [] : [...caps],
+    })
+
+    // 1. Start in pure-core with all 5 search plugins enabled + douyin (non-search) + ytdlp-generic (non-search).
+    pluginHost.applyRuntimeSnapshot({
+      safeMode: false,
+      hostState: 'idle',
+      crashCount: 0,
+      plugins: [],
+      builtinPlatformsEnabled: false,
+      platforms: [
+        makeEntry('douyu', '斗鱼', ['stream', 'search']),
+        makeEntry('huya', '虎牙', ['stream', 'search']),
+        makeEntry('bilibili', '哔哩哔哩', ['stream', 'search']),
+        makeEntry('douyin', '抖音', ['stream']),
+        makeEntry('twitch', 'Twitch', ['stream', 'search']),
+        makeEntry('youtube', 'YouTube', ['stream', 'search']),
+        { ...makeEntry('ytdlp-generic', '通用取流', ['stream']), isFallback: true },
+      ],
+    })
+
+    const searchPayloads: Array<{ query: string; platforms?: string[] }> = []
+    vi.spyOn(apiClient, 'feature').mockImplementation(async (method, args) => {
+      if (method === 'listSavedRooms') return { ok: true, value: [] } as never
+      if (method === 'searchLiveRooms') {
+        const req = args as { query: string; platforms?: string[] }
+        searchPayloads.push(req)
+        const platforms = req.platforms ?? []
+        const items = platforms.includes('mocktv')
+          ? [{
+              id: 'mocktv:room99',
+              platform: 'mocktv',
+              roomId: 'room99',
+              url: 'https://mocktv.example/room99',
+              nickname: 'MockCaster',
+              title: 'MockTV 赛事直播',
+              status: 'live' as const,
+              viewerCount: 8800,
+              coverUrl: null,
+              avatarUrl: null,
+              relevanceRank: 0,
+            }]
+          : []
+        return {
+          ok: true,
+          value: {
+            query: req.query,
+            searchedAt: 1_700_000_000_000,
+            items,
+            platforms: platforms.map(p => ({ platform: p, ok: true, count: p === 'mocktv' ? 1 : 0 })),
+          },
+        } as never
+      }
+      return { ok: true, value: undefined } as never
+    })
+
+    const openSettings = vi.fn()
+    const onClose = vi.fn()
+    const { loader } = makeLoader(true)
+    loader.openSettings = openSettings
+
+    render(
+      <SessionProvider session={makeSession()}>
+        <LoaderContext.Provider value={loader}>
+          <LiveSearchSheet onClose={onClose} />
+        </LoaderContext.Provider>
+      </SessionProvider>,
+    )
+
+    // Select Twitch tab before disabling Twitch.
+    const twitchTab = screen.getByRole('tab', { name: 'Twitch' })
+    fireEvent.click(twitchTab)
+    expect(twitchTab).toHaveAttribute('aria-selected', 'true')
+    expect(screen.queryByRole('tab', { name: '抖音' })).toBeNull()
+    expect(screen.queryByRole('tab', { name: '通用取流' })).toBeNull()
+
+    // 2. Disable Twitch live -> tab disappears, filter auto-resets to 'all', hint drops Twitch, "全部" query omits Twitch!
+    act(() => {
+      pluginHost.applyRuntimeSnapshot({
+        safeMode: false,
+        hostState: 'idle',
+        crashCount: 0,
+        plugins: [],
+        builtinPlatformsEnabled: false,
+        platforms: [
+          makeEntry('douyu', '斗鱼', ['stream', 'search']),
+          makeEntry('huya', '虎牙', ['stream', 'search']),
+          makeEntry('bilibili', '哔哩哔哩', ['stream', 'search']),
+          makeEntry('twitch', 'Twitch', [], 'missing'),
+          makeEntry('youtube', 'YouTube', ['stream', 'search']),
+        ],
+      })
+    })
+    expect(screen.queryByRole('tab', { name: 'Twitch' })).toBeNull()
+    expect(screen.getByRole('tab', { name: /^全部/ })).toHaveAttribute('aria-selected', 'true')
+    const idleHint = document.querySelector('.search-idle-hint')?.textContent ?? ''
+    expect(idleHint).not.toContain('Twitch')
+    expect(idleHint).toContain('斗鱼')
+    expect(idleHint).toContain('YouTube')
+
+    const input = screen.getByRole('searchbox', { name: '搜索直播间关键词' })
+    fireEvent.change(input, { target: { value: 'CS2' } })
+    fireEvent.click(screen.getByRole('button', { name: '搜索' }))
+    await waitFor(() => expect(searchPayloads).toHaveLength(1))
+    expect(searchPayloads[0]?.platforms).toEqual(['douyu', 'huya', 'bilibili', 'youtube'])
+    expect(screen.queryByText(/尚未安装或启用/)).toBeNull()
+
+    // 3. Add a 7th search-capable plugin (`mocktv`, label `MockTV`) -> tab appears dynamically, search queries it, and result card renders its label!
+    act(() => {
+      pluginHost.applyRuntimeSnapshot({
+        safeMode: false,
+        hostState: 'running',
+        crashCount: 0,
+        plugins: [],
+        builtinPlatformsEnabled: false,
+        platforms: [
+          makeEntry('douyu', '斗鱼', ['stream', 'search']),
+          makeEntry('huya', '虎牙', ['stream', 'search']),
+          makeEntry('bilibili', '哔哩哔哩', ['stream', 'search']),
+          makeEntry('youtube', 'YouTube', ['stream', 'search']),
+          makeEntry('mocktv', 'MockTV', ['stream', 'search'], 'ready'),
+        ],
+      })
+    })
+    expect(screen.getByRole('tab', { name: 'MockTV' })).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('tab', { name: 'MockTV' }))
+    await waitFor(() => expect(screen.getByText('MockCaster')).toBeInTheDocument())
+    expect(screen.getAllByText('MockTV').length).toBeGreaterThanOrEqual(2) // tab + card badge
+
+    // 4. Disable ALL search plugins (e.g. safeMode / pure-core with 0 search plugins) -> clean empty guidance + disabled submit + Settings navigation!
+    act(() => {
+      pluginHost.applyRuntimeSnapshot({
+        safeMode: true,
+        hostState: 'idle',
+        crashCount: 0,
+        plugins: [],
+        builtinPlatformsEnabled: false,
+        platforms: [
+          makeEntry('douyu', '斗鱼', [], 'missing'),
+          makeEntry('huya', '虎牙', [], 'missing'),
+          makeEntry('bilibili', '哔哩哔哩', [], 'missing'),
+          makeEntry('twitch', 'Twitch', [], 'missing'),
+          makeEntry('youtube', 'YouTube', [], 'missing'),
+        ],
+      })
+    })
+    const callsBeforeBlockedSubmit = searchPayloads.length
+    expect(screen.getByText(/当前未启用任何支持直播搜索的平台插件/)).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '搜索' })).toBeDisabled()
+    fireEvent.submit(input.closest('form')!)
+    expect(searchPayloads).toHaveLength(callsBeforeBlockedSubmit)
+
+    fireEvent.click(screen.getByRole('button', { name: '前往「设置 > 插件」' }))
+    expect(onClose).toHaveBeenCalledTimes(1)
+    expect(openSettings).toHaveBeenCalledWith({ section: 'plugins', pluginId: '__manage__' })
+  })
+
+  it('[Track4-R1-NB1] evicts cached results/state and drops stale in-flight responses when a search platform is disabled and re-enabled, while preserving normal dormant->ready boot wakes', async () => {
+    const makePluginEntry = (
+      id: string,
+      label: string,
+      state: 'dormant' | 'activating' | 'ready' | 'missing',
+      gen: number | null,
+      ownerPluginId: string | null = `fy1.platform-${id}`,
+    ) => ({
+      id,
+      label,
+      ownerPluginId: state === 'missing' ? null : ownerPluginId,
+      ownerGeneration: state === 'missing' ? null : gen,
+      source: state === 'missing' ? 'builtin' as const : 'plugin' as const,
+      state,
+      domains: [],
+      mediaHosts: [],
+      capabilities: state === 'missing' ? [] : ['stream' as const, 'search' as const],
+    })
+
+    pluginHost.applyRuntimeSnapshot({
+      safeMode: false,
+      hostState: 'idle',
+      crashCount: 0,
+      plugins: [],
+      builtinPlatformsEnabled: false,
+      platforms: [
+        makePluginEntry('douyu', '斗鱼', 'dormant', 0),
+        makePluginEntry('twitch', 'Twitch', 'dormant', 0),
+      ],
+    })
+
+    let callSeq = 0
+    let resolveFirstWake!: (value: { ok: true; value: LiveSearchResponse }) => void
+    let resolveInFlightBeforeDisable!: (value: { ok: true; value: LiveSearchResponse }) => void
+    const searchCalls: Array<{ platforms?: string[]; refresh?: boolean }> = []
+
+    vi.spyOn(apiClient, 'feature').mockImplementation((method, args) => {
+      if (method === 'listSavedRooms') return Promise.resolve({ ok: true, value: [] }) as never
+      if (method === 'searchLiveRooms') {
+        const req = args as { query: string; platforms?: string[]; refresh?: boolean }
+        searchCalls.push({ platforms: req.platforms, refresh: req.refresh })
+        callSeq += 1
+        if (callSeq === 1) {
+          return new Promise(resolve => { resolveFirstWake = resolve }) as never
+        }
+        if (callSeq === 2) {
+          return new Promise(resolve => { resolveInFlightBeforeDisable = resolve }) as never
+        }
+        return Promise.resolve({
+          ok: true,
+          value: {
+            query: req.query,
+            searchedAt: 3,
+            items: [{
+              id: 'twitch:fresh',
+              platform: 'twitch',
+              roomId: 'fresh',
+              url: 'https://www.twitch.tv/fresh',
+              nickname: 'TwitchFreshStreamer',
+              title: 'Fresh Live',
+              status: 'live',
+              viewerCount: 9999,
+              coverUrl: null,
+              avatarUrl: null,
+              relevanceRank: 0,
+            }],
+            platforms: [{ platform: 'twitch', ok: true, count: 1 }],
+          },
+        }) as never
+      }
+      return Promise.resolve({ ok: true, value: undefined }) as never
+    })
+
+    const { loader } = makeLoader(true)
+    render(
+      <SessionProvider session={makeSession()}>
+        <LoaderContext.Provider value={loader}>
+          <LiveSearchSheet onClose={vi.fn()} />
+        </LoaderContext.Provider>
+      </SessionProvider>,
+    )
+
+    // 1. Submit initial search while both plugins are dormant -> boot wake (dormant gen 0 -> activating gen 1 -> ready gen 1) MUST NOT drop the response!
+    fireEvent.change(screen.getByRole('searchbox', { name: '搜索直播间关键词' }), { target: { value: 'CS2' } })
+    fireEvent.click(screen.getByRole('button', { name: '搜索' }))
+    expect(searchCalls).toHaveLength(1)
+
+    act(() => {
+      pluginHost.applyRuntimeSnapshot({
+        safeMode: false,
+        hostState: 'running',
+        crashCount: 0,
+        plugins: [],
+        builtinPlatformsEnabled: false,
+        platforms: [
+          makePluginEntry('douyu', '斗鱼', 'activating', 1),
+          makePluginEntry('twitch', 'Twitch', 'ready', 1),
+        ],
+      })
+    })
+    act(() => {
+      pluginHost.applyRuntimeSnapshot({
+        safeMode: false,
+        hostState: 'running',
+        crashCount: 0,
+        plugins: [],
+        builtinPlatformsEnabled: false,
+        platforms: [
+          makePluginEntry('douyu', '斗鱼', 'ready', 1),
+          makePluginEntry('twitch', 'Twitch', 'ready', 1),
+        ],
+      })
+    })
+
+    await act(async () => {
+      resolveFirstWake({
+        ok: true,
+        value: {
+          query: 'CS2',
+          searchedAt: 1,
+          items: [
+            {
+              id: 'douyu:6657',
+              platform: 'douyu',
+              roomId: '6657',
+              url: 'https://www.douyu.com/6657',
+              nickname: 'DouyuKeeper',
+              title: 'Douyu Live',
+              status: 'live',
+              viewerCount: 5000,
+              coverUrl: null,
+              avatarUrl: null,
+              relevanceRank: 0,
+            },
+            {
+              id: 'twitch:old',
+              platform: 'twitch',
+              roomId: 'old',
+              url: 'https://www.twitch.tv/old',
+              nickname: 'TwitchOldStreamer',
+              title: 'Old Live',
+              status: 'live',
+              viewerCount: 4000,
+              coverUrl: null,
+              avatarUrl: null,
+              relevanceRank: 0,
+            },
+          ],
+          platforms: [
+            { platform: 'douyu', ok: true, count: 1 },
+            { platform: 'twitch', ok: true, count: 1 },
+          ],
+        },
+      })
+    })
+    await waitFor(() => expect(screen.getByText('DouyuKeeper')).toBeInTheDocument())
+    expect(screen.getByText('TwitchOldStreamer')).toBeInTheDocument()
+
+    // 2. Start a refresh (in-flight request #2), then DISABLE Twitch before request #2 settles.
+    fireEvent.click(screen.getByRole('button', { name: '刷新' }))
+    expect(searchCalls).toHaveLength(2)
+
+    act(() => {
+      pluginHost.applyRuntimeSnapshot({
+        safeMode: false,
+        hostState: 'running',
+        crashCount: 0,
+        plugins: [],
+        builtinPlatformsEnabled: false,
+        platforms: [
+          makePluginEntry('douyu', '斗鱼', 'ready', 1),
+          makePluginEntry('twitch', 'Twitch', 'missing', null),
+        ],
+      })
+    })
+    expect(screen.queryByText('TwitchOldStreamer')).toBeNull()
+
+    // Stale in-flight response from BEFORE Twitch was disabled settles now -> Twitch portion MUST be dropped while Douyu succeeds!
+    await act(async () => {
+      resolveInFlightBeforeDisable({
+        ok: true,
+        value: {
+          query: 'CS2',
+          searchedAt: 2,
+          items: [
+            {
+              id: 'douyu:6657',
+              platform: 'douyu',
+              roomId: '6657',
+              url: 'https://www.douyu.com/6657',
+              nickname: 'DouyuKeeper',
+              title: 'Douyu Live',
+              status: 'live',
+              viewerCount: 5000,
+              coverUrl: null,
+              avatarUrl: null,
+              relevanceRank: 0,
+            },
+            {
+              id: 'twitch:stale-inflight',
+              platform: 'twitch',
+              roomId: 'stale',
+              url: 'https://www.twitch.tv/stale',
+              nickname: 'TwitchStaleInFlight',
+              title: 'Stale',
+              status: 'live',
+              viewerCount: 100,
+              coverUrl: null,
+              avatarUrl: null,
+              relevanceRank: 0,
+            },
+          ],
+          platforms: [
+            { platform: 'douyu', ok: true, count: 1 },
+            { platform: 'twitch', ok: true, count: 1 },
+          ],
+        },
+      })
+    })
+    await waitFor(() => expect(screen.getByText('DouyuKeeper')).toBeInTheDocument())
+
+    // 3. Re-enable Twitch -> neither old nor stale in-flight Twitch results may reappear, AND clicking Twitch tab fetches fresh results!
+    act(() => {
+      pluginHost.applyRuntimeSnapshot({
+        safeMode: false,
+        hostState: 'running',
+        crashCount: 0,
+        plugins: [],
+        builtinPlatformsEnabled: false,
+        platforms: [
+          makePluginEntry('douyu', '斗鱼', 'ready', 1),
+          makePluginEntry('twitch', 'Twitch', 'dormant', 0),
+        ],
+      })
+    })
+    expect(screen.queryByText('TwitchOldStreamer')).toBeNull()
+    expect(screen.queryByText('TwitchStaleInFlight')).toBeNull()
+
+    fireEvent.click(screen.getByRole('tab', { name: 'Twitch' }))
+    await waitFor(() => expect(searchCalls).toHaveLength(3))
+    expect(searchCalls[2]?.platforms).toEqual(['twitch'])
+    expect(await screen.findByText('TwitchFreshStreamer')).toBeInTheDocument()
   })
 })

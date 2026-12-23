@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto'
 import { types as utilTypes } from 'node:util'
-import { FeatureApiError } from '../featureApiError'
+import { ERROR_TEXT, FeatureApiError } from '../featureApiError'
 import { networkContext, type NetworkContext } from '../networkPolicy'
 import type { Resolver } from '../safeFetch'
 import type { PlatformHostRouter } from '../../electron/plugins/platformHost'
@@ -33,6 +33,7 @@ const VALID_SEARCH_ERROR_CODES = new Set<LiveSearchPlatformErrorCode>([
   'rate-limited',
   'timeout',
   'unavailable',
+  'plugin-required',
 ])
 
 function normalizeSearchProviderError(error: unknown): SearchProviderError {
@@ -469,7 +470,7 @@ export class LiveSearchService {
       return this.options.runner(platform, query, signal)
     }
     if (!builtinEnabled) {
-      throw new SearchProviderError('unavailable', '该平台尚未安装或启用对应的平台插件')
+      throw new SearchProviderError('plugin-required', ERROR_TEXT['plugin-required'])
     }
     platformHost?.recordBuiltinCall(platform, 'search')
     switch (platform) {

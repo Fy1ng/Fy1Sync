@@ -9,7 +9,7 @@
 
 import type { BuiltinPlatformId, MediaDescriptor, MediaKind, PlatformId } from './types'
 import { parseDouyinInput } from './douyinInput'
-import { isRtmpScheme, parseRtmpUrl } from './rtmpUrl'
+import { isRtmpScheme, isRtmpUrl, parseRtmpUrl } from './rtmpUrl'
 
 export const PLATFORM_LABEL: Record<BuiltinPlatformId, string> & Record<string, string | undefined> = {
   youtube: 'YouTube', twitch: 'Twitch', douyu: '斗鱼', bilibili: '哔哩哔哩', huya: '虎牙', douyin: '抖音',
@@ -44,26 +44,35 @@ function normalizeDnsHostname(raw: string): string | null {
   return stripped
 }
 
-/** Match a hostname against exact domains or `*.domain` subdomain wildcard patterns. */
-export function matchesPlatformDomain(hostname: string, patterns: readonly string[] | undefined): boolean {
+/**
+ * Return match specificity for a hostname against exact domains (`2`) or `*.domain` wildcards (`1`),
+ * or `0` when no pattern matches.
+ */
+function matchPlatformDomainSpecificity(hostname: string, patterns: readonly string[] | undefined): 0 | 1 | 2 {
   const host = normalizeDnsHostname(hostname)
-  if (!host || !patterns || patterns.length === 0) return false
+  if (!host || !patterns || patterns.length === 0) return 0
+  let best: 0 | 1 | 2 = 0
   for (const rawPattern of patterns) {
     const trimmed = rawPattern.trim().toLowerCase()
     if (!trimmed) continue
     if (trimmed.startsWith('*.')) {
       const suffix = normalizeDnsHostname(trimmed.slice(2))
       if (suffix && host.endsWith(`.${suffix}`) && host.length > suffix.length + 1) {
-        return true
+        if (best < 1) best = 1
       }
     } else {
       const pattern = normalizeDnsHostname(trimmed)
       if (pattern && host === pattern) {
-        return true
+        return 2
       }
     }
   }
-  return false
+  return best
+}
+
+/** Match a hostname against exact domains or `*.domain` subdomain wildcard patterns. */
+export function matchesPlatformDomain(hostname: string, patterns: readonly string[] | undefined): boolean {
+  return matchPlatformDomainSpecificity(hostname, patterns) > 0
 }
 
 export interface SourceClassification {
@@ -89,18 +98,53 @@ export interface SourceRejection {
 export type SourceParseResult = SourceClassification | SourceRejection
 
 const HLS_PATTERN = /\.(m3u8|m3u)(\?|$)/iu
-const DASH_PATTERN = /\.mpd(\?|$)/iu
+export const DASH_PATTERN = /\.mpd(\?|$)/iu
 const PROGRESSIVE_PATTERN = /\.(mp4|m4v|m4s|webm|ogv|mov|mkv|flv|xs|ts|m2ts|aac)(\?|$)/iu
 
-/** True when `raw` is a local path, RTMP stream, or explicit direct-media extension URL. */
+export const DASH_UNSUPPORTED_MESSAGE = '暂不支持 DASH（.mpd），请提供 HLS 或 MP4 地址'
+
+const YOUTUBE_PAGE_HOSTS = new Set(['youtube.com', 'www.youtube.com', 'm.youtube.com', 'youtu.be', 'www.youtu.be'])
+
+function isDouyinPageHost(rawHost: string): boolean {
+  return /(^|\.)douyin\.com$/u.test(rawHost) || /(^|\.)amemv\.com$/u.test(rawHost)
+}
+
+function isYouTubePageHost(rawHost: string): boolean {
+  return YOUTUBE_PAGE_HOSTS.has(rawHost)
+}
+
+/**
+ * True when `raw` is a valid RTMP(S) URL or an HTTP(S)/bare-domain URL whose path ends in a
+ * playable direct media extension (excluding DASH `.mpd` and YouTube/Douyin page hosts).
+ */
+export function isPlayableDirectMediaUrl(raw: string): boolean {
+  if (isRtmpUrl(raw)) return true
+  const normalized = normalizeHttpLikeUrl(raw)
+  if (!normalized) return false
+  try {
+    const url = new URL(normalized)
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') return false
+    const rawHost = normalizeDnsHostname(url.hostname) ?? url.hostname.toLowerCase()
+    if (isDouyinPageHost(rawHost) || isYouTubePageHost(rawHost)) return false
+    return HLS_PATTERN.test(url.pathname) || PROGRESSIVE_PATTERN.test(url.pathname)
+  } catch {
+    return false
+  }
+}
+
+/** True when `raw` is a local path, RTMP stream, or explicit direct-media / DASH extension URL. */
 export function isExplicitDirectMediaInput(raw: string): boolean {
   const input = raw.trim()
   if (!input) return false
   if (input.startsWith('/') || isRtmpScheme(input)) return true
-  const withScheme = /^[a-z][a-z0-9+.-]*:\/\//iu.test(input) ? input : `https://${input}`
+  const hasScheme = /^[a-z][a-z0-9+.-]*:\/\//iu.test(input)
+  if (!hasScheme && !input.includes('.') && !/^localhost(?:[:/]|$)/iu.test(input)) return false
+  const withScheme = hasScheme ? input : `https://${input}`
   try {
     const url = new URL(withScheme)
     if (url.protocol !== 'http:' && url.protocol !== 'https:') return false
+    const rawHost = normalizeDnsHostname(url.hostname) ?? url.hostname.toLowerCase()
+    if (isDouyinPageHost(rawHost) || isYouTubePageHost(rawHost)) return false
     return HLS_PATTERN.test(url.pathname) || PROGRESSIVE_PATTERN.test(url.pathname) || DASH_PATTERN.test(url.pathname)
   } catch {
     return false
@@ -151,6 +195,27 @@ export function findActiveFallbackPlatform<T extends DynamicPlatformMatchEntry>(
       && entry.state !== 'missing')
     .sort((a, b) => a.id.localeCompare(b.id))
   return candidates[0] ?? null
+}
+
+/**
+ * Pick the deterministic fallback platform owner for unknown HTTP(S) websites:
+ * prefers healthy (`ready` / `activating` / `dormant`) fallback plugins first, and falls back to
+ * an enabled `'failed'` fallback owner so its failure surfaces cleanly instead of silently
+ * misclassifying the URL as `'direct'`. Ignores `'missing'` entries.
+ */
+export function findFallbackPlatform<T extends DynamicPlatformMatchEntry>(
+  dynamicPlatforms?: readonly T[],
+): T | null {
+  const active = findActiveFallbackPlatform(dynamicPlatforms)
+  if (active) return active
+  if (!dynamicPlatforms || dynamicPlatforms.length === 0) return null
+  const failed = dynamicPlatforms
+    .filter(entry => entry.isFallback === true
+      && Boolean(entry.id?.trim())
+      && !RESERVED_DYNAMIC_PLATFORM_IDS.has(entry.id.trim())
+      && entry.state === 'failed')
+    .sort((a, b) => a.id.localeCompare(b.id))
+  return failed[0] ?? null
 }
 
 const BUILTIN_PLATFORM_IDS = new Set<string>(['youtube', 'twitch', 'douyu', 'bilibili', 'huya', 'douyin'])
@@ -225,7 +290,11 @@ export function parseSourceInput(
     }
   }
 
-  const withScheme = /^[a-z][a-z0-9+.-]*:\/\//iu.test(input) ? input : `https://${input}`
+  const hasScheme = /^[a-z][a-z0-9+.-]*:\/\//iu.test(input)
+  if (!hasScheme && !input.includes('.') && !/^localhost(?:[:/]|$)/iu.test(input)) {
+    return { ok: false, reason: 'not-a-url', message: '地址无效，请检查是否输入完整' }
+  }
+  const withScheme = hasScheme ? input : `https://${input}`
   let url: URL
   try {
     url = new URL(withScheme)
@@ -246,22 +315,42 @@ export function parseSourceInput(
   const path = url.pathname
   const isExplicitDirectExt = HLS_PATTERN.test(path) || PROGRESSIVE_PATTERN.test(path) || DASH_PATTERN.test(path)
 
-  // Dedicated third-party plugins declaring an explicit domain (non-builtin ID, non-fallback)
-  // take precedence over built-in heuristics so custom domain plugins are never shadowed by pure-core fallback.
+  // 1. Dedicated third-party plugins declaring an explicit domain (non-builtin ID, non-fallback)
+  //    take precedence over built-in heuristics so custom domain plugins are never shadowed.
   if (!isExplicitDirectExt && dynamicPlatforms && dynamicPlatforms.length > 0) {
     const customDedicated = matchDedicatedDynamicPlatform(url, dynamicPlatforms, true)
     if (customDedicated) return customDedicated
   }
 
-  if (normalizedHostname && (/(^|\.)douyin\.com$/.test(host) || /(^|\.)amemv\.com$/.test(host))) {
+  // 2. Invalid Douyin page hosts (valid Douyin rooms/shares/reflow were matched above) are always
+  //    rejected rather than misclassified as direct media or handed to generic fallback.
+  if (normalizedHostname && isDouyinPageHost(rawHost)) {
     return { ok: false, reason: 'unsupported-page', message: '请输入有效的抖音直播间地址或直播分享链接' }
   }
 
-  if (normalizedHostname && (host === 'youtube.com' || host === 'youtu.be')) {
+  // 3. YouTube page hosts (including handles ending in `.ts` like `/@example.ts`) stay `'youtube'`.
+  if (normalizedHostname && isYouTubePageHost(rawHost)) {
     return { ok: true, platform: 'youtube', kind: 'hls', url: url.href,
       needsResolve: true, suggestProxy: false, label: 'YouTube 直播' }
   }
 
+  // 4. Explicit direct media URLs (including CDN subdomains like `live-hls.twitch.tv/stream.m3u8`)
+  //    and explicit DASH `.mpd` rejection take precedence over remaining platform heuristics and fallback.
+  if (HLS_PATTERN.test(path)) {
+    return directMedia(url, 'hls')
+  }
+  if (PROGRESSIVE_PATTERN.test(path)) {
+    return directMedia(url, 'progressive')
+  }
+  if (DASH_PATTERN.test(path)) {
+    return {
+      ok: false,
+      reason: 'unsupported-page',
+      message: DASH_UNSUPPORTED_MESSAGE,
+    }
+  }
+
+  // 5. Known mainstream live platforms (never silently hijacked to generic fallback when unowned).
   if (normalizedHostname && host === 'live.bilibili.com') {
     const room = firstPathSegment(url)
     if (!room || !/^\d+$/.test(room)) return { ok: false, reason: 'unsupported-page', message: '哔哩哔哩链接缺少房间号' }
@@ -297,7 +386,7 @@ export function parseSourceInput(
     }
   }
 
-  if (normalizedHostname && (host === 'douyu.com' || host.endsWith('.douyu.com'))) {
+  if (normalizedHostname && (host === 'douyu.com' || host.endsWith('.douyu.com') || host === 'douyutv.com' || host.endsWith('.douyutv.com'))) {
     const room = url.searchParams.get('rid') ?? firstPathSegment(url)
     if (!room) {
       return { ok: false, reason: 'unsupported-page', message: '斗鱼链接里没有房间号' }
@@ -314,25 +403,13 @@ export function parseSourceInput(
     }
   }
 
-  if (HLS_PATTERN.test(path)) {
-    return directMedia(url, 'hls')
-  }
-  if (PROGRESSIVE_PATTERN.test(path)) {
-    return directMedia(url, 'progressive')
-  }
-  if (DASH_PATTERN.test(path)) {
-    return {
-      ok: false,
-      reason: 'unsupported-page',
-      message: '暂不支持 DASH（.mpd），请提供 HLS 或 MP4 地址',
-    }
-  }
-
-  if (dynamicPlatforms && dynamicPlatforms.length > 0) {
+  // 6. Remaining dedicated plugin domains, then fallback plugin (`ytdlp-generic`) for unknown HTTP(S) sites.
+  if (normalizedHostname && dynamicPlatforms && dynamicPlatforms.length > 0) {
     const matched = matchDedicatedDynamicPlatform(url, dynamicPlatforms, false) ?? matchFallbackPlatform(url, dynamicPlatforms)
     if (matched) return matched
   }
 
+  // 7. Default direct progressive fallback when no dedicated or fallback plugin handles the URL.
   return directMedia(url, 'progressive')
 }
 
@@ -341,33 +418,42 @@ function matchDedicatedDynamicPlatform(
   dynamicPlatforms: readonly DynamicPlatformMatchEntry[],
   nonBuiltinOnly: boolean,
 ): SourceClassification | null {
+  let bestEntry: DynamicPlatformMatchEntry | null = null
+  let bestId = ''
+  let bestSpecificity: 0 | 1 | 2 = 0
   for (const entry of dynamicPlatforms) {
     const id = entry.id?.trim()
     if (!id || RESERVED_DYNAMIC_PLATFORM_IDS.has(id) || entry.isFallback) continue
-    if (entry.state === 'missing' || entry.state === 'failed') continue
+    if (entry.state === 'missing') continue
     if (nonBuiltinOnly && BUILTIN_PLATFORM_IDS.has(id)) continue
-    if (!matchesPlatformDomain(url.hostname, entry.domains)) continue
-    const channel = firstPathSegment(url) ?? undefined
-    const displayLabel = entry.label?.trim() || id
-    return {
-      ok: true,
-      platform: id,
-      kind: 'hls',
-      url: url.href,
-      ...(channel ? { channel } : {}),
-      needsResolve: true,
-      suggestProxy: true,
-      label: channel ? `${displayLabel} / ${channel}` : displayLabel,
+    const specificity = matchPlatformDomainSpecificity(url.hostname, entry.domains)
+    if (specificity === 0) continue
+    if (specificity > bestSpecificity || (specificity === bestSpecificity && id.localeCompare(bestId) < 0)) {
+      bestEntry = entry
+      bestId = id
+      bestSpecificity = specificity
     }
   }
-  return null
+  if (!bestEntry) return null
+  const channel = firstPathSegment(url) ?? undefined
+  const displayLabel = bestEntry.label?.trim() || bestId
+  return {
+    ok: true,
+    platform: bestId,
+    kind: 'hls',
+    url: url.href,
+    ...(channel ? { channel } : {}),
+    needsResolve: true,
+    suggestProxy: true,
+    label: channel ? `${displayLabel} / ${channel}` : displayLabel,
+  }
 }
 
 function matchFallbackPlatform(
   url: URL,
   dynamicPlatforms: readonly DynamicPlatformMatchEntry[],
 ): SourceClassification | null {
-  const fallback = findActiveFallbackPlatform(dynamicPlatforms)
+  const fallback = findFallbackPlatform(dynamicPlatforms)
   if (!fallback) return null
   const id = fallback.id.trim()
   const displayLabel = fallback.label?.trim() || id

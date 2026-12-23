@@ -801,7 +801,7 @@ export function createDesktopService(deps: DesktopServiceDeps): DesktopService {
             if (excludeVideoCodecs === null) {
               return fail('invalid-arguments', '视频编码排除参数无效')
             }
-            if (args.input.length > MAX_MEDIA_INPUT_LENGTH || (args.platform !== undefined && !isPlatform(args.platform, deps.platformHost))
+            if (args.input.length > MAX_MEDIA_INPUT_LENGTH
               || (args.role !== undefined && !isRole(args.role))
               || (args.preferAdaptive !== undefined && typeof args.preferAdaptive !== 'boolean')
               || (args.preferHighestQuality !== undefined && typeof args.preferHighestQuality !== 'boolean')
@@ -820,7 +820,25 @@ export function createDesktopService(deps: DesktopServiceDeps): DesktopService {
             if (directOptions === null) {
               return fail('invalid-arguments', '直链参数或请求头格式无效')
             }
-            if (directOptions && detectPlatform(input, args.platform as PlatformKind | undefined, deps.platformHost) !== 'direct') {
+            if (deps.platformHost?.whenCatalogPrepared) {
+              const prep = await deps.platformHost.whenCatalogPrepared(context?.signal)
+              if (!prep.ok) {
+                return fail(prep.reason === 'aborted' ? 'cancelled' : 'plugin-host-unavailable', prep.message)
+              }
+            }
+            if (args.platform !== undefined && !isPlatform(args.platform, deps.platformHost)) {
+              return fail('invalid-arguments', '媒体地址过长或平台参数无效')
+            }
+            const ignoreFallbackForDirect = hasExplicitDirectHeaders(directOptions)
+            if (
+              directOptions
+              && detectPlatform(
+                input,
+                args.platform as PlatformKind | undefined,
+                deps.platformHost,
+                ignoreFallbackForDirect ? { ignoreFallback: true } : undefined,
+              ) !== 'direct'
+            ) {
               return fail('invalid-arguments', '仅纯直播流直链支持自定义请求头与名称')
             }
             const preferHighestQuality = args.preferHighestQuality as boolean | undefined
@@ -869,7 +887,13 @@ export function createDesktopService(deps: DesktopServiceDeps): DesktopService {
               input,
               resolverDeps,
               args.platform as PlatformKind | undefined,
-              deps.platformHost ? { platformHost: deps.platformHost } : undefined,
+              deps.platformHost || ignoreFallbackForDirect || context?.signal
+                ? {
+                    ...(deps.platformHost ? { platformHost: deps.platformHost } : {}),
+                    ...(ignoreFallbackForDirect ? { ignoreFallback: true } : {}),
+                    ...(context?.signal ? { signal: context.signal } : {}),
+                  }
+                : undefined,
             )
             if (!result.ok) return { ok: true, value: sanitizedFailure(result) }
             const rawUrl = registered.get(result.stream.url) ?? result.stream.url

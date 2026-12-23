@@ -6087,4 +6087,527 @@ export function activate(ctx) {
       await manager.dispose()
     }
   }, 30_000)
+
+  it('[Track4-1] enforces full routing matrix across dormant official plugins, disabled/failed mainstream & dedicated plugins, failed fallback, DASH rejection, direct headers, and safeMode', async () => {
+    const activateCalls: string[] = []
+    const resolveCalls: Array<{ pluginId: string; platformId: string; input: string }> = []
+    const host = new PlatformHostRouter({ builtinPlatformsEnabled: false })
+    host.bindTransport({
+      activatePlugin: async (pluginId) => { activateCalls.push(pluginId) },
+      callPlatform: async (pluginId, _gen, platformId, operation, args) => {
+        if (operation === 'resolveStream') {
+          const req = args as { input: string }
+          resolveCalls.push({ pluginId, platformId, input: req.input })
+          return {
+            ok: true,
+            value: {
+              ok: true,
+              stream: {
+                platform: platformId,
+                url: `https://edge.example/${platformId}/live.m3u8`,
+                kind: 'hls',
+                label: platformId,
+                channel: 'ch1',
+                requiresProxy: false,
+              },
+            },
+          }
+        }
+        return { ok: false, code: 'not-found', message: 'unsupported' }
+      },
+      openDanmakuSession: async () => ({ ok: true, value: undefined }),
+      closeDanmakuSession: async () => {},
+      queryDanmakuSession: async () => ({ ok: true, value: null }),
+    })
+
+    try {
+      // 1. Seed all 7 official plugins as `'dormant'` (0 worker wakes).
+      host.reserveDormantPlatforms('fy1.platform-douyu', [{ id: 'douyu', label: '斗鱼', domains: ['douyu.com', '*.douyu.com'], capabilities: ['stream', 'search'] }])
+      host.reserveDormantPlatforms('fy1.platform-bilibili', [{ id: 'bilibili', label: '哔哩哔哩', domains: ['live.bilibili.com'], capabilities: ['stream', 'search'] }])
+      host.reserveDormantPlatforms('fy1.platform-huya', [{ id: 'huya', label: '虎牙', domains: ['huya.com', 'www.huya.com', 'm.huya.com'], capabilities: ['stream', 'search'] }])
+      host.reserveDormantPlatforms('fy1.platform-douyin', [{ id: 'douyin', label: '抖音', domains: ['live.douyin.com', 'v.douyin.com'], capabilities: ['stream'] }])
+      host.reserveDormantPlatforms('fy1.platform-twitch', [{ id: 'twitch', label: 'Twitch', domains: ['twitch.tv', '*.twitch.tv'], capabilities: ['stream', 'search'] }])
+      host.reserveDormantPlatforms('fy1.platform-youtube', [{ id: 'youtube', label: 'YouTube', domains: ['youtube.com', '*.youtube.com', 'youtu.be'], capabilities: ['stream', 'search'] }])
+      host.reserveDormantPlatforms('fy1.platform-ytdlp-generic', [{ id: 'ytdlp-generic', label: '通用取流', capabilities: ['stream'], isFallback: true }])
+
+      // All mainstream URLs route to dedicated plugin, unknown sites route to ytdlp-generic, direct media stays direct, DASH rejected — ALL with 0 wakeups!
+      expect(host.detectPlatform('https://www.douyu.com/6657')).toBe('douyu')
+      expect(host.detectPlatform('6657')).toBeNull()
+      expect(host.detectPlatform('6657', 'douyu')).toBe('douyu')
+      expect(await host.classifyMediaInput('6657')).toMatchObject({ matched: true, platform: 'douyu', roomId: '6657', source: 'plugin' })
+      expect(host.detectPlatform('https://live.bilibili.com/777')).toBe('bilibili')
+      expect(host.detectPlatform('https://www.huya.com/kpl')).toBe('huya')
+      expect(host.detectPlatform('https://v.douyin.com/abc/')).toBe('douyin')
+      expect(host.detectPlatform('主播正在直播 https://v.douyin.com/abCD123/。')).toBe('douyin')
+      expect(host.detectPlatform('https://www.twitch.tv/shroud')).toBe('twitch')
+      expect(host.detectPlatform('https://www.youtube.com/watch?v=abcdefghijk')).toBe('youtube')
+      expect(host.detectPlatform('https://www.youtube.com/@example.ts')).toBe('youtube')
+      expect(host.detectPlatform('https://kick.com/xqc')).toBe('ytdlp-generic')
+      expect(host.detectPlatform('https://vimeo.com/123456')).toBe('ytdlp-generic')
+      expect(host.detectPlatform('https://kick.com/xqc', undefined, { ignoreFallback: true })).toBe('direct')
+      expect(host.detectPlatform('https://cdn.example.com/live/stream.m3u8')).toBe('direct')
+      expect(host.detectPlatform('https://live-hls.twitch.tv/stream.m3u8')).toBe('direct')
+      expect(host.detectPlatform('rtmp://127.0.0.1/live/stream')).toBe('direct')
+      expect(host.detectPlatform('https://example.com/manifest.mpd')).toBeNull()
+      expect(host.detectPlatform('https://www.douyu.com/')).toBeNull()
+      expect(host.detectPlatform('https://live.douyin.com/123.mp4')).toBeNull()
+
+      expect(await host.classifyMediaInput('https://live.bilibili.com/777')).toMatchObject({ matched: true, platform: 'bilibili', source: 'plugin' })
+      expect(await host.classifyMediaInput('https://kick.com/xqc')).toMatchObject({ matched: true, platform: 'ytdlp-generic', canonicalUrl: 'https://kick.com/xqc', source: 'plugin' })
+      expect(await host.classifyMediaInput('https://cdn.example.com/live/stream.m3u8')).toEqual({ matched: false })
+      expect(await host.classifyMediaInput('https://live-hls.twitch.tv/stream.m3u8')).toEqual({ matched: false })
+      expect(await host.classifyMediaInput('https://example.com/manifest.mpd')).toMatchObject({ matched: false, error: expect.stringContaining('DASH') })
+      expect(await host.classifyMediaInput('https://www.douyu.com/')).toMatchObject({ matched: false, error: expect.stringContaining('房间号') })
+      expect(activateCalls).toEqual([])
+
+      const dashResolve = await resolveStream('https://example.com/manifest.mpd', makeStubResolverDeps(), undefined, { platformHost: host, builtinPlatformsEnabled: false })
+      expect(dashResolve).toMatchObject({ ok: false, failure: { code: 'unsupported-url', message: expect.stringContaining('DASH') } })
+      expect(activateCalls).toEqual([])
+
+      // 2. Make ytdlp-generic READY and release Twitch + Bilibili + Douyin -> NEVER silently hijack to ytdlp-generic!
+      host.beginPluginActivation('fy1.platform-ytdlp-generic', 1, [{ id: 'ytdlp-generic', label: '通用取流', capabilities: ['stream'], isFallback: true }])
+      host.registerPlatformDescriptor('fy1.platform-ytdlp-generic', 1, {
+        id: 'ytdlp-generic',
+        label: '通用取流',
+        domains: [],
+        mediaHosts: [],
+        socketHosts: [],
+        isFallback: true,
+        capabilities: ['stream'],
+        methods: { matchInput: false, resolveRoom: false, resolveStream: true, danmaku: false, danmakuQuery: false, danmakuSend: false, danmakuSendColors: false, danmakuSendSetColor: false, search: false, roomMetadata: false, following: false, followingStatus: false, roomFeatures: false },
+      }, false)
+      host.completePluginActivation('fy1.platform-ytdlp-generic', 1, true)
+      host.releasePlugin('fy1.platform-twitch')
+      host.releasePlugin('fy1.platform-bilibili')
+      host.releasePlugin('fy1.platform-douyin')
+
+      for (const [input, expectedPlatform] of [
+        ['https://www.twitch.tv/shroud', 'twitch'],
+        ['https://live.bilibili.com/777', 'bilibili'],
+        ['https://v.douyin.com/abc/', 'douyin'],
+        ['主播正在直播 https://v.douyin.com/abCD123/。', 'douyin'],
+      ] as const) {
+        expect(host.detectPlatform(input)).toBe(expectedPlatform)
+        expect(await host.classifyMediaInput(input)).toMatchObject({ matched: true, platform: expectedPlatform, pluginRequired: true })
+        const res = await resolveStream(input, makeStubResolverDeps(), undefined, { platformHost: host, builtinPlatformsEnabled: false })
+        expect(res).toMatchObject({
+          ok: false,
+          failure: {
+            code: 'plugin-required',
+            requiredPlatform: expectedPlatform,
+            hint: expect.stringContaining('恢复预装插件'),
+          },
+        })
+      }
+      expect(resolveCalls).toHaveLength(0)
+
+      // Unknown site still resolves through ytdlp-generic cleanly!
+      const vimeoRes = await resolveStream('https://vimeo.com/123456', makeStubResolverDeps(), undefined, { platformHost: host, builtinPlatformsEnabled: false })
+      expect(vimeoRes).toMatchObject({ ok: true, stream: { platform: 'ytdlp-generic' } })
+      expect(resolveCalls).toHaveLength(1)
+
+      // 3. Installed owner in `'failed'` state (YouTube + custom 3rd-party `kick`) while ytdlp-generic is ready -> surfaces real plugin error, NEVER hijacked!
+      host.beginPluginActivation('fy1.platform-youtube', 1, [{ id: 'youtube', label: 'YouTube', domains: ['youtube.com', '*.youtube.com', 'youtu.be'], capabilities: ['stream', 'search'] }])
+      host.completePluginActivation('fy1.platform-youtube', 1, false, 'YouTube 模拟激活失败')
+      host.beginPluginActivation('ext.kick', 1, [{ id: 'kick', label: 'Kick', domains: ['kick.com'], capabilities: ['stream'] }])
+      host.completePluginActivation('ext.kick', 1, false, 'Kick 插件异常')
+
+      const ytClassified = await host.classifyMediaInput('https://www.youtube.com/watch?v=abcdefghijk')
+      expect(ytClassified).toMatchObject({ matched: true, platform: 'youtube', source: 'plugin', error: 'YouTube 模拟激活失败' })
+      expect(ytClassified.pluginRequired).toBeUndefined()
+      const ytResolved = await resolveStream('https://www.youtube.com/watch?v=abcdefghijk', makeStubResolverDeps(), undefined, { platformHost: host, builtinPlatformsEnabled: false })
+      expect(ytResolved).toMatchObject({
+        ok: false,
+        failure: { code: 'upstream-error', reason: 'plugin-unavailable', message: 'YouTube 模拟激活失败' },
+      })
+
+      const kickClassified = await host.classifyMediaInput('https://kick.com/xqc')
+      expect(kickClassified).toMatchObject({ matched: true, platform: 'kick', source: 'plugin', error: 'Kick 插件异常' })
+      expect(kickClassified.pluginRequired).toBeUndefined()
+      const kickResolved = await resolveStream('https://kick.com/xqc', makeStubResolverDeps(), undefined, { platformHost: host, builtinPlatformsEnabled: false })
+      expect(kickResolved).toMatchObject({
+        ok: false,
+        failure: { code: 'upstream-error', reason: 'plugin-unavailable', message: 'Kick 插件异常' },
+      })
+      // Still 1 ytdlp-generic call (zero hijacking of failed YouTube or Kick!).
+      expect(resolveCalls).toHaveLength(1)
+
+      // 4. Fallback plugin (`ytdlp-generic`) in `'failed'` state -> surfaces real fallback failure instead of silent `'direct'`!
+      host.onPluginWorkerExit('fy1.platform-ytdlp-generic', 1, { faulted: true, reason: '通用取流进程异常暂停' })
+      expect(host.detectPlatform('https://vimeo.com/123456')).toBe('ytdlp-generic')
+      expect(await host.classifyMediaInput('https://vimeo.com/123456')).toMatchObject({
+        matched: true,
+        platform: 'ytdlp-generic',
+        source: 'plugin',
+        error: '通用取流进程异常暂停',
+      })
+      const failedVimeo = await resolveStream('https://vimeo.com/123456', makeStubResolverDeps(), undefined, { platformHost: host, builtinPlatformsEnabled: false })
+      expect(failedVimeo).toMatchObject({
+        ok: false,
+        failure: { code: 'upstream-error', reason: 'plugin-unavailable', message: '通用取流进程异常暂停' },
+      })
+
+      // 5. safeMode / 0 plugins -> mainstream URLs return plugin-required; unknown URLs fall back cleanly to `'direct'`.
+      for (const pid of ['fy1.platform-douyu', 'fy1.platform-huya', 'fy1.platform-youtube', 'fy1.platform-ytdlp-generic', 'ext.kick']) {
+        host.releasePlugin(pid)
+      }
+      expect(host.detectPlatform('https://www.douyu.com/6657')).toBe('douyu')
+      expect(await resolveStream('https://www.douyu.com/6657', makeStubResolverDeps(), undefined, { platformHost: host, builtinPlatformsEnabled: false }))
+        .toMatchObject({ ok: false, failure: { code: 'plugin-required', requiredPlatform: 'douyu' } })
+      expect(host.detectPlatform('https://vimeo.com/123456')).toBe('direct')
+      expect(await host.classifyMediaInput('https://vimeo.com/123456')).toEqual({ matched: false })
+    } finally {
+      host.dispose()
+    }
+  })
+
+  it('[Track4-2] listSearchPlatforms reflects live active search-capable plugins in canonical order (pure-core & builtin modes)', () => {
+    const pureHost = new PlatformHostRouter({ builtinPlatformsEnabled: false })
+    try {
+      // 0 plugins -> empty list
+      expect(pureHost.listSearchPlatforms()).toEqual([])
+
+      // Register in reverse order + non-search plugins (douyin, ytdlp-generic) + 2 extra 3rd-party search plugins.
+      pureHost.reserveDormantPlatforms('ext.zstream', [{ id: 'zstream', label: 'ZStream', capabilities: ['stream', 'search'] }])
+      pureHost.reserveDormantPlatforms('fy1.platform-youtube', [{ id: 'youtube', label: 'YouTube', capabilities: ['stream', 'search'] }])
+      pureHost.reserveDormantPlatforms('fy1.platform-douyin', [{ id: 'douyin', label: '抖音', capabilities: ['stream'] }])
+      pureHost.reserveDormantPlatforms('fy1.platform-bilibili', [{ id: 'bilibili', label: '哔哩哔哩', capabilities: ['stream', 'search'] }])
+      pureHost.reserveDormantPlatforms('ext.astream', [{ id: 'astream', label: 'AStream', capabilities: ['stream', 'search'] }])
+      pureHost.reserveDormantPlatforms('fy1.platform-douyu', [{ id: 'douyu', label: '斗鱼', capabilities: ['stream', 'search'] }])
+      pureHost.reserveDormantPlatforms('fy1.platform-ytdlp-generic', [{ id: 'ytdlp-generic', label: '通用取流', capabilities: ['stream'], isFallback: true }])
+
+      // Canonical mainstream order first (omitting missing huya & twitch), then extra 3rd-party search plugins alphabetically!
+      expect(pureHost.listSearchPlatforms()).toEqual(['douyu', 'bilibili', 'youtube', 'astream', 'zstream'])
+
+      // Disabling bilibili immediately drops it from listSearchPlatforms.
+      pureHost.releasePlugin('fy1.platform-bilibili')
+      expect(pureHost.listSearchPlatforms()).toEqual(['douyu', 'youtube', 'astream', 'zstream'])
+
+      // Failed search plugin stays listed (not treated as missing).
+      pureHost.beginPluginActivation('fy1.platform-youtube', 1, [{ id: 'youtube', label: 'YouTube', capabilities: ['stream', 'search'] }])
+      pureHost.completePluginActivation('fy1.platform-youtube', 1, false, 'boom')
+      expect(pureHost.listSearchPlatforms()).toEqual(['douyu', 'youtube', 'astream', 'zstream'])
+    } finally {
+      pureHost.dispose()
+    }
+
+    const builtinHost = new PlatformHostRouter({ builtinPlatformsEnabled: true })
+    try {
+      // Built-in mode keeps canonical 5 by default.
+      expect(builtinHost.listSearchPlatforms()).toEqual(['douyu', 'huya', 'bilibili', 'twitch', 'youtube'])
+      // Overriding a built-in without `'search'` excludes it; adding a 3rd-party search plugin appends it.
+      builtinHost.reserveDormantPlatforms('ext.douyu-lite', [{ id: 'douyu', label: '斗鱼极简', capabilities: ['stream'] }])
+      builtinHost.reserveDormantPlatforms('ext.mocktv', [{ id: 'mocktv', label: 'MockTV', capabilities: ['stream', 'search'] }])
+      expect(builtinHost.listSearchPlatforms()).toEqual(['huya', 'bilibili', 'twitch', 'youtube', 'mocktv'])
+    } finally {
+      builtinHost.dispose()
+    }
+  })
+
+  it('[Track4-R1-B1] server/api resolve without acquisition preserves custom direct headers alongside ytdlp-generic, rejects dedicated platforms with direct headers, and awaits catalog barrier before validation', async () => {
+    const genericCalls: Array<{ platformId: string; input: string }> = []
+    const registeredMedia: Array<{ url: string; headers?: Record<string, string> }> = []
+    const host = new PlatformHostRouter({ builtinPlatformsEnabled: false })
+    host.bindTransport({
+      callPlatform: async (_pluginId, _gen, platformId, operation, args) => {
+        if (operation === 'resolveStream') {
+          const req = args as { input: string }
+          genericCalls.push({ platformId, input: req.input })
+          return {
+            ok: true,
+            value: {
+              ok: true,
+              stream: {
+                platform: platformId,
+                url: 'https://hijacked-by-generic.example/stream.m3u8',
+                kind: 'hls',
+                label: '通用取流',
+                channel: 'hijacked',
+                requiresProxy: false,
+              },
+            },
+          }
+        }
+        return { ok: false, code: 'not-found', message: 'unsupported' }
+      },
+      openDanmakuSession: async () => ({ ok: true, value: undefined }),
+      closeDanmakuSession: async () => {},
+      queryDanmakuSession: async () => ({ ok: true, value: null }),
+    })
+
+    host.beginPluginActivation('fy1.platform-ytdlp-generic', 1, [{ id: 'ytdlp-generic', label: '通用取流', capabilities: ['stream'], isFallback: true }])
+    host.registerPlatformDescriptor('fy1.platform-ytdlp-generic', 1, {
+      id: 'ytdlp-generic',
+      label: '通用取流',
+      domains: [],
+      mediaHosts: [],
+      socketHosts: [],
+      isFallback: true,
+      capabilities: ['stream'],
+      methods: { matchInput: false, resolveRoom: false, resolveStream: true, danmaku: false, danmakuQuery: false, danmakuSend: false, danmakuSendColors: false, danmakuSendSetColor: false, search: false, roomMetadata: false, following: false, followingStatus: false, roomFeatures: false },
+    }, false)
+    host.completePluginActivation('fy1.platform-ytdlp-generic', 1, true)
+    host.reserveDormantPlatforms('ext.mocktv', [{ id: 'mocktv', label: 'MockTV', domains: ['mocktv.example'], capabilities: ['stream'] }])
+    host.reserveDormantPlatforms('fy1.platform-twitch', [{ id: 'twitch', label: 'Twitch', domains: ['twitch.tv', '*.twitch.tv'], capabilities: ['stream'] }])
+
+    const dataDir = makeTempDir('fy1-b1-api-')
+    const service = createDesktopService({
+      dataDir,
+      proxy: resolveConfig({}).proxy,
+      platformHost: host,
+      registerMedia: (url, _access, headers) => {
+        registeredMedia.push({ url, ...(headers ? { headers: { ...headers } } : {}) })
+        return `app://app/media/${registeredMedia.length}`
+      },
+    })
+
+    try {
+      // 1. Extensionless URL with custom Referer header MUST bypass ytdlp-generic and preserve custom headers in registerMedia!
+      const directRes = await service.invoke('resolve', {
+        input: 'https://cdn.example.com/live',
+        direct: { label: '自定义直链', headers: { Referer: 'https://origin.example/page' } },
+      }) as { ok: true; value: { ok: true; stream: { platform: string; label: string; url: string } } }
+      expect(genericCalls).toEqual([])
+      expect(directRes).toMatchObject({
+        ok: true,
+        value: {
+          ok: true,
+          stream: {
+            platform: 'direct',
+            label: '自定义直链',
+            url: 'app://app/media/1',
+          },
+        },
+      })
+      expect(registeredMedia).toEqual([{
+        url: 'https://cdn.example.com/live',
+        headers: { Referer: 'https://origin.example/page' },
+      }])
+
+      // 2. Mainstream and custom 3rd-party platform URLs with custom Referer MUST still be rejected as invalid-arguments!
+      const twitchWithHeaders = await service.invoke('resolve', {
+        input: 'https://www.twitch.tv/shroud',
+        direct: { headers: { Referer: 'https://origin.example/' } },
+      })
+      expect(twitchWithHeaders).toMatchObject({ ok: false, code: 'invalid-arguments' })
+      const mocktvWithHeaders = await service.invoke('resolve', {
+        input: 'https://mocktv.example/room99',
+        direct: { headers: { Referer: 'https://origin.example/' } },
+      })
+      expect(mocktvWithHeaders).toMatchObject({ ok: false, code: 'invalid-arguments' })
+      expect(genericCalls).toEqual([])
+
+      // 3. Deferred catalog barrier: api.resolve MUST await whenCatalogPrepared() before validating directOptions!
+      const deferredHost = new PlatformHostRouter({ builtinPlatformsEnabled: false, deferCatalogReady: true })
+      const deferredService = createDesktopService({
+        dataDir: makeTempDir('fy1-b1-deferred-'),
+        proxy: resolveConfig({}).proxy,
+        platformHost: deferredHost,
+        registerMedia: () => 'app://app/media/deferred',
+      })
+      try {
+        let settledBeforeReady = false
+        const pendingReject = deferredService.invoke('resolve', {
+          input: 'https://mocktv.example/room99',
+          direct: { headers: { Referer: 'https://origin.example/' } },
+        }).then(v => { settledBeforeReady = true; return v })
+        await new Promise(r => setTimeout(r, 40))
+        expect(settledBeforeReady).toBe(false)
+
+        deferredHost.reserveDormantPlatforms('ext.mocktv', [{ id: 'mocktv', label: 'MockTV', domains: ['mocktv.example'], capabilities: ['stream'] }])
+        deferredHost.markCatalogPrepared()
+        expect(await pendingReject).toMatchObject({ ok: false, code: 'invalid-arguments' })
+
+        // Failed catalog fails closed with plugin-host-unavailable.
+        const failedHost = new PlatformHostRouter({ builtinPlatformsEnabled: false, deferCatalogReady: true })
+        failedHost.markCatalogFailed('目录初始化异常')
+        const failedService = createDesktopService({
+          dataDir: makeTempDir('fy1-b1-failed-'),
+          proxy: resolveConfig({}).proxy,
+          platformHost: failedHost,
+          registerMedia: () => 'app://app/media/failed',
+        })
+        try {
+          expect(await failedService.invoke('resolve', {
+            input: 'https://cdn.example.com/live',
+            direct: { headers: { Referer: 'https://origin.example/' } },
+          })).toMatchObject({ ok: false, code: 'plugin-host-unavailable' })
+        } finally {
+          failedHost.dispose()
+        }
+      } finally {
+        deferredHost.dispose()
+      }
+    } finally {
+      host.dispose()
+    }
+  })
+
+  it('[Track4-R1-B2] real-worker already-ready dedicated matchInput claims unknown HTTP(S) pages (with & without ytdlp-generic) without waking dormant plugins or intercepting direct/DASH/invalid mainstream URLs', async () => {
+    const userDataDir = makeTempDir('fy1-b2-match-ud-')
+    const forkedIds: string[] = []
+
+    const readyPluginDir = writeDevPlugin(
+      {
+        schemaVersion: 1,
+        apiVersion: 1,
+        id: 'fy1.custom-match',
+        name: 'CustomMatch',
+        version: '1.0.0',
+        backend: 'backend.mjs',
+        platforms: [{ id: 'custommatch', label: 'CustomMatch', capabilities: ['stream'] }],
+      },
+      `export function activate(ctx) {
+        let count = 0
+        ctx.handle('getMatchCalls', () => count)
+        ctx.platform.register({
+          id: 'custommatch',
+          label: 'CustomMatch',
+          capabilities: ['stream'],
+          matchInput(input) {
+            count += 1
+            const m = /^https:\\/\\/custom-match\\.example\\/live\\/([a-z0-9_-]+)$/i.exec(input)
+            if (m) return { matched: true, roomId: m[1], canonicalUrl: input, label: 'CustomMatch / ' + m[1] }
+            const p = /^cm:([a-z0-9_-]+)$/i.exec(input)
+            if (p) return { matched: true, roomId: p[1], canonicalUrl: 'https://custom-match.example/live/' + p[1] }
+            return { matched: false }
+          },
+        })
+      }`,
+    )
+
+    const dormantPluginDir = writeDevPlugin(
+      {
+        schemaVersion: 1,
+        apiVersion: 1,
+        id: 'fy1.dormant-match',
+        name: 'DormantMatch',
+        version: '1.0.0',
+        backend: 'backend.mjs',
+        platforms: [{ id: 'dormantmatch', label: 'DormantMatch', capabilities: ['stream'] }],
+      },
+      `export function activate(ctx) {
+        ctx.platform.register({
+          id: 'dormantmatch',
+          label: 'DormantMatch',
+          capabilities: ['stream'],
+          matchInput(input) {
+            if (input.includes('dormant-match.example')) return { matched: true, roomId: '1' }
+            return { matched: false }
+          },
+        })
+      }`,
+    )
+
+    const genericPluginDir = writeDevPlugin(
+      {
+        schemaVersion: 1,
+        apiVersion: 1,
+        id: 'fy1.platform-ytdlp-generic',
+        name: '通用取流',
+        version: '1.0.0',
+        backend: 'backend.mjs',
+        platforms: [{ id: 'ytdlp-generic', label: '通用取流', capabilities: ['stream'], isFallback: true }],
+      },
+      `export function activate(ctx) {
+        ctx.platform.register({ id: 'ytdlp-generic', label: '通用取流', capabilities: ['stream'], isFallback: true })
+      }`,
+    )
+
+    const authBridge = new PluginAuthBridge({})
+    const networkBridge = new PluginNetworkBridge({ proxy: resolveConfig({}).proxy, authBridge })
+    const socketBridge = new PluginSocketBridge({ authBridge })
+    const toolsBridge = new PluginToolsBridge({ authBridge })
+    const platformHost = new PlatformHostRouter({
+      builtinPlatformsEnabled: false,
+      networkBridge,
+      toolsBridge,
+    })
+    const manager = new PluginManager({
+      userDataDir,
+      workerEntryPath: builtWorkerPath,
+      platformHost,
+      networkBridge,
+      socketBridge,
+      authBridge,
+      toolsBridge,
+      builtinPlatformsEnabled: false,
+      forkWorker: (entry, pluginId) => {
+        if (pluginId) forkedIds.push(pluginId)
+        return forkRealPluginWorker(entry)
+      },
+    })
+
+    try {
+      await manager.start()
+      // Load custommatch (ready) and dormantmatch (keep dormant via fresh restart/seed).
+      await manager.loadDevDirectory(readyPluginDir)
+      await manager.loadDevDirectory(dormantPluginDir)
+      // Explicitly put dormantmatch back into dormant state to prove classifyMediaInput never wakes it!
+      await manager.setEnabled('fy1.dormant-match', false)
+      platformHost.reserveDormantPlatforms('fy1.dormant-match', [{ id: 'dormantmatch', label: 'DormantMatch', capabilities: ['stream'] }])
+      forkedIds.length = 0
+
+      // 1. WITHOUT ytdlp-generic: ready dedicated plugin claims unknown HTTP(S) page AND non-URL prefix via matchInput!
+      expect(await platformHost.classifyMediaInput('https://custom-match.example/live/99')).toMatchObject({
+        matched: true,
+        platform: 'custommatch',
+        roomId: '99',
+        canonicalUrl: 'https://custom-match.example/live/99',
+        source: 'plugin',
+      })
+      expect(await platformHost.classifyMediaInput('cm:77')).toMatchObject({
+        matched: true,
+        platform: 'custommatch',
+        roomId: '77',
+        source: 'plugin',
+      })
+      // Dormant plugin MUST NOT be woken!
+      expect(await platformHost.classifyMediaInput('https://dormant-match.example/live/1')).toEqual({ matched: false })
+      expect(forkedIds).toEqual([])
+
+      // 2. WITH ytdlp-generic enabled (ready): ready dedicated matchInput STILL wins over fallback for claimed URL,
+      //    while unclaimed unknown HTTP(S) URLs still route to ytdlp-generic!
+      await manager.loadDevDirectory(genericPluginDir)
+      expect(await platformHost.classifyMediaInput('https://custom-match.example/live/99')).toMatchObject({
+        matched: true,
+        platform: 'custommatch',
+        roomId: '99',
+        source: 'plugin',
+      })
+      expect(await platformHost.classifyMediaInput('https://kick.com/xqc')).toMatchObject({
+        matched: true,
+        platform: 'ytdlp-generic',
+        canonicalUrl: 'https://kick.com/xqc',
+        source: 'plugin',
+      })
+      expect(forkedIds).not.toContain('fy1.dormant-match')
+
+      // 3. Explicit direct media, RTMP, DASH .mpd, and invalid mainstream pages MUST NOT trigger matchInput!
+      const beforeGuard = await manager.invokePlugin('fy1.custom-match', 'getMatchCalls', undefined)
+      expect(beforeGuard.ok).toBe(true)
+      const countBefore = beforeGuard.ok ? (beforeGuard.value as number) : -1
+
+      expect(await platformHost.classifyMediaInput('https://custom-match.example/live/stream.m3u8')).toEqual({ matched: false })
+      expect(await platformHost.classifyMediaInput('rtmp://custom-match.example/live/99')).toEqual({ matched: false })
+      expect(await platformHost.classifyMediaInput('https://custom-match.example/manifest.mpd')).toMatchObject({
+        matched: false,
+        error: expect.stringContaining('DASH'),
+      })
+      expect(await platformHost.classifyMediaInput('https://www.douyu.com/')).toMatchObject({
+        matched: false,
+        error: expect.stringContaining('房间号'),
+      })
+
+      const afterGuard = await manager.invokePlugin('fy1.custom-match', 'getMatchCalls', undefined)
+      expect(afterGuard.ok).toBe(true)
+      expect(afterGuard.ok ? afterGuard.value : -1).toBe(countBefore)
+    } finally {
+      await manager.dispose()
+      networkBridge.dispose()
+      socketBridge.dispose()
+      toolsBridge.dispose()
+      authBridge.dispose()
+    }
+  }, 30_000)
 })

@@ -11,7 +11,6 @@ import type { ResolveFailure, VideoCodec, YouTubeLowBitrateCodec } from '../serv
 import { isYouTubeRefusal, YOUTUBE_REFUSALS, youtubeAdaptiveFormats, youtubeFormats, youtubeSeparatedHlsFormats } from '../server/platforms/youtube'
 import { isHuyaRestrictedQuality, normalizeHuyaEndpoint, orderHuyaFallbackQualities } from '../server/platforms/huya'
 import { hasExplicitDirectHeaders, type DirectStreamOptions } from '../src/core/directStream'
-import { extractFallbackHttpUrl } from '../src/core/mediaSources'
 import { isRtmpScheme, parseRtmpUrl } from '../src/core/rtmpUrl'
 import { isValidBufferRetentionSeconds } from '../src/core/types'
 import { checkUrlSyntax, ProxyError, type Resolver } from '../server/safeFetch'
@@ -23,7 +22,7 @@ import { isPostPublishQualityFallbackFailure, type BufferInput, type BufferLastR
 import { createRtmpRedirectState, type RtmpRedirectState } from './rtmpClient'
 import type { LoginManager } from './login'
 import { getYouTubeExtractionBinding, youtubeSingleRouteDigest, type YtDlpDiagnostic } from './ytdlp'
-import { getPluginStreamExtractionHandle, pluginRequiredFailure, type PlatformHostRouter } from './plugins/platformHost'
+import { getPluginStreamExtractionHandle, pluginRequiredFailure, type DetectPlatformOptions, type PlatformHostRouter } from './plugins/platformHost'
 import type { AcquisitionDiagnosticRecorder, DiagnosticAttemptSink } from './diagnosticContracts'
 import { diagnosticCode } from './diagnosticSanitizer'
 
@@ -196,10 +195,10 @@ export class Acquisition implements AcquisitionService {
     this.fetchBilibiliAnchor = createBilibiliAnchorNameFetcher(deps.proxy, deps.fetchImpl)
   }
 
-  private detectInputPlatform(input: string, explicit?: PlatformKind): PlatformKind | null {
+  private detectInputPlatform(input: string, explicit?: PlatformKind, options?: DetectPlatformOptions): PlatformKind | null {
     return this.deps.platformHost
-      ? this.deps.platformHost.detectPlatform(input, explicit)
-      : detectPlatform(input, explicit)
+      ? this.deps.platformHost.detectPlatform(input, explicit, options)
+      : detectPlatform(input, explicit, undefined, options)
   }
 
   async resolve(
@@ -331,7 +330,7 @@ export class Acquisition implements AcquisitionService {
         }
       }
     }
-    const detected = this.detectInputPlatform(input, platform)
+    const detected = this.detectInputPlatform(input, platform, hasExplicitDirectHeaders(direct) ? { ignoreFallback: true } : undefined)
     if (detected !== 'youtube') this.youtubeCache.delete(role)
     const previousSlot = this.activeSlots.get(role)
     const sameSource = previousSlot?.selection.input === input && previousSlot.selection.platform === platform
@@ -3276,9 +3275,7 @@ export class Acquisition implements AcquisitionService {
       return { ok: false, failure: { code: 'unsupported-url', message: 'RTMP 直播流不支持自定义 HTTP 请求头' } }
     }
     const resolver = createResolverDeps(this.deps.proxy, (url) => url, this.deps.fetchImpl, network)
-    const detected = hasExplicitDirectHeaders(direct)
-      ? 'direct'
-      : this.detectInputPlatform(input, platform)
+    const detected = this.detectInputPlatform(input, platform, hasExplicitDirectHeaders(direct) ? { ignoreFallback: true } : undefined)
     const adaptiveExtraction = extra.youtubeAdaptive ?? !hlsOnly
     const preferLowBitrateCodec = isYouTubePreferLowBitrateEnabled(network.media)
     const platformHost = this.deps.platformHost
@@ -3286,18 +3283,12 @@ export class Acquisition implements AcquisitionService {
 
     let result: ResolveResult
     if (detected && detected !== 'direct' && (platformHost?.isPluginOwned(detected) || !builtinEnabled)) {
-      const normalizedFallbackUrl = extractFallbackHttpUrl(input)
-      const fallbackPlatform = !platformHost?.isPluginOwned(detected) && !builtinEnabled && normalizedFallbackUrl
-        ? platformHost?.getFallbackPlatformId() ?? null
-        : null
-      const targetPlatform = fallbackPlatform ?? detected
-      const effectiveInput = fallbackPlatform && normalizedFallbackUrl ? normalizedFallbackUrl : input
       if (!platformHost) {
         result = pluginRequiredFailure(detected)
       } else {
-        const delegated = await platformHost.resolveStream(targetPlatform, {
-          input: effectiveInput,
-          platform: targetPlatform,
+        const delegated = await platformHost.resolveStream(detected, {
+          input,
+          platform: detected,
           ...(quality !== undefined ? { quality } : {}),
           ...(preferAdaptive ? { preferAdaptive: true } : {}),
           ...(extra.preferHighestQuality !== undefined ? { preferHighestQuality: extra.preferHighestQuality } : {}),

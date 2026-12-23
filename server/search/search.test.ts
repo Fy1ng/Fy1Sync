@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
+import { PlatformHostRouter } from '../../electron/plugins/platformHost'
 import { FeatureApiError } from '../featureApiError'
 import { SearchImageStore, detectImageMimeType, normalizeSearchImageUrl } from './imageStore'
 import {
@@ -581,5 +582,85 @@ describe('LiveSearchService', () => {
       }
     }
     service.dispose()
+  })
+
+  it('[Track4] queries only active search platforms when platforms is omitted, returns empty cleanly at 0 plugins, supports 3rd-party search plugins, and returns structured plugin-required for explicit disabled mainstream platform', async () => {
+    const queriedPlatforms: string[] = []
+    const host = new PlatformHostRouter({ builtinPlatformsEnabled: false })
+    host.bindTransport({
+      callPlatform: async (_pluginId, _gen, platformId, operation, args) => {
+        if (operation === 'search.search') {
+          queriedPlatforms.push(platformId)
+          const { query } = args as { query: string }
+          return {
+            ok: true,
+            value: [{
+              id: `${platformId}:1`,
+              platform: platformId,
+              roomId: '1',
+              url: `https://${platformId}.example/1`,
+              nickname: `${platformId}-${query}`,
+              title: `${query} live`,
+              status: 'live',
+              viewerCount: 1000,
+              relevanceRank: 0,
+            }],
+          }
+        }
+        return { ok: false, code: 'not-found', message: 'unsupported' }
+      },
+      openDanmakuSession: async () => ({ ok: true, value: undefined }),
+      closeDanmakuSession: async () => {},
+      queryDanmakuSession: async () => ({ ok: true, value: null }),
+    })
+
+    const registerReadySearch = (pluginId: string, platformId: string, label: string) => {
+      host.beginPluginActivation(pluginId, 1, [{ id: platformId, label, capabilities: ['stream', 'search'] }])
+      host.registerPlatformDescriptor(pluginId, 1, {
+        id: platformId,
+        label,
+        domains: [],
+        mediaHosts: [],
+        socketHosts: [],
+        capabilities: ['stream', 'search'],
+        methods: { matchInput: false, resolveRoom: false, resolveStream: false, danmaku: false, danmakuQuery: false, danmakuSend: false, danmakuSendColors: false, danmakuSendSetColor: false, search: true, roomMetadata: false, following: false, followingStatus: false, roomFeatures: false },
+      }, false)
+      host.completePluginActivation(pluginId, 1, true)
+    }
+
+    const service = new LiveSearchService({ platformHost: host, builtinPlatformsEnabled: false })
+    try {
+      // 1. 0 search plugins enabled -> omitted `platforms` returns empty cleanly without crashing or querying hardcoded platforms!
+      const emptyRes = await service.search({ query: 'CS2' })
+      expect(emptyRes.query).toBe('CS2')
+      expect(emptyRes.platforms).toEqual([])
+      expect(emptyRes.items).toEqual([])
+      expect(queriedPlatforms).toEqual([])
+
+      // 2. Enable douyu + bilibili + 3rd-party mocktv (leaving twitch disabled).
+      registerReadySearch('fy1.platform-bilibili', 'bilibili', '哔哩哔哩')
+      registerReadySearch('ext.mocktv', 'mocktv', 'MockTV')
+      registerReadySearch('fy1.platform-douyu', 'douyu', '斗鱼')
+
+      const allRes = await service.search({ query: 'CS2' })
+      expect(allRes.platforms.map(p => p.platform)).toEqual(['douyu', 'bilibili', 'mocktv'])
+      expect(allRes.platforms.every(p => p.ok)).toBe(true)
+      expect(queriedPlatforms).toEqual(['douyu', 'bilibili', 'mocktv'])
+
+      // 3. Explicit API call targeting disabled mainstream `twitch` preserves structured `errorCode: 'plugin-required'`!
+      const disabledExplicit = await service.search({ query: 'CS2', platforms: ['twitch'] })
+      expect(disabledExplicit.platforms).toHaveLength(1)
+      expect(disabledExplicit.platforms[0]).toMatchObject({
+        platform: 'twitch',
+        ok: false,
+        count: 0,
+        errorCode: 'plugin-required',
+        error: expect.stringContaining('设置 > 插件'),
+      })
+      expect(disabledExplicit.items).toEqual([])
+    } finally {
+      service.dispose()
+      host.dispose()
+    }
   })
 })

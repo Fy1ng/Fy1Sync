@@ -538,7 +538,9 @@ function RemoteSourceLoaderProvider({ workspace, onOpenSettings, children }: {
         staleBuffer: null,
         problem: effectiveProblem,
         notes: remote.notes,
-        login: own.problem ? ownProblemPlatform : (remoteProblem?.code === 'plugin-required' ? null : remote.login),
+        login: own.problem
+          ? ownProblemPlatform
+          : ((remoteProblem?.code === 'plugin-required' || remoteProblem?.reason === 'plugin-unavailable') ? null : remote.login),
         signedIn: remote.signedIn,
         loggingIn: own.loggingIn || remote.loggingIn,
         updatingTool: own.updatingTool || remote.updatingTool,

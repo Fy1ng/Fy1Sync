@@ -1789,9 +1789,11 @@ export function openInputFor(
   const resolvedInput = resolveUiSourceInput(isRtmp ? text : trimmed, undefined, effectiveDirect, pluginHost.getSnapshot())
   if (resolvedInput.ok && resolvedInput.parsed.platform === 'direct') {
     const normalized = /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) ? trimmed : resolvedInput.parsed.url
+    const forceDirect = (normalized !== trimmed && isExplicitDirectMediaInput(trimmed)) || hasDirectOptions(effectiveDirect)
     return {
       input: normalized,
-      ...(hasDirectOptions(effectiveDirect) ? { platform: 'direct', direct: effectiveDirect } : {}),
+      ...(forceDirect ? { platform: 'direct' as const } : {}),
+      ...(hasDirectOptions(effectiveDirect) ? { direct: effectiveDirect } : {}),
       ...(perfCapped ? { compactStream: true } : {}),
       ...(retainSeconds !== undefined ? { retainSeconds } : {}),
     }
@@ -1963,7 +1965,8 @@ function AddStreamForm({
           if (!mountedRef.current || inputVersionRef.current !== submittedVersion) return
           resolved = resolveUiSourceInput(inputForCheck, undefined, parsedDirect.options, pluginSnapshot)
         }
-        if (resolved.ok && !resolved.missingPlugin && resolved.parsed.platform === 'youtube') {
+        const youtubeEntry = pluginSnapshot.platforms.find(item => item.id === 'youtube')
+        if (resolved.ok && !resolved.missingPlugin && youtubeEntry?.state !== 'failed' && resolved.parsed.platform === 'youtube') {
           const status = await apiClient.loginStatus().catch(() => null)
           if (!mountedRef.current || inputVersionRef.current !== submittedVersion) return
           if (status?.ok && status.value?.youtube && !status.value.youtube.loggedIn) {

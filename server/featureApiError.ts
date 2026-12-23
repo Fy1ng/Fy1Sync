@@ -27,7 +27,7 @@ export const ERROR_TEXT = {
   'plugin-host-unavailable': '插件宿主暂未就绪，请重试或重启插件宿主',
   'plugin-write-busy': '当前有未完成的账号写入操作，请稍后再重载或停用插件',
   'plugin-error': '插件执行失败，请查看插件日志',
-  'plugin-required': '该平台尚未安装或启用对应的平台插件，请在「设置 > 插件」导入 .fy 插件包',
+  'plugin-required': '该平台尚未安装或启用对应的平台插件，请在「设置 > 插件」启用、恢复预装插件或导入 .fy 插件包',
   'platform-conflict': '已有其他已启用插件接管了该平台，请先停用冲突插件',
   'invalid-manifest': '插件清单 plugin.json 无效或版本不兼容',
   'invalid-archive': '插件包格式无效或已损坏',
