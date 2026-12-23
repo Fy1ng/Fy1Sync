@@ -7,7 +7,7 @@ import { bilibiliWatchEvidenceStatus } from '../server/platforms/bilibiliRoomIns
 import { BilibiliLotteryGateway, bilibiliLotteryOfficialUrl } from '../server/platforms/bilibiliLottery'
 import type { BilibiliLotterySnapshot } from '../src/core/bilibiliLottery'
 import { BilibiliLotteryService } from './bilibiliLottery'
-import { readDouyinLottery, douyinLotteryOfficialUrl } from '../server/douyin/douyinLotteryReader'
+import { douyinLotteryOfficialUrl } from '../server/douyin/douyinLotteryReader'
 import type { ProxyConfig } from '../server/config'
 import type { NetworkContext } from '../server/networkPolicy'
 import { huyaOnTvOfficialUrl } from '../server/platforms/huyaOnTv'
@@ -45,7 +45,13 @@ export function registerPlatformRoomFeatures(options: PlatformRoomOptions) {
           { input: room },
           signal,
         )
-        if (delegated.handled) return delegated.value as BilibiliLotterySnapshot
+        if (delegated.handled) {
+          const snapshot = delegated.value as BilibiliLotterySnapshot
+          const now = Date.now()
+          return typeof snapshot.checkedAt === 'number' && snapshot.checkedAt > now
+            ? { ...snapshot, checkedAt: now }
+            : snapshot
+        }
         throw new FeatureApiError('plugin-required')
       }
       options.platformHost?.recordBuiltinCall('bilibili', 'room-features')
@@ -56,7 +62,6 @@ export function registerPlatformRoomFeatures(options: PlatformRoomOptions) {
   let selected: string | null = null
   let selectedLifetime = new AbortController()
   let bilibiliLoginLifetime = new AbortController()
-  let douyinFlight: Promise<DouyinLotterySnapshot | null> | null = null
   let douyinSnapshot: DouyinLotterySnapshot | null = null
 
   const current = (room: unknown, pattern: RegExp): string => {
@@ -72,7 +77,7 @@ export function registerPlatformRoomFeatures(options: PlatformRoomOptions) {
     if (!source || source.platform !== platform) throw new FeatureApiError('room-changed')
     return source
   }
-  const resetDouyin = () => { douyinFlight = null; douyinSnapshot = null }
+  const resetDouyin = () => { douyinSnapshot = null }
   const releaseRelay = relay.observe(event => {
     if (event.type === 'state' && event.room === selected && event.platform === 'douyin' && event.state !== 'connected') resetDouyin()
   })
@@ -128,58 +133,32 @@ export function registerPlatformRoomFeatures(options: PlatformRoomOptions) {
     },
     getDouyinLottery: async ({ room }) => {
       const target = douyinRoom(room)
-      if (!options.enabled) return null
-      if (options.platformHost && (options.platformHost.isPluginOwned('douyin') || !options.platformHost.builtinPlatformsEnabled)) {
-        const metadata = await relay.queryRoomClient(target, 'lottery-metadata')
-        const delegated = await options.platformHost.handleRoomFeature(
-          'douyin',
-          'getDouyinLottery',
-          { room: target, metadata },
-          selectedLifetime.signal,
-        )
-        if (delegated.handled) {
-          douyinSnapshot = (delegated.value as DouyinLotterySnapshot | null) ?? null
-          return douyinSnapshot
-        }
+      if (!options.enabled || !options.platformHost) return null
+      const metadata = await relay.queryRoomClient(target, 'lottery-metadata')
+      const delegated = await options.platformHost.handleRoomFeature(
+        'douyin',
+        'getDouyinLottery',
+        { room: target, metadata },
+        selectedLifetime.signal,
+      )
+      if (delegated.handled) {
+        douyinSnapshot = (delegated.value as DouyinLotterySnapshot | null) ?? null
+        return douyinSnapshot
       }
-      const client = relay.activeDouyinClient(target)
-      if (!client) return null
-      if (douyinFlight) return douyinFlight
-      const signal = selectedLifetime.signal
-      const work = client.readLottery((metadata, readSignal) =>
-        readDouyinLottery(metadata, readSignal, { proxy: options.proxy, network: options.network('douyin') }), signal)
-        .then(snapshot => {
-          if (signal.aborted || douyinFlight !== work || client !== relay.activeDouyinClient(target)) return null
-          return douyinSnapshot = snapshot
-        }).finally(() => { if (douyinFlight === work) douyinFlight = null })
-      return douyinFlight = work
+      return null
     },
     openDouyinLotteryRoom: async ({ room, roomId, activityId }) => {
       const target = douyinRoom(room)
       if (!douyinLotteryId(roomId) || !douyinLotteryId(activityId)) throw new FeatureApiError('invalid-arguments')
       const snapshot = douyinSnapshot
       const age = Date.now() - (snapshot?.observedAt ?? 0)
-      if (options.platformHost && options.platformHost.isPluginOwned('douyin')) {
-        if (snapshot?.status !== 'active' || snapshot.room !== target || snapshot.roomId !== roomId
-          || snapshot.activity.id !== activityId || age < 0 || age >= DOUYIN_LOTTERY_POLL_MS
-          || !douyinLotteryRemaining(snapshot.activity, age)) throw new FeatureApiError('not-available')
-        const currentMeta = await relay.queryRoomClient(target, 'lottery-metadata') as { roomId?: string } | null
-        if (!currentMeta || currentMeta.roomId !== roomId || selectedLifetime.signal.aborted || snapshot !== douyinSnapshot) {
-          throw new FeatureApiError('room-changed')
-        }
-        await options.openExternal(douyinLotteryOfficialUrl(target))
-        return { opened: true }
-      }
-      const client = relay.activeDouyinClient(target)
-      if (snapshot?.status !== 'active' || snapshot.room !== target || snapshot.roomId !== roomId
+      if (!options.platformHost?.isPluginOwned('douyin') || snapshot?.status !== 'active' || snapshot.room !== target || snapshot.roomId !== roomId
         || snapshot.activity.id !== activityId || age < 0 || age >= DOUYIN_LOTTERY_POLL_MS
-        || !douyinLotteryRemaining(snapshot.activity, age) || !client) throw new FeatureApiError('not-available')
-      const signal = selectedLifetime.signal
-      const matched = await client.readLottery(async metadata => {
-        if (metadata.roomId !== roomId) throw new FeatureApiError('room-changed')
-        return snapshot
-      }, signal)
-      if (!matched || signal.aborted || snapshot !== douyinSnapshot || client !== relay.activeDouyinClient(target)) throw new FeatureApiError('room-changed')
+        || !douyinLotteryRemaining(snapshot.activity, age)) throw new FeatureApiError('not-available')
+      const currentMeta = await relay.queryRoomClient(target, 'lottery-metadata') as { roomId?: string } | null
+      if (!currentMeta || currentMeta.roomId !== roomId || selectedLifetime.signal.aborted || snapshot !== douyinSnapshot) {
+        throw new FeatureApiError('room-changed')
+      }
       await options.openExternal(douyinLotteryOfficialUrl(target))
       return { opened: true }
     },

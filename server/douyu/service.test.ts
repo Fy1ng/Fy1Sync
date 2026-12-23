@@ -6,6 +6,7 @@ import { createDesktopService } from '../api'
 import { resolveConfig } from '../config'
 import { DouyuAccountManager } from '../../electron/douyuAccounts'
 import { DouyuTaskManager } from '../../electron/douyuTasks'
+import { createStubPlatformHost } from '../../electron/plugins/testPluginHost'
 import type { DouyuMessageInput, DouyuMessageOutcome, DouyuTaskDefinition, DouyuTaskOutcome } from './types'
 
 const cleanups: Array<() => Promise<void>> = []
@@ -38,12 +39,27 @@ function fixture() {
     tasks.setActiveAccount(accounts.activeAccountId)
   })
   const resolveRoom = vi.fn(async (inputRoom: string) => ({ ok: true as const, identity: { inputRoom, room: '6979222' } }))
+  const platformHost = createStubPlatformHost({
+    douyu: {
+      async resolveRoom(inputRoom) {
+        const res = await resolveRoom(inputRoom) as { ok: true; identity: { inputRoom: string; room: string } } | { ok: false; failure: { code: string; message: string } }
+        if (!res.ok) {
+          throw Object.assign(new Error(res.failure.message), { code: res.failure.code })
+        }
+        return {
+          roomId: res.identity.room,
+          canonicalRoom: res.identity.room,
+          url: `https://www.douyu.com/${res.identity.room}`,
+        }
+      },
+    },
+  })
   const service = createDesktopService({ dataDir: root, proxy: resolveConfig({}).proxy,
-    builtinPlatformsEnabled: true,
-    registerMedia: () => '', resolveDouyuRoom: resolveRoom, douyuAccounts: accounts, douyuTasks: tasks })
+    platformHost,
+    registerMedia: () => '', douyuAccounts: accounts, douyuTasks: tasks })
   const result = { root, service, accounts, tasks, run, sendMessage, defaultLogin, release, resolveRoom }
   cleanups.push(async () => {
-    release(); tasks.dispose(); service.dispose(); await accounts.dispose()
+    release(); tasks.dispose(); service.dispose(); platformHost.dispose(); await accounts.dispose()
     if (path.dirname(path.resolve(root)) !== path.resolve(os.tmpdir()) || !path.basename(root).startsWith('stream-syncer-douyu-service-')) throw new Error('Unexpected fixture directory')
     fs.rmSync(root, { recursive: true, force: true })
   })

@@ -198,6 +198,17 @@ export async function resolveTwitchStream(
     if (signal?.aborted) {
       return fail({ code: 'upstream-error', stage: 'resolve', reason: 'cancelled', message: '取流操作已取消' })
     }
+    const errObj = error && typeof error === 'object'
+      ? (error as { code?: unknown; reason?: unknown; stage?: unknown; status?: unknown; source?: unknown; failure?: { code?: unknown; stage?: unknown; status?: unknown; source?: unknown } })
+      : null
+    const errCode = typeof errObj?.failure?.code === 'string'
+      ? errObj.failure.code
+      : (typeof errObj?.code === 'string'
+        ? errObj.code
+        : (typeof errObj?.reason === 'string' ? errObj.reason : undefined))
+    const errStage = typeof errObj?.failure?.stage === 'string'
+      ? errObj.failure.stage
+      : (typeof errObj?.stage === 'string' ? errObj.stage : 'resolve')
     const status = readErrorStatus(error)
     if (authorization && status === 401) {
       return fail({
@@ -210,7 +221,8 @@ export async function resolveTwitchStream(
     }
     return fail({
       code: 'upstream-error',
-      stage: 'resolve',
+      stage: errStage,
+      ...(errCode ? { reason: errCode } : {}),
       source: 'page',
       ...(status !== undefined ? { status } : {}),
       message: '请求 Twitch 播放令牌失败',
@@ -230,9 +242,13 @@ export async function resolveTwitchStream(
   if (gqlResponse.status === 403 || gqlResponse.status === 451) {
     return fail({
       code: 'restricted',
+      stage: 'http',
+      reason: `http-${gqlResponse.status}`,
+      source: 'page',
       status: gqlResponse.status,
       message: `频道 ${channel} 当前受限或无法访问`,
       hint: MANUAL_URL_HINT,
+      detail: { status: gqlResponse.status },
     })
   }
   if (gqlResponse.status === 404) {
@@ -244,9 +260,11 @@ export async function resolveTwitchStream(
     })
   }
   if (!gqlResponse.ok) {
+    const httpReason = gqlResponse.status >= 400 && gqlResponse.status <= 599 ? `http-${gqlResponse.status}` : 'http-failed'
     return fail({
       code: 'upstream-error',
-      stage: 'resolve',
+      stage: 'http',
+      reason: httpReason,
       source: 'page',
       status: gqlResponse.status,
       message: '请求 Twitch 播放令牌失败',
@@ -260,7 +278,6 @@ export async function resolveTwitchStream(
   } catch (error) {
     return fail({
       code: 'upstream-error',
-      stage: 'resolve',
       source: 'page',
       message: '请求 Twitch 播放令牌失败',
       hint: MANUAL_URL_HINT,

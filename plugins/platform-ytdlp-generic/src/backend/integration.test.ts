@@ -236,7 +236,6 @@ describe('fy1.platform-ytdlp-generic real-worker pure-core & priority integratio
       // 1. Clean pure-core with NO plugins: Twitch URL returns plugin-required, 0 built-in calls.
       const beforeInstall = await resolveStream('https://www.twitch.tv/shroud', resolverDeps, undefined, {
         platformHost,
-        builtinPlatformsEnabled: false,
       })
       expect(beforeInstall.ok).toBe(false)
       if (!beforeInstall.ok) expect(beforeInstall.failure.code).toBe('plugin-required')
@@ -253,7 +252,6 @@ describe('fy1.platform-ytdlp-generic real-worker pure-core & priority integratio
       expect(platformHost.detectPlatform('https://kick.com/xqc')).toBe('ytdlp-generic')
       const kickRes = await resolveStream('https://kick.com/xqc', resolverDeps, undefined, {
         platformHost,
-        builtinPlatformsEnabled: false,
       })
       expect(kickRes.ok).toBe(true)
       if (!kickRes.ok) return
@@ -294,7 +292,6 @@ describe('fy1.platform-ytdlp-generic real-worker pure-core & priority integratio
       ]) {
         const res = await resolveStream(mainstreamUrl, resolverDeps, undefined, {
           platformHost,
-          builtinPlatformsEnabled: false,
         })
         expect(res.ok).toBe(false)
         if (!res.ok) expect(res.failure.code).toBe('plugin-required')
@@ -304,7 +301,6 @@ describe('fy1.platform-ytdlp-generic real-worker pure-core & priority integratio
       // Bare-domain unknown website routes cleanly to `ytdlp-generic` with lossless normalized URL.
       const bareKick = await resolveStream('kick.com/xqc', resolverDeps, undefined, {
         platformHost,
-        builtinPlatformsEnabled: false,
       })
       expect(bareKick.ok).toBe(true)
       if (!bareKick.ok) return
@@ -322,7 +318,6 @@ describe('fy1.platform-ytdlp-generic real-worker pure-core & priority integratio
       expect(await platformHost.classifyMediaInput('https://live-hls.twitch.tv/stream.m3u8')).toEqual({ matched: false })
       const bareDirectRes = await resolveStream('cdn.example.org/live.m3u8', resolverDeps, undefined, {
         platformHost,
-        builtinPlatformsEnabled: false,
       })
       expect(bareDirectRes.ok).toBe(true)
       if (!bareDirectRes.ok) return
@@ -334,7 +329,6 @@ describe('fy1.platform-ytdlp-generic real-worker pure-core & priority integratio
       // 2d. Separated progressive Vimeo stream produces BufferManager-compatible dual-input (`audioUrl`, NO YouTube-only `adaptive`).
       const vimeoRes = await resolveStream('https://vimeo.com/777', resolverDeps, undefined, {
         platformHost,
-        builtinPlatformsEnabled: false,
       })
       expect(vimeoRes.ok).toBe(true)
       if (!vimeoRes.ok) return
@@ -352,7 +346,6 @@ describe('fy1.platform-ytdlp-generic real-worker pure-core & priority integratio
       // 2e. Private/SSRF address throws real StreamFailureError -> PluginManager preserves `host-not-allowed` across IPC!
       const ssrfRes = await resolveStream('http://127.0.0.1:8080/internal', resolverDeps, undefined, {
         platformHost,
-        builtinPlatformsEnabled: false,
       })
       expect(ssrfRes.ok).toBe(false)
       if (!ssrfRes.ok) {
@@ -369,7 +362,6 @@ describe('fy1.platform-ytdlp-generic real-worker pure-core & priority integratio
       const ytdlpCountBeforeTwitch = ytdlpCalls.length
       const twitchDedicated = await resolveStream('https://www.twitch.tv/shroud', resolverDeps, undefined, {
         platformHost,
-        builtinPlatformsEnabled: false,
       })
       expect(twitchDedicated.ok).toBe(true)
       if (!twitchDedicated.ok) return

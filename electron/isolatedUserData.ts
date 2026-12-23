@@ -154,3 +154,17 @@ export function resolveIsolatedUserDataDir(
   }
   return { path: resolved, disposable: true }
 }
+
+/**
+ * Install `globalThis.__streamSyncerTest` ONLY in non-packaged E2E runs.
+ * Packaged builds never expose test hooks even when `STREAM_SYNC_E2E=1` is set.
+ */
+export function installMainTestHook<T extends Record<string, unknown>>(
+  target: Record<string, unknown>,
+  options: { e2e: boolean; packaged: boolean },
+  buildHooks: () => T,
+): boolean {
+  if (!options.e2e || options.packaged) return false
+  Object.assign(target, { __streamSyncerTest: buildHooks() })
+  return true
+}

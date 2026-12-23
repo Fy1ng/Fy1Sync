@@ -289,6 +289,7 @@ export interface PluginManagerOptions {
   coreBootContext?: CoreBootContext
   safeMode?: boolean
   safeModeReason?: string
+  /** Legacy transitional option retained as no-op after built-in platforms were retired. */
   builtinPlatformsEnabled?: boolean
   platformHost?: PlatformHostRouter
   douyuBridge?: DouyuPluginBridge
@@ -364,7 +365,6 @@ export class PluginManager {
     this.stagingRoot = path.join(this.pluginsRoot, 'staging')
     this.dataRoot = path.join(this.pluginsRoot, 'data')
     this.platformHost = options.platformHost ?? new PlatformHostRouter({
-      builtinPlatformsEnabled: options.builtinPlatformsEnabled,
       networkBridge: options.networkBridge,
       toolsBridge: options.toolsBridge,
     })
@@ -3370,14 +3370,36 @@ export class PluginManager {
           reply({ ok: false, code: 'unknown-host-method', message: `未知宿主接口: ${method}` })
       }
     } catch (error) {
-      const err = error as Error & { code?: string; dispatched?: boolean; failure?: { code?: string } }
-      const errorCode = typeof err?.code === 'string'
-        ? err.code
-        : (typeof err?.failure?.code === 'string' ? err.failure.code : 'host-error')
+      const err = error as Error & {
+        code?: string
+        reason?: string
+        stage?: string
+        status?: number
+        source?: string
+        dispatched?: boolean
+        failure?: { code?: string; stage?: string; status?: number; source?: string }
+      }
+      const errorCode = typeof err?.failure?.code === 'string'
+        ? err.failure.code
+        : (typeof err?.code === 'string'
+          ? err.code
+          : (typeof err?.reason === 'string' ? err.reason : 'host-error'))
+      const errorStage = typeof err?.failure?.stage === 'string'
+        ? err.failure.stage
+        : (typeof err?.stage === 'string' ? err.stage : undefined)
+      const errorStatus = typeof err?.failure?.status === 'number'
+        ? err.failure.status
+        : (typeof err?.status === 'number' ? err.status : undefined)
+      const errorSource = typeof err?.failure?.source === 'string'
+        ? err.failure.source
+        : (typeof err?.source === 'string' ? err.source : undefined)
       reply({
         ok: false,
         code: errorCode,
         message: error instanceof Error ? error.message : String(error),
+        ...(errorStage ? { stage: errorStage } : {}),
+        ...(errorStatus !== undefined ? { status: errorStatus } : {}),
+        ...(errorSource ? { source: errorSource } : {}),
         ...(err?.dispatched !== undefined ? { dispatched: err.dispatched } : {}),
       })
     }

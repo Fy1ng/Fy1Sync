@@ -12,6 +12,7 @@ import { ProxyError } from './safeFetch'
 import { resolveConfig, type ProxyConfig } from './config'
 import { DanmakuRelay } from './danmaku/relay'
 import { MAX_PLATFORM_RESPONSE_BYTES } from './platformResponse'
+import { createInProcessPluginHost, createStubPlatformHost } from '../electron/plugins/testPluginHost'
 
 // Public platform DNS is deterministic; no test contacts DNS or an upstream service.
 vi.mock('node:dns/promises', () => ({ lookup: vi.fn(async () => [{ address: '93.184.216.34', family: 4 }]) }))
@@ -81,12 +82,29 @@ describe('desktop main-process service', () => {
   let fetchImpl: ReturnType<typeof vi.fn<typeof fetch>>
 
   function setup(overrides: Partial<Parameters<typeof createDesktopService>[0]> = {}) {
-    return createDesktopService({
-      dataDir, proxy, fetchImpl,
-      builtinPlatformsEnabled: true,
+    const effectiveProxy = overrides.proxy ?? proxy
+    const effectiveFetch = overrides.fetchImpl ?? fetchImpl
+    const inProcessHost = overrides.platformHost
+      ? null
+      : createInProcessPluginHost({
+          proxy: effectiveProxy,
+          fetchImpl: effectiveFetch,
+          dns: async () => ['93.184.216.34'],
+        })
+    const created = createDesktopService({
+      dataDir, proxy: effectiveProxy, fetchImpl: effectiveFetch,
+      ...(inProcessHost ? { platformHost: inProcessHost.platformHost } : {}),
       registerMedia: (url) => { registered.push(url); return `app://app/media/test-${registered.length}` },
       ...overrides,
     })
+    if (inProcessHost) {
+      const origDispose = created.dispose.bind(created)
+      created.dispose = () => {
+        origDispose()
+        inProcessHost.dispose()
+      }
+    }
+    return created
   }
 
   beforeEach(async () => {
@@ -121,40 +139,42 @@ describe('desktop main-process service', () => {
   })
 
   it('dispatches only validated Douyin actions with a live IPC subscription guard', async () => {
-    const state = vi.fn(async () => ({ loggedIn:true, canSend:true, uid:'12345', message:'可发送' }))
-    const send = vi.fn(async () => ({ status:'accepted' as const, message:'已受理',nextAllowedAt:null }))
-    const other = setup({ douyinMessages:{ state,send } })
+    const state = vi.fn(async () => ({ loggedIn: true, canSend: true, uid: '12345', message: '可发送' }))
+    const send = vi.fn(async () => ({ status: 'accepted' as const, message: '已受理', nextAllowedAt: null }))
+    const host = createStubPlatformHost({ douyin: { danmakuSend: { getState: state, send } } })
+    const other = setup({ platformHost: host })
     try {
-      expect(await other.invoke('getDouyinSendState',undefined)).toMatchObject({ ok:true,value:{ uid:'12345' } })
-      expect(state).toHaveBeenLastCalledWith(undefined,false)
-      expect(await other.invoke('getDouyinSendState',{ refresh:true })).toMatchObject({ ok:true,value:{ uid:'12345' } })
-      expect(state).toHaveBeenLastCalledWith(undefined,true)
-      expect(await other.invoke('getDouyinSendState',{ url:'https://evil.invalid' })).toMatchObject({ code:'invalid-arguments' })
-      for (const args of [null,[],{},true,{ refresh:false },{ refresh:true,cookie:'synthetic-secret' }]) {
-        expect(await other.invoke('getDouyinSendState',args)).toMatchObject({ code:'invalid-arguments' })
+      expect(await other.invoke('getDouyinSendState', undefined)).toMatchObject({ ok: true, value: { uid: '12345' } })
+      expect(state).toHaveBeenLastCalledWith({ refresh: false }, expect.any(AbortSignal))
+      expect(await other.invoke('getDouyinSendState', { refresh: true })).toMatchObject({ ok: true, value: { uid: '12345' } })
+      expect(state).toHaveBeenLastCalledWith({ refresh: true }, expect.any(AbortSignal))
+      expect(await other.invoke('getDouyinSendState', { url: 'https://evil.invalid' })).toMatchObject({ code: 'invalid-arguments' })
+      for (const args of [null, [], {}, true, { refresh: false }, { refresh: true, cookie: 'synthetic-secret' }]) {
+        expect(await other.invoke('getDouyinSendState', args)).toMatchObject({ code: 'invalid-arguments' })
       }
-      const input = { room:'douyin:100', expectedUid:'12345', text:'测试' }
-      expect(await other.invoke('sendDouyinMessage',input)).toMatchObject({ code:'room-changed' })
-      for (const args of [{ ...input,room:'100' },{ ...input,text:'x'.repeat(51) },{ ...input,cookie:'secret' }]) {
-        expect(await other.invoke('sendDouyinMessage',args,{ isCurrent:() => true })).toMatchObject({ code:'invalid-arguments' })
+      const input = { room: 'douyin:100', expectedUid: '12345', text: '测试' }
+      expect(await other.invoke('sendDouyinMessage', input)).toMatchObject({ code: 'room-changed' })
+      for (const args of [{ ...input, room: '100' }, { ...input, text: 'x'.repeat(51) }, { ...input, cookie: 'secret' }]) {
+        expect(await other.invoke('sendDouyinMessage', args, { isCurrent: () => true })).toMatchObject({ code: 'invalid-arguments' })
       }
       expect(send).not.toHaveBeenCalled()
       const isCurrent = () => true
-      expect(await other.invoke('sendDouyinMessage',input,{ isCurrent })).toMatchObject({ ok:true,value:{ status:'accepted' } })
-      expect(send).toHaveBeenCalledExactlyOnceWith(input,undefined,isCurrent)
+      expect(await other.invoke('sendDouyinMessage', input, { isCurrent })).toMatchObject({ ok: true, value: { status: 'accepted' } })
+      expect(send).toHaveBeenCalledExactlyOnceWith(input, expect.any(AbortSignal))
       expect(fetchImpl).not.toHaveBeenCalled()
-    } finally { other.dispose() }
+    } finally { other.dispose(); host.dispose() }
   })
 
   it('dispatches only validated Huya send actions with a live IPC subscription guard and abort signal', async () => {
     const state = vi.fn(async () => ({ loggedIn: true, canSend: true, accountEpoch: 1, nextAllowedAt: null, uid: '54321', message: '可发送普通文字弹幕' }))
     const send = vi.fn(async () => ({ status: 'accepted' as const, message: '', nextAllowedAt: null, accountEpoch: 1 }))
-    const other = setup({ huyaMessages: { state, send } })
+    const host = createStubPlatformHost({ huya: { danmakuSend: { getState: state, send } } })
+    const other = setup({ platformHost: host })
     try {
       expect(await other.invoke('getHuyaSendState', undefined)).toMatchObject({ ok: true, value: { uid: '54321', accountEpoch: 1 } })
-      expect(state).toHaveBeenLastCalledWith(undefined, false)
+      expect(state).toHaveBeenLastCalledWith({ refresh: false }, expect.any(AbortSignal))
       expect(await other.invoke('getHuyaSendState', { refresh: true })).toMatchObject({ ok: true, value: { uid: '54321', accountEpoch: 1 } })
-      expect(state).toHaveBeenLastCalledWith(undefined, true)
+      expect(state).toHaveBeenLastCalledWith({ refresh: true }, expect.any(AbortSignal))
       for (const args of [null, [], {}, true, { refresh: false }, { refresh: true, cookie: 'synthetic-secret' }, { url: 'https://evil.invalid' }]) {
         expect(await other.invoke('getHuyaSendState', args)).toMatchObject({ code: 'invalid-arguments' })
       }
@@ -181,9 +201,9 @@ describe('desktop main-process service', () => {
       const controller = new AbortController()
       expect(await other.invoke('sendHuyaMessage', { ...input, text: '  测试  ' }, { isCurrent, signal: controller.signal }))
         .toMatchObject({ ok: true, value: { status: 'accepted' } })
-      expect(send).toHaveBeenCalledExactlyOnceWith(input, controller.signal, isCurrent)
+      expect(send).toHaveBeenCalledExactlyOnceWith(input, controller.signal)
       expect(fetchImpl).not.toHaveBeenCalled()
-    } finally { other.dispose() }
+    } finally { other.dispose(); host.dispose() }
   })
 
   it('accepts Huya at the resolve IPC boundary without starting a Douyu relay', async () => {
@@ -328,10 +348,11 @@ describe('desktop main-process service', () => {
     })
 
     it('keeps resolver API targets inside the safeFetch allow list', async () => {
-      const other = setup({ proxy: { ...proxy, hosts: ['8.8.8.8'] } })
-      expect(value(await other.invoke('resolve', { input: '288016', platform: 'douyu' }))).toMatchObject({ ok: false, failure: { code: 'upstream-error' } })
+      const restricted = createResolverDeps({ ...proxy, hosts: ['8.8.8.8'] }, url => url, fetchImpl)
+      await expect(restricted.fetchText('https://www.douyu.com/288016')).rejects.toMatchObject({
+        name: 'StreamFailureError',
+      })
       expect(fetchImpl).not.toHaveBeenCalled()
-      other.dispose()
     })
 
     it('blocks a resolver redirect outside the allowed hostname', async () => {

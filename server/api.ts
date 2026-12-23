@@ -12,10 +12,8 @@ import { httpErrorDetails } from './httpError'
 import { type NetworkContext } from './networkPolicy'
 import { StreamFailureError, classifyNetworkFailure, httpFailure, sanitizeRefusalDetail, streamFailureForCode, streamFailureHint, type StreamFailure } from './networkFailure'
 import appPackage from '../package.json'
-import { createDouyuRoomResolver, parseDouyuRoom, validDouyuRoom, type DouyuRoomResult, type ResolveDouyuRoom } from './platforms/douyuRoom'
-import { resolveHuyaDanmakuRoom, type HuyaDanmakuRoom } from './platforms/huyaDanmaku'
-import { resolveDouyinDanmakuRoom } from './platforms/douyinDanmaku'
-import { createNetworkSocket } from './danmaku/networkSocket'
+import { parseDouyuRoom, validDouyuRoom, type DouyuRoomResult, type ResolveDouyuRoom } from './platforms/douyuRoom'
+import type { HuyaDanmakuRoom } from './platforms/huyaDanmaku'
 import type { ApiResult } from '../src/app/apiClient'
 import { mediaRequestPolicy, type ProxyConfig } from './config'
 import { mediaChild, mediaEntry, type MediaAccess } from './mediaAccess'
@@ -25,7 +23,7 @@ import { detectPlatform, resolveStream, type PlatformKind, type ResolveResult } 
 import { BUILTIN_PLATFORM_KINDS, parseExcludeVideoCodecs, type YouTubeLowBitrateCodec } from './platforms/types'
 import { isValidPluginPlatformId } from '../packages/plugin-sdk'
 import type { PlatformHostRouter } from '../electron/plugins/platformHost'
-import { isYouTubeFormatFailure, isYouTubeRefusal, YOUTUBE_FORMAT_FAILURES, YOUTUBE_REFUSALS } from './platforms/youtube'
+import { isYouTubeFormatFailure, isYouTubeRefusal, YOUTUBE_FORMAT_FAILURES, YOUTUBE_REFUSALS } from './platforms/youtubeHelpers'
 import { checkUrlSyntax, ProxyError, safeFetch } from './safeFetch'
 import { isValidBufferRetentionSeconds, type SourceRole } from '../src/core/types'
 import type { BufferState } from '../electron/bufferManager'
@@ -41,15 +39,11 @@ import { readMessageSchedule } from './douyu/taskConfig'
 import { readPlatformBytes, readPlatformText } from './platformResponse'
 import type { FeatureApi } from './featureApi'
 import type { FeatureCallContext, FeatureEvent } from '../electron/featureContracts'
-import type { DouyinMessageSender } from './douyin/messageSender'
 import { douyinMessageRoom, douyinMessageText } from '../src/core/douyinMessage'
-import type { HuyaMessageSender } from './huya/messageSender'
 import { huyaMessageColor, huyaMessageRoom, huyaMessageText } from '../src/core/huyaMessage'
-import type { BilibiliMessageSender } from './bilibili/messageSender'
 import { bilibiliEmoteUnique, bilibiliMessageColor, bilibiliMessageReply, bilibiliMessageRoom, bilibiliMessageText } from '../src/core/bilibiliMessage'
 import { isValidRgb24Color } from '../src/core/danmakuColor'
 import { HardwareAccelerationError, type HardwareAccelerationService } from '../electron/startupGuard'
-import { sanitizeStreamerName } from '../src/core/streamerName'
 
 export interface AcquisitionService {
   resolve(input: string, platform: PlatformKind | undefined, role: SourceRole, quality?: string, preferAdaptive?: boolean, direct?: DirectStreamOptions, confirmedRoom?: string, excludeVideoCodecs?: YouTubeLowBitrateCodec[], preferHighestQuality?: boolean, compactStream?: boolean, retainSeconds?: number): Promise<ResolveResult>
@@ -77,12 +71,8 @@ export type DesktopServiceDeps = {
   diagnostics?: AcquisitionDiagnosticsService
   douyuAccounts?: DouyuAccountManager
   douyuTasks?: DouyuTaskManager
-  douyinMessages?: Pick<DouyinMessageSender, 'state' | 'send'>
-  huyaMessages?: Pick<HuyaMessageSender, 'state' | 'send'> & Partial<Pick<HuyaMessageSender, 'getDanmakuColors'>>
-  bilibiliMessages?: Pick<BilibiliMessageSender, 'state' | 'send'> & Partial<Pick<BilibiliMessageSender, 'getDanmakuColors' | 'setDanmakuColor'>>
   features?: FeatureApi
   platformHost?: PlatformHostRouter
-  builtinPlatformsEnabled?: boolean
 }
 
 export type DesktopService = {
@@ -274,23 +264,14 @@ function resolvedFailure(failure: StreamFailure): ResolveResult {
 
 /** The Electron IPC boundary checks the sender before calling any service method. */
 export function createDesktopService(deps: DesktopServiceDeps): DesktopService {
-  const resolveHuyaRoom = deps.resolveHuyaRoom ?? (input => resolveHuyaDanmakuRoom(input, createResolverDeps(deps.proxy, deps.registerMedia, deps.fetchImpl).fetchText))
-  const builtinPlatformsEnabled = deps.builtinPlatformsEnabled ?? deps.platformHost?.builtinPlatformsEnabled ?? false
+  const resolveHuyaRoom = deps.resolveHuyaRoom ?? (() => Promise.reject(new Error(ERROR_TEXT['plugin-required'])))
   const relay = deps.relay ?? new DanmakuRelay({
     ...(deps.platformHost ? { platformHost: deps.platformHost } : {}),
-    builtinPlatformsEnabled,
-    huya: { resolveRoom: resolveHuyaRoom },
-    douyin: {
-      resolveRoom: webRoom => resolveDouyinDanmakuRoom(webRoom, createResolverDeps(deps.proxy, deps.registerMedia, deps.fetchImpl)),
-      createSocket: (url, headers) => createNetworkSocket(url, 'douyin', { headers }),
-    },
   })
   let disposed = false
-  const builtinResolveRoom = deps.resolveDouyuRoom ?? createDouyuRoomResolver(deps.proxy, deps.fetchImpl).resolve
   const resolveRoom: ResolveDouyuRoom = async (input: string): Promise<DouyuRoomResult> => {
     const platformHost = deps.platformHost
-    const builtinEnabled = deps.builtinPlatformsEnabled ?? platformHost?.builtinPlatformsEnabled ?? false
-    if (platformHost && (platformHost.isPluginOwned('douyu') || !builtinEnabled)) {
+    if (platformHost) {
       const delegated = await platformHost.resolveRoom('douyu', input, undefined, { requireExplicitMethod: true })
       if (delegated.handled) {
         if (!delegated.ok) {
@@ -336,21 +317,16 @@ export function createDesktopService(deps: DesktopServiceDeps): DesktopService {
         }
       }
     }
-    if (!builtinEnabled) {
-      return {
-        ok: false,
-        failure: {
-          code: 'plugin-required',
-          requiredPlatform: 'douyu',
-          message: ERROR_TEXT['plugin-required'],
-          hint: '请在「设置 > 插件」导入或启用对应平台的 .fy 插件包，也可粘贴视频直链',
-        },
-      }
+    return {
+      ok: false,
+      failure: {
+        code: 'plugin-required',
+        requiredPlatform: 'douyu',
+        message: ERROR_TEXT['plugin-required'],
+        hint: '请在「设置 > 插件」导入或启用对应平台的 .fy 插件包，也可粘贴视频直链',
+      },
     }
-    platformHost?.recordBuiltinCall('douyu', 'resolve-room')
-    return builtinResolveRoom(input)
   }
-  const fetchBilibiliAnchor = createBilibiliAnchorNameFetcher(deps.proxy, deps.fetchImpl)
 
   return {
     relay,
@@ -390,8 +366,7 @@ export function createDesktopService(deps: DesktopServiceDeps): DesktopService {
               const delegated = await deps.platformHost.callDanmakuSend('douyin', 'danmakuSend.getState', { refresh: args !== undefined }, context?.signal)
               if (delegated.handled) return delegated.ok ? { ok: true, value: delegated.value } : fail(delegated.code, delegated.message)
             }
-            if (!deps.douyinMessages) return fail('not-available', '抖音发送服务不可用')
-            return { ok:true, value:await deps.douyinMessages.state(undefined, args !== undefined) }
+            return fail('plugin-required', ERROR_TEXT['plugin-required'])
           }
           case 'sendDouyinMessage': {
             if (!fields(args, ['room','text','expectedUid']) || !douyinMessageRoom(args.room) || !douyinMessageText(args.text)
@@ -405,8 +380,7 @@ export function createDesktopService(deps: DesktopServiceDeps): DesktopService {
               }, context?.signal)
               if (delegated.handled) return delegated.ok ? { ok: true, value: delegated.value } : fail(delegated.code, delegated.message)
             }
-            if (!deps.douyinMessages) return fail('not-available', '抖音发送服务不可用')
-            return { ok:true, value:await deps.douyinMessages.send({ room:args.room, text:douyinMessageText(args.text)!, expectedUid:args.expectedUid }, undefined, context.isCurrent) }
+            return fail('plugin-required', ERROR_TEXT['plugin-required'])
           }
           case 'getHuyaSendState': {
             if (args !== undefined && (!args || typeof args !== 'object' || Array.isArray(args)
@@ -417,8 +391,7 @@ export function createDesktopService(deps: DesktopServiceDeps): DesktopService {
               const delegated = await deps.platformHost.callDanmakuSend('huya', 'danmakuSend.getState', { refresh: args !== undefined }, context?.signal)
               if (delegated.handled) return delegated.ok ? { ok: true, value: delegated.value } : fail(delegated.code, delegated.message)
             }
-            if (!deps.huyaMessages) return fail('not-available', '虎牙发送服务不可用')
-            return { ok: true, value: await deps.huyaMessages.state(undefined, args !== undefined) }
+            return fail('plugin-required', ERROR_TEXT['plugin-required'])
           }
           case 'getHuyaDanmakuColors': {
             if (!fields(args, ['room'], ['refresh']) || !huyaMessageRoom(args.room)
@@ -429,8 +402,7 @@ export function createDesktopService(deps: DesktopServiceDeps): DesktopService {
               const delegated = await deps.platformHost.callDanmakuSend('huya', 'danmakuSend.getColors', { room: args.room, refresh: args.refresh === true }, context?.signal)
               if (delegated.handled) return delegated.ok ? { ok: true, value: delegated.value } : fail(delegated.code, delegated.message)
             }
-            if (!deps.huyaMessages?.getDanmakuColors) return fail('not-available', '虎牙弹幕颜色服务不可用')
-            return { ok: true, value: await deps.huyaMessages.getDanmakuColors(args.room, context?.signal, args.refresh === true) }
+            return fail('plugin-required', ERROR_TEXT['plugin-required'])
           }
           case 'sendHuyaMessage': {
             const validFields = fields(args, ['room', 'text', 'expectedUid', 'expectedEpoch'], ['color'])
@@ -453,21 +425,7 @@ export function createDesktopService(deps: DesktopServiceDeps): DesktopService {
               }, context?.signal)
               if (delegated.handled) return delegated.ok ? { ok: true, value: delegated.value } : fail(delegated.code, delegated.message)
             }
-            if (!deps.huyaMessages) return fail('not-available', '虎牙发送服务不可用')
-            return {
-              ok: true,
-              value: await deps.huyaMessages.send(
-                {
-                  room: args.room,
-                  text,
-                  expectedUid: args.expectedUid,
-                  expectedEpoch: args.expectedEpoch,
-                  ...(color !== undefined ? { color } : {}),
-                },
-                context.signal,
-                context.isCurrent,
-              ),
-            }
+            return fail('plugin-required', ERROR_TEXT['plugin-required'])
           }
           case 'getPlatformSendState': {
             if (!fields(args, ['room'], ['refresh']) || typeof args.room !== 'string'
@@ -480,8 +438,7 @@ export function createDesktopService(deps: DesktopServiceDeps): DesktopService {
                 const delegated = await deps.platformHost.callDanmakuSend('bilibili', 'danmakuSend.getState', { room: rawRoom, refresh: args.refresh === true }, context?.signal)
                 if (delegated.handled) return delegated.ok ? { ok: true, value: delegated.value } : fail(delegated.code, delegated.message)
               }
-              if (!deps.bilibiliMessages) return fail('not-available', '哔哩哔哩发送服务不可用')
-              return { ok: true, value: await deps.bilibiliMessages.state(rawRoom, undefined, args.refresh === true) }
+              return fail('plugin-required', ERROR_TEXT['plugin-required'])
             }
             if (deps.platformHost && rawRoom.includes(':')) {
               const parsed = danmakuRoom(rawRoom)
@@ -501,8 +458,7 @@ export function createDesktopService(deps: DesktopServiceDeps): DesktopService {
               const delegated = await deps.platformHost.callDanmakuSend('bilibili', 'danmakuSend.getColors', { room: args.room, refresh: args.refresh === true }, context?.signal)
               if (delegated.handled) return delegated.ok ? { ok: true, value: delegated.value } : fail(delegated.code, delegated.message)
             }
-            if (!deps.bilibiliMessages?.getDanmakuColors) return fail('not-available', '哔哩哔哩弹幕颜色服务不可用')
-            return { ok: true, value: await deps.bilibiliMessages.getDanmakuColors(args.room, context?.signal, args.refresh === true) }
+            return fail('plugin-required', ERROR_TEXT['plugin-required'])
           }
           case 'setBilibiliDanmakuColor': {
             if (!fields(args, ['room', 'expectedUid', 'color']) || !bilibiliMessageRoom(args.room)
@@ -519,15 +475,7 @@ export function createDesktopService(deps: DesktopServiceDeps): DesktopService {
               }, context?.signal)
               if (delegated.handled) return delegated.ok ? { ok: true, value: delegated.value } : fail(delegated.code, delegated.message)
             }
-            if (!deps.bilibiliMessages?.setDanmakuColor) return fail('not-available', '哔哩哔哩弹幕颜色服务不可用')
-            return {
-              ok: true,
-              value: await deps.bilibiliMessages.setDanmakuColor(
-                { room: args.room, expectedUid: args.expectedUid, color: args.color },
-                context.signal,
-                context.isCurrent,
-              ),
-            }
+            return fail('plugin-required', ERROR_TEXT['plugin-required'])
           }
           case 'sendPlatformMessage': {
             if (!fields(args, ['room', 'text'], ['expectedUid', 'reply', 'dmType', 'color']) || typeof args.room !== 'string') {
@@ -559,15 +507,7 @@ export function createDesktopService(deps: DesktopServiceDeps): DesktopService {
                 const delegated = await deps.platformHost.callDanmakuSend('bilibili', 'danmakuSend.send', payload, context?.signal)
                 if (delegated.handled) return delegated.ok ? { ok: true, value: delegated.value } : fail(delegated.code, delegated.message)
               }
-              if (!deps.bilibiliMessages) return fail('not-available', '哔哩哔哩发送服务不可用')
-              return {
-                ok: true,
-                value: await deps.bilibiliMessages.send(
-                  payload,
-                  context.signal,
-                  context.isCurrent,
-                ),
-              }
+              return fail('plugin-required', ERROR_TEXT['plugin-required'])
             }
             if (deps.platformHost && rawRoom.includes(':')) {
               const parsed = danmakuRoom(rawRoom)
@@ -883,7 +823,6 @@ export function createDesktopService(deps: DesktopServiceDeps): DesktopService {
               ...(args.preferAdaptive !== undefined ? { preferAdaptive: args.preferAdaptive as boolean } : {}),
               ...(preferHighestQuality !== undefined ? { preferHighestQuality } : {}),
               resolveDouyuRoom: resolveRoom,
-              fetchBilibiliAnchorName: (uid: string) => fetchBilibiliAnchor(uid),
               ...(directOptions?.headers ? { directHeaders: directOptions.headers } : {}),
               ...(directOptions?.label ? { directLabel: directOptions.label } : {}),
             }
@@ -891,10 +830,9 @@ export function createDesktopService(deps: DesktopServiceDeps): DesktopService {
               input,
               resolverDeps,
               args.platform as PlatformKind | undefined,
-              deps.platformHost || deps.builtinPlatformsEnabled !== undefined || ignoreFallbackForDirect || context?.signal
+              deps.platformHost || ignoreFallbackForDirect || context?.signal
                 ? {
                     ...(deps.platformHost ? { platformHost: deps.platformHost } : {}),
-                    ...(deps.builtinPlatformsEnabled !== undefined ? { builtinPlatformsEnabled: deps.builtinPlatformsEnabled } : {}),
                     ...(ignoreFallbackForDirect ? { ignoreFallback: true } : {}),
                     ...(context?.signal ? { signal: context.signal } : {}),
                   }
@@ -1050,54 +988,5 @@ export function createResolverDeps(proxy: ProxyConfig, registerMedia: (url: stri
     },
     mediaAccess: () => playlistAccess ? mediaChild(playlistAccess) : undefined,
     proxify: registerMedia,
-  }
-}
-
-const BILIBILI_ANCHOR_API = 'https://api.live.bilibili.com/live_user/v1/Master/info'
-const BILIBILI_ANCHOR_TTL_MS = 10 * 60_000
-const BILIBILI_ANCHOR_CACHE_MAX = 64
-const BILIBILI_ANCHOR_TIMEOUT_MS = 1_500
-
-/** Best-effort public Bilibili anchor nickname lookup by numeric UID; never sends cookies and never fails stream startup. */
-export function createBilibiliAnchorNameFetcher(
-  proxy: ProxyConfig,
-  fetchImpl?: typeof fetch,
-): (uid: string, network?: NetworkContext) => Promise<string | null> {
-  const cache = new Map<string, { name: string | null; expiresAt: number }>()
-  return async (uid: string, network?: NetworkContext): Promise<string | null> => {
-    if (!/^[1-9]\d{0,19}$/.test(uid) || network?.signal?.aborted) return null
-    const now = Date.now()
-    const hit = cache.get(uid)
-    if (hit && hit.expiresAt > now) return hit.name
-    try {
-      const signal = timeoutSignal(Math.min(proxy.requestTimeoutMs, BILIBILI_ANCHOR_TIMEOUT_MS), network?.signal)
-      const { response } = await safeFetch(`${BILIBILI_ANCHOR_API}?uid=${uid}`, { ...proxy, enabled: true }, {
-        method: 'GET',
-        headers: {
-          accept: 'application/json, text/plain, */*',
-          Referer: 'https://live.bilibili.com/',
-          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/155.0.0.0 Safari/537.36',
-        },
-        signal,
-        fetchImpl,
-        network,
-      })
-      if (!response.ok) {
-        await response.body?.cancel()
-        return null
-      }
-      const text = await readPlatformText(response, signal)
-      const parsed = JSON.parse(text) as { code?: unknown; data?: { info?: { uname?: unknown } } }
-      if (parsed?.code !== 0) return null
-      const name = sanitizeStreamerName(parsed?.data?.info?.uname) ?? null
-      if (cache.size >= BILIBILI_ANCHOR_CACHE_MAX) {
-        const oldest = cache.keys().next().value
-        if (oldest !== undefined) cache.delete(oldest)
-      }
-      cache.set(uid, { name, expiresAt: now + BILIBILI_ANCHOR_TTL_MS })
-      return name
-    } catch {
-      return null
-    }
   }
 }

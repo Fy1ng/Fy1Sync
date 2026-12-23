@@ -558,7 +558,6 @@ describe('fy1.platform-bilibili Real-Worker Pure-Core End-to-End Integration', (
         proxy: { ...resolveConfig({}).proxy, hosts: ['*'] },
         dns: async () => ['93.184.216.34'],
         platformHost,
-        builtinPlatformsEnabled: false,
       })
       return { acquisition, capturedBufferInputs }
     }
@@ -671,7 +670,6 @@ describe('fy1.platform-bilibili Real-Worker Pure-Core End-to-End Integration', (
         proxy: resolveConfig({}).proxy,
         registerMedia: () => '',
         platformHost,
-        builtinPlatformsEnabled: false,
       })
       try {
         const sendState = await desktop.invoke('getPlatformSendState', { room: 'bilibili:7777' })
@@ -724,7 +722,6 @@ describe('fy1.platform-bilibili Real-Worker Pure-Core End-to-End Integration', (
       const searchService = new LiveSearchService({
         images: imageStore,
         platformHost,
-        builtinPlatformsEnabled: false,
       })
       const searchRes = await searchService.search({ query: '英雄联盟', platforms: ['bilibili'] })
       expect(searchRes.items).toHaveLength(1)
@@ -759,11 +756,7 @@ describe('fy1.platform-bilibili Real-Worker Pure-Core End-to-End Integration', (
       const collector = createRoomMetadataCollector({
         proxy: resolveConfig({}).proxy,
         userDataDir: savedDir,
-        resolveRoom: async () => {
-          throw new Error('built-in resolveRoom must not run')
-        },
         platformHost,
-        builtinPlatformsEnabled: false,
         fetchImpl: async () => new Response(pngBytes, { status: 200, headers: { 'content-type': 'image/png' } }),
         resolve: async () => ['93.184.216.34'],
       })
@@ -785,7 +778,6 @@ describe('fy1.platform-bilibili Real-Worker Pure-Core End-to-End Integration', (
       const followingService = new FollowingService({
         images: imageStore,
         platformHost,
-        builtinPlatformsEnabled: false,
       })
       const sources = await followingService.listSources()
       expect(sources.some(s => s.platform === 'bilibili' && s.loggedIn)).toBe(true)
@@ -928,7 +920,7 @@ describe('fy1.platform-bilibili Real-Worker Pure-Core End-to-End Integration', (
         'https://live.bilibili.com/7777',
         makeStubResolverDeps(),
         undefined,
-        { platformHost, builtinPlatformsEnabled: false },
+        { platformHost },
       )
       expect(postDisable.ok).toBe(false)
       if (!postDisable.ok) {

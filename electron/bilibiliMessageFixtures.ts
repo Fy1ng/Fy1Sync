@@ -1,5 +1,5 @@
 /** Disposable offline Bilibili send + danmaku transports. Only the E2E bootstrap constructs this fixture. */
-import { bilibiliPacket, type BilibiliRoom } from '../server/danmaku/bilibiliClient'
+import { bilibiliPacket, type BilibiliRoom } from '../server/platforms/bilibiliHelpers'
 import type { NetworkWebSocketLike } from '../server/danmaku/types'
 import type { PluginNetRequest, PluginNetResponse, PluginPlatformAuthStatus } from '../packages/plugin-sdk'
 

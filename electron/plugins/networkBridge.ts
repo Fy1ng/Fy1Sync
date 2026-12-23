@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { randomUUID } from 'node:crypto'
 import { mediaRequestPolicy, type ProxyConfig, type RequestPolicy } from '../../server/config'
 import { mediaChild, mediaEntry, type MediaAccess, type MediaAccessScope } from '../../server/mediaAccess'
@@ -235,6 +236,8 @@ export class PluginNetworkBridge {
   private readonly pendingStreamOpens = new Map<string, { ownerKey: string; controller: AbortController }>()
   private readonly mediaScopes = new Map<string, StoredMediaScope>()
   private readonly activeStreams = new Map<string, ActivePullStream>()
+  private readonly contextStorage = new AsyncLocalStorage<{ readonly platform?: string; readonly network: NetworkContext }>()
+  private readonly activePlatformContexts = new Map<string, Set<{ readonly platform: string; readonly network: NetworkContext }>>()
   private offlineNetHandler?: PluginOfflineNetHandler
   private offlineStreamHandler?: PluginOfflineStreamHandler
   private douyuBridge?: DouyuPluginBridge
@@ -245,6 +248,29 @@ export class PluginNetworkBridge {
     this.offlineNetHandler = deps.offlineNetHandler
     this.offlineStreamHandler = deps.offlineStreamHandler
     this.douyuBridge = deps.douyuBridge
+  }
+
+  runWithNetwork<T>(platform: string | undefined, network: NetworkContext, fn: () => Promise<T>): Promise<T> {
+    const entry = platform ? { platform, network } : { network }
+    let bucket: Set<{ readonly platform: string; readonly network: NetworkContext }> | undefined
+    if (platform) {
+      bucket = this.activePlatformContexts.get(platform)
+      if (!bucket) {
+        bucket = new Set()
+        this.activePlatformContexts.set(platform, bucket)
+      }
+      bucket.add(entry as { readonly platform: string; readonly network: NetworkContext })
+    }
+    return this.contextStorage.run(entry, async () => {
+      try {
+        return await fn()
+      } finally {
+        if (platform && bucket) {
+          bucket.delete(entry as { readonly platform: string; readonly network: NetworkContext })
+          if (bucket.size === 0) this.activePlatformContexts.delete(platform)
+        }
+      }
+    })
   }
 
   setDouyuBridge(bridge?: DouyuPluginBridge): void {
@@ -284,6 +310,16 @@ export class PluginNetworkBridge {
   }
 
   private selectNetwork(platform: string | undefined, purpose: 'api' | 'media' | undefined): NetworkContext {
+    const local = this.contextStorage.getStore()
+    if (local && (!platform || !local.platform || local.platform === platform)) {
+      return local.network
+    }
+    if (platform) {
+      const active = this.activePlatformContexts.get(platform)
+      if (active && active.size === 1) {
+        return active.values().next().value!.network
+      }
+    }
     const plat = (platform ?? null) as PlatformKind | null
     if (purpose === 'media') {
       return this.deps.mediaNetwork?.(plat) ?? this.deps.network?.(plat) ?? networkContext(plat)
@@ -439,18 +475,50 @@ export class PluginNetworkBridge {
       const network = this.selectNetwork(input.platform, input.networkPurpose)
       const requestBody = bodyBytesInput !== undefined ? new Uint8Array(bodyBytesInput) : (typeof input.body === 'string' ? input.body : undefined)
 
-      const { response, finalUrl } = await safeFetch(parsedUrl.href, policy, {
-        method: input.method ?? 'GET',
-        headers,
-        ...(requestBody !== undefined ? { body: requestBody } : {}),
-        signal: controller.signal,
-        network,
-        ...(input.redirect === 'manual' ? { manualRedirect: true } : {}),
-        ...(beforeRequest ? { beforeRequest } : {}),
-        ...(mediaAccess ? { mediaAccess } : {}),
-        ...(this.deps.fetchImpl ? { fetchImpl: this.deps.fetchImpl } : {}),
-        ...(this.deps.resolve ? { resolve: this.deps.resolve } : {}),
-      })
+      let httpDispatched = false
+      const wrappedBeforeRequest = () => {
+        beforeRequest?.()
+        controller.signal.throwIfAborted()
+        httpDispatched = true
+      }
+
+      let response: Response
+      let finalUrl: URL
+      try {
+        ({ response, finalUrl } = await safeFetch(parsedUrl.href, policy, {
+          method: input.method ?? 'GET',
+          headers,
+          ...(requestBody !== undefined ? { body: requestBody } : {}),
+          signal: controller.signal,
+          network,
+          ...(input.redirect === 'manual' ? { manualRedirect: true } : {}),
+          beforeRequest: wrappedBeforeRequest,
+          ...(mediaAccess ? { mediaAccess } : {}),
+          ...(this.deps.fetchImpl ? { fetchImpl: this.deps.fetchImpl } : {}),
+          ...(this.deps.resolve ? { resolve: this.deps.resolve } : {}),
+        }))
+      } catch (error) {
+        if (!httpDispatched) {
+          if (error && typeof error === 'object') {
+            try {
+              Object.assign(error, { dispatched: false })
+            } catch {
+              const wrapped = Object.assign(
+                new Error(error instanceof Error ? error.message : String(error)),
+                {
+                  name: error instanceof Error ? error.name : 'Error',
+                  code: (error as { code?: unknown }).code ?? (controller.signal.aborted ? 'aborted' : undefined),
+                  dispatched: false,
+                },
+              )
+              throw wrapped
+            }
+          } else {
+            throw Object.assign(new Error(String(error)), { dispatched: false })
+          }
+        }
+        throw error
+      }
 
       const maxBytes = typeof input.maxBytes === 'number' && Number.isFinite(input.maxBytes) && input.maxBytes > 0
         ? input.maxBytes

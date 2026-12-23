@@ -429,9 +429,20 @@ export function classifyYtDlpError(error: unknown, signal?: AbortSignal): {
   readonly failure: PluginStreamResolveFailure
   readonly fallbackEligible: boolean
 } {
-  const errCode = error && typeof error === 'object' && typeof (error as { code?: unknown }).code === 'string'
-    ? (error as { code: string }).code
-    : undefined
+  const errObj = error && typeof error === 'object'
+    ? (error as { code?: unknown; reason?: unknown; stage?: unknown; status?: unknown; failure?: { code?: unknown; stage?: unknown; status?: unknown } })
+    : null
+  const errCode = typeof errObj?.failure?.code === 'string'
+    ? errObj.failure.code
+    : (typeof errObj?.code === 'string'
+      ? errObj.code
+      : (typeof errObj?.reason === 'string' ? errObj.reason : undefined))
+  const errStage = typeof errObj?.failure?.stage === 'string'
+    ? errObj.failure.stage
+    : (typeof errObj?.stage === 'string' ? errObj.stage : undefined)
+  const errStatus = typeof errObj?.failure?.status === 'number'
+    ? errObj.failure.status
+    : (typeof errObj?.status === 'number' ? errObj.status : undefined)
   const message = error instanceof Error ? error.message : String(error ?? '')
   const detail = sanitizeDiagnosticDetail(error)
 
@@ -447,7 +458,7 @@ export function classifyYtDlpError(error: unknown, signal?: AbortSignal): {
       fallbackEligible: false,
     }
   }
-  if (errCode === 'timeout') {
+  if (errCode === 'timeout' || errCode === 'connection-timeout') {
     return {
       failure: { code: 'upstream-error', stage: 'connect', reason: 'connection-timeout', message: '网络连接超时', detail },
       fallbackEligible: false,
@@ -484,16 +495,42 @@ export function classifyYtDlpError(error: unknown, signal?: AbortSignal): {
     }
   }
 
-  const nonFallbackCodes = new Set(['output-limit', 'spawn-failed', 'runtime-unavailable', 'proxy-unreachable', 'proxy-type-unsupported', 'proxy-auth-required'])
+  const nonFallbackCodes = new Set([
+    'output-limit',
+    'spawn-failed',
+    'runtime-unavailable',
+    'proxy-resolution-failed',
+    'proxy-unreachable',
+    'proxy-rejected',
+    'proxy-failed',
+    'socks4-unsupported',
+    'proxy-type-unsupported',
+    'proxy-auth-required',
+    'network-credentials-unavailable',
+    'dns-failed',
+    'connection-refused',
+    'tls-certificate',
+    'tls-failed',
+    'credentials-cross-origin',
+    'policy-rejected',
+  ])
+  const structuredTransport = Boolean(
+    (errCode && (nonFallbackCodes.has(errCode) || /^http-[45]\d{2}$/.test(errCode)))
+    || errStage === 'proxy'
+    || errStage === 'connect'
+    || errStage === 'http',
+  )
   return {
     failure: {
       code: 'upstream-error',
-      stage: 'resolve',
+      stage: errStage ?? 'resolve',
+      ...(structuredTransport && errCode ? { reason: errCode } : {}),
+      ...(errStatus !== undefined ? { status: errStatus } : {}),
       message: '暂时无法获取 YouTube 直播',
       hint: '请确认代理可用，也可更新 yt-dlp 或登录 YouTube 后重试',
       detail,
     },
-    fallbackEligible: !(errCode && nonFallbackCodes.has(errCode)),
+    fallbackEligible: !structuredTransport,
   }
 }
 
@@ -823,7 +860,7 @@ export async function resolveYouTubeStream(
 
   const authGuard = deps.authGuard
   const canonicalUrl = target.canonicalUrl
-  const adaptiveRequested = req.hlsOnly !== true
+  const adaptiveRequested = req.hlsOnly !== true && req.hint?.youtubeAdaptive !== false
 
   const genBefore = authGuard?.getAuthGeneration() ?? 0
   let statusBefore: PluginPlatformAuthStatus | null = null

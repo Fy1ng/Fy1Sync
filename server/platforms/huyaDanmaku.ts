@@ -1,5 +1,5 @@
 /** Anonymous Huya chat identity. This path is independent of H1 stream state/CDNs. */
-import { parseHuyaJson, parseHuyaRoom } from './huya'
+import { parseHuyaJson, parseHuyaRoom } from './huyaHelpers'
 import type { ResolverDeps } from './types'
 
 export type HuyaDanmakuRoom = { room: string; presenterUid: bigint; topSid: bigint; subSid: bigint }

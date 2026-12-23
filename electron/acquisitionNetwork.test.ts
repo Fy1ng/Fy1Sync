@@ -9,6 +9,7 @@ import { Acquisition } from './acquisition'
 import { YtDlpRunner } from './ytdlp'
 import type { BufferInput, BufferState } from './bufferManager'
 import { DEFAULT_MEDIA_NETWORK } from '../server/mediaNetworkOptions'
+import { createInProcessPluginHost } from './plugins/testPluginHost'
 
 vi.mock('node:dns/promises', () => ({ lookup: vi.fn(async () => [{ address: '8.8.8.8', family: 4 }]) }))
 vi.mock('./toolLocator', async actual => ({
@@ -41,13 +42,30 @@ function fixture(overrides: Partial<Dependencies> = {}, ready = true, readySecon
   }
   const runYtDlp = vi.fn<Dependencies['runYtDlp']>(async () => metadata())
   const mediaInput = vi.fn<NonNullable<Dependencies['mediaInput']>>(async () => ({ url: 'http://127.0.0.1:19000/media/opaque', proxyUrl: '' }))
+  const proxy = overrides.proxy ?? { ...resolveConfig({}).proxy, hosts: ['*'] }
+  const dns = overrides.dns ?? (async () => ['8.8.8.8'])
+  const logins = overrides.logins ?? { cookieHeader: vi.fn(async () => ''), login: vi.fn(), logout: vi.fn(), loginStatus: vi.fn() }
+  const inProcessHost = overrides.platformHost
+    ? null
+    : createInProcessPluginHost({
+        proxy,
+        fetchImpl: overrides.fetchImpl,
+        dns,
+        runYtDlp: overrides.runYtDlp ?? runYtDlp,
+        logins,
+        network: overrides.network,
+      })
   const acquisition = new Acquisition({
     buffer, runYtDlp, mediaInput,
-    logins: { cookieHeader: vi.fn(async () => ''), login: vi.fn(), logout: vi.fn(), loginStatus: vi.fn() },
-    proxy: { ...resolveConfig({}).proxy, hosts: ['*'] }, dns: async () => ['8.8.8.8'],
-    builtinPlatformsEnabled: true,
+    logins,
+    proxy, dns,
+    platformHost: inProcessHost?.platformHost,
     ...overrides,
   })
+  if (inProcessHost) {
+    const origDispose = acquisition.dispose.bind(acquisition)
+    acquisition.dispose = () => { origDispose(); inProcessHost.dispose() }
+  }
   instances.push(acquisition)
   return { acquisition, buffer, emit, inputs, runYtDlp, mediaInput, reconnect: (hlsOnly?: boolean) => prepare!(hlsOnly) }
 }

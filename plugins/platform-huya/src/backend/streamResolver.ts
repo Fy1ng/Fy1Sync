@@ -587,8 +587,24 @@ export async function resolveHuyaStream(
       if (signal?.aborted) {
         return fail('upstream-error', '取流操作已取消', undefined, { stage: 'resolve', reason: 'cancelled' }) as Extract<PluginStreamResolveResult, { readonly ok: false }>
       }
+      const errObj = error && typeof error === 'object'
+        ? (error as { code?: unknown; reason?: unknown; stage?: unknown; status?: unknown; failure?: { code?: unknown; stage?: unknown; status?: unknown } })
+        : null
+      const errCode = typeof errObj?.failure?.code === 'string'
+        ? errObj.failure.code
+        : (typeof errObj?.code === 'string'
+          ? errObj.code
+          : (typeof errObj?.reason === 'string' ? errObj.reason : undefined))
+      const errStage = typeof errObj?.failure?.stage === 'string'
+        ? errObj.failure.stage
+        : (typeof errObj?.stage === 'string' ? errObj.stage : 'resolve')
+      const errStatus = typeof errObj?.failure?.status === 'number'
+        ? errObj.failure.status
+        : (typeof errObj?.status === 'number' ? errObj.status : undefined)
       return fail('upstream-error', '请求虎牙房间页面失败', MANUAL_URL_HINT, {
-        stage: 'resolve',
+        stage: errStage,
+        ...(errCode ? { reason: errCode } : {}),
+        ...(errStatus !== undefined ? { status: errStatus } : {}),
         source: 'page',
         detail: sanitizeDiagnosticDetail(error),
       }) as Extract<PluginStreamResolveResult, { readonly ok: false }>
@@ -601,11 +617,18 @@ export async function resolveHuyaStream(
       return fail('login-required', '虎牙登录已失效', '请重新登录虎牙后重试', { status: 401, source: 'page' }) as Extract<PluginStreamResolveResult, { readonly ok: false }>
     }
     if (res.status === 403 || res.status === 451) {
-      return fail('restricted', '虎牙限制了该房间或画质的访问', '请在虎牙官网确认房间状态后重试', { status: res.status, source: 'page' }) as Extract<PluginStreamResolveResult, { readonly ok: false }>
+      return fail('restricted', '虎牙限制了该房间或画质的访问', '请在虎牙官网确认房间状态后重试', {
+        stage: 'http',
+        reason: `http-${res.status}`,
+        status: res.status,
+        source: 'page',
+      }) as Extract<PluginStreamResolveResult, { readonly ok: false }>
     }
     if (!res.ok) {
+      const httpReason = res.status >= 400 && res.status <= 599 ? `http-${res.status}` : 'http-failed'
       return fail('upstream-error', '请求虎牙房间页面失败', MANUAL_URL_HINT, {
-        stage: 'resolve',
+        stage: 'http',
+        reason: httpReason,
         source: 'page',
         status: res.status,
       }) as Extract<PluginStreamResolveResult, { readonly ok: false }>

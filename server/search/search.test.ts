@@ -2,30 +2,12 @@ import { describe, expect, it, vi } from 'vitest'
 import { PlatformHostRouter } from '../../electron/plugins/platformHost'
 import { FeatureApiError } from '../featureApiError'
 import { SearchImageStore, detectImageMimeType, normalizeSearchImageUrl } from './imageStore'
-import {
-  BilibiliSearchSession,
-  cleanSearchText,
-  parseViewerCount,
-  searchBilibili,
-  searchDouyu,
-  searchHuya,
-  searchTwitch,
-  searchYouTube,
-  type SearchProviderDeps,
-} from './providers'
 import { LiveSearchService, sortLiveSearchItems } from './service'
 import { parseLiveSearchRequest } from './request'
 import type { LiveSearchItem } from './types'
 
 const PUBLIC_RESOLVE = async () => ['93.184.216.34']
 const DIRECT_NETWORK = () => ({ route: async () => ({ kind: 'direct' as const }) })
-
-function jsonResponse(body: unknown, status = 200, headers: Record<string, string> = {}): Response {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: { 'content-type': 'application/json; charset=utf-8', ...headers },
-  })
-}
 
 describe('parseLiveSearchRequest', () => {
   it('accepts trimmed query and valid platform subsets', () => {
@@ -52,17 +34,6 @@ describe('parseLiveSearchRequest', () => {
     ]) {
       expect(() => parseLiveSearchRequest(bad)).toThrow(FeatureApiError)
     }
-  })
-})
-
-describe('cleanSearchText & parseViewerCount', () => {
-  it('strips HTML tags, decodes entities, and parses Chinese/English viewer counts', () => {
-    expect(cleanSearchText('<em class="keyword">CS2</em> &amp; Major &#x2605;')).toBe('CS2 & Major ★')
-    expect(parseViewerCount('397.0万')).toBe(3_970_000)
-    expect(parseViewerCount('1.2亿')).toBe(120_000_000)
-    expect(parseViewerCount('2.5K watching')).toBe(2500)
-    expect(parseViewerCount(81295)).toBe(81295)
-    expect(parseViewerCount('')).toBeNull()
   })
 })
 
@@ -113,292 +84,6 @@ describe('SearchImageStore', () => {
     const spoof = await store.response(new Request(`app://app${spoofPath}`))
     expect(spoof.status).toBe(502)
     store.dispose()
-  })
-})
-
-describe('platform search providers', () => {
-  function makeDeps(fetchImpl: typeof fetch, extra: Partial<SearchProviderDeps> = {}): SearchProviderDeps {
-    return {
-      images: new SearchImageStore({ fetchImpl, resolve: PUBLIC_RESOLVE, networkFor: DIRECT_NETWORK }),
-      fetchImpl,
-      resolve: PUBLIC_RESOLVE,
-      networkFor: DIRECT_NETWORK,
-      now: () => 1_700_000_000_000,
-      douyuDeviceId: 'a'.repeat(32),
-      ...extra,
-    }
-  }
-
-  it('merges Douyu searchShow + searchUser and classifies live, replay, and offline accurately', async () => {
-    const fetchMock = vi.fn<typeof fetch>(async (input) => {
-      const url = String(input)
-      if (url.includes('searchShow')) {
-        return jsonResponse({
-          error: 0,
-          data: {
-            relateShow: [
-              { rid: 63136, roomName: 'CS2 天梯', nickName: '冬瓜强', hot: '397.0万', isLive: 1, roomType: 0, cateName: 'CS2', roomSrc: 'https://rpic.douyucdn.cn/a.jpg', avatar: 'https://apic.douyucdn.cn/a.jpg' },
-              { rid: 6979222, roomName: '比赛录播', nickName: '玩机器', hot: '12.5万', isLive: 1, roomType: 3, cateName: 'CS2', roomSrc: 'https://rpic.douyucdn.cn/b.jpg' },
-            ],
-          },
-        })
-      }
-      return jsonResponse({
-        error: 0,
-        data: {
-          relateUser: [
-            { anchorInfo: { rid: 6979222, vipId: 6657, nickName: '玩机器', description: '6657', isLive: 1, videoLoop: 1, roomType: 3, cateName: 'CS2', avatar: 'https://apic.douyucdn.cn/b.jpg' } },
-            { anchorInfo: { rid: 10001, nickName: '离线主播', description: '休息中', isLive: 0, videoLoop: 0, roomType: 0, cateName: 'CS2' } },
-          ],
-        },
-      })
-    })
-    const deps = makeDeps(fetchMock)
-    const items = await searchDouyu('CS2', deps, new AbortController().signal)
-    const live = items.find(i => i.roomId === '63136')
-    const replay = items.find(i => i.roomId === '6979222')
-    const offline = items.find(i => i.roomId === '10001')
-
-    expect(live?.status).toBe('live')
-    expect(live?.viewerCount).toBe(3_970_000)
-    expect(live?.coverUrl).toMatch(/^\/search-image\//)
-    expect(replay?.status).toBe('replay')
-    expect(replay?.displayRoom).toBe('6657')
-    expect(replay?.title).toBe('比赛录播')
-    expect(offline?.status).toBe('offline')
-  })
-
-  it('merges Huya live rooms (v=4) and anchors (v=1)', async () => {
-    const fetchMock = vi.fn<typeof fetch>(async (input) => {
-      const url = String(input)
-      if (url.includes('v=4')) {
-        return jsonResponse({
-          response: {
-            '3': {
-              docs: [{ room_id: 825801, game_nick: '完美世界&amp;频道一', game_introduction: 'PGL Major', gameName: 'CS2', game_total_count: 81295, game_screenshot: 'https://anchorpost.msstatic.com/1.jpg', game_imgUrl: 'https://huyaimg.msstatic.com/1.jpg' }],
-            },
-          },
-        })
-      }
-      return jsonResponse({
-        response: {
-          '1': {
-            docs: [
-              { room_id: 825801, game_nick: '完美世界&amp;频道一', gameLiveOn: true, game_avatarUrl180: 'https://huyaimg.msstatic.com/1.jpg' },
-              { room_id: 333003, game_nick: '姿态', gameLiveOn: false, live_intro: '停播中', game_name: '英雄联盟', game_avatarUrl180: 'https://huyaimg.msstatic.com/2.jpg' },
-            ],
-          },
-        },
-      })
-    })
-    const items = await searchHuya('CS2', makeDeps(fetchMock), new AbortController().signal)
-    expect(items).toHaveLength(2)
-    expect(items[0]).toMatchObject({ roomId: '825801', nickname: '完美世界&频道一', status: 'live', viewerCount: 81295 })
-    expect(items[1]).toMatchObject({ roomId: '333003', nickname: '姿态', status: 'offline' })
-  })
-
-  it('signs Bilibili WBI search, strips highlight markup, and retries once on -352', async () => {
-    let searchCalls = 0
-    const fetchMock = vi.fn<typeof fetch>(async (input) => {
-      const url = String(input)
-      if (url.includes('/finger/spi')) {
-        return jsonResponse({ code: 0, data: { b_3: 'buvid-three', b_4: 'buvid-four' } })
-      }
-      if (url.includes('/web-interface/nav')) {
-        return jsonResponse({
-          code: 0,
-          data: {
-            wbi_img: {
-              img_url: `https://i0.hdslb.com/${'a'.repeat(32)}.png`,
-              sub_url: `https://i0.hdslb.com/${'b'.repeat(32)}.png`,
-            },
-          },
-        })
-      }
-      searchCalls++
-      expect(url).toContain('w_rid=')
-      if (searchCalls === 1) {
-        return jsonResponse({ code: -352, message: '风控校验失败' })
-      }
-      return jsonResponse({
-        code: 0,
-        data: {
-          result: {
-            live_room: [{
-              roomid: 846869,
-              short_id: 6,
-              uname: '幽灵大官人',
-              title: '<em class="keyword">CS2</em> 高分局',
-              cate_name: '<em class="keyword">CS2</em>',
-              live_status: 1,
-              online: 39624,
-              watched_show: { num: 4686, text_small: '4686' },
-              user_cover: '//i0.hdslb.com/bfs/live/cover.jpg',
-              uface: '//i2.hdslb.com/bfs/face/avatar.jpg',
-            }],
-            live_user: [{
-              roomid: 22889518,
-              uname: '<em class="keyword">CS2</em>-德云两鬼',
-              cate_name: 'CS2',
-              is_live: false,
-              live_status: 0,
-              uface: '//i1.hdslb.com/bfs/face/u2.jpg',
-            }],
-          },
-        },
-      })
-    })
-    const session = new BilibiliSearchSession()
-    const items = await searchBilibili('CS2', makeDeps(fetchMock), session, new AbortController().signal)
-    expect(searchCalls).toBe(2)
-    expect(items).toHaveLength(2)
-    expect(items[0]).toMatchObject({
-      roomId: '846869',
-      displayRoom: '6',
-      title: 'CS2 高分局',
-      category: 'CS2',
-      status: 'live',
-      viewerCount: 4686,
-      viewerText: '4686',
-    })
-    expect(items[1]).toMatchObject({
-      roomId: '22889518',
-      nickname: 'CS2-德云两鬼',
-      status: 'offline',
-    })
-  })
-
-  it('parses Twitch anonymous GQL search results across live, rerun, and offline channels', async () => {
-    const fetchMock = vi.fn<typeof fetch>(async (_input, init) => {
-      const headers = new Headers(init?.headers)
-      expect(headers.get('Authorization')).toBeNull()
-      expect(headers.get('Client-Id')).toBeTruthy()
-      return jsonResponse({
-        data: {
-          searchFor: {
-            channels: {
-              edges: [
-                {
-                  item: {
-                    login: 'eslcs',
-                    displayName: 'ESLCS',
-                    profileImageURL: 'https://static-cdn.jtvnw.net/avatar1.png',
-                    broadcastSettings: { title: 'Fallback', game: { displayName: 'Counter-Strike' } },
-                    stream: { id: '1', title: 'Grand Final', viewersCount: 54000, type: 'live', previewImageURL: 'https://static-cdn.jtvnw.net/p1.jpg', game: { displayName: 'Counter-Strike' } },
-                  },
-                },
-                {
-                  item: {
-                    login: 'eslcsb',
-                    displayName: 'ESLCSb',
-                    profileImageURL: 'https://static-cdn.jtvnw.net/avatar2.png',
-                    broadcastSettings: { title: 'Stage B', game: { displayName: 'Counter-Strike' } },
-                    stream: null,
-                  },
-                },
-                {
-                  item: {
-                    login: 'eslcsc',
-                    displayName: 'ESLCSc',
-                    stream: { id: '2', title: 'Rerun', viewersCount: 300, type: 'rerun' },
-                  },
-                },
-              ],
-            },
-          },
-        },
-      })
-    })
-    const items = await searchTwitch('eslcs', makeDeps(fetchMock), new AbortController().signal)
-    expect(items.map(i => [i.roomId, i.status, i.viewerCount])).toEqual([
-      ['eslcs', 'live', 54000],
-      ['eslcsb', 'offline', null],
-      ['eslcsc', 'replay', 300],
-    ])
-  })
-
-  it('parses YouTube live streams + channels, skips regular VODs, and dedupes already-live channels', async () => {
-    const fetchMock = vi.fn<typeof fetch>(async (_input, init) => {
-      const body = JSON.parse(String(init?.body)) as { params?: string }
-      if (body.params === 'EgJAAQ==') {
-        return jsonResponse({
-          contents: {
-            twoColumnSearchResultsRenderer: {
-              primaryContents: {
-                sectionListRenderer: {
-                  contents: [{
-                    itemSectionRenderer: {
-                      contents: [
-                        {
-                          videoRenderer: {
-                            videoId: 'nZU0QWTS1H0',
-                            title: { runs: [{ text: 'CS2 Live Match' }] },
-                            ownerText: { runs: [{ text: 'ESL Counter-Strike', navigationEndpoint: { browseEndpoint: { browseId: 'UCPq2ETz4aAGo2Z-8JisDPIA', canonicalBaseUrl: '/@ESLCS' } } }] },
-                            badges: [{ metadataBadgeRenderer: { style: 'BADGE_STYLE_TYPE_LIVE_NOW', icon: { iconType: 'LIVE' } } }],
-                            viewCountText: { runs: [{ text: '12,345' }, { text: '人正在观看' }] },
-                            thumbnail: { thumbnails: [{ url: 'https://i.ytimg.com/vi/nZU0QWTS1H0/hq720.jpg' }] },
-                          },
-                        },
-                        {
-                          // Regular VOD with lengthText should be skipped
-                          videoRenderer: {
-                            videoId: 'VOD12345678',
-                            title: { runs: [{ text: 'Highlights VOD' }] },
-                            lengthText: { simpleText: '12:34' },
-                          },
-                        },
-                      ],
-                    },
-                  }],
-                },
-              },
-            },
-          },
-        })
-      }
-      return jsonResponse({
-        contents: {
-          twoColumnSearchResultsRenderer: {
-            primaryContents: {
-              sectionListRenderer: {
-                contents: [{
-                  itemSectionRenderer: {
-                    contents: [
-                      // Already live -> deduped
-                      { channelRenderer: { channelId: 'UCPq2ETz4aAGo2Z-8JisDPIA', title: { simpleText: 'ESL Counter-Strike' } } },
-                      // Offline channel -> kept
-                      {
-                        channelRenderer: {
-                          channelId: 'UC1234567890123456789012',
-                          title: { simpleText: 'PGL' },
-                          navigationEndpoint: { browseEndpoint: { canonicalBaseUrl: '/@PGL' } },
-                          thumbnail: { thumbnails: [{ url: '//yt3.ggpht.com/pgl.jpg' }] },
-                        },
-                      },
-                    ],
-                  },
-                }],
-              },
-            },
-          },
-        },
-      })
-    })
-    const items = await searchYouTube('CS2', makeDeps(fetchMock), new AbortController().signal)
-    expect(items).toHaveLength(2)
-    expect(items[0]).toMatchObject({
-      roomId: 'nZU0QWTS1H0',
-      displayRoom: '@ESLCS',
-      url: 'https://www.youtube.com/watch?v=nZU0QWTS1H0',
-      status: 'live',
-      viewerCount: 12345,
-    })
-    expect(items[1]).toMatchObject({
-      roomId: 'UC1234567890123456789012',
-      displayRoom: '@PGL',
-      url: 'https://www.youtube.com/channel/UC1234567890123456789012/live',
-      status: 'offline',
-    })
   })
 })
 
@@ -560,7 +245,6 @@ describe('LiveSearchService', () => {
     }
     const service = new LiveSearchService({
       platformHost: fakeHost as unknown as NonNullable<ConstructorParameters<typeof LiveSearchService>[0]>['platformHost'],
-      builtinPlatformsEnabled: false,
     })
 
     for (const [code, expected] of [
@@ -628,7 +312,7 @@ describe('LiveSearchService', () => {
       host.completePluginActivation(pluginId, 1, true)
     }
 
-    const service = new LiveSearchService({ platformHost: host, builtinPlatformsEnabled: false })
+    const service = new LiveSearchService({ platformHost: host })
     try {
       // 1. 0 search plugins enabled -> omitted `platforms` returns empty cleanly without crashing or querying hardcoded platforms!
       const emptyRes = await service.search({ query: 'CS2' })

@@ -1,4 +1,6 @@
 import { randomUUID } from 'node:crypto'
+import type { NetworkContext } from '../../server/networkPolicy'
+import type { YtDlpDiagnostic } from '../ytdlp'
 import type {
   ChatMessage,
   DanmakuClient,
@@ -144,11 +146,17 @@ export interface PlatformInvocationStatsSnapshot {
 }
 
 export interface PlatformHostRouterOptions {
+  /** Legacy transitional option retained as no-op after built-in platforms were retired; always `false`. */
   builtinPlatformsEnabled?: boolean
   networkBridge?: PluginNetworkBridge
   toolsBridge?: PluginToolsBridge
   readyTimeoutMs?: number
   deferCatalogReady?: boolean
+}
+
+export interface PlatformResolveContextOverrides {
+  readonly network?: NetworkContext
+  readonly diagnostic?: (event: YtDlpDiagnostic) => void
 }
 
 interface BuiltinPlatformMeta {
@@ -451,19 +459,15 @@ export interface PlatformOwnershipRollbackSnapshot {
 }
 
 /**
- * Single canonical policy deciding whether legacy built-in platform resolvers/services are enabled.
- * Pure plugin-driven (`false`) by default; requires explicit opt-in `STREAM_SYNC_ENABLE_BUILTIN_PLATFORMS=1`
- * and is always forced `false` when `STREAM_SYNC_DISABLE_BUILTIN_PLATFORMS=1`.
+ * Built-in platform network implementations have been retired in favor of `.fy` plugins.
+ * Retained as a constant `false` helper for contract compatibility.
  */
-export function resolveBuiltinPlatformsEnabled(env?: NodeJS.ProcessEnv): boolean {
-  const source = env ?? process.env
-  if (!source) return false
-  if (source.STREAM_SYNC_DISABLE_BUILTIN_PLATFORMS === '1') return false
-  return source.STREAM_SYNC_ENABLE_BUILTIN_PLATFORMS === '1'
+export function resolveBuiltinPlatformsEnabled(_env?: NodeJS.ProcessEnv): boolean {
+  return false
 }
 
 export class PlatformHostRouter {
-  readonly builtinPlatformsEnabled: boolean
+  readonly builtinPlatformsEnabled = false
   private readonly readyTimeoutMs: number
   private readonly ownership = new Map<string, PlatformOwnership>()
   private readonly terminatedGenerations = new Set<string>()
@@ -477,8 +481,6 @@ export class PlatformHostRouter {
   private resolveCatalogPrepared: (() => void) | null = null
 
   constructor(private readonly options: PlatformHostRouterOptions = {}) {
-    this.builtinPlatformsEnabled = options.builtinPlatformsEnabled
-      ?? resolveBuiltinPlatformsEnabled(process.env)
     this.readyTimeoutMs = options.readyTimeoutMs ?? DEFAULT_READY_TIMEOUT_MS
     if (options.deferCatalogReady) {
       this.catalogState = 'pending'
@@ -1205,9 +1207,7 @@ export class PlatformHostRouter {
       const caps = owner.descriptor?.capabilities ?? owner.manifestPlatform?.capabilities ?? []
       return caps.includes(capability)
     }
-    if (!this.builtinPlatformsEnabled) return false
-    const builtin = BUILTIN_MAP.get(platformId)
-    return builtin ? builtin.capabilities.includes(capability) : false
+    return false
   }
 
   getSocketHostsForPlugin(pluginId: string): string[] {
@@ -1250,12 +1250,7 @@ export class PlatformHostRouter {
     const seen = new Set<string>()
     for (const id of CANONICAL_SEARCH_PLATFORMS) {
       const owner = this.ownership.get(id)
-      if (owner) {
-        if (this.hasCapability(id, 'search')) {
-          result.push(id)
-          seen.add(id)
-        }
-      } else if (this.builtinPlatformsEnabled) {
+      if (owner && this.hasCapability(id, 'search')) {
         result.push(id)
         seen.add(id)
       }
@@ -1273,13 +1268,11 @@ export class PlatformHostRouter {
   listFollowingPlatforms(): string[] {
     const result: string[] = []
     const seen = new Set<string>()
-    if (this.builtinPlatformsEnabled) {
-      for (const id of ['douyu', 'bilibili', 'huya', 'douyin', 'twitch', 'youtube']) {
-        const owner = this.ownership.get(id)
-        if (!owner || this.hasCapability(id, 'following')) {
-          result.push(id)
-          seen.add(id)
-        }
+    for (const id of ['douyu', 'bilibili', 'huya', 'douyin', 'twitch', 'youtube']) {
+      const owner = this.ownership.get(id)
+      if (owner && this.hasCapability(id, 'following')) {
+        result.push(id)
+        seen.add(id)
       }
     }
     for (const owner of this.ownership.values()) {
@@ -1296,25 +1289,11 @@ export class PlatformHostRouter {
     const entries: PluginPlatformCatalogEntry[] = []
     const seen = new Set<string>()
 
-    // 1. Built-in order first (either overridden by plugin or builtin/missing).
+    // 1. Canonical platform order first (either plugin-owned or missing).
     for (const builtin of BUILTIN_PLATFORMS) {
       const owner = this.ownership.get(builtin.id)
       if (owner) {
         entries.push(this.toCatalogEntry(owner))
-      } else if (this.builtinPlatformsEnabled) {
-        entries.push({
-          id: builtin.id,
-          label: builtin.label,
-          ownerPluginId: null,
-          ownerGeneration: null,
-          source: 'builtin',
-          state: 'ready',
-          domains: [...builtin.domains],
-          mediaHosts: [...builtin.mediaHosts],
-          ...(builtin.referer ? { referer: builtin.referer } : {}),
-          capabilities: [...builtin.capabilities],
-          supportsRoomId: builtin.supportsRoomId,
-        })
       } else {
         entries.push({
           id: builtin.id,
@@ -1560,15 +1539,6 @@ export class PlatformHostRouter {
     }
 
     const meta = BUILTIN_MAP.get(parsed.platform)
-    if (this.builtinPlatformsEnabled) {
-      return {
-        matched: true,
-        platform: parsed.platform,
-        ...(parsed.channel ? { roomId: parsed.channel } : {}),
-        label: meta?.label ?? parsed.platform,
-        source: 'builtin',
-      }
-    }
     return {
       matched: true,
       platform: parsed.platform,
@@ -1640,6 +1610,7 @@ export class PlatformHostRouter {
     platformId: string,
     req: PluginStreamResolveRequest,
     signal?: AbortSignal,
+    contextOverrides?: PlatformResolveContextOverrides,
   ): Promise<ResolveResult | null> {
     if (platformId === 'direct') return null
     if (this.catalogState !== 'ready') {
@@ -1661,10 +1632,7 @@ export class PlatformHostRouter {
     }
     const initialOwner = this.ownership.get(platformId)
     if (!initialOwner) {
-      if (!this.builtinPlatformsEnabled) {
-        return pluginRequiredFailure(platformId)
-      }
-      return null
+      return pluginRequiredFailure(platformId)
     }
 
     const owner = await this.whenPlatformReady(platformId, signal)
@@ -1697,7 +1665,7 @@ export class PlatformHostRouter {
       ? (extractFallbackHttpUrl(req.input) ?? req.input)
       : req.input
     const effectiveReq = normalizedInput === req.input ? req : { ...req, input: normalizedInput }
-    const res = await this.transport.callPlatform(
+    const invokeTransport = () => this.transport!.callPlatform(
       owner.pluginId,
       owner.generation,
       platformId,
@@ -1705,6 +1673,19 @@ export class PlatformHostRouter {
       effectiveReq,
       signal,
     )
+    const runWithNet = contextOverrides?.network && this.options.networkBridge
+      ? () => this.options.networkBridge!.runWithNetwork(platformId, contextOverrides.network!, invokeTransport)
+      : invokeTransport
+    const res = (contextOverrides?.network || contextOverrides?.diagnostic) && this.options.toolsBridge
+      ? await this.options.toolsBridge.runWithContext(
+          {
+            platform: platformId,
+            ...(contextOverrides.network ? { network: contextOverrides.network } : {}),
+            ...(contextOverrides.diagnostic ? { diagnostic: contextOverrides.diagnostic } : {}),
+          },
+          runWithNet,
+        )
+      : await runWithNet()
     if (!res.ok) {
       return {
         ok: false,
@@ -1780,10 +1761,7 @@ export class PlatformHostRouter {
     }
     const initialOwner = this.ownership.get(platformId)
     if (!initialOwner) {
-      if (!this.builtinPlatformsEnabled) {
-        return { handled: true, ok: false, code: 'plugin-required', message: ERROR_TEXT['plugin-required'] }
-      }
-      return { handled: false }
+      return { handled: true, ok: false, code: 'plugin-required', message: ERROR_TEXT['plugin-required'] }
     }
     const owner = await this.whenPlatformReady(platformId, signal)
     this.recordPluginCall(platformId, 'resolve-room')
@@ -1813,19 +1791,15 @@ export class PlatformHostRouter {
     return { handled: true, ok: true, resolution: parsed }
   }
 
-  /** Create a plugin-backed DanmakuClient when `platformId` is plugin-owned or pure-core blocks built-ins. */
+  /** Create a plugin-backed DanmakuClient when `platformId` is plugin-owned, or a closed `plugin-required` stub otherwise. */
   createDanmakuClient(platformId: string, room: string, events: DanmakuClientEvents): DanmakuClient | null {
     const owned = this.ownership.has(platformId)
     if (!owned) {
-      if (!this.builtinPlatformsEnabled) {
-        // Pure-core mode: return a closed stub that reports plugin-required instead of running built-in danmaku.
-        return {
-          get state(): DanmakuState { return 'closed' },
-          connect() { events.onState('closed', ERROR_TEXT['plugin-required']) },
-          close() {},
-        }
+      return {
+        get state(): DanmakuState { return 'closed' },
+        connect() { events.onState('closed', ERROR_TEXT['plugin-required']) },
+        close() {},
       }
-      return null
     }
     return new PluginDanmakuClient(this, platformId, room, events)
   }
@@ -1996,10 +1970,7 @@ export class PlatformHostRouter {
     }
     const initialOwner = this.ownership.get(platformId)
     if (!initialOwner) {
-      if (!this.builtinPlatformsEnabled) {
-        throw new FeatureApiError('plugin-required')
-      }
-      return { handled: false }
+      throw new FeatureApiError('plugin-required')
     }
     const owner = await this.whenPlatformReady(platformId, signal)
     this.recordPluginCall(platformId, 'search')
@@ -2040,10 +2011,7 @@ export class PlatformHostRouter {
     }
     const initialOwner = this.ownership.get(platformId)
     if (!initialOwner) {
-      if (!this.builtinPlatformsEnabled) {
-        throw new FeatureApiError('plugin-required')
-      }
-      return { handled: false }
+      throw new FeatureApiError('plugin-required')
     }
     const owner = await this.whenPlatformReady(platformId, signal)
     this.recordPluginCall(platformId, 'room-metadata')
@@ -2078,10 +2046,7 @@ export class PlatformHostRouter {
     }
     const initialOwner = this.ownership.get(platformId)
     if (!initialOwner) {
-      if (!this.builtinPlatformsEnabled) {
-        throw new FeatureApiError('plugin-required')
-      }
-      return { handled: false }
+      throw new FeatureApiError('plugin-required')
     }
     const owner = await this.whenPlatformReady(platformId, signal)
     if (signal?.aborted) {
@@ -2144,10 +2109,7 @@ export class PlatformHostRouter {
     }
     const initialOwner = this.ownership.get(platformId)
     if (!initialOwner) {
-      if (!this.builtinPlatformsEnabled) {
-        throw new FeatureApiError('plugin-required')
-      }
-      return { handled: false }
+      throw new FeatureApiError('plugin-required')
     }
     const owner = await this.whenPlatformReady(platformId, signal)
     this.recordPluginCall(platformId, 'following')
@@ -2191,10 +2153,7 @@ export class PlatformHostRouter {
     }
     const initialOwner = this.ownership.get(platformId)
     if (!initialOwner) {
-      if (!this.builtinPlatformsEnabled) {
-        return { handled: true, ok: false, code: 'plugin-required', message: ERROR_TEXT['plugin-required'] }
-      }
-      return { handled: false }
+      return { handled: true, ok: false, code: 'plugin-required', message: ERROR_TEXT['plugin-required'] }
     }
     const owner = await this.whenPlatformReady(platformId, signal)
     this.recordPluginCall(platformId, 'danmaku-send')
@@ -2236,10 +2195,7 @@ export class PlatformHostRouter {
     }
     const initialOwner = this.ownership.get(platformId)
     if (!initialOwner) {
-      if (!this.builtinPlatformsEnabled) {
-        throw new FeatureApiError('plugin-required')
-      }
-      return { handled: false }
+      throw new FeatureApiError('plugin-required')
     }
     const owner = await this.whenPlatformReady(platformId, signal)
     this.recordPluginCall(platformId, 'room-features')

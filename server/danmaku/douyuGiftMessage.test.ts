@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
-import { DouyuDanmakuClient, MAX_GIFT_MESSAGES_PER_SECOND, type WebSocketLike } from './douyuClient'
+import type { PluginNetSocketHandle } from '../../packages/plugin-sdk'
+import { DouyuDanmakuSessionManager, MAX_GIFT_MESSAGES_PER_SECOND } from '../../plugins/platform-douyu/src/backend/danmakuClient'
 import { encodeFrame, parseStt, serializeStt, SERVER_MESSAGE_TYPE, toChatMessage, toGiftMessage } from './douyuProtocol'
 
 const gift = {
@@ -68,30 +69,49 @@ describe('Douyu real gift notifications', () => {
 })
 
 describe('gift burst limit', () => {
-  it('caps gifts separately, keeps chat flowing and permits gifts again in the next window', () => {
+  it('caps gifts separately, keeps chat flowing and permits gifts again in the next window', async () => {
     let now = 1_000
-    const received: Array<ReturnType<typeof toGiftMessage>> = []
-    const listeners = new Map<string, (event: any) => void>()
-    const socket: WebSocketLike = {
-      send: () => {}, close: () => {},
-      addEventListener: (name, callback) => { listeners.set(name, callback) },
+    const received: Array<Record<string, unknown>> = []
+    const openListeners = new Set<() => void>()
+    const messageListeners = new Set<(data: string | Uint8Array) => void>()
+    const socket: PluginNetSocketHandle = {
+      socketId: 'gift-burst-sock',
+      send: () => {},
+      close: () => {},
+      onOpen: (cb) => { openListeners.add(cb); return () => { openListeners.delete(cb) } },
+      onMessage: (cb) => { messageListeners.add(cb); return () => { messageListeners.delete(cb) } },
+      onClose: () => () => {},
+      onError: () => () => {},
     }
-    const client = new DouyuDanmakuClient('1234', {
-      onMessage: message => received.push(message), onState: () => {},
-    }, { createSocket: () => socket, now: () => now, setTimer: () => 0, clearTimer: () => {} })
-    client.connect()
-    listeners.get('open')!({})
+    const manager = new DouyuDanmakuSessionManager({
+      openSocket: async () => socket,
+      now: () => now,
+      setTimer: () => 0,
+      clearTimer: () => {},
+    })
+    manager.openSession(
+      { sessionId: 's1', platform: 'douyu', room: '1234' },
+      {
+        message: message => received.push(message),
+        observedMessage: () => {},
+        signal: () => {},
+        state: () => {},
+      },
+    )
+    await Promise.resolve()
+    for (const cb of openListeners) cb()
     const frame = encodeFrame(serializeStt(gift), SERVER_MESSAGE_TYPE)
-    listeners.get('message')!({ data: Buffer.concat([
+    const burst = new Uint8Array(Buffer.concat([
       ...Array.from({ length: 200 }, () => frame),
       encodeFrame(serializeStt({ type: 'chatmsg', txt: '聊天仍正常', nn: '另一个观众' }), SERVER_MESSAGE_TYPE),
-    ]) })
+    ]))
+    for (const cb of messageListeners) cb(burst)
     expect(received.filter(message => message?.gift)).toHaveLength(MAX_GIFT_MESSAGES_PER_SECOND)
     expect(received.at(-1)?.text).toBe('聊天仍正常')
     now += 1_000
-    listeners.get('message')!({ data: frame })
+    for (const cb of messageListeners) cb(new Uint8Array(frame))
     expect(received.filter(message => message?.gift)).toHaveLength(MAX_GIFT_MESSAGES_PER_SECOND + 1)
-    client.close()
+    manager.closeSession('s1')
   })
 
   it('decodes escaped gift names using the existing STT boundary', () => {

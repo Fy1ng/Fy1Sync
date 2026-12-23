@@ -4,7 +4,6 @@ import { deflateSync } from 'node:zlib'
 import { HuyaTarsReader, HuyaTarsWriter } from '../server/platforms/huyaWup'
 import type { NetworkWebSocketLike, WebSocketLike } from '../server/danmaku/types'
 import type { HuyaDanmakuRoom } from '../server/platforms/huyaDanmaku'
-import type { HuyaSliceClientDeps } from '../server/danmaku/huyaSliceClient'
 import { encodeHuyaHeartbeat } from '../server/danmaku/huyaProtocol'
 import fixtures from '../server/huya/fixtures/huya-send-fixtures.json'
 import { HUYA_WS_CMD, HUYA_WS_UA } from '../server/huya/messageProtocol'
@@ -56,7 +55,6 @@ const SCENARIOS: readonly HuyaSendFixtureScenario[] = [
 ]
 
 const SYNTHETIC_COOKIE = 'udb_uid=54321; udb_biztoken=synthetic-offline-only; guid=synthetic-offline-guid'
-const SLICE_URL = 'https://slice.offline.huya.com/chat'
 const DATA_URI = 514_595
 const PADDING_URI = 1_024_547
 const HUYA_HEARTBEAT_FRAME = encodeHuyaHeartbeat()
@@ -503,49 +501,6 @@ export class HuyaMessageFixtures {
     }
   }
 
-  /** Offline HuyaSliceClient transport (signature + HTTP stream feeding valid padding packets, zero network). */
-  sliceDeps(): HuyaSliceClientDeps {
-    return {
-      requestSignal: async (presenterUid, signal) => {
-        signal.throwIfAborted()
-        if (presenterUid !== HUYA_FIXTURE_PRESENTER_UID) throw new Error('Unexpected offline Huya slice presenter')
-        this.sliceSignalRequests++
-        const issuedAt = this.now()
-        return {
-          url: SLICE_URL,
-          host: 'slice.offline.huya.com',
-          ttlSeconds: 300,
-          issuedAt,
-          expiresAt: issuedAt + 300_000,
-          wsTime: '6ad3bc50',
-        }
-      },
-      stream: async (url, _proxy, options) => {
-        if (url !== SLICE_URL) throw new Error('Unexpected offline Huya slice stream URL')
-        const signal = options.signal
-        if (signal?.aborted) throw new DOMException('Aborted', 'AbortError')
-        this.sliceStreamOpens++
-        options.onOpen?.()
-        const padding = makeSlicePaddingPacket()
-        await options.onChunk(padding)
-        const pushSlice = (chunk: Uint8Array) => {
-          if (!signal?.aborted) void Promise.resolve(options.onChunk(chunk)).catch(() => {})
-        }
-        this.sliceBroadcasts.add(pushSlice)
-        try {
-          await new Promise<void>((_resolve, reject) => {
-            const onAbort = () => reject(new DOMException('Aborted', 'AbortError'))
-            if (signal?.aborted) { onAbort(); return }
-            signal?.addEventListener('abort', onAbort, { once: true })
-          })
-        } finally {
-          this.sliceBroadcasts.delete(pushSlice)
-        }
-        return { bytesRead: padding.byteLength, chunksRead: 1 }
-      },
-    }
-  }
-
   /** Offline HuyaOnTvClient reader returning valid TARS `state = 0` (`none`) without network access. */
   onTvReadPanel = async (room: HuyaDanmakuRoom, signal: AbortSignal): Promise<Uint8Array> => {
     signal.throwIfAborted()
@@ -839,9 +794,14 @@ export class HuyaMessageFixtures {
         const queue: Uint8Array[] = [makeSlicePaddingPacket()]
         let waiting: ((result: IteratorResult<Uint8Array>) => void) | null = null
         let closed = false
+        let keepalive: ReturnType<typeof setInterval> | null = null
         const finish = () => {
           if (closed) return
           closed = true
+          if (keepalive !== null) {
+            clearInterval(keepalive)
+            keepalive = null
+          }
           broadcasts.delete(pushChunk)
           signal.removeEventListener('abort', finish)
           const resolve = waiting
@@ -862,6 +822,7 @@ export class HuyaMessageFixtures {
         if (signal.aborted) {
           finish()
         } else {
+          keepalive = setInterval(() => pushChunk(makeSlicePaddingPacket()), 15_000)
           signal.addEventListener('abort', finish, { once: true })
         }
         return {

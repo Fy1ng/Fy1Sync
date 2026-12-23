@@ -8,9 +8,9 @@
  * with the entry by name.
  */
 
-import { parseHuyaRoom } from '../platforms/huya'
-import { parseTwitchChannel } from '../platforms/twitch'
-import { parseYouTubeUrl } from '../platforms/youtube'
+import { parseHuyaRoom } from '../platforms/huyaHelpers'
+import { parseTwitchChannel } from '../platforms/twitchHelpers'
+import { parseYouTubeUrl } from '../platforms/youtubeHelpers'
 import type { Cs2Stream } from './types'
 
 export interface StreamChannel {

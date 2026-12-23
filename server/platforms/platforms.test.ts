@@ -1,9 +1,9 @@
 import { describe, expect, it } from 'vitest'
-import { parseBilibiliRoom } from './bilibili'
-import { parseDouyuRoom } from './douyu'
+import { createStubPlatformHost } from '../../electron/plugins/testPluginHost'
+import { parseBilibiliRoom } from './bilibiliHelpers'
+import { parseDouyuRoom } from './douyuRoom'
 import { detectPlatform, looksLikeDirectMedia, resolveStream } from './index'
-import { parseTwitchChannel, resolveTwitch } from './twitch'
-import { resolveBilibili } from './bilibili'
+import { parseTwitchChannel } from './twitchHelpers'
 import type { ResolverDeps } from './types'
 
 /** Deps that fail loudly: each test overrides only the call it expects. */
@@ -51,83 +51,6 @@ describe('parseTwitchChannel', () => {
   })
 })
 
-describe('resolveTwitch', () => {
-  const tokenResponse = {
-    data: {
-      streamPlaybackAccessToken: {
-        value: '{"channel":"esl_csgo"}',
-        signature: 'deadbeef',
-      },
-    },
-  }
-
-  it('builds a signed usher URL from the playback access token', async () => {
-    let requested = ''
-    let payload = ''
-    let master = ''
-    const result = await resolveTwitch(
-      'https://www.twitch.tv/esl_csgo',
-      deps({
-        fetchJson: async (url, init) => {
-          requested = url
-          payload = String(init?.body ?? '')
-          return tokenResponse
-        },
-        fetchText: async url => {
-          master = url
-          return '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=6000000,RESOLUTION=1920x1080,FRAME-RATE=60,VIDEO="chunked"\nhttps://video.ttvnw.net/source.m3u8'
-        },
-      }),
-    )
-
-    expect(requested).toBe('https://gql.twitch.tv/gql')
-    expect(payload).toContain('PlaybackAccessToken')
-    expect(result.ok).toBe(true)
-    if (!result.ok) return
-
-    const usher = new URL(master)
-    expect(usher.origin + usher.pathname).toBe('https://usher.ttvnw.net/api/channel/hls/esl_csgo.m3u8')
-    expect(usher.searchParams.get('sig')).toBe('deadbeef')
-    expect(usher.searchParams.get('token')).toBe('{"channel":"esl_csgo"}')
-    expect(usher.searchParams.get('allow_source')).toBe('true')
-    expect(result.stream.kind).toBe('hls')
-    expect(result.stream.requiresProxy).toBe(true)
-    expect(result.stream.channel).toBe('esl_csgo')
-    expect(decodeURIComponent(result.stream.url)).toContain('https://video.ttvnw.net/source.m3u8')
-    expect(result.stream.quality).toBe('chunked')
-  })
-
-  it('reports not-live with a manual-URL hint when no token comes back', async () => {
-    const result = await resolveTwitch(
-      'esl_csgo',
-      deps({ fetchJson: async () => ({ data: { streamPlaybackAccessToken: null } }) }),
-    )
-    expect(result.ok).toBe(false)
-    if (result.ok) return
-    expect(result.failure.code).toBe('not-live')
-    expect(result.failure.hint).toContain('视频直链')
-  })
-
-  it('reports upstream-error when the GQL call throws', async () => {
-    const result = await resolveTwitch(
-      'esl_csgo',
-      deps({
-        fetchJson: async () => {
-          throw new Error('HTTP 503')
-        },
-      }),
-    )
-    expect(result.ok).toBe(false)
-    if (!result.ok) expect(result.failure.code).toBe('upstream-error')
-  })
-
-  it('rejects an unparseable channel before making any request', async () => {
-    const result = await resolveTwitch('https://www.twitch.tv/videos/1', deps())
-    expect(result.ok).toBe(false)
-    if (!result.ok) expect(result.failure.code).toBe('unsupported-url')
-  })
-})
-
 describe('parseDouyuRoom', () => {
   it('accepts a numeric id and URL forms', () => {
     expect(parseDouyuRoom('288016')).toBe('288016')
@@ -158,72 +81,6 @@ describe('parseBilibiliRoom', () => {
   it('rejects non-live bilibili URLs', () => {
     expect(parseBilibiliRoom('https://www.bilibili.com/video/BV1xx')).toBeNull()
     expect(parseBilibiliRoom('https://space.bilibili.com/123')).toBeNull()
-  })
-})
-
-describe('resolveBilibili', () => {
-  const playInfo = (streams: unknown) => ({
-    code: 0,
-    data: {
-      live_status: 1,
-      room_id: 21470454,
-      playurl_info: { playurl: { stream: streams } },
-    },
-  })
-
-  const hlsStream = [
-    {
-      protocol_name: 'http_hls',
-      format: [
-        {
-          format_name: 'fmp4',
-          codec: [
-            {
-              codec_name: 'avc',
-              base_url: '/live-bvc/123/live_1_2.m3u8',
-              url_info: [{ host: 'https://cn-hls.bilivideo.com', extra: '?expires=1&sign=a' }],
-            },
-          ],
-        },
-      ],
-    },
-  ]
-
-  it('prefers an fmp4 HLS rendition and assembles host + base + extra', async () => {
-    const result = await resolveBilibili(
-      'https://live.bilibili.com/21470454',
-      deps({ fetchJson: async () => playInfo(hlsStream) }),
-    )
-    expect(result.ok).toBe(true)
-    if (!result.ok) return
-    expect(decodeURIComponent(result.stream.url)).toContain(
-      'https://cn-hls.bilivideo.com/live-bvc/123/live_1_2.m3u8?expires=1&sign=a',
-    )
-    expect(result.stream.kind).toBe('hls')
-  })
-
-  it('reports not-live when the room is offline', async () => {
-    const result = await resolveBilibili(
-      '21470454',
-      deps({ fetchJson: async () => ({ code: 0, data: { live_status: 0 } }) }),
-    )
-    expect(result.ok).toBe(false)
-    if (!result.ok) expect(result.failure.code).toBe('not-live')
-  })
-
-  it('reports upstream-error on a non-zero API code', async () => {
-    const result = await resolveBilibili(
-      '21470454',
-      deps({ fetchJson: async () => ({ code: -400, message: 'bad request' }) }),
-    )
-    expect(result.ok).toBe(false)
-    if (!result.ok) expect(result.failure.code).toBe('upstream-error')
-  })
-
-  it('needs a manual URL when no playable rendition is present', async () => {
-    const result = await resolveBilibili('21470454', deps({ fetchJson: async () => playInfo([]) }))
-    expect(result.ok).toBe(false)
-    if (!result.ok) expect(result.failure.code).toBe('needs-manual-url')
   })
 })
 
@@ -281,9 +138,22 @@ describe('looksLikeDirectMedia', () => {
 })
 
 describe('resolveStream', () => {
-  it('dispatches explicit Huya rooms and returns the classified failure', async () => {
-    expect(await resolveStream('12345', deps({ fetchText: async () => '找不到这个主播' }), 'huya', { builtinPlatformsEnabled: true }))
-      .toMatchObject({ ok: false, failure: { code: 'room-not-found' } })
+  it('returns plugin-required without a Huya plugin and delegates explicit Huya rooms when a plugin is installed', async () => {
+    expect(await resolveStream('12345', deps(), 'huya'))
+      .toMatchObject({ ok: false, failure: { code: 'plugin-required', requiredPlatform: 'huya' } })
+    const host = createStubPlatformHost({
+      huya: {
+        async resolveStream() {
+          return { ok: false, failure: { code: 'room-not-found', message: '虎牙房间不存在' } }
+        },
+      },
+    })
+    try {
+      expect(await resolveStream('12345', deps(), 'huya', { platformHost: host }))
+        .toMatchObject({ ok: false, failure: { code: 'room-not-found' } })
+    } finally {
+      host.dispose()
+    }
   })
   it('returns a direct progressive source unproxied', async () => {
     const result = await resolveStream('https://cdn.example.com/clip.mp4', deps())

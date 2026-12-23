@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { SavedRoomsStore } from '../../electron/savedRooms'
 import { SavedRoomsMonitor } from '../../electron/savedRoomsMonitor'
 import { SavedRoomImages } from '../../electron/savedRoomImages'
+import { createInProcessPluginHost } from '../../electron/plugins/testPluginHost'
 import { resolveConfig } from '../config'
 import { safeFetch } from '../safeFetch'
 import { createRoomMetadataCollector } from './roomMetadata'
@@ -17,8 +18,10 @@ const AVATAR = 'https://yt3.ggpht.com/avatar.jpg'
 const NOW = Date.parse('2026-11-15T00:00:00Z')
 const html = (name: string, value: unknown) => `<script>var ${name} = ${JSON.stringify(value)};document.createElement('meta');</script>`
 const roots: string[] = []
+const disposers: Array<() => void> = []
 afterEach(() => {
   vi.resetAllMocks()
+  for (const dispose of disposers.splice(0)) dispose()
   for (const root of roots.splice(0)) {
     if (path.dirname(root) !== os.tmpdir() || !path.basename(root).startsWith('youtube-metadata-')) throw new Error('Invalid test root')
     fs.rmSync(root, { recursive: true, force: true })
@@ -36,9 +39,18 @@ function fixture(pages: Record<string, string | { html: string; finalUrl?: strin
     const finalUrl = typeof entry === 'string' ? url : entry.finalUrl ?? url
     return { finalUrl: new URL(finalUrl), response: new Response(body) }
   })
-  const collect = createRoomMetadataCollector({ proxy: resolveConfig({}).proxy, userDataDir: root,
-    builtinPlatformsEnabled: true,
-    resolveRoom: async () => { throw new Error('Unexpected Douyu lookup') }, now: () => NOW })
+  const host = createInProcessPluginHost({
+    proxy: resolveConfig({}).proxy,
+    resolveDouyuRoom: async () => { throw new Error('Unexpected Douyu lookup') },
+    now: () => NOW,
+  })
+  disposers.push(() => host.dispose())
+  const collect = createRoomMetadataCollector({
+    proxy: resolveConfig({}).proxy,
+    userDataDir: root,
+    platformHost: host.platformHost,
+    now: () => NOW,
+  })
   return { root, collect }
 }
 
@@ -166,11 +178,16 @@ describe('Bilibili and Douyu favorite metadata collection', () => {
       if (url === webpFallback) return { finalUrl: new URL(url), response: new Response(WEBP) }
       throw new Error(`Unexpected request: ${url}`)
     })
+    const biliHost = createInProcessPluginHost({
+      proxy: resolveConfig({}).proxy,
+      resolveDouyuRoom: async () => { throw new Error('Unexpected Douyu lookup') },
+      now: () => NOW,
+    })
+    disposers.push(() => biliHost.dispose())
     const collect = createRoomMetadataCollector({
       proxy: resolveConfig({}).proxy,
       userDataDir: root,
-      builtinPlatformsEnabled: true,
-      resolveRoom: async () => { throw new Error('Unexpected Douyu lookup') },
+      platformHost: biliHost.platformHost,
       now: () => NOW,
     })
     const room = new SavedRoomsStore(root).save({ platform: 'bilibili', input: 'https://live.bilibili.com/13563', label: 'B站', role: 'official' })
@@ -245,11 +262,16 @@ describe('Bilibili and Douyu favorite metadata collection', () => {
       throw new Error(`Unexpected request: ${url}`)
     })
     let clock = NOW
+    const douyuHost = createInProcessPluginHost({
+      proxy: resolveConfig({}).proxy,
+      resolveDouyuRoom: async () => ({ ok: true, identity: { room: '6979222', inputRoom: '6657', displayRoom: '6657' } }),
+      now: () => clock,
+    })
+    disposers.push(() => douyuHost.dispose())
     const collect = createRoomMetadataCollector({
       proxy: resolveConfig({}).proxy,
       userDataDir: root,
-      builtinPlatformsEnabled: true,
-      resolveRoom: async () => ({ ok: true, identity: { room: '6979222', inputRoom: '6657', displayRoom: '6657' } }),
+      platformHost: douyuHost.platformHost,
       now: () => clock,
     })
     const store = new SavedRoomsStore(root, { now: () => clock })

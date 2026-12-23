@@ -4,7 +4,7 @@ import { networkContext, routeCandidates, routeUsesRemoteDns, type NetworkContex
 import { checkUrl, createPinnedDispatcher, type Resolver } from '../safeFetch'
 import { createProxyDispatcher, isProxyConnectFailure, normalizeWebSocketLimits, type WebSocketLimits } from '../proxyDispatcher'
 import type { DanmakuPlatform, NetworkWebSocketLike } from './types'
-import { isBilibiliDanmakuEndpoint } from './bilibiliClient'
+import { isBilibiliDanmakuEndpoint } from '../platforms/bilibiliHelpers'
 
 const ENDPOINTS = {
   douyu: { hostname: 'danmuproxy.douyu.com', port: '8506' },

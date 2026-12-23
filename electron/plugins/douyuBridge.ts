@@ -64,7 +64,6 @@ export interface DouyuPluginBridgeDeps {
   insights?: DouyuInsightsService
   resolveRoom: ResolveDouyuRoom
   platformHost?: PlatformHostRouter
-  builtinPlatformsEnabled?: boolean
   fetchImpl?: typeof fetch
   /** Optional hook allowing offline E2E tests to inject deterministic Douyu responses. */
   offlineNetHandler?: (input: PluginNetRequest, signal: AbortSignal) => Promise<PluginNetResponse | null>
@@ -211,8 +210,7 @@ export class DouyuPluginBridge {
         { code: 'reentrant-platform-call' },
       )
     }
-    const builtinEnabled = this.deps.builtinPlatformsEnabled ?? platformHost?.builtinPlatformsEnabled ?? false
-    if (platformHost && (platformHost.isPluginOwned('douyu') || !builtinEnabled)) {
+    if (platformHost) {
       const delegated = await platformHost.resolveRoom('douyu', input, undefined, { requireExplicitMethod: true })
       if (delegated.handled) {
         if (!delegated.ok) {
@@ -246,14 +244,10 @@ export class DouyuPluginBridge {
         }
       }
     }
-    if (!builtinEnabled) {
-      return {
-        ok: false,
-        failure: { code: 'plugin-required', requiredPlatform: 'douyu', message: ERROR_TEXT['plugin-required'] },
-      }
+    return {
+      ok: false,
+      failure: { code: 'plugin-required', requiredPlatform: 'douyu', message: ERROR_TEXT['plugin-required'] },
     }
-    platformHost?.recordBuiltinCall('douyu', 'resolve-room')
-    return this.deps.resolveRoom(input)
   }
 
   async readFollowedRooms(accountId: string, signal?: AbortSignal): Promise<unknown> {

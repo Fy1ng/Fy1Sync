@@ -1,9 +1,16 @@
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { randomUUID } from 'node:crypto'
 import { networkContext, type NetworkContext } from '../../server/networkPolicy'
 import type { PlatformKind } from '../../server/platforms/types'
-import { getYouTubeExtractionBinding, type YouTubeExtractionBinding } from '../ytdlp'
+import { getYouTubeExtractionBinding, type YouTubeExtractionBinding, type YtDlpDiagnostic } from '../ytdlp'
 import type { PluginYtDlpRunRequest, PluginYtDlpRunResult } from '../../packages/plugin-sdk'
 import type { PluginAuthBridge } from './authBridge'
+
+export interface ToolsCallContextOverride {
+  readonly platform?: string
+  readonly network?: NetworkContext
+  readonly diagnostic?: (event: YtDlpDiagnostic) => void
+}
 
 const MAX_EXTRACTION_HANDLES = 64
 const EXTRACTION_HANDLE_TTL_MS = 15 * 60_000
@@ -34,6 +41,7 @@ export interface PluginToolsBridgeDeps {
     adaptive?: boolean,
     network?: NetworkContext,
     options?: { readonly allowGenericAnonymous?: boolean },
+    diagnostic?: (event: YtDlpDiagnostic) => void,
   ) => Promise<unknown>
   network?: (platform: PlatformKind | null) => NetworkContext
   authBridge?: PluginAuthBridge
@@ -50,6 +58,8 @@ export interface PluginToolsBridgeDeps {
 export class PluginToolsBridge {
   private readonly handles = new Map<string, MainYtDlpExtractionRecord>()
   private readonly activeAborts = new Map<string, { ownerKey: string; controller: AbortController }>()
+  private readonly contextStorage = new AsyncLocalStorage<ToolsCallContextOverride>()
+  private readonly activePlatformContexts = new Map<string, Set<ToolsCallContextOverride>>()
   private readonly now: () => number
   private offlineHandler?: PluginOfflineYtDlpHandler
   private disposed = false
@@ -57,6 +67,37 @@ export class PluginToolsBridge {
   constructor(private readonly deps: PluginToolsBridgeDeps = {}) {
     this.now = deps.now ?? Date.now
     this.offlineHandler = deps.offlineYtDlpHandler
+  }
+
+  runWithContext<T>(override: ToolsCallContextOverride, fn: () => Promise<T>): Promise<T> {
+    const platform = override.platform
+    let bucket: Set<ToolsCallContextOverride> | undefined
+    if (platform) {
+      bucket = this.activePlatformContexts.get(platform)
+      if (!bucket) {
+        bucket = new Set()
+        this.activePlatformContexts.set(platform, bucket)
+      }
+      bucket.add(override)
+    }
+    return this.contextStorage.run(override, async () => {
+      try {
+        return await fn()
+      } finally {
+        if (platform && bucket) {
+          bucket.delete(override)
+          if (bucket.size === 0) this.activePlatformContexts.delete(platform)
+        }
+      }
+    })
+  }
+
+  private resolveCallContext(platform: string): ToolsCallContextOverride | undefined {
+    const local = this.contextStorage.getStore()
+    if (local && (!local.platform || local.platform === platform)) return local
+    const active = this.activePlatformContexts.get(platform)
+    if (active && active.size === 1) return active.values().next().value
+    return undefined
   }
 
   setOfflineHandler(handler?: PluginOfflineYtDlpHandler): void {
@@ -121,16 +162,20 @@ export class PluginToolsBridge {
           throw new Error('yt-dlp 工具服务不可用')
         }
         const netPlatform = allowGeneric ? null : (platform as PlatformKind)
-        const baseNet = this.deps.network?.(netPlatform) ?? networkContext(netPlatform)
-        const net: NetworkContext = {
-          ...baseNet,
-          signal: baseNet.signal ? AbortSignal.any([baseNet.signal, controller.signal]) : controller.signal,
-        }
+        const callCtx = this.resolveCallContext(platform)
+        const baseNet = callCtx?.network ?? this.deps.network?.(netPlatform) ?? networkContext(netPlatform)
+        const net: NetworkContext = abortKey
+          ? {
+              ...baseNet,
+              signal: baseNet.signal ? AbortSignal.any([baseNet.signal, controller.signal]) : controller.signal,
+            }
+          : baseNet
         info = await this.deps.runYtDlp(
           input.url,
           adaptive,
           net,
           allowGeneric ? { allowGenericAnonymous: true } : undefined,
+          callCtx?.diagnostic,
         )
       }
 

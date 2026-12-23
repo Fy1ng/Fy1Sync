@@ -30,6 +30,8 @@ export interface PluginAuthBridgeDeps {
   >
   emitHostEvent?: (topic: string, data: unknown) => void
   offlineAuthHandler?: PluginAuthOfflineHandler
+  /** Strict offline E2E fail-closed guard (e.g. packaged + offlineE2e): never read live LoginManager/DouyuAccountManager when no offline handler handles the request. */
+  offlineFailClosed?: boolean
 }
 
 /**
@@ -95,6 +97,9 @@ export class PluginAuthBridge {
       const mocked = this.offlineHandler.getCredentialRevisionSync(platform)
       if (typeof mocked === 'number' && Number.isSafeInteger(mocked)) return mocked
     }
+    if (this.deps.offlineFailClosed) {
+      return undefined
+    }
     if (isLoginPlatform(platform) && this.deps.logins?.credentialRevision) {
       return this.deps.logins.credentialRevision(platform)
     }
@@ -136,6 +141,9 @@ export class PluginAuthBridge {
       const cached = this.offlineSyncCache.get(platform)
       if (cached) return cached
     }
+    if (this.deps.offlineFailClosed) {
+      return { revision: String(this.extraRevisions.get(platform) ?? 0), busy: false }
+    }
     if (platform === 'douyu') {
       const accounts = this.deps.douyuAccounts
       const activeId = accounts?.activeAccountId ?? null
@@ -161,6 +169,9 @@ export class PluginAuthBridge {
           : { ...mocked, accountEpoch: this.getAccountEpochSync(platform) }
       }
       this.offlineSyncCache.delete(platform)
+    }
+    if (this.deps.offlineFailClosed) {
+      throw new Error('默认离线测试禁止读取真实账号状态')
     }
     if (platform === 'douyu') {
       const accounts = this.deps.douyuAccounts
@@ -236,6 +247,9 @@ export class PluginAuthBridge {
       const mocked = await this.offlineHandler.getCookieHeader(platform, url, options)
       if (mocked !== undefined) return mocked
     }
+    if (this.deps.offlineFailClosed) {
+      throw new Error('默认离线测试禁止读取真实账号 Cookie')
+    }
     if (platform === 'douyu') {
       const accounts = this.deps.douyuAccounts
       if (!accounts) return null
@@ -265,6 +279,9 @@ export class PluginAuthBridge {
       const mocked = await this.offlineHandler.getAuthorization(platform, url)
       if (mocked !== undefined) return mocked
     }
+    if (this.deps.offlineFailClosed) {
+      throw new Error('默认离线测试禁止读取真实账号授权')
+    }
     if (platform === 'twitch' && this.deps.logins) {
       if (this.deps.logins.loginInProgress('twitch')) return null
       try {
@@ -286,6 +303,9 @@ export class PluginAuthBridge {
         }
         return mocked
       }
+    }
+    if (this.deps.offlineFailClosed) {
+      throw new Error('默认离线测试禁止读取真实平台凭据')
     }
     if (platform === 'huya' && this.deps.logins) {
       const snap = await this.deps.logins.readHuyaSendCredentials()

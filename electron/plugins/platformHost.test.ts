@@ -565,7 +565,7 @@ export function activate(ctx) {
           douyuRoomIdentity: { room: 'mocktv:room99', inputRoom: 'mocktv:room99' },
         }),
         undefined,
-        { platformHost, builtinPlatformsEnabled: false },
+        { platformHost },
       )
       expect(resolved.ok).toBe(true)
       if (resolved.ok) {
@@ -619,7 +619,6 @@ export function activate(ctx) {
         proxy: { ...resolveConfig({}).proxy, hosts: ['*'] },
         dns: async () => ['93.184.216.34'],
         platformHost,
-        builtinPlatformsEnabled: false,
       })
       try {
         const acqRes = await acquisition.resolve('https://live.mocktv.example/room99', undefined, 'official')
@@ -703,7 +702,6 @@ export function activate(ctx) {
       const searchService = new LiveSearchService({
         images: imageStore,
         platformHost,
-        builtinPlatformsEnabled: false,
       })
       const searchRes1 = await searchService.search({ query: 'mock', platforms: ['mocktv'] })
       expect(searchRes1.items).toHaveLength(1)
@@ -729,7 +727,6 @@ export function activate(ctx) {
       const followingService = new FollowingService({
         images: imageStore,
         platformHost,
-        builtinPlatformsEnabled: false,
       })
       const sources = await followingService.listSources()
       expect(sources.some(s => String(s.platform) === 'mocktv' && s.loggedIn)).toBe(true)
@@ -759,9 +756,7 @@ export function activate(ctx) {
       const collect = createRoomMetadataCollector({
         proxy: resolveConfig({}).proxy,
         userDataDir: savedDir,
-        resolveRoom: async () => { throw new Error('built-in resolveRoom must not run') },
         platformHost,
-        builtinPlatformsEnabled: false,
         fetchImpl: async () => new Response(pngBytes, { status: 200, headers: { 'content-type': 'image/png' } }),
         resolve: async () => ['93.184.216.34'],
       })
@@ -1627,7 +1622,7 @@ export async function activate(ctx) {
         'https://live.bilibili.com/777',
         makeStubResolverDeps({ fetchJson: builtinFetchSpy, fetchText: builtinFetchSpy }),
         undefined,
-        { platformHost: platformHostWithBuiltins, builtinPlatformsEnabled: true },
+        { platformHost: platformHostWithBuiltins },
       )
       expect(streamRes).toMatchObject({
         ok: false,
@@ -1641,7 +1636,6 @@ export async function activate(ctx) {
       const builtinSearchSpy = vi.fn(async () => [])
       const searchService = new LiveSearchService({
         platformHost: platformHostWithBuiltins,
-        builtinPlatformsEnabled: true,
         runner: builtinSearchSpy,
       })
       const searchRes = await searchService.search({ query: 'lol', platforms: ['bilibili'] })
@@ -1672,7 +1666,7 @@ export async function activate(ctx) {
       'https://live.bilibili.com/777',
       makeStubResolverDeps(),
       undefined,
-      { platformHost: pureCoreHost, builtinPlatformsEnabled: false },
+      { platformHost: pureCoreHost },
     )
     expect(pureResolve).toMatchObject({
       ok: false,
@@ -1698,12 +1692,12 @@ export async function activate(ctx) {
 
     // Pure-Core Search & Following report plugin-required and invoke zero built-ins!
     const pureRunner = vi.fn(async () => [])
-    const pureSearch = new LiveSearchService({ platformHost: pureCoreHost, builtinPlatformsEnabled: false, runner: pureRunner })
+    const pureSearch = new LiveSearchService({ platformHost: pureCoreHost, runner: pureRunner })
     const pureSearchRes = await pureSearch.search({ query: 'lol', platforms: ['bilibili'] })
     expect(pureRunner).not.toHaveBeenCalled()
     expect(pureSearchRes.platforms[0]?.ok).toBe(false)
 
-    const pureFollowing = new FollowingService({ platformHost: pureCoreHost, builtinPlatformsEnabled: false })
+    const pureFollowing = new FollowingService({ platformHost: pureCoreHost })
     await expect(pureFollowing.read({ platform: 'bilibili' }, 1)).rejects.toMatchObject({ code: 'plugin-required' })
 
     // Direct URLs STILL resolve in pure-core mode!
@@ -1711,7 +1705,7 @@ export async function activate(ctx) {
       'https://cdn.example/live.m3u8',
       makeStubResolverDeps(),
       undefined,
-      { platformHost: pureCoreHost, builtinPlatformsEnabled: false },
+      { platformHost: pureCoreHost },
     )
     expect(directRes.ok).toBe(true)
     if (directRes.ok) expect(directRes.stream.platform).toBe('direct')
@@ -1806,7 +1800,7 @@ export function activate(ctx) {
         'https://live.bilibili.com/777',
         makeStubResolverDeps({ fetchJson: builtinSpy, fetchText: builtinSpy }),
         undefined,
-        { platformHost: bootHost, builtinPlatformsEnabled: true },
+        { platformHost: bootHost },
       )
       await waitFor(() => bootHost.getPlatformCatalog().find(p => p.id === 'bilibili')?.state === 'activating')
       await new Promise(r => setTimeout(r, 80))
@@ -2172,33 +2166,35 @@ export function activate(ctx) {
     try {
       await manager.start()
 
-      // Connect built-in room with BOTH main window + PiP subscribers!
+      // Subscribe BOTH main window + PiP BEFORE plugin is loaded -> closed (plugin-required), 0 built-in clients!
       const mainTexts: string[] = []
       const pipTexts: string[] = []
+      const mainStates: string[] = []
       const unsubMain = relay.subscribe('bilibili:777', {
-        write: (ev, data) => { if (ev === 'danmaku') mainTexts.push((data as ChatMessage).text) },
+        write: (ev, data) => {
+          if (ev === 'danmaku') mainTexts.push((data as ChatMessage).text)
+          if (ev === 'state') mainStates.push((data as { state: string }).state)
+        },
         close: () => {},
       })!
       const unsubPip = relay.subscribe('bilibili:777', {
         write: (ev, data) => { if (ev === 'danmaku') pipTexts.push((data as ChatMessage).text) },
         close: () => {},
       })!
-      expect(builtinClients).toHaveLength(1)
-      builtinClients[0]!.emitMessage('from-builtin-1')
-      expect(mainTexts).toContain('from-builtin-1')
-      expect(pipTexts).toContain('from-builtin-1')
+      expect(builtinClients).toHaveLength(0)
+      expect(mainStates).toContain('closed')
+      expect(relay.subscriberCount('bilibili:777')).toBe(2)
 
-      // Enable taking-over plugin -> MUST close built-in, preserve BOTH subscribers, and migrate to plugin!
+      // Enable taking-over plugin -> MUST preserve BOTH subscribers and migrate seamlessly to plugin!
       await manager.loadDevDirectory(biliDmPluginDir)
-      expect(builtinClients[0]!.close).toHaveBeenCalledTimes(1)
+      expect(builtinClients).toHaveLength(0)
       expect(relay.subscriberCount('bilibili:777')).toBe(2)
       await waitFor(() => mainTexts.includes('from-plugin-v1') && pipTexts.includes('from-plugin-v1'))
 
-      // Manual reconnectRoom MUST use plugin (never spawning another built-in client!).
-      const builtinCountBeforeReconnect = builtinClients.length
+      // Manual reconnectRoom MUST use plugin (never spawning a built-in client!).
       expect(relay.reconnectRoom('bilibili:777')).toBe(true)
       await new Promise(r => setTimeout(r, 80))
-      expect(builtinClients.length).toBe(builtinCountBeforeReconnect)
+      expect(builtinClients).toHaveLength(0)
 
       // Reload plugin -> migrates to v2 while preserving main + PiP subscribers!
       fs.writeFileSync(tagFile, 'v2')
@@ -2206,13 +2202,18 @@ export function activate(ctx) {
       expect(relay.subscriberCount('bilibili:777')).toBe(2)
       await waitFor(() => mainTexts.includes('from-plugin-v2') && pipTexts.includes('from-plugin-v2'))
 
-      // Disable plugin -> migrates cleanly back to built-in (since builtinPlatformsEnabled === true)!
+      // Disable plugin -> transitions cleanly to closed (plugin-required) while preserving BOTH subscribers, 0 built-ins!
+      mainStates.length = 0
       await manager.setEnabled('fy1.bili-dm', false)
       expect(relay.subscriberCount('bilibili:777')).toBe(2)
-      expect(builtinClients.length).toBe(builtinCountBeforeReconnect + 1)
-      builtinClients.at(-1)!.emitMessage('from-builtin-after-disable')
-      expect(mainTexts).toContain('from-builtin-after-disable')
-      expect(pipTexts).toContain('from-builtin-after-disable')
+      expect(builtinClients).toHaveLength(0)
+      expect(mainStates).toContain('closed')
+
+      // Re-enable plugin -> automatically reconnects BOTH subscribers!
+      fs.writeFileSync(tagFile, 'v3')
+      await manager.setEnabled('fy1.bili-dm', true)
+      expect(relay.subscriberCount('bilibili:777')).toBe(2)
+      await waitFor(() => mainTexts.includes('from-plugin-v3') && pipTexts.includes('from-plugin-v3'))
 
       unsubMain()
       unsubPip()
@@ -2336,7 +2337,6 @@ export function activate(ctx) {
       registerMedia: () => '',
       resolveDouyuRoom: builtinSpy,
       platformHost: pureHost,
-      builtinPlatformsEnabled: false,
     })
     try {
       const res = await pureService.invoke('resolveDouyuRoom', { input: '6657' })
@@ -2402,7 +2402,6 @@ export function activate(ctx) {
       registerMedia: () => '',
       resolveDouyuRoom: builtinSpy,
       platformHost: hostWithBuiltins,
-      builtinPlatformsEnabled: true,
     })
 
     try {
@@ -2443,7 +2442,12 @@ export function activate(ctx) {
 
   it('[B7] aborts and discards in-flight Search and Following requests when platform owner or account revision changes mid-flight', async () => {
     const userDataDir = makeTempDir('fy1-b7-ud-')
-    const failingBiliDir = writeDevPlugin(
+    const modeFile = path.join(userDataDir, 'b7-mode.txt')
+    const enteredFile = path.join(userDataDir, 'b7-entered.txt')
+    const abortedFile = path.join(userDataDir, 'b7-aborted.txt')
+    fs.writeFileSync(modeFile, 'slow')
+
+    const biliDir = writeDevPlugin(
       {
         schemaVersion: 1,
         apiVersion: 1,
@@ -2454,15 +2458,36 @@ export function activate(ctx) {
         platforms: [{ id: 'bilibili', label: 'B站插件', domains: ['live.bilibili.com'], capabilities: ['search', 'following'] }],
       },
       `
+import fs from 'node:fs';
 export function activate(ctx) {
+  const mode = fs.readFileSync(${JSON.stringify(modeFile)}, 'utf8').trim();
   ctx.platform.register({
     id: 'bilibili',
     label: 'B站插件',
     domains: ['live.bilibili.com'],
     capabilities: ['search', 'following'],
     search: {
-      async search() {
-        throw new Error('插件搜索失败');
+      async search(_req, signal) {
+        if (mode === 'fail') {
+          throw new Error('插件搜索失败');
+        }
+        fs.writeFileSync(${JSON.stringify(enteredFile)}, '1');
+        await new Promise((resolve) => {
+          const t = setTimeout(resolve, 600);
+          signal.addEventListener('abort', () => {
+            clearTimeout(t);
+            fs.writeFileSync(${JSON.stringify(abortedFile)}, '1');
+            resolve();
+          }, { once: true });
+        });
+        return [{
+          roomId: '999',
+          url: 'https://live.bilibili.com/999',
+          nickname: 'StaleV1',
+          title: 'StaleV1Title',
+          status: 'live',
+          viewerCount: 100,
+        }];
       },
     },
     following: {
@@ -2494,39 +2519,17 @@ export function activate(ctx) {
 `,
     )
 
-    const platformHost = new PlatformHostRouter({ builtinPlatformsEnabled: true })
+    const platformHost = new PlatformHostRouter()
     const manager = new PluginManager({
       userDataDir,
       workerEntryPath: builtWorkerPath,
       platformHost,
-      builtinPlatformsEnabled: true,
       forkWorker: (entry) => forkRealPluginWorker(entry),
     })
 
-    // Part A: LiveSearchService in-flight built-in search superseded by failing plugin takeover!
-    let releaseSlowBuiltin!: () => void
-    let builtinSignalAborted = false
-    const slowBuiltinRunner = vi.fn(async (_platform: string, _query: string, signal: AbortSignal) => {
-      signal.addEventListener('abort', () => { builtinSignalAborted = true }, { once: true })
-      await new Promise<void>(resolve => { releaseSlowBuiltin = resolve })
-      return [{
-        id: 'bilibili:stale',
-        platform: 'bilibili' as const,
-        roomId: '999',
-        url: 'https://live.bilibili.com/999',
-        nickname: 'StaleBuiltin',
-        title: 'StaleBuiltinTitle',
-        status: 'live' as const,
-        viewerCount: 100,
-        coverUrl: null,
-        avatarUrl: null,
-        relevanceRank: 0,
-      }]
-    })
+    // Part A: LiveSearchService in-flight plugin search superseded by failing plugin reload!
     const searchService = new LiveSearchService({
       platformHost,
-      builtinPlatformsEnabled: true,
-      runner: slowBuiltinRunner,
     })
 
     // Part B: FollowingService in-flight plugin read rejected when auth revision changes mid-flight!
@@ -2534,7 +2537,6 @@ export function activate(ctx) {
     const emptyLogin = { loggedIn: true, cookieCount: 2, authKeysPresent: ['SESSDATA'], expiresAt: null, hasSessionCookies: false }
     const followingService = new FollowingService({
       platformHost,
-      builtinPlatformsEnabled: true,
       auth: {
         localLoginStatus: async () => ({
           youtube: emptyLogin, twitch: emptyLogin, douyu: emptyLogin,
@@ -2551,25 +2553,25 @@ export function activate(ctx) {
 
     try {
       await manager.start()
+      await manager.loadDevDirectory(biliDir)
 
-      // Start slow built-in search #1 on 'bilibili'.
+      // Start slow plugin search #1 on 'bilibili'.
       const search1Promise = searchService.search({ query: 'lol', platforms: ['bilibili'] })
-      await waitFor(() => slowBuiltinRunner.mock.calls.length === 1)
+      await waitFor(() => fs.existsSync(enteredFile))
 
-      // Mid-flight: enable failing 'bilibili' plugin -> MUST abort built-in #1 & invalidate inflight!
-      await manager.loadDevDirectory(failingBiliDir)
-      expect(builtinSignalAborted).toBe(true)
+      // Mid-flight: reload 'bilibili' plugin into failing v2 -> MUST abort search #1 & invalidate inflight!
+      fs.writeFileSync(modeFile, 'fail')
+      await manager.reloadPlugin('fy1.bili-b7')
 
-      // Fire search #2 while #1 is still settling, then release #1's stale resolver!
+      // Fire search #2 while #1 is settling!
       const search2Promise = searchService.search({ query: 'lol', platforms: ['bilibili'] })
-      releaseSlowBuiltin()
       const [s1, s2] = await Promise.all([search1Promise, search2Promise])
       expect(s1.items).toEqual([])
       expect(s1.platforms[0]?.ok).toBe(false)
       expect(s2.items).toEqual([])
       expect(s2.platforms[0]?.ok).toBe(false)
 
-      // Search #3 AFTER #1 resolved MUST ALSO fail (stale built-in result was NEVER cached!).
+      // Search #3 AFTER #1 resolved MUST ALSO fail (stale v1 result was NEVER cached!).
       const s3 = await searchService.search({ query: 'lol', platforms: ['bilibili'] })
       expect(s3.items).toEqual([])
       expect(s3.platforms[0]?.ok).toBe(false)
@@ -2641,7 +2643,7 @@ export function activate(ctx) {
         'https://live.bilibili.com/777',
         makeStubResolverDeps({ fetchJson: builtinSpy1, fetchText: builtinSpy1 }),
         undefined,
-        { platformHost: host1, builtinPlatformsEnabled: true },
+        { platformHost: host1 },
       )
       expect(reloadResolve.ok).toBe(false)
       expect(builtinSpy1).not.toHaveBeenCalled()
@@ -2671,7 +2673,7 @@ export function activate(ctx) {
         'https://live.bilibili.com/777',
         makeStubResolverDeps({ fetchJson: builtinSpy2, fetchText: builtinSpy2 }),
         undefined,
-        { platformHost: host2, builtinPlatformsEnabled: true },
+        { platformHost: host2 },
       )
       expect(bootResolve.ok).toBe(false)
       expect(builtinSpy2).not.toHaveBeenCalled()
@@ -2954,7 +2956,6 @@ export function activate(ctx) {
       proxy: resolveConfig({}).proxy,
       emitHostEvent: () => {},
       platformHost,
-      builtinPlatformsEnabled: true,
       resolveRoom: builtinResolveSpy,
     })
     const manager = new PluginManager({
@@ -3058,8 +3059,8 @@ export async function activate(ctx) {
       builtinPlatformsEnabled: false,
       forkWorker: (entry) => forkRealPluginWorker(entry),
     })
-    const searchService = new LiveSearchService({ platformHost, builtinPlatformsEnabled: false })
-    const followingService = new FollowingService({ platformHost, builtinPlatformsEnabled: false })
+    const searchService = new LiveSearchService({ platformHost })
+    const followingService = new FollowingService({ platformHost })
 
     try {
       await manager.start()
@@ -3101,26 +3102,79 @@ export async function activate(ctx) {
 
   it('[R2-6] drops stale fast-platform items in multi-platform aggregate search when fast platform switches owner before slow sibling finishes', async () => {
     const userDataDir = makeTempDir('fy1-r2-6-ud-')
-    const failingBiliDir = writeDevPlugin(
+    const biliModeFile = path.join(userDataDir, 'r26-bili-mode.txt')
+    const douyuEnteredFile = path.join(userDataDir, 'r26-douyu-entered.txt')
+    const douyuReleaseFile = path.join(userDataDir, 'r26-douyu-release.txt')
+    fs.writeFileSync(biliModeFile, 'ok')
+
+    const biliDir = writeDevPlugin(
       {
         schemaVersion: 1,
         apiVersion: 1,
         id: 'fy1.bili-r2-6',
-        name: 'Bili Failing R2-6',
+        name: 'Bili R2-6',
         version: '1.0.0',
         backend: 'backend.mjs',
-        platforms: [{ id: 'bilibili', label: 'B站失败插件', domains: ['live.bilibili.com'], capabilities: ['search'] }],
+        platforms: [{ id: 'bilibili', label: 'B站插件', domains: ['live.bilibili.com'], capabilities: ['search'] }],
       },
       `
+import fs from 'node:fs';
 export function activate(ctx) {
+  const mode = fs.readFileSync(${JSON.stringify(biliModeFile)}, 'utf8').trim();
   ctx.platform.register({
     id: 'bilibili',
-    label: 'B站失败插件',
+    label: 'B站插件',
     domains: ['live.bilibili.com'],
     capabilities: ['search'],
     search: {
       async search() {
-        throw new Error('switched-to-failing-plugin');
+        if (mode === 'fail') throw new Error('switched-to-failing-plugin');
+        return [{
+          roomId: '101',
+          url: 'https://live.bilibili.com/101',
+          nickname: 'StaleFastBili',
+          title: 'MustBeDropped',
+          status: 'live',
+          viewerCount: 999,
+        }];
+      },
+    },
+  });
+}
+`,
+    )
+    const douyuDir = writeDevPlugin(
+      {
+        schemaVersion: 1,
+        apiVersion: 1,
+        id: 'fy1.douyu-r2-6',
+        name: 'Douyu Slow R2-6',
+        version: '1.0.0',
+        backend: 'backend.mjs',
+        platforms: [{ id: 'douyu', label: '斗鱼慢插件', domains: ['www.douyu.com'], capabilities: ['search'] }],
+      },
+      `
+import fs from 'node:fs';
+export function activate(ctx) {
+  ctx.platform.register({
+    id: 'douyu',
+    label: '斗鱼慢插件',
+    domains: ['www.douyu.com'],
+    capabilities: ['search'],
+    search: {
+      async search(_req, signal) {
+        fs.writeFileSync(${JSON.stringify(douyuEnteredFile)}, '1');
+        while (!fs.existsSync(${JSON.stringify(douyuReleaseFile)}) && !signal.aborted) {
+          await new Promise(r => setTimeout(r, 15));
+        }
+        return [{
+          roomId: '202',
+          url: 'https://www.douyu.com/202',
+          nickname: 'ValidSlowDouyu',
+          title: 'StillValid',
+          status: 'live',
+          viewerCount: 500,
+        }];
       },
     },
   });
@@ -3128,66 +3182,33 @@ export function activate(ctx) {
 `,
     )
 
-    const platformHost = new PlatformHostRouter({ builtinPlatformsEnabled: true })
+    const platformHost = new PlatformHostRouter()
     const manager = new PluginManager({
       userDataDir,
       workerEntryPath: builtWorkerPath,
       platformHost,
-      builtinPlatformsEnabled: true,
       forkWorker: (entry) => forkRealPluginWorker(entry),
-    })
-
-    let releaseSlowDouyu!: () => void
-    const runner = vi.fn(async (platform: string) => {
-      if (platform === 'bilibili') {
-        return [{
-          id: 'bilibili:fast-stale',
-          platform: 'bilibili' as const,
-          roomId: '101',
-          url: 'https://live.bilibili.com/101',
-          nickname: 'StaleFastBili',
-          title: 'MustBeDropped',
-          status: 'live' as const,
-          viewerCount: 999,
-          coverUrl: null,
-          avatarUrl: null,
-          relevanceRank: 0,
-        }]
-      }
-      await new Promise<void>(resolve => { releaseSlowDouyu = resolve })
-      return [{
-        id: 'douyu:slow-valid',
-        platform: 'douyu' as const,
-        roomId: '202',
-        url: 'https://www.douyu.com/202',
-        nickname: 'ValidSlowDouyu',
-        title: 'StillValid',
-        status: 'live' as const,
-        viewerCount: 500,
-        coverUrl: null,
-        avatarUrl: null,
-        relevanceRank: 0,
-      }]
     })
 
     const searchService = new LiveSearchService({
       platformHost,
-      builtinPlatformsEnabled: true,
-      runner,
     })
 
     try {
       await manager.start()
+      await manager.loadDevDirectory(biliDir)
+      await manager.loadDevDirectory(douyuDir)
 
       // Launch multi-platform aggregate search ['bilibili', 'douyu'].
       // Fast 'bilibili' completes immediately while slow 'douyu' stays pending.
       const aggPromise = searchService.search({ query: 'hero', platforms: ['bilibili', 'douyu'] })
-      await waitFor(() => typeof releaseSlowDouyu === 'function')
-      await new Promise(r => setTimeout(r, 20))
+      await waitFor(() => fs.existsSync(douyuEnteredFile))
+      await new Promise(r => setTimeout(r, 40))
 
       // While 'douyu' is still running, switch 'bilibili' to a failing plugin!
-      await manager.loadDevDirectory(failingBiliDir)
-      releaseSlowDouyu()
+      fs.writeFileSync(biliModeFile, 'fail')
+      await manager.reloadPlugin('fy1.bili-r2-6')
+      fs.writeFileSync(douyuReleaseFile, '1')
 
       const aggRes = await aggPromise
       expect(aggRes.items.some(item => item.platform === 'bilibili')).toBe(false)
@@ -3268,7 +3289,6 @@ export function activate(ctx) {
     const loggedInStatus = { loggedIn: true, cookieCount: 2, authKeysPresent: ['acf_uid'], expiresAt: null, hasSessionCookies: false }
     const followingService = new FollowingService({
       platformHost,
-      builtinPlatformsEnabled: true,
       douyu: {
         listAccounts: async () => ({
           revision: douyuRevision,
@@ -3728,7 +3748,6 @@ export function activate(ctx) {
       emitHostEvent: () => {},
       resolveRoom: async () => ({ ok: false as const, failure: { code: 'upstream-error' as const, message: 'built-in disabled' } }),
       ...(host ? { platformHost: host } : {}),
-      builtinPlatformsEnabled: false,
     })
     // Pre-install `douyu-ex-pilot` into registry so cold start exercises 7 bundled lazy platform plugins + 1 eager UI plugin simultaneously!
     const seedDouyuBridge = makeDouyuBridge()
@@ -3851,7 +3870,7 @@ export function activate(ctx) {
         'https://kick.com/xqc',
         makeStubResolverDeps(),
         undefined,
-        { platformHost, builtinPlatformsEnabled: false },
+        { platformHost },
       )
       const firstWakeLatencyMs = Date.now() - wakeStart
       expect(kickRes.ok).toBe(true)
@@ -4019,9 +4038,7 @@ export function activate(ctx) {
     const collect = createRoomMetadataCollector({
       proxy: resolveConfig({}).proxy,
       userDataDir,
-      resolveRoom: async () => { throw new Error('built-in must not run') },
       platformHost,
-      builtinPlatformsEnabled: false,
     })
     const monitor = new SavedRoomsMonitor({
       store: savedStore,
@@ -4057,7 +4074,7 @@ export function activate(ctx) {
       // Fire ALL platform consumers BEFORE prepareStaticCatalog() runs!
       let settledEarly = false
       const pClassify = platformHost.classifyMediaInput('https://kick.com/xqc').then(v => { settledEarly = true; return v })
-      const pResolve = resolveStream('https://live.bilibili.com/777', makeStubResolverDeps(), undefined, { platformHost, builtinPlatformsEnabled: false })
+      const pResolve = resolveStream('https://live.bilibili.com/777', makeStubResolverDeps(), undefined, { platformHost })
         .then(v => { settledEarly = true; return v })
       const pMonitor = monitor.refresh().then(v => { settledEarly = true; return v })
       const pIpcCatalog = Promise.resolve(handlers.getPlatformCatalog!(undefined, {})).then(v => { settledEarly = true; return v })
@@ -4245,8 +4262,8 @@ export async function activate(ctx) {
         return forkRealPluginWorker(entry)
       },
     })
-    const searchService = new LiveSearchService({ platformHost, builtinPlatformsEnabled: false })
-    const followingService = new FollowingService({ platformHost, builtinPlatformsEnabled: false })
+    const searchService = new LiveSearchService({ platformHost })
+    const followingService = new FollowingService({ platformHost })
     const relay = new DanmakuRelay({ platformHost })
 
     try {
@@ -4351,7 +4368,7 @@ export function activate(ctx) {
       },
     })
     const relay = new DanmakuRelay({ platformHost })
-    const searchService = new LiveSearchService({ platformHost, builtinPlatformsEnabled: false })
+    const searchService = new LiveSearchService({ platformHost })
 
     try {
       await manager.start()
@@ -4508,14 +4525,11 @@ export function activate(ctx) {
     const metadataCollect = createRoomMetadataCollector({
       proxy: resolveConfig({}).proxy,
       userDataDir: timeoutUd,
-      resolveRoom: async () => { throw new Error('built-in resolveRoom must not run') },
       platformHost: timeoutHost,
-      builtinPlatformsEnabled: true,
     })
     let searchRunnerCalls = 0
     const searchService = new LiveSearchService({
       platformHost: timeoutHost,
-      builtinPlatformsEnabled: true,
       runner: async () => {
         searchRunnerCalls += 1
         return []
@@ -4523,7 +4537,6 @@ export function activate(ctx) {
     })
     const followingService = new FollowingService({
       platformHost: timeoutHost,
-      builtinPlatformsEnabled: true,
     })
     let builtinDanmakuCreated = 0
     const relay = new DanmakuRelay({
@@ -4570,7 +4583,6 @@ export function activate(ctx) {
       const [resolved, classified, refreshedRooms] = await Promise.all([
         resolveStream('https://live.bilibili.com/777', makeStubResolverDeps(), undefined, {
           platformHost: timeoutHost,
-          builtinPlatformsEnabled: true,
         }),
         timeoutHost.classifyMediaInput('https://live.bilibili.com/777'),
         monitor.refresh(),
@@ -4659,12 +4671,10 @@ export function activate(ctx) {
     const failMeta = createRoomMetadataCollector({
       proxy: resolveConfig({}).proxy,
       userDataDir: failUd,
-      resolveRoom: async () => { throw new Error('must not run') },
       platformHost: failHost,
-      builtinPlatformsEnabled: false,
     })
-    const failSearch = new LiveSearchService({ platformHost: failHost, builtinPlatformsEnabled: false })
-    const failFollowing = new FollowingService({ platformHost: failHost, builtinPlatformsEnabled: false })
+    const failSearch = new LiveSearchService({ platformHost: failHost })
+    const failFollowing = new FollowingService({ platformHost: failHost })
     const failRelay = new DanmakuRelay({ platformHost: failHost })
     const failHandlers = createPluginHandlers({
       manager: failManager,
@@ -4683,7 +4693,6 @@ export function activate(ctx) {
 
       const resStream = await resolveStream('https://live.bilibili.com/888', makeStubResolverDeps(), undefined, {
         platformHost: failHost,
-        builtinPlatformsEnabled: false,
       })
       expect(resStream.ok).toBe(false)
       if (!resStream.ok) {
@@ -4751,7 +4760,6 @@ export function activate(ctx) {
       runYtDlp: vi.fn(async () => { throw new Error('built-in yt-dlp must not run') }),
       proxy: { ...resolveConfig({}).proxy, hosts: ['*'] },
       platformHost: acqHost,
-      builtinPlatformsEnabled: false,
     })
     try {
       const t0 = Date.now()
@@ -5266,7 +5274,7 @@ export function activate(ctx) {
         return forkRealPluginWorker(e)
       },
     })
-    const following = new FollowingService({ platformHost, builtinPlatformsEnabled: false })
+    const following = new FollowingService({ platformHost })
     const relay = new DanmakuRelay({
       platformHost,
       createClient: () => {
@@ -5877,8 +5885,8 @@ export function activate(ctx) {
       builtinPlatformsEnabled: false,
       forkWorker: wrapFork,
     })
-    const searchService = new LiveSearchService({ platformHost, builtinPlatformsEnabled: false })
-    const followingService = new FollowingService({ platformHost, builtinPlatformsEnabled: false })
+    const searchService = new LiveSearchService({ platformHost })
+    const followingService = new FollowingService({ platformHost })
 
     try {
       await manager.start()
@@ -6161,7 +6169,7 @@ export function activate(ctx) {
       expect(await host.classifyMediaInput('https://www.douyu.com/')).toMatchObject({ matched: false, error: expect.stringContaining('房间号') })
       expect(activateCalls).toEqual([])
 
-      const dashResolve = await resolveStream('https://example.com/manifest.mpd', makeStubResolverDeps(), undefined, { platformHost: host, builtinPlatformsEnabled: false })
+      const dashResolve = await resolveStream('https://example.com/manifest.mpd', makeStubResolverDeps(), undefined, { platformHost: host })
       expect(dashResolve).toMatchObject({ ok: false, failure: { code: 'unsupported-url', message: expect.stringContaining('DASH') } })
       expect(activateCalls).toEqual([])
 
@@ -6190,7 +6198,7 @@ export function activate(ctx) {
       ] as const) {
         expect(host.detectPlatform(input)).toBe(expectedPlatform)
         expect(await host.classifyMediaInput(input)).toMatchObject({ matched: true, platform: expectedPlatform, pluginRequired: true })
-        const res = await resolveStream(input, makeStubResolverDeps(), undefined, { platformHost: host, builtinPlatformsEnabled: false })
+        const res = await resolveStream(input, makeStubResolverDeps(), undefined, { platformHost: host })
         expect(res).toMatchObject({
           ok: false,
           failure: {
@@ -6203,7 +6211,7 @@ export function activate(ctx) {
       expect(resolveCalls).toHaveLength(0)
 
       // Unknown site still resolves through ytdlp-generic cleanly!
-      const vimeoRes = await resolveStream('https://vimeo.com/123456', makeStubResolverDeps(), undefined, { platformHost: host, builtinPlatformsEnabled: false })
+      const vimeoRes = await resolveStream('https://vimeo.com/123456', makeStubResolverDeps(), undefined, { platformHost: host })
       expect(vimeoRes).toMatchObject({ ok: true, stream: { platform: 'ytdlp-generic' } })
       expect(resolveCalls).toHaveLength(1)
 
@@ -6216,7 +6224,7 @@ export function activate(ctx) {
       const ytClassified = await host.classifyMediaInput('https://www.youtube.com/watch?v=abcdefghijk')
       expect(ytClassified).toMatchObject({ matched: true, platform: 'youtube', source: 'plugin', error: 'YouTube 模拟激活失败' })
       expect(ytClassified.pluginRequired).toBeUndefined()
-      const ytResolved = await resolveStream('https://www.youtube.com/watch?v=abcdefghijk', makeStubResolverDeps(), undefined, { platformHost: host, builtinPlatformsEnabled: false })
+      const ytResolved = await resolveStream('https://www.youtube.com/watch?v=abcdefghijk', makeStubResolverDeps(), undefined, { platformHost: host })
       expect(ytResolved).toMatchObject({
         ok: false,
         failure: { code: 'upstream-error', reason: 'plugin-unavailable', message: 'YouTube 模拟激活失败' },
@@ -6225,7 +6233,7 @@ export function activate(ctx) {
       const kickClassified = await host.classifyMediaInput('https://kick.com/xqc')
       expect(kickClassified).toMatchObject({ matched: true, platform: 'kick', source: 'plugin', error: 'Kick 插件异常' })
       expect(kickClassified.pluginRequired).toBeUndefined()
-      const kickResolved = await resolveStream('https://kick.com/xqc', makeStubResolverDeps(), undefined, { platformHost: host, builtinPlatformsEnabled: false })
+      const kickResolved = await resolveStream('https://kick.com/xqc', makeStubResolverDeps(), undefined, { platformHost: host })
       expect(kickResolved).toMatchObject({
         ok: false,
         failure: { code: 'upstream-error', reason: 'plugin-unavailable', message: 'Kick 插件异常' },
@@ -6242,7 +6250,7 @@ export function activate(ctx) {
         source: 'plugin',
         error: '通用取流进程异常暂停',
       })
-      const failedVimeo = await resolveStream('https://vimeo.com/123456', makeStubResolverDeps(), undefined, { platformHost: host, builtinPlatformsEnabled: false })
+      const failedVimeo = await resolveStream('https://vimeo.com/123456', makeStubResolverDeps(), undefined, { platformHost: host })
       expect(failedVimeo).toMatchObject({
         ok: false,
         failure: { code: 'upstream-error', reason: 'plugin-unavailable', message: '通用取流进程异常暂停' },
@@ -6253,7 +6261,7 @@ export function activate(ctx) {
         host.releasePlugin(pid)
       }
       expect(host.detectPlatform('https://www.douyu.com/6657')).toBe('douyu')
-      expect(await resolveStream('https://www.douyu.com/6657', makeStubResolverDeps(), undefined, { platformHost: host, builtinPlatformsEnabled: false }))
+      expect(await resolveStream('https://www.douyu.com/6657', makeStubResolverDeps(), undefined, { platformHost: host }))
         .toMatchObject({ ok: false, failure: { code: 'plugin-required', requiredPlatform: 'douyu' } })
       expect(host.detectPlatform('https://vimeo.com/123456')).toBe('direct')
       expect(await host.classifyMediaInput('https://vimeo.com/123456')).toEqual({ matched: false })
@@ -6292,16 +6300,16 @@ export function activate(ctx) {
       pureHost.dispose()
     }
 
-    const builtinHost = new PlatformHostRouter({ builtinPlatformsEnabled: true })
+    // Passing legacy builtinPlatformsEnabled: true is ignored after Track 7 retirement.
+    const legacyFlagHost = new PlatformHostRouter({ builtinPlatformsEnabled: true })
     try {
-      // Built-in mode keeps canonical 5 by default.
-      expect(builtinHost.listSearchPlatforms()).toEqual(['douyu', 'huya', 'bilibili', 'twitch', 'youtube'])
-      // Overriding a built-in without `'search'` excludes it; adding a 3rd-party search plugin appends it.
-      builtinHost.reserveDormantPlatforms('ext.douyu-lite', [{ id: 'douyu', label: '斗鱼极简', capabilities: ['stream'] }])
-      builtinHost.reserveDormantPlatforms('ext.mocktv', [{ id: 'mocktv', label: 'MockTV', capabilities: ['stream', 'search'] }])
-      expect(builtinHost.listSearchPlatforms()).toEqual(['huya', 'bilibili', 'twitch', 'youtube', 'mocktv'])
+      expect(legacyFlagHost.builtinPlatformsEnabled).toBe(false)
+      expect(legacyFlagHost.listSearchPlatforms()).toEqual([])
+      legacyFlagHost.reserveDormantPlatforms('ext.douyu-lite', [{ id: 'douyu', label: '斗鱼极简', capabilities: ['stream'] }])
+      legacyFlagHost.reserveDormantPlatforms('ext.mocktv', [{ id: 'mocktv', label: 'MockTV', capabilities: ['stream', 'search'] }])
+      expect(legacyFlagHost.listSearchPlatforms()).toEqual(['mocktv'])
     } finally {
-      builtinHost.dispose()
+      legacyFlagHost.dispose()
     }
   })
 
@@ -6612,13 +6620,13 @@ export function activate(ctx) {
     }
   }, 30_000)
 
-  it('Track 6 pure-default policy: resolveBuiltinPlatformsEnabled defaults to false and all entry points fail closed to plugin-required without opt-in flags', async () => {
-    // 1. Canonical env policy truth table.
+  it('Track 7 retired-builtins policy: resolveBuiltinPlatformsEnabled is always false and all entry points fail closed to plugin-required', async () => {
+    // 1. Canonical env policy truth table (built-in platforms are retired even if legacy env flag is set).
     expect(resolveBuiltinPlatformsEnabled({})).toBe(false)
     expect(resolveBuiltinPlatformsEnabled({ STREAM_SYNC_ENABLE_BUILTIN_PLATFORMS: 'true' })).toBe(false)
     expect(resolveBuiltinPlatformsEnabled({ STREAM_SYNC_ENABLE_BUILTIN_PLATFORMS: '0' })).toBe(false)
     expect(resolveBuiltinPlatformsEnabled({ STREAM_SYNC_DISABLE_BUILTIN_PLATFORMS: '1' })).toBe(false)
-    expect(resolveBuiltinPlatformsEnabled({ STREAM_SYNC_ENABLE_BUILTIN_PLATFORMS: '1' })).toBe(true)
+    expect(resolveBuiltinPlatformsEnabled({ STREAM_SYNC_ENABLE_BUILTIN_PLATFORMS: '1' })).toBe(false)
     expect(resolveBuiltinPlatformsEnabled({
       STREAM_SYNC_ENABLE_BUILTIN_PLATFORMS: '1',
       STREAM_SYNC_DISABLE_BUILTIN_PLATFORMS: '1',
@@ -6670,7 +6678,6 @@ export function activate(ctx) {
       const standaloneMeta = createRoomMetadataCollector({
         proxy: resolveConfig({}).proxy,
         userDataDir,
-        resolveRoom: async () => { throw new Error('builtin resolveRoom must not be called') },
       })
       await expect(
         standaloneMeta({
@@ -6745,7 +6752,7 @@ export function activate(ctx) {
       unsub?.()
       relay.closeAll()
 
-      const standaloneRelay = new DanmakuRelay({ createClient: customFactory, createSocket: customSocket })
+      const standaloneRelay = new DanmakuRelay()
       const standaloneStates: Array<{ state: string; detail?: string }> = []
       const standaloneUnsub = standaloneRelay.subscribe('6657', {
         write: (event, data) => {
@@ -6753,8 +6760,6 @@ export function activate(ctx) {
         },
         close: () => {},
       })
-      expect(customFactory).not.toHaveBeenCalled()
-      expect(customSocket).not.toHaveBeenCalled()
       expect(standaloneStates).toContainEqual(expect.objectContaining({
         state: 'closed',
         detail: ERROR_TEXT['plugin-required'],
@@ -6762,24 +6767,24 @@ export function activate(ctx) {
       standaloneUnsub?.()
       standaloneRelay.closeAll()
 
-      // Explicit builtinPlatformsEnabled: true preserves legacy built-in DanmakuRelay behavior.
-      const legacyCreated = vi.fn((_platform, _room, events) => ({
+      // Test-only createClient works only when explicitly injected without platformHost.
+      const testClientCreated = vi.fn((_platform, _room, events) => ({
         get state() { return 'connected' as const },
         connect() { events.onState('connected') },
         close() {},
       }))
-      const legacyRelay = new DanmakuRelay({ builtinPlatformsEnabled: true, createClient: legacyCreated })
-      const legacyStates: Array<{ state: string; detail?: string }> = []
-      const legacyUnsub = legacyRelay.subscribe('6657', {
+      const testOnlyRelay = new DanmakuRelay({ createClient: testClientCreated })
+      const testOnlyStates: Array<{ state: string; detail?: string }> = []
+      const testOnlyUnsub = testOnlyRelay.subscribe('6657', {
         write: (event, data) => {
-          if (event === 'state') legacyStates.push(data as { state: string; detail?: string })
+          if (event === 'state') testOnlyStates.push(data as { state: string; detail?: string })
         },
         close: () => {},
       })
-      expect(legacyCreated).toHaveBeenCalledTimes(1)
-      expect(legacyStates).toContainEqual(expect.objectContaining({ state: 'connected' }))
-      legacyUnsub?.()
-      legacyRelay.closeAll()
+      expect(testClientCreated).toHaveBeenCalledTimes(1)
+      expect(testOnlyStates).toContainEqual(expect.objectContaining({ state: 'connected' }))
+      testOnlyUnsub?.()
+      testOnlyRelay.closeAll()
 
       expect(defaultHost.getInvocationStats().totalBuiltinCalls).toBe(0)
       defaultHost.dispose()

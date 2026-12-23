@@ -47,7 +47,7 @@ type MainToWorkerMessage =
   | { type: 'unload'; requestId: string; pluginId: string }
   | { type: 'invoke'; requestId: string; pluginId: string; method: string; args: unknown }
   | { type: 'host-event'; topic: string; data: unknown }
-  | { type: 'host-reply'; requestId: string; ok: boolean; value?: unknown; code?: string; message?: string; dispatched?: boolean }
+  | { type: 'host-reply'; requestId: string; ok: boolean; value?: unknown; code?: string; stage?: string; status?: number; source?: string; message?: string; dispatched?: boolean }
   | { type: 'platform-call'; requestId: string; platformId: string; operation: PlatformCallOperation; args: unknown }
   | { type: 'platform-cancel'; requestId: string }
   | { type: 'platform-danmaku-open'; requestId: string; platformId: string; sessionId: string; room: string }
@@ -917,8 +917,11 @@ port.on('message', (event) => {
     if (msg.ok) {
       pending.resolve(msg.value)
     } else {
-      const err = new Error(msg.message ?? '宿主调用失败') as Error & { code?: string; dispatched?: boolean }
+      const err = new Error(msg.message ?? '宿主调用失败') as Error & { code?: string; stage?: string; status?: number; source?: string; dispatched?: boolean }
       err.code = msg.code ?? 'host-error'
+      if (msg.stage) err.stage = msg.stage
+      if (msg.status !== undefined) err.status = msg.status
+      if (msg.source) err.source = msg.source
       if (msg.dispatched !== undefined) err.dispatched = msg.dispatched
       pending.reject(err)
     }
