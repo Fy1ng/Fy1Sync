@@ -14,6 +14,7 @@ import { translateHlsError } from '../media/hlsController'
 
 const sessions: Session[] = []
 beforeEach(() => {
+  pluginHost.applyRuntimeSnapshot({ safeMode: false, hostState: 'idle', crashCount: 0, plugins: [], platforms: [], builtinPlatformsEnabled: true })
   vi.stubGlobal('streamSyncer', {
     invoke: vi.fn(async () => ({ ok: true, value: { presets: [] } })) as StreamSyncerBridge['invoke'],
     subscribeDanmaku: () => () => {},
@@ -592,6 +593,7 @@ describe('source failure explanations', () => {
     const resolveSpy = vi.spyOn(apiClient, 'resolve')
 
     // Start pluginHost cold (getPluginsState still in flight).
+    pluginHost.resetForTest()
     pluginHost.start()
     expect(pluginHost.hasPendingInit()).toBe(true)
 
@@ -664,6 +666,7 @@ describe('source failure explanations', () => {
       value: { ok: false, failure: { code: 'upstream-error', message: '直链暂时不可用' } },
     })
 
+    pluginHost.resetForTest()
     pluginHost.start()
     expect(pluginHost.hasPendingInit()).toBe(true)
 
@@ -700,6 +703,7 @@ describe('source failure explanations', () => {
       value: { ok: false, failure: { code: 'upstream-error', message: 'stubbed stop after match' } },
     })
 
+    pluginHost.resetForTest()
     pluginHost.start()
     expect(pluginHost.hasPendingInit()).toBe(true)
 

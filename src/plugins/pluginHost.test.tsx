@@ -236,8 +236,18 @@ describe('RendererPluginHost', () => {
   it('exposes platforms catalog, builtinPlatformsEnabled flag, and dynamic label map on snapshot', () => {
     const host = new RendererPluginHost()
     expect(host.getSnapshot().platforms).toEqual([])
-    expect(host.getSnapshot().builtinPlatformsEnabled).toBe(true)
+    expect(host.getSnapshot().builtinPlatformsEnabled).toBe(false)
     expect(getDynamicPlatformLabels(host.getSnapshot())).toEqual({})
+
+    host.applyRuntimeSnapshot({
+      safeMode: false,
+      hostState: 'running',
+      crashCount: 0,
+      plugins: [],
+      builtinPlatformsEnabled: true,
+      platforms: [],
+    })
+    expect(host.getSnapshot().builtinPlatformsEnabled).toBe(true)
 
     host.applyRuntimeSnapshot({
       safeMode: false,

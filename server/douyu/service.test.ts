@@ -39,6 +39,7 @@ function fixture() {
   })
   const resolveRoom = vi.fn(async (inputRoom: string) => ({ ok: true as const, identity: { inputRoom, room: '6979222' } }))
   const service = createDesktopService({ dataDir: root, proxy: resolveConfig({}).proxy,
+    builtinPlatformsEnabled: true,
     registerMedia: () => '', resolveDouyuRoom: resolveRoom, douyuAccounts: accounts, douyuTasks: tasks })
   const result = { root, service, accounts, tasks, run, sendMessage, defaultLogin, release, resolveRoom }
   cleanups.push(async () => {

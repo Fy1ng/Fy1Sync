@@ -83,6 +83,7 @@ describe('desktop main-process service', () => {
   function setup(overrides: Partial<Parameters<typeof createDesktopService>[0]> = {}) {
     return createDesktopService({
       dataDir, proxy, fetchImpl,
+      builtinPlatformsEnabled: true,
       registerMedia: (url) => { registered.push(url); return `app://app/media/test-${registered.length}` },
       ...overrides,
     })

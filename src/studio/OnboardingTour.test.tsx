@@ -8,6 +8,7 @@ import { ONBOARDING_HANDOFF_KEY, readOnboardingRecord, saveOnboardingRecord, wri
 import { SETTINGS_KEY } from '../app/settings'
 import { Session } from '../app/session'
 import { SessionProvider } from '../app/SessionContext'
+import { pluginHost } from '../plugins/pluginHost'
 import { primeMediaElement } from '../test/setup'
 import { Studio } from './Studio'
 import { StartWindow } from './StartWindow'
@@ -51,6 +52,7 @@ async function loadReadyStream(session: Session, role: 'official' | 'commentary'
 }
 
 beforeEach(() => {
+  pluginHost.applyRuntimeSnapshot({ safeMode: false, hostState: 'idle', crashCount: 0, plugins: [], platforms: [], builtinPlatformsEnabled: true })
   localStorage.clear()
   sessionStorage.clear()
   mockBootstrap = { firstLaunchEligible: true }
@@ -107,6 +109,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup()
+  pluginHost.resetForTest()
   while (sessions.length > 0) sessions.pop()?.dispose()
   vi.restoreAllMocks()
   vi.unstubAllGlobals()

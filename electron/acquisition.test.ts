@@ -53,7 +53,7 @@ function harness(overrides: Partial<ConstructorParameters<typeof Acquisition>[0]
     { format_id: '300', protocol: 'm3u8_native', height: 720, fps: 60, vcodec: 'avc1.64002a', acodec: 'mp4a.40.2', url: 'https://media.googlevideo.com/low.m3u8' },
   ] }))
   const proxy = { ...resolveConfig({}).proxy, hosts: ['*'] }
-  const acquisition = new Acquisition({ buffer, logins, runYtDlp, proxy, dns: async () => ['8.8.8.8'], ...overrides })
+  const acquisition = new Acquisition({ buffer, logins, runYtDlp, proxy, dns: async () => ['8.8.8.8'], builtinPlatformsEnabled: true, ...overrides })
   return { acquisition, buffer, logins, inputs, runYtDlp, proxy, emit, listeners,
     reconnect: async (hlsOnly?: boolean, options?: BufferResolveOptions) => resolver!(hlsOnly, options) }
 }
@@ -3913,6 +3913,7 @@ describe('audit regressions: signal isolation, release hygiene, YouTube fallback
       logins: { cookieHeader: vi.fn(async () => ''), login: vi.fn(), logout: vi.fn(), loginStatus: vi.fn() },
       proxy: { ...resolveConfig({}).proxy, hosts: ['*'] },
       dns: async () => ['8.8.8.8'],
+      builtinPlatformsEnabled: true,
       network: () => ({ route: async () => ({ kind: 'direct' }), media: { ...DEFAULT_MEDIA_NETWORK, routing: 'direct', fallbackDirect: false, startupTimeoutMs: 0, reconnectAttempts: 1 } }),
     })
     const states: BufferState[] = []
@@ -4068,6 +4069,7 @@ describe('audit regressions: signal isolation, release hygiene, YouTube fallback
       logins: { cookieHeader: vi.fn(async () => ''), login: vi.fn(), logout: vi.fn(), loginStatus: vi.fn() },
       proxy: { ...resolveConfig({}).proxy, hosts: ['*'] },
       dns: async () => ['8.8.8.8'],
+      builtinPlatformsEnabled: true,
       readyTimeoutMs: 0,
       network: () => ({ route: async () => ({ kind: 'direct' }), media: { ...DEFAULT_MEDIA_NETWORK, startupTimeoutMs: 0 } }),
     })
@@ -5366,6 +5368,7 @@ describe('audit regressions: signal isolation, release hygiene, YouTube fallback
       runYtDlp: vi.fn(async () => multiCodecInfo),
       proxy: { ...resolveConfig({}).proxy, hosts: ['*'] },
       dns: async () => ['8.8.8.8'],
+      builtinPlatformsEnabled: true,
       network: () => ({
         route: async () => ({ kind: 'direct' as const }),
         media: { ...DEFAULT_MEDIA_NETWORK, youtubePreferLowBitrate: true },

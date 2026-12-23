@@ -275,7 +275,9 @@ function resolvedFailure(failure: StreamFailure): ResolveResult {
 /** The Electron IPC boundary checks the sender before calling any service method. */
 export function createDesktopService(deps: DesktopServiceDeps): DesktopService {
   const resolveHuyaRoom = deps.resolveHuyaRoom ?? (input => resolveHuyaDanmakuRoom(input, createResolverDeps(deps.proxy, deps.registerMedia, deps.fetchImpl).fetchText))
-  const relay = deps.relay ?? new DanmakuRelay({ huya: { resolveRoom: resolveHuyaRoom },
+  const relay = deps.relay ?? new DanmakuRelay({
+    ...(deps.platformHost ? { platformHost: deps.platformHost } : {}),
+    huya: { resolveRoom: resolveHuyaRoom },
     douyin: {
       resolveRoom: webRoom => resolveDouyinDanmakuRoom(webRoom, createResolverDeps(deps.proxy, deps.registerMedia, deps.fetchImpl)),
       createSocket: (url, headers) => createNetworkSocket(url, 'douyin', { headers }),
@@ -285,7 +287,7 @@ export function createDesktopService(deps: DesktopServiceDeps): DesktopService {
   const builtinResolveRoom = deps.resolveDouyuRoom ?? createDouyuRoomResolver(deps.proxy, deps.fetchImpl).resolve
   const resolveRoom: ResolveDouyuRoom = async (input: string): Promise<DouyuRoomResult> => {
     const platformHost = deps.platformHost
-    const builtinEnabled = deps.builtinPlatformsEnabled ?? platformHost?.builtinPlatformsEnabled ?? true
+    const builtinEnabled = deps.builtinPlatformsEnabled ?? platformHost?.builtinPlatformsEnabled ?? false
     if (platformHost && (platformHost.isPluginOwned('douyu') || !builtinEnabled)) {
       const delegated = await platformHost.resolveRoom('douyu', input, undefined, { requireExplicitMethod: true })
       if (delegated.handled) {
@@ -887,9 +889,10 @@ export function createDesktopService(deps: DesktopServiceDeps): DesktopService {
               input,
               resolverDeps,
               args.platform as PlatformKind | undefined,
-              deps.platformHost || ignoreFallbackForDirect || context?.signal
+              deps.platformHost || deps.builtinPlatformsEnabled !== undefined || ignoreFallbackForDirect || context?.signal
                 ? {
                     ...(deps.platformHost ? { platformHost: deps.platformHost } : {}),
+                    ...(deps.builtinPlatformsEnabled !== undefined ? { builtinPlatformsEnabled: deps.builtinPlatformsEnabled } : {}),
                     ...(ignoreFallbackForDirect ? { ignoreFallback: true } : {}),
                     ...(context?.signal ? { signal: context.signal } : {}),
                   }

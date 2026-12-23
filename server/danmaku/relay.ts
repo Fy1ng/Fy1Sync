@@ -14,6 +14,7 @@ import { BilibiliDanmakuClient, type BilibiliDeps } from './bilibiliClient'
 import { BilibiliRoomMetrics, summarizeBilibiliRoom } from '../platforms/bilibiliRoomInsights'
 import type { BilibiliChatMessage, BilibiliCountSignal } from './bilibiliEvents'
 import type { HuyaOnTvSnapshot } from '../platforms/huyaOnTv'
+import { ERROR_TEXT } from '../featureApiError'
 import type { PlatformHostRouter } from '../../electron/plugins/platformHost'
 import { danmakuRoom, type ChatMessage, type DanmakuClient, type DanmakuClientDeps,
   type DanmakuClientEvents, type DanmakuPlatform, type DanmakuState, type HuyaLiveMessageMeta, type RoomSignal } from './types'
@@ -438,6 +439,13 @@ export class DanmakuRelay {
     }
     const pluginClient = this.deps.platformHost?.createDanmakuClient(identity.platform, identity.room, events) ?? null
     if (pluginClient) return pluginClient
+    if (this.deps.platformHost && !this.deps.platformHost.builtinPlatformsEnabled) {
+      return {
+        get state(): DanmakuState { return 'closed' },
+        connect() { events.onState('closed', ERROR_TEXT['plugin-required']) },
+        close() {},
+      }
+    }
     const customClient = this.deps.createClient?.(identity.platform, identity.room, events)
     if (customClient) {
       this.deps.platformHost?.recordBuiltinCall(identity.platform, 'danmaku')

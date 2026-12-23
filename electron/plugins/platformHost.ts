@@ -450,6 +450,18 @@ export interface PlatformOwnershipRollbackSnapshot {
   }>
 }
 
+/**
+ * Single canonical policy deciding whether legacy built-in platform resolvers/services are enabled.
+ * Pure plugin-driven (`false`) by default; requires explicit opt-in `STREAM_SYNC_ENABLE_BUILTIN_PLATFORMS=1`
+ * and is always forced `false` when `STREAM_SYNC_DISABLE_BUILTIN_PLATFORMS=1`.
+ */
+export function resolveBuiltinPlatformsEnabled(env?: NodeJS.ProcessEnv): boolean {
+  const source = env ?? process.env
+  if (!source) return false
+  if (source.STREAM_SYNC_DISABLE_BUILTIN_PLATFORMS === '1') return false
+  return source.STREAM_SYNC_ENABLE_BUILTIN_PLATFORMS === '1'
+}
+
 export class PlatformHostRouter {
   readonly builtinPlatformsEnabled: boolean
   private readonly readyTimeoutMs: number
@@ -466,7 +478,7 @@ export class PlatformHostRouter {
 
   constructor(private readonly options: PlatformHostRouterOptions = {}) {
     this.builtinPlatformsEnabled = options.builtinPlatformsEnabled
-      ?? (process.env.STREAM_SYNC_DISABLE_BUILTIN_PLATFORMS !== '1')
+      ?? resolveBuiltinPlatformsEnabled(process.env)
     this.readyTimeoutMs = options.readyTimeoutMs ?? DEFAULT_READY_TIMEOUT_MS
     if (options.deferCatalogReady) {
       this.catalogState = 'pending'

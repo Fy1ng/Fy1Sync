@@ -198,7 +198,7 @@ describe('YouTube separated HLS formats', () => {
 describe('YouTube recorded live formats', () => {
   it('exposes recorded dimensions/fps, prefers the best muxed HLS, and dispatches YouTube', async () => {
     const runner = vi.fn(async () => fixture)
-    const result = await resolveStream('https://youtube.com/@esl', deps({ runYtDlp: runner }))
+    const result = await resolveStream('https://youtube.com/@esl', deps({ runYtDlp: runner }), undefined, { builtinPlatformsEnabled: true })
     expect(runner).toHaveBeenCalledWith('https://www.youtube.com/@esl/live')
     expect(result.ok).toBe(true)
     if (!result.ok) return

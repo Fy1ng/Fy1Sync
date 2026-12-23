@@ -265,9 +265,10 @@ export class LiveSearchService {
         throw new FeatureApiError(prep.reason === 'aborted' ? 'cancelled' : 'plugin-host-unavailable')
       }
     }
+    const builtinEnabled = this.options.builtinPlatformsEnabled ?? this.options.platformHost?.builtinPlatformsEnabled ?? false
     const availableSearchPlatforms = this.options.platformHost
       ? this.options.platformHost.listSearchPlatforms()
-      : (this.options.builtinPlatformsEnabled === false ? [] : [...SEARCH_PLATFORMS])
+      : (builtinEnabled ? [...SEARCH_PLATFORMS] : [])
     const request = this.options.platformHost
       ? parseRequestWithAllowedPlatforms(raw, availableSearchPlatforms)
       : parseLiveSearchRequest(raw)
@@ -442,7 +443,7 @@ export class LiveSearchService {
     signal: AbortSignal,
   ): Promise<LiveSearchItem[]> {
     const platformHost = this.options.platformHost
-    const builtinEnabled = this.options.builtinPlatformsEnabled ?? platformHost?.builtinPlatformsEnabled ?? true
+    const builtinEnabled = this.options.builtinPlatformsEnabled ?? platformHost?.builtinPlatformsEnabled ?? false
 
     if (platformHost && (platformHost.isPluginOwned(platform) || !builtinEnabled)) {
       const delegated = await platformHost.search(platform, { query, refresh }, signal)

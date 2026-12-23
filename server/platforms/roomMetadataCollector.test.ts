@@ -37,6 +37,7 @@ function fixture(pages: Record<string, string | { html: string; finalUrl?: strin
     return { finalUrl: new URL(finalUrl), response: new Response(body) }
   })
   const collect = createRoomMetadataCollector({ proxy: resolveConfig({}).proxy, userDataDir: root,
+    builtinPlatformsEnabled: true,
     resolveRoom: async () => { throw new Error('Unexpected Douyu lookup') }, now: () => NOW })
   return { root, collect }
 }
@@ -168,6 +169,7 @@ describe('Bilibili and Douyu favorite metadata collection', () => {
     const collect = createRoomMetadataCollector({
       proxy: resolveConfig({}).proxy,
       userDataDir: root,
+      builtinPlatformsEnabled: true,
       resolveRoom: async () => { throw new Error('Unexpected Douyu lookup') },
       now: () => NOW,
     })
@@ -246,6 +248,7 @@ describe('Bilibili and Douyu favorite metadata collection', () => {
     const collect = createRoomMetadataCollector({
       proxy: resolveConfig({}).proxy,
       userDataDir: root,
+      builtinPlatformsEnabled: true,
       resolveRoom: async () => ({ ok: true, identity: { room: '6979222', inputRoom: '6657', displayRoom: '6657' } }),
       now: () => clock,
     })

@@ -89,6 +89,7 @@ export interface BackendRuntimeOptions {
   followingOfflineFixture?: FollowingServiceOptions['offlineFixture']
   onboardingBootstrap?: OnboardingBootstrap
   platformHost?: PlatformHostRouter
+  builtinPlatformsEnabled?: boolean
   onDiagnostic?: (event: string, error?: unknown, fields?: Record<string, unknown>) => void
 }
 
@@ -103,6 +104,7 @@ export function createBackendRuntime(options: BackendRuntimeOptions) {
     bilibiliCookieHeader: options.bilibiliCookieHeader,
     runner: options.liveSearchRunner,
     platformHost: options.platformHost,
+    ...(options.builtinPlatformsEnabled !== undefined ? { builtinPlatformsEnabled: options.builtinPlatformsEnabled } : {}),
   })
   const isPluginPlatform = options.platformHost
     ? (platform: string) => Boolean(options.platformHost?.hasPlatform(platform))
@@ -147,7 +149,12 @@ export function createBackendRuntime(options: BackendRuntimeOptions) {
   }
   const openSavedRoomPanels = new Set<number>()
   const savedRoomsMonitor = new SavedRoomsMonitor({ store: savedRooms,
-    collect: options.roomMetadataCollector ?? createRoomMetadataCollector({ ...options, resolveRoom: options.resolveRoom, platformHost: options.platformHost }), enabled: options.roomMetadataEnabled,
+    collect: options.roomMetadataCollector ?? createRoomMetadataCollector({
+      ...options,
+      resolveRoom: options.resolveRoom,
+      platformHost: options.platformHost,
+      ...(options.builtinPlatformsEnabled !== undefined ? { builtinPlatformsEnabled: options.builtinPlatformsEnabled } : {}),
+    }), enabled: options.roomMetadataEnabled,
     ...(options.platformHost ? { waitReady: (signal: AbortSignal) => options.platformHost!.whenCatalogPrepared(signal) } : {}),
     live: event => {
       api.publish({ topic: 'saved-room-live', data: event })
@@ -279,6 +286,7 @@ export function createBackendRuntime(options: BackendRuntimeOptions) {
       : undefined,
     images: liveSearch.images,
     platformHost: options.platformHost,
+    ...(options.builtinPlatformsEnabled !== undefined ? { builtinPlatformsEnabled: options.builtinPlatformsEnabled } : {}),
     offlineFixture: options.followingOfflineFixture,
   })
   const gatewayCoordinator = options.gatewayCoordinator ?? new DouyuGatewayCoordinator()

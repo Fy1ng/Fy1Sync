@@ -4,6 +4,7 @@ import { apiClient } from '../app/apiClient'
 import type { BufferState } from '../../electron/bufferManager'
 import { Session } from '../app/session'
 import { SessionProvider } from '../app/SessionContext'
+import { pluginHost } from '../plugins/pluginHost'
 import { primeMediaElement } from '../test/setup'
 import { Intake } from './Intake'
 import { SourceChip } from './SourceChip'
@@ -14,13 +15,14 @@ let session: Session
 let bufferEvent: (state: BufferState) => void
 const saved: SavedRoom = { id: 'saved', role: 'official', platform: 'huya', input: '12345', label: '测试收藏', savedAt: 0 }
 beforeEach(() => {
+  pluginHost.applyRuntimeSnapshot({ safeMode: false, hostState: 'idle', crashCount: 0, plugins: [], platforms: [], builtinPlatformsEnabled: true })
   resetSavedRooms()
   vi.stubGlobal('streamSyncer', { invoke: vi.fn(async () => ({ ok: true, value: {} })) })
   vi.spyOn(apiClient, 'feature').mockImplementation(async (method) => ({ ok: true, value: method === 'listSavedRooms' ? [saved] : {} }) as never)
   vi.spyOn(apiClient, 'subscribeBuffer').mockImplementation(listener => { bufferEvent = listener; return () => {} })
   session = new Session({ createSampler: () => null })
 })
-afterEach(() => { cleanup(); resetSavedRooms(); session.dispose(); vi.restoreAllMocks(); vi.unstubAllGlobals() })
+afterEach(() => { cleanup(); pluginHost.resetForTest(); resetSavedRooms(); session.dispose(); vi.restoreAllMocks(); vi.unstubAllGlobals() })
 
 function mount(children: React.ReactNode) {
   return render(<SessionProvider session={session}><SourceLoaderProvider>{children}</SourceLoaderProvider></SessionProvider>)

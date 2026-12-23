@@ -101,6 +101,7 @@ const push = (data: StreamSessionsSnapshot): void => act(() => { for (const list
 const flush = (): Promise<void> => act(() => new Promise<void>((resolve) => setTimeout(resolve, 0)))
 
 beforeEach(() => {
+  pluginHost.applyRuntimeSnapshot({ safeMode: false, hostState: 'idle', crashCount: 0, plugins: [], platforms: [], builtinPlatformsEnabled: true })
   fakes.created.length = 0
   listeners = []
   sessions = [view(ID)]

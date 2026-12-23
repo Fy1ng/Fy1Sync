@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { StreamSyncerBridge } from '../../electron/contracts'
 import { apiClient } from '../app/apiClient'
 import { notifyLoginStateChanged, subscribeLoginStateChanged } from '../core/loginEvents'
+import { pluginHost } from '../plugins/pluginHost'
 import { Session } from '../app/session'
 import { SessionProvider } from '../app/SessionContext'
 import { Intake } from './Intake'
@@ -31,6 +32,7 @@ const stepDown = { ok: true as const, value: { ok: true as const, stream: {
 beforeEach(() => {
   signedIn = false
   youtubeSignedIn = false
+  pluginHost.applyRuntimeSnapshot({ safeMode: false, hostState: 'idle', crashCount: 0, plugins: [], platforms: [], builtinPlatformsEnabled: true })
   vi.stubGlobal('streamSyncer', {
     invoke: vi.fn(async (method: string) => {
       if (method === 'loginStatus') return { ok: true, value: { douyu: { loggedIn: signedIn }, youtube: { loggedIn: youtubeSignedIn }, twitch: { loggedIn: signedIn }, bilibili: { loggedIn: signedIn }, huya: { loggedIn: signedIn } } }
@@ -43,6 +45,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup()
+  pluginHost.resetForTest()
   while (sessions.length > 0) sessions.pop()?.dispose()
   vi.restoreAllMocks()
   vi.unstubAllGlobals()

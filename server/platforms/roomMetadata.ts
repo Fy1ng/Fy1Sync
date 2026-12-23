@@ -306,7 +306,7 @@ export function createRoomMetadataCollector(options: {
     const now = (options.now ?? Date.now)()
     const input = savedRoomTarget(room)
     const platformHost = options.platformHost
-    const builtinEnabled = options.builtinPlatformsEnabled ?? platformHost?.builtinPlatformsEnabled ?? true
+    const builtinEnabled = options.builtinPlatformsEnabled ?? platformHost?.builtinPlatformsEnabled ?? false
     if (platformHost?.whenCatalogPrepared) {
       const prep = await platformHost.whenCatalogPrepared(signal)
       if (signal.aborted || (!prep.ok && prep.reason === 'aborted')) {

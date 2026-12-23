@@ -44,7 +44,7 @@ describe('Huya room input and platform detection', () => {
   it('does not confuse another domain with Huya and supports explicit bare-room dispatch', async () => {
     expect(detectPlatform('https://huya.com.evil.invalid/123456')).not.toBe('huya')
     expect(detectPlatform('123456', 'huya')).toBe('huya')
-    expect(await resolveStream('123456', deps(), 'huya')).toMatchObject({ ok: true, stream: { platform: 'huya', channel: '123456' } })
+    expect(await resolveStream('123456', deps(), 'huya', { builtinPlatformsEnabled: true })).toMatchObject({ ok: true, stream: { platform: 'huya', channel: '123456' } })
   })
 })
 

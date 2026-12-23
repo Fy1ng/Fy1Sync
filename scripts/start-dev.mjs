@@ -1,8 +1,10 @@
 /** Vite watch builds served only through Electron's privileged app scheme. */
+import { existsSync } from 'node:fs'
 import { build } from 'vite'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { buildElectron } from './build-electron.mjs'
+import { buildAllPlugins } from './build-plugins.mjs'
 import { buildWasm } from './build-wasm.mjs'
 import { defaultDevUserDataDir, launchElectron, resolveElectronLaunchEnv } from './start-electron.mjs'
 
@@ -17,6 +19,10 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   await buildWasm()
   await buildElectron(true, 'debug')
   const root = new URL('../', import.meta.url)
+  const rootPath = fileURLToPath(root)
+  if (!existsSync(path.join(rootPath, 'dist', 'plugins', 'manifest.json'))) {
+    await buildAllPlugins({ bundledOnly: true })
+  }
   const watcher = await build({ configFile: fileURLToPath(new URL('vite.config.ts', root)), mode: 'debug', build: { watch: {} } })
   let electron
   let closing = false

@@ -5,6 +5,7 @@ import { SessionProvider } from '../app/SessionContext'
 import { apiClient } from '../app/apiClient'
 import { LAST_SOURCES_STORAGE_KEY, loadLastSources, saveLastSources } from '../app/lastSources'
 import type { MediaDescriptor, SourceRole } from '../core/types'
+import { pluginHost } from '../plugins/pluginHost'
 import { Intake } from './Intake'
 import { SourceLoaderProvider, useSourceLoader } from './sources'
 import type { PlatformKind } from '../../server/platforms/types'
@@ -13,10 +14,11 @@ const sessions: Session[] = []
 const saved = { official: { input: 'https://live.bilibili.com/100', platform: 'bilibili' as const, label: '官方直播' },
   commentary: { input: 'https://live.douyin.com/200', platform: 'douyin' as const, label: '解说直播' } }
 beforeEach(() => {
+  pluginHost.applyRuntimeSnapshot({ safeMode: false, hostState: 'idle', crashCount: 0, plugins: [], platforms: [], builtinPlatformsEnabled: true })
   localStorage.removeItem(LAST_SOURCES_STORAGE_KEY)
   vi.stubGlobal('streamSyncer', { invoke: vi.fn(async () => ({ ok: true, value: { presets: [] } })), subscribeDanmaku: () => () => {} })
 })
-afterEach(() => { cleanup(); sessions.splice(0).forEach(session => session.dispose()); localStorage.removeItem(LAST_SOURCES_STORAGE_KEY); vi.restoreAllMocks(); vi.unstubAllGlobals() })
+afterEach(() => { cleanup(); pluginHost.resetForTest(); sessions.splice(0).forEach(session => session.dispose()); localStorage.removeItem(LAST_SOURCES_STORAGE_KEY); vi.restoreAllMocks(); vi.unstubAllGlobals() })
 function fixture() {
   const session = new Session({ createSampler: () => null }); sessions.push(session)
   let loader!: ReturnType<typeof useSourceLoader>
