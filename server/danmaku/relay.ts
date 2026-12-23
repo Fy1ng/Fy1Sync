@@ -1,5 +1,5 @@
 /**
- * Danmaku relay: one upstream client per room, fanned out to local renderer subscribers
+ * Danmaku relay: one upstream plugin client per room, fanned out to local renderer subscribers
  * through a transport-neutral callback.
  *
  * Rooms are reference-counted: the upstream socket opens with the
@@ -7,10 +7,6 @@
  * leave a connection running forever.
  */
 
-import { DouyuDanmakuClient } from './douyuClient'
-import { DouyinDanmakuClient, type DouyinDanmakuClientDeps } from './douyinClient'
-import { HuyaRoomClient, type HuyaRoomClientDeps } from './huyaRoomClient'
-import { BilibiliDanmakuClient, type BilibiliDeps } from './bilibiliClient'
 import { BilibiliRoomMetrics, summarizeBilibiliRoom } from '../platforms/bilibiliRoomInsights'
 import type { BilibiliChatMessage, BilibiliCountSignal } from './bilibiliEvents'
 import type { HuyaOnTvSnapshot } from '../platforms/huyaOnTv'
@@ -31,11 +27,8 @@ export type RawDanmakuEvent = { platform: DanmakuPlatform } & ({ type: 'message'
   | { type: 'state'; room: string; state: DanmakuState })
 
 export type DanmakuRelayDeps = DanmakuClientDeps & {
-  huya?: HuyaRoomClientDeps
-  douyin?: DouyinDanmakuClientDeps
-  bilibili?: BilibiliDeps
   platformHost?: PlatformHostRouter
-  builtinPlatformsEnabled?: boolean
+  /** Test-only client factory used by unit tests without spawning plugin workers. */
   createClient?: (platform: DanmakuPlatform, room: string, events: DanmakuClientEvents) => DanmakuClient
 }
 
@@ -126,11 +119,6 @@ export class DanmakuRelay {
     if (room.idleTimer !== null) this.clearTimer(room.idleTimer)
     this.rooms.delete(room.key)
     room.client.close()
-  }
-
-  activeDouyinClient(roomId: string): DouyinDanmakuClient | null {
-    const room = this.rooms.get(danmakuRoom(roomId).key)
-    return room?.subscribers.size && room.client instanceof DouyinDanmakuClient ? room.client : null
   }
 
   activeClient(roomId: string): DanmakuClient | null {
@@ -289,18 +277,14 @@ export class DanmakuRelay {
     return true
   }
 
-  private isBuiltinEnabled(): boolean {
-    return this.deps.builtinPlatformsEnabled ?? this.deps.platformHost?.builtinPlatformsEnabled ?? false
-  }
-
   private ownerSignature(platform: DanmakuPlatform): string {
     const host = this.deps.platformHost
-    if (!host) return this.isBuiltinEnabled() ? 'builtin' : 'pure-core-missing'
+    if (!host) return this.deps.createClient ? 'test-client' : 'pure-core-missing'
     const entry = host.getPlatformCatalog().find(p => p.id === platform)
     if (entry && entry.source === 'plugin') {
       return `plugin:${entry.ownerPluginId ?? ''}:${entry.ownerGeneration ?? ''}`
     }
-    return this.isBuiltinEnabled() ? 'builtin' : 'pure-core-missing'
+    return this.deps.createClient ? 'test-client' : 'pure-core-missing'
   }
 
   private rebuildRoomClient(room: Room, nextSig: string): void {
@@ -429,7 +413,6 @@ export class DanmakuRelay {
           const snapshot = data as HuyaOnTvSnapshot | undefined
           if (!snapshot || snapshot.room !== identity.external || room.state !== 'connected') return
           room.huyaOnTv = snapshot
-          this.deps.huya?.onTv?.onSnapshot(snapshot)
         }
         this.broadcast(room, event, data)
       },
@@ -442,46 +425,18 @@ export class DanmakuRelay {
         close() {},
       }
     }
-    const pluginClient = this.deps.platformHost?.createDanmakuClient(identity.platform, identity.room, events) ?? null
-    if (pluginClient) return pluginClient
-    if (!this.isBuiltinEnabled()) {
-      return {
-        get state(): DanmakuState { return 'closed' },
-        connect() { events.onState('closed', ERROR_TEXT['plugin-required']) },
-        close() {},
-      }
+    if (this.deps.platformHost?.isPluginOwned(identity.platform)) {
+      const pluginClient = this.deps.platformHost.createDanmakuClient(identity.platform, identity.room, events)
+      if (pluginClient) return pluginClient
     }
-    const customClient = this.deps.createClient?.(identity.platform, identity.room, events)
-    if (customClient) {
-      this.deps.platformHost?.recordBuiltinCall(identity.platform, 'danmaku')
-      return customClient
+    if (!this.deps.platformHost && this.deps.createClient) {
+      return this.deps.createClient(identity.platform, identity.room, events)
     }
-    this.deps.platformHost?.recordBuiltinCall(identity.platform, 'danmaku')
-    return identity.platform === 'douyin'
-      ? new DouyinDanmakuClient(identity.room, events, this.deps.douyin ?? {
-        resolveRoom: async () => { throw new Error('抖音弹幕服务尚未配置') },
-        createSocket: () => { throw new Error('抖音弹幕服务尚未配置') },
-      })
-      : identity.platform === 'huya'
-        ? new HuyaRoomClient(identity.room, events, { ...this.deps, ...this.deps.huya,
-          onTv: this.deps.huya?.onTv && { ...this.deps.huya.onTv, onSnapshot: snapshot => {
-            if (!isCurrent() || snapshot.room !== identity.external || room.state !== 'connected') return
-            room.huyaOnTv = snapshot
-            this.deps.huya?.onTv?.onSnapshot(snapshot)
-            this.broadcast(room, 'huya-on-tv', snapshot)
-          } } })
-        : identity.platform === 'bilibili'
-          ? new BilibiliDanmakuClient(identity.room, events, this.deps.bilibili ?? {
-            resolveRoom: async () => { throw new Error('哔哩哔哩弹幕暂不可用') },
-            createSocket: () => { throw new Error('哔哩哔哩弹幕暂不可用') },
-          })
-          : identity.platform === 'douyu'
-            ? new DouyuDanmakuClient(identity.room, events, this.deps)
-            : {
-                get state(): DanmakuState { return 'closed' },
-                connect() { events.onState('closed', '该平台暂未安装弹幕插件') },
-                close() {},
-              }
+    return {
+      get state(): DanmakuState { return 'closed' },
+      connect() { events.onState('closed', ERROR_TEXT['plugin-required']) },
+      close() {},
+    }
   }
 
   private startCatalogWait(room: Room): void {

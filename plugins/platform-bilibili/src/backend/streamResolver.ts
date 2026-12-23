@@ -18,7 +18,6 @@ import {
   bilibiliId,
   bilibiliRoomNumber,
   formatPlatformDisplayName,
-  hasBilibiliAuthCookie,
   isLocalMediaHost,
   parseBilibiliRoom,
   sanitizeStreamerName,
@@ -406,7 +405,7 @@ export class BilibiliStreamResolver {
     const fetchPlayInfo = async (
       qn: string,
     ): Promise<
-      | { ok: true; payload: PlayInfoResponse; cookie: string | undefined; mediaScopeId?: string }
+      | { ok: true; payload: PlayInfoResponse; authenticated: boolean; mediaScopeId?: string }
       | { ok: false; result: PluginStreamResolveResult }
     > => {
       const params = new URLSearchParams({
@@ -423,9 +422,6 @@ export class BilibiliStreamResolver {
       try {
         const authStatus = this.ctx.auth ? await this.ctx.auth.getStatus('bilibili').catch(() => null) : null
         const useAuth = Boolean(this.ctx.auth && !authStatus?.busy)
-        const nextCookie = useAuth
-          ? (await this.ctx.auth!.getCookieHeader('bilibili', requestUrl).catch(() => null)) ?? undefined
-          : undefined
         const response = await this.ctx.net.request(
           {
             url: requestUrl,
@@ -443,11 +439,13 @@ export class BilibiliStreamResolver {
           signal,
         )
         if (!response.ok) {
+          const httpReason = response.status >= 400 && response.status <= 599 ? `http-${response.status}` : 'http-failed'
           return {
             ok: false,
             result: fail('upstream-error', '加载哔哩哔哩直播间信息失败', MANUAL_URL_HINT, {
               status: response.status,
-              stage: 'resolve',
+              stage: 'http',
+              reason: httpReason,
               source: 'page',
             }),
           }
@@ -467,16 +465,27 @@ export class BilibiliStreamResolver {
         return {
           ok: true,
           payload: nextPayload,
-          cookie: nextCookie,
+          authenticated: Boolean(useAuth && authStatus?.loggedIn),
           ...(response.mediaScopeId ? { mediaScopeId: response.mediaScopeId } : {}),
         }
       } catch (error) {
         if (signal?.aborted || isAbortError(error)) {
           throw error
         }
-        const errCode = error && typeof error === 'object' && typeof (error as { code?: unknown }).code === 'string'
-          ? (error as { code: string }).code
-          : undefined
+        const errObj = error && typeof error === 'object'
+          ? (error as { code?: unknown; reason?: unknown; stage?: unknown; status?: unknown; failure?: { code?: unknown; stage?: unknown; status?: unknown } })
+          : null
+        const errCode = typeof errObj?.failure?.code === 'string'
+          ? errObj.failure.code
+          : (typeof errObj?.code === 'string'
+            ? errObj.code
+            : (typeof errObj?.reason === 'string' ? errObj.reason : undefined))
+        const errStage = typeof errObj?.failure?.stage === 'string'
+          ? errObj.failure.stage
+          : (typeof errObj?.stage === 'string' ? errObj.stage : undefined)
+        const errStatus = typeof errObj?.failure?.status === 'number'
+          ? errObj.failure.status
+          : (typeof errObj?.status === 'number' ? errObj.status : undefined)
         const upperCode = errCode?.toUpperCase() ?? ''
         const proxyFailureCodes = new Set([
           'proxy-resolution-failed',
@@ -496,6 +505,17 @@ export class BilibiliStreamResolver {
           'tls-failed',
           'upstream-request-failed',
         ])
+        const resolveFailureCodes = new Set([
+          'credentials-cross-origin',
+          'cross-origin-credentials',
+          'policy-rejected',
+          'media-network-boundary',
+          'host-not-allowed',
+          'bad-port',
+          'bad-scheme',
+          'invalid-url',
+        ])
+        const normalizedErrCode = errCode === 'cross-origin-credentials' ? 'credentials-cross-origin' : errCode
         const errnoToReason: Record<string, string> = {
           ECONNREFUSED: 'connection-refused',
           ETIMEDOUT: 'connection-timeout',
@@ -507,11 +527,14 @@ export class BilibiliStreamResolver {
           ENETUNREACH: 'connection-failed',
           EPIPE: 'connection-failed',
         }
-        const isProxy = Boolean(errCode && proxyFailureCodes.has(errCode))
+        const isProxy = Boolean(normalizedErrCode && proxyFailureCodes.has(normalizedErrCode))
         const mappedErrnoReason = errnoToReason[upperCode]
-        const isConnect = Boolean(mappedErrnoReason || (errCode && connectFailureCodes.has(errCode)))
-        const stage = isProxy ? 'proxy' : isConnect ? 'connect' : 'resolve'
-        const reason = isProxy ? errCode : (mappedErrnoReason ?? (isConnect ? errCode : undefined))
+        const isConnect = Boolean(mappedErrnoReason || (normalizedErrCode && connectFailureCodes.has(normalizedErrCode)))
+        const isResolvePolicy = Boolean(errCode && resolveFailureCodes.has(errCode))
+        const stage = errStage ?? (isProxy ? 'proxy' : isConnect ? 'connect' : 'resolve')
+        const reason = isProxy || isResolvePolicy
+          ? normalizedErrCode
+          : (mappedErrnoReason ?? (isConnect ? normalizedErrCode : (normalizedErrCode && /^http-[45]\d{2}$/.test(normalizedErrCode) ? normalizedErrCode : undefined)))
         const detail = error instanceof Error
           ? { ...(errCode ? { code: errCode } : {}), message: error.message }
           : (errCode ? { code: errCode } : undefined)
@@ -520,6 +543,8 @@ export class BilibiliStreamResolver {
           result: fail('upstream-error', '加载哔哩哔哩直播间信息失败', MANUAL_URL_HINT, {
             stage,
             ...(reason ? { reason } : {}),
+            ...(errStatus !== undefined ? { status: errStatus } : {}),
+            source: 'page',
             ...(detail ? { detail } : {}),
           }),
         }
@@ -529,7 +554,7 @@ export class BilibiliStreamResolver {
     const initialFetch = await fetchPlayInfo(initialQn)
     if (!initialFetch.ok) return initialFetch.result
     let payload = initialFetch.payload
-    let cookie = initialFetch.cookie
+    let isAuthenticated = initialFetch.authenticated
     let mediaScopeId = initialFetch.mediaScopeId
 
     const payloadCode = payload.code ?? -1
@@ -584,7 +609,7 @@ export class BilibiliStreamResolver {
       const fallbackFetch = await fetchPlayInfo('10000')
       if (fallbackFetch.ok && (fallbackFetch.payload.code ?? -1) === 0 && fallbackFetch.payload.data?.live_status === 1) {
         payload = fallbackFetch.payload
-        cookie = fallbackFetch.cookie
+        isAuthenticated = fallbackFetch.authenticated
         mediaScopeId = fallbackFetch.mediaScopeId ?? mediaScopeId
         requested = 10000
         allRenditions = selectRenditions(payload, requested, lineAttempt, req.disableDolby, req.preferredVideoCodec)
@@ -598,7 +623,7 @@ export class BilibiliStreamResolver {
     }
 
     // Opportunistic upgrade on auto-load when preferHighestQuality is enabled.
-    const initialAuthenticated = hasBilibiliAuthCookie(cookie)
+    const initialAuthenticated = isAuthenticated
     if (explicitQuality === undefined && req.preferHighestQuality === true && !req.compactStream) {
       const initialCurrent = validQn(selected.codec.current_qn) ? selected.codec.current_qn : undefined
       const initialDelivered = renditions.flatMap(({ codec }) => (validQn(codec.current_qn) ? [codec.current_qn] : []))
@@ -649,7 +674,7 @@ export class BilibiliStreamResolver {
               upgradePicked && validQn(upgradePicked.codec.current_qn) ? upgradePicked.codec.current_qn : undefined
             if (upgradePicked && upgradeCurrent !== undefined && upgradeCurrent > (initialCurrent ?? 0)) {
               payload = upgradeFetch.payload
-              cookie = upgradeFetch.cookie
+              isAuthenticated = upgradeFetch.authenticated
               mediaScopeId = upgradeFetch.mediaScopeId ?? mediaScopeId
               requested = upgradeCurrent
               allRenditions = upgradeAll
@@ -722,7 +747,7 @@ export class BilibiliStreamResolver {
         ? Math.max(...deliveredAvcQns)
         : undefined
 
-    const authenticated = hasBilibiliAuthCookie(cookie)
+    const authenticated = isAuthenticated
     const hasHigherNonDeliveredQn =
       current !== undefined
       && allRenditions.some(({ codec }) =>

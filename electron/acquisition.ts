@@ -1,15 +1,15 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { createDouyuRoomResolver, type ResolveDouyuRoom } from '../server/platforms/douyuRoom'
+import type { ResolveDouyuRoom } from '../server/platforms/douyuRoom'
 import type { AcquisitionService } from '../server/api'
-import { createBilibiliAnchorNameFetcher, createResolverDeps, sanitizedFailure } from '../server/api'
+import { createResolverDeps, sanitizedFailure } from '../server/api'
 import { mediaRequestPolicy, type ProxyConfig } from '../server/config'
 import { mediaChild, mediaEntry, type MediaAccess } from '../server/mediaAccess'
 import { probeMediaKind } from '../server/mediaProbe'
 import { inspectDirectHlsStream } from '../server/platforms/directHls'
 import { detectPlatform, resolveStream, type PlatformKind, type QualityOption, type ResolveResult, type ResolvedStream } from '../server/platforms'
 import type { ResolveFailure, VideoCodec, YouTubeLowBitrateCodec } from '../server/platforms/types'
-import { isYouTubeRefusal, YOUTUBE_REFUSALS, youtubeAdaptiveFormats, youtubeFormats, youtubeSeparatedHlsFormats } from '../server/platforms/youtube'
-import { isHuyaRestrictedQuality, normalizeHuyaEndpoint, orderHuyaFallbackQualities } from '../server/platforms/huya'
+import { isYouTubeRefusal, YOUTUBE_REFUSALS, youtubeAdaptiveFormats, youtubeFormats, youtubeSeparatedHlsFormats } from '../server/platforms/youtubeHelpers'
+import { isHuyaRestrictedQuality, normalizeHuyaEndpoint, orderHuyaFallbackQualities } from '../server/platforms/huyaHelpers'
 import { hasExplicitDirectHeaders, type DirectStreamOptions } from '../src/core/directStream'
 import { isRtmpScheme, parseRtmpUrl } from '../src/core/rtmpUrl'
 import { isValidBufferRetentionSeconds } from '../src/core/types'
@@ -22,7 +22,7 @@ import { isPostPublishQualityFallbackFailure, type BufferInput, type BufferLastR
 import { createRtmpRedirectState, type RtmpRedirectState } from './rtmpClient'
 import type { LoginManager } from './login'
 import { getYouTubeExtractionBinding, youtubeSingleRouteDigest, type YtDlpDiagnostic } from './ytdlp'
-import { getPluginStreamExtractionHandle, pluginRequiredFailure, type DetectPlatformOptions, type PlatformHostRouter } from './plugins/platformHost'
+import { getPluginStreamExtractionHandle, type DetectPlatformOptions, type PlatformHostRouter } from './plugins/platformHost'
 import type { AcquisitionDiagnosticRecorder, DiagnosticAttemptSink } from './diagnosticContracts'
 import { diagnosticCode } from './diagnosticSanitizer'
 
@@ -103,6 +103,7 @@ class AuthChangedError extends Error {
 type CachedYouTubeMetadata = {
   channel: string
   info: unknown
+  extractionHandleId?: string
   expiresAt: number
   mediaConfigKey: string
   fixedRoute: boolean
@@ -160,7 +161,6 @@ export class Acquisition implements AcquisitionService {
   private readonly lastBufferStates = new Map<StreamId, BufferState>()
   private readonly lastEmittedStates = new Map<StreamId, string>()
   private readonly douyuIdentityCache = new Map<string, { displayRoom?: string; streamerName?: string }>()
-  private readonly fetchBilibiliAnchor: (uid: string, network?: NetworkContext) => Promise<string | null>
   private bufferUnsubscribe?: () => void
   private generationSequence = 0
   private bufferGenerationSequence = 0
@@ -190,10 +190,7 @@ export class Acquisition implements AcquisitionService {
     preferHardwareCodecs?: () => boolean
     ensureTools?: (platform: PlatformKind | null) => Promise<void>
     platformHost?: PlatformHostRouter
-    builtinPlatformsEnabled?: boolean
-  }) {
-    this.fetchBilibiliAnchor = createBilibiliAnchorNameFetcher(deps.proxy, deps.fetchImpl)
-  }
+  }) {}
 
   private detectInputPlatform(input: string, explicit?: PlatformKind, options?: DetectPlatformOptions): PlatformKind | null {
     return this.deps.platformHost
@@ -438,7 +435,10 @@ export class Acquisition implements AcquisitionService {
               preferHighestQuality: options.preferHighestQuality,
               compactStream: options.compactStream,
               excludeVideoCodecs: options.excludeVideoCodecs,
-              youtubeMetadata: { info: cachedEntry.info },
+              youtubeMetadata: {
+                info: cachedEntry.info,
+                ...(cachedEntry.extractionHandleId ? { handleId: cachedEntry.extractionHandleId } : {}),
+              },
             })
             if (generation !== this.latestGenerations.get(role) || this.disposed) {
               await abortAndReleasePending()
@@ -458,7 +458,11 @@ export class Acquisition implements AcquisitionService {
                 await abortAndReleasePending()
                 return cancelled()
               }
+              const returnedHandleId = getPluginStreamExtractionHandle(candidate.stream)
+              const handleMatchedCache = !cachedEntry.extractionHandleId
+                || returnedHandleId === cachedEntry.extractionHandleId
               if (this.isYouTubeCacheEntryLive(role, cachedEntry)
+                && handleMatchedCache
                 && authAfterHit !== null
                 && authAfterHit === cachedEntry.authKey
                 && targetRoutesOk) {
@@ -3112,9 +3116,11 @@ export class Acquisition implements AcquisitionService {
     // or an explicit youtubeAuthRevision counter so same-summary external cookie replacements
     // can never reuse old-account signed URLs.
     if (!binding && authSnapshot.loggedIn === true && !this.deps.logins.youtubeAuthRevision) return
+    const extractionHandleId = getPluginStreamExtractionHandle(stream)
     this.youtubeCache.set(role, {
       channel: stream.channel,
       info,
+      ...(extractionHandleId ? { extractionHandleId } : {}),
       expiresAt: Date.now() + YOUTUBE_SWITCH_CACHE_TTL_MS,
       mediaConfigKey: mediaNetworkConfigKey(network, cacheExtra),
       fixedRoute,
@@ -3268,7 +3274,7 @@ export class Acquisition implements AcquisitionService {
       excludeVideoCodecs?: readonly YouTubeLowBitrateCodec[]
       excludeFormatIds?: ReadonlySet<string>
       youtubeAdaptive?: boolean
-      youtubeMetadata?: { info?: unknown; onInfo?: (info: unknown) => void }
+      youtubeMetadata?: { info?: unknown; handleId?: string; onInfo?: (info: unknown) => void }
     } = {},
   ): Promise<ResolveResult> {
     if (isRtmpScheme(input) && hasExplicitDirectHeaders(direct)) {
@@ -3276,102 +3282,56 @@ export class Acquisition implements AcquisitionService {
     }
     const resolver = createResolverDeps(this.deps.proxy, (url) => url, this.deps.fetchImpl, network)
     const detected = this.detectInputPlatform(input, platform, hasExplicitDirectHeaders(direct) ? { ignoreFallback: true } : undefined)
-    const adaptiveExtraction = extra.youtubeAdaptive ?? !hlsOnly
     const preferLowBitrateCodec = isYouTubePreferLowBitrateEnabled(network.media)
     const platformHost = this.deps.platformHost
-    const builtinEnabled = this.deps.builtinPlatformsEnabled ?? platformHost?.builtinPlatformsEnabled ?? false
+    const cachedDouyu = confirmedRoom ? this.douyuIdentityCache.get(confirmedRoom) : undefined
 
-    let result: ResolveResult
-    if (detected && detected !== 'direct' && (platformHost?.isPluginOwned(detected) || !builtinEnabled)) {
-      if (!platformHost) {
-        result = pluginRequiredFailure(detected)
-      } else {
-        const delegated = await platformHost.resolveStream(detected, {
-          input,
-          platform: detected,
-          ...(quality !== undefined ? { quality } : {}),
-          ...(preferAdaptive ? { preferAdaptive: true } : {}),
-          ...(extra.preferHighestQuality !== undefined ? { preferHighestQuality: extra.preferHighestQuality } : {}),
-          ...(extra.compactStream ? { compactStream: true } : {}),
-          ...(hlsOnly ? { hlsOnly: true } : {}),
-          ...(preferLowBitrateCodec ? { preferLowBitrateCodec: true } : {}),
-          ...(extra.preferHardwareCodecs === false ? { preferHardwareCodecs: false } : {}),
-          ...(extra.excludeVideoCodecs?.length ? { excludeVideoCodecs: [...extra.excludeVideoCodecs] } : {}),
-          ...(extra.excludeFormatIds?.size ? { excludeFormatIds: [...extra.excludeFormatIds] } : {}),
-          ...(extra.disableDolby ? { disableDolby: true } : {}),
-          ...(extra.excludeFormats?.size ? { excludeFormats: [...extra.excludeFormats] } : {}),
-          ...(extra.requiredVideoCodec ? { requiredVideoCodec: extra.requiredVideoCodec } : {}),
-          ...(extra.preferredVideoCodec ? { preferredVideoCodec: extra.preferredVideoCodec } : {}),
-          ...(extra.requiredAudioCodec ? { requiredAudioCodec: extra.requiredAudioCodec } : {}),
-          ...(extra.maxQuality !== undefined ? { maxQuality: extra.maxQuality } : {}),
-          ...(lineAttempt > 0 ? { lineAttempt } : {}),
-          ...(extra.excludeEndpoints?.size ? { excludeEndpoints: [...extra.excludeEndpoints] } : {}),
-          ...(confirmedRoom ? { confirmedRoom } : {}),
-        }, network.signal)
-        result = delegated ?? pluginRequiredFailure(detected)
-        if (result.ok && extra.youtubeMetadata?.onInfo) {
-          const handleId = getPluginStreamExtractionHandle(result.stream)
-          const record = handleId ? platformHost.getToolsBridge()?.resolveHandle(handleId) : null
-          if (record?.info !== undefined) {
-            extra.youtubeMetadata.onInfo(record.info)
-          }
-        }
-      }
-    } else {
-      if (detected && detected !== 'direct') {
-        platformHost?.recordBuiltinCall(detected, 'stream')
-      }
-      result = await resolveStream(input, {
-        ...resolver, quality, preferAdaptive, hlsOnly,
-        ...(extra.preferHighestQuality !== undefined ? { preferHighestQuality: extra.preferHighestQuality } : {}),
-        ...(extra.compactStream ? { compactStream: true } : {}),
-        ...(preferLowBitrateCodec ? { preferLowBitrateCodec: true } : {}),
-        ...(extra.preferHardwareCodecs === false ? { preferHardwareCodecs: false } : {}),
-        ...(extra.excludeVideoCodecs?.length ? { excludeVideoCodecs: extra.excludeVideoCodecs } : {}),
-        ...(extra.excludeFormatIds?.size ? { excludeFormatIds: [...extra.excludeFormatIds] } : {}),
-        ...(lineAttempt > 0 ? { lineAttempt } : {}),
-        ...(extra.disableDolby ? { disableDolby: true } : {}),
-        ...(extra.excludeFormats?.size ? { excludeFormats: extra.excludeFormats } : {}),
-        ...(extra.requiredVideoCodec ? { requiredVideoCodec: extra.requiredVideoCodec } : {}),
-        ...(extra.preferredVideoCodec ? { preferredVideoCodec: extra.preferredVideoCodec } : {}),
-        ...(extra.requiredAudioCodec ? { requiredAudioCodec: extra.requiredAudioCodec } : {}),
-        ...(extra.maxQuality !== undefined ? { maxQuality: extra.maxQuality } : {}),
-        ...(extra.excludeEndpoints?.size ? { excludeEndpoints: extra.excludeEndpoints } : {}),
-        ...(direct?.headers ? { directHeaders: direct.headers } : {}),
-        ...(direct?.label ? { directLabel: direct.label } : {}),
-        resolveDouyuRoom: this.deps.resolveDouyuRoom ?? createDouyuRoomResolver(this.deps.proxy, this.deps.fetchImpl, this.deps.dns, network).resolve,
-        ...(confirmedRoom ? (() => {
-          const cached = this.douyuIdentityCache.get(confirmedRoom)
-          return {
-            douyuRoomIdentity: {
-              room: confirmedRoom,
-              inputRoom: cached?.displayRoom ?? confirmedRoom,
-              ...(cached?.displayRoom ? { displayRoom: cached.displayRoom } : {}),
-              ...(cached?.streamerName ? { streamerName: cached.streamerName } : {}),
-            },
-          }
-        })() : {}),
-        ...(detected === 'bilibili' ? { fetchBilibiliAnchorName: (uid: string) => this.fetchBilibiliAnchor(uid, network) } : {}),
-        runYtDlp: async url => {
-          if (extra.youtubeMetadata?.info !== undefined) return extra.youtubeMetadata.info
-          const info = await (diagnostic
-            ? this.deps.runYtDlp(url, adaptiveExtraction, network, event => diagnostic.record(event))
-            : this.deps.runYtDlp(url, adaptiveExtraction, network))
-          extra.youtubeMetadata?.onInfo?.(info)
-          return info
+    const result = await resolveStream(input, {
+      ...resolver,
+      quality,
+      preferAdaptive,
+      hlsOnly,
+      ...(detected === 'youtube' && extra.youtubeAdaptive !== undefined ? { youtubeAdaptive: extra.youtubeAdaptive } : {}),
+      ...(extra.preferHighestQuality !== undefined ? { preferHighestQuality: extra.preferHighestQuality } : {}),
+      ...(extra.compactStream ? { compactStream: true } : {}),
+      ...(preferLowBitrateCodec ? { preferLowBitrateCodec: true } : {}),
+      ...(extra.preferHardwareCodecs === false ? { preferHardwareCodecs: false } : {}),
+      ...(extra.excludeVideoCodecs?.length ? { excludeVideoCodecs: extra.excludeVideoCodecs } : {}),
+      ...(extra.excludeFormatIds?.size ? { excludeFormatIds: [...extra.excludeFormatIds] } : {}),
+      ...(lineAttempt > 0 ? { lineAttempt } : {}),
+      ...(extra.disableDolby ? { disableDolby: true } : {}),
+      ...(extra.excludeFormats?.size ? { excludeFormats: extra.excludeFormats } : {}),
+      ...(extra.requiredVideoCodec ? { requiredVideoCodec: extra.requiredVideoCodec } : {}),
+      ...(extra.preferredVideoCodec ? { preferredVideoCodec: extra.preferredVideoCodec } : {}),
+      ...(extra.requiredAudioCodec ? { requiredAudioCodec: extra.requiredAudioCodec } : {}),
+      ...(extra.maxQuality !== undefined ? { maxQuality: extra.maxQuality } : {}),
+      ...(extra.excludeEndpoints?.size ? { excludeEndpoints: extra.excludeEndpoints } : {}),
+      ...(direct?.headers ? { directHeaders: direct.headers } : {}),
+      ...(direct?.label ? { directLabel: direct.label } : {}),
+      ...(confirmedRoom ? {
+        douyuRoomIdentity: {
+          room: confirmedRoom,
+          inputRoom: cachedDouyu?.displayRoom ?? confirmedRoom,
+          ...(cachedDouyu?.displayRoom ? { displayRoom: cachedDouyu.displayRoom } : {}),
+          ...(cachedDouyu?.streamerName ? { streamerName: cachedDouyu.streamerName } : {}),
         },
-        douyuCookie: detected === 'douyu' ? await this.deps.logins.cookieHeader('douyu') : undefined,
-        cookieHeader: detected === 'bilibili' || detected === 'huya'
-          ? (cookiePlatform, requestUrl) => cookiePlatform === detected ? this.deps.logins.cookieHeader(cookiePlatform, requestUrl) : Promise.resolve('')
-          : undefined,
-        douyinCookieHeader: detected === 'douyin' ? requestUrl => this.deps.logins.cookieHeader('douyin', requestUrl) : undefined,
-        twitchAuthorization: detected === 'twitch' && this.deps.logins.twitchAuthorization
-          ? requestUrl => this.deps.logins.twitchAuthorization!(requestUrl)
-          : undefined,
-      }, platform, {
-        builtinPlatformsEnabled: builtinEnabled,
-        ...(hasExplicitDirectHeaders(direct) ? { ignoreFallback: true } : {}),
-      })
+      } : {}),
+    }, platform, {
+      ...(platformHost ? { platformHost } : {}),
+      ...(network.signal ? { signal: network.signal } : {}),
+      ...(hasExplicitDirectHeaders(direct) ? { ignoreFallback: true } : {}),
+      ...(extra.youtubeMetadata?.handleId ? { extractionHandleId: extra.youtubeMetadata.handleId } : {}),
+      contextOverrides: {
+        network,
+        ...(diagnostic ? { diagnostic: event => diagnostic.record(event) } : {}),
+      },
+    })
+    if (result.ok && platformHost && extra.youtubeMetadata?.onInfo) {
+      const handleId = getPluginStreamExtractionHandle(result.stream)
+      const record = handleId ? platformHost.getToolsBridge()?.resolveHandle(handleId) : null
+      if (record?.info !== undefined) {
+        extra.youtubeMetadata.onInfo(record.info)
+      }
     }
     if (!result.ok) {
       const availableQualities = result.failure.availableQualities

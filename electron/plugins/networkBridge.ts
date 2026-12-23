@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { randomUUID } from 'node:crypto'
 import { mediaRequestPolicy, type ProxyConfig, type RequestPolicy } from '../../server/config'
 import { mediaChild, mediaEntry, type MediaAccess, type MediaAccessScope } from '../../server/mediaAccess'
@@ -216,6 +217,65 @@ function makeAuthChangedError(): Error & { code: string; dispatched: boolean } {
   return err
 }
 
+function cloneUndispatchedError(error: unknown, aborted: boolean): Error & {
+  code?: string
+  reason?: string
+  stage?: string
+  status?: number
+  source?: string
+  failure?: unknown
+  dispatched: false
+} {
+  const src = error && typeof error === 'object'
+    ? (error as {
+        name?: unknown
+        message?: unknown
+        code?: unknown
+        reason?: unknown
+        stage?: unknown
+        status?: unknown
+        source?: unknown
+        failure?: { code?: unknown; reason?: unknown; stage?: unknown; status?: unknown; source?: unknown }
+      })
+    : null
+  const message = error instanceof Error
+    ? error.message
+    : (typeof src?.message === 'string' ? src.message : String(error))
+  const cloned = new Error(message, { cause: error }) as Error & {
+    code?: string
+    reason?: string
+    stage?: string
+    status?: number
+    source?: string
+    failure?: unknown
+    dispatched: false
+  }
+  if (typeof src?.name === 'string' && src.name) cloned.name = src.name
+  const code = typeof src?.failure?.code === 'string'
+    ? src.failure.code
+    : (typeof src?.code === 'string' ? src.code : (aborted ? 'aborted' : undefined))
+  const reason = typeof src?.failure?.reason === 'string'
+    ? src.failure.reason
+    : (typeof src?.reason === 'string' ? src.reason : undefined)
+  const stage = typeof src?.failure?.stage === 'string'
+    ? src.failure.stage
+    : (typeof src?.stage === 'string' ? src.stage : undefined)
+  const status = typeof src?.failure?.status === 'number'
+    ? src.failure.status
+    : (typeof src?.status === 'number' ? src.status : undefined)
+  const source = typeof src?.failure?.source === 'string'
+    ? src.failure.source
+    : (typeof src?.source === 'string' ? src.source : undefined)
+  if (code !== undefined) cloned.code = code
+  if (reason !== undefined) cloned.reason = reason
+  if (stage !== undefined) cloned.stage = stage
+  if (status !== undefined) cloned.status = status
+  if (source !== undefined) cloned.source = source
+  if (src?.failure !== undefined) cloned.failure = src.failure
+  cloned.dispatched = false
+  return cloned
+}
+
 function toUint8Array(value: unknown): Uint8Array | undefined {
   if (value === undefined || value === null) return undefined
   if (value instanceof Uint8Array) return new Uint8Array(value.buffer, value.byteOffset, value.byteLength)
@@ -235,6 +295,8 @@ export class PluginNetworkBridge {
   private readonly pendingStreamOpens = new Map<string, { ownerKey: string; controller: AbortController }>()
   private readonly mediaScopes = new Map<string, StoredMediaScope>()
   private readonly activeStreams = new Map<string, ActivePullStream>()
+  private readonly contextStorage = new AsyncLocalStorage<{ readonly platform?: string; readonly network: NetworkContext }>()
+  private readonly callContexts = new Map<string, { readonly platform?: string; readonly network: NetworkContext }>()
   private offlineNetHandler?: PluginOfflineNetHandler
   private offlineStreamHandler?: PluginOfflineStreamHandler
   private douyuBridge?: DouyuPluginBridge
@@ -245,6 +307,27 @@ export class PluginNetworkBridge {
     this.offlineNetHandler = deps.offlineNetHandler
     this.offlineStreamHandler = deps.offlineStreamHandler
     this.douyuBridge = deps.douyuBridge
+  }
+
+  runWithNetwork<T>(platform: string | undefined, network: NetworkContext, fn: () => Promise<T>): Promise<T> {
+    const entry = platform ? { platform, network } : { network }
+    return this.contextStorage.run(entry, () => fn())
+  }
+
+  getCurrentContextOverride(): { readonly platform?: string; readonly network: NetworkContext } | undefined {
+    return this.contextStorage.getStore()
+  }
+
+  bindCallContext(
+    ownerKey: string,
+    callId: string,
+    override: { readonly platform?: string; readonly network: NetworkContext },
+  ): void {
+    this.callContexts.set(`${ownerKey}:${callId}`, override)
+  }
+
+  unbindCallContext(ownerKey: string, callId: string): void {
+    this.callContexts.delete(`${ownerKey}:${callId}`)
   }
 
   setDouyuBridge(bridge?: DouyuPluginBridge): void {
@@ -283,7 +366,22 @@ export class PluginNetworkBridge {
     return id
   }
 
-  private selectNetwork(platform: string | undefined, purpose: 'api' | 'media' | undefined): NetworkContext {
+  private selectNetwork(
+    ownerKey: string,
+    platform: string | undefined,
+    purpose: 'api' | 'media' | undefined,
+    parentCallId?: string,
+  ): NetworkContext {
+    if (parentCallId) {
+      const bound = this.callContexts.get(`${ownerKey}:${parentCallId}`)
+      if (bound && (!platform || !bound.platform || bound.platform === platform)) {
+        return bound.network
+      }
+    }
+    const local = this.contextStorage.getStore()
+    if (local && (!platform || !local.platform || local.platform === platform)) {
+      return local.network
+    }
     const plat = (platform ?? null) as PlatformKind | null
     if (purpose === 'media') {
       return this.deps.mediaNetwork?.(plat) ?? this.deps.network?.(plat) ?? networkContext(plat)
@@ -349,8 +447,13 @@ export class PluginNetworkBridge {
     }
   }
 
-  async request(ownerKey: string, generation: number, input: PluginNetRequest): Promise<PluginNetResponse> {
-    if (this.disposed) throw new Error('插件网络桥接已关闭')
+  async request(
+    ownerKey: string,
+    generation: number,
+    input: PluginNetRequest,
+    parentCallId?: string,
+  ): Promise<PluginNetResponse> {
+    if (this.disposed) throw cloneUndispatchedError(new Error('插件网络桥接已关闭'), false)
     // Preserve Douyu write-lease & supplemental CSRF semantics via DouyuPluginBridge.
     if ((input.leaseId || input.douyuAccountId) && this.douyuBridge && !input.authPlatform) {
       return this.douyuBridge.netRequest(generation, input)
@@ -360,6 +463,8 @@ export class PluginNetworkBridge {
     const mapKey = input.requestId ? `${ownerKey}:${input.requestId}` : null
     if (mapKey) this.pendingAborts.set(mapKey, { ownerKey, controller })
 
+    let httpDispatched = false
+    let activeNetworkSignal: AbortSignal | undefined
     try {
       const parsedUrl = new URL(input.url)
       if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
@@ -400,6 +505,8 @@ export class PluginNetworkBridge {
 
       if (this.offlineNetHandler) {
         beforeRequest?.()
+        controller.signal.throwIfAborted()
+        httpDispatched = true
         const intercepted = await this.offlineNetHandler(normalizedInput, controller.signal)
         if (intercepted) {
           return {
@@ -407,12 +514,14 @@ export class PluginNetworkBridge {
             ...(responseMediaScopeId && !intercepted.mediaScopeId ? { mediaScopeId: responseMediaScopeId } : {}),
           }
         }
+        httpDispatched = false
       }
 
       // If Douyu offline fixture is active and no general offline handler caught it, let douyuBridge intercept.
       if (this.douyuBridge && (input.platform === 'douyu' || /(^|\.)douyu(?:cdn)?\.(?:com|cn)$/i.test(parsedUrl.hostname))) {
         // Only fall through to douyuBridge when no binary/mediaScope features are needed.
         if (input.responseType !== 'bytes' && !input.networkPurpose && !input.mediaScopeId && !input.authPlatform) {
+          httpDispatched = true
           return await this.douyuBridge.netRequest(generation, normalizedInput)
         }
       }
@@ -436,8 +545,16 @@ export class PluginNetworkBridge {
             requestTimeoutMs: timeoutMs,
           }
 
-      const network = this.selectNetwork(input.platform, input.networkPurpose)
+      const network = this.selectNetwork(ownerKey, input.platform, input.networkPurpose, parentCallId)
+      activeNetworkSignal = network.signal
       const requestBody = bodyBytesInput !== undefined ? new Uint8Array(bodyBytesInput) : (typeof input.body === 'string' ? input.body : undefined)
+
+      const wrappedBeforeRequest = () => {
+        beforeRequest?.()
+        controller.signal.throwIfAborted()
+        network.signal?.throwIfAborted()
+        httpDispatched = true
+      }
 
       const { response, finalUrl } = await safeFetch(parsedUrl.href, policy, {
         method: input.method ?? 'GET',
@@ -446,7 +563,7 @@ export class PluginNetworkBridge {
         signal: controller.signal,
         network,
         ...(input.redirect === 'manual' ? { manualRedirect: true } : {}),
-        ...(beforeRequest ? { beforeRequest } : {}),
+        beforeRequest: wrappedBeforeRequest,
         ...(mediaAccess ? { mediaAccess } : {}),
         ...(this.deps.fetchImpl ? { fetchImpl: this.deps.fetchImpl } : {}),
         ...(this.deps.resolve ? { resolve: this.deps.resolve } : {}),
@@ -484,6 +601,11 @@ export class PluginNetworkBridge {
         ...(responseMediaScopeId ? { mediaScopeId: responseMediaScopeId } : {}),
         dispatched: true,
       }
+    } catch (error) {
+      if (!httpDispatched && (error as { dispatched?: unknown } | null)?.dispatched !== true) {
+        throw cloneUndispatchedError(error, controller.signal.aborted || activeNetworkSignal?.aborted === true)
+      }
+      throw error
     } finally {
       if (mapKey) this.pendingAborts.delete(mapKey)
     }
@@ -503,6 +625,7 @@ export class PluginNetworkBridge {
     ownerKey: string,
     input: PluginNetStreamRequest,
     requestId?: string,
+    parentCallId?: string,
   ): Promise<{ streamId: string; status: number; ok: boolean; url: string; headers: Record<string, string> }> {
     if (this.disposed) throw new Error('插件网络桥接已关闭')
     let ownerStreamCount = 0
@@ -623,7 +746,7 @@ export class PluginNetworkBridge {
             hosts: [...new Set([...this.deps.proxy.hosts, parsedUrl.hostname.toLowerCase()])],
             requestTimeoutMs: timeoutMs,
           }
-      const network = this.selectNetwork(input.platform, input.networkPurpose)
+      const network = this.selectNetwork(ownerKey, input.platform, input.networkPurpose, parentCallId)
       const requestBody = bodyBytesInput !== undefined ? new Uint8Array(bodyBytesInput) : (typeof input.body === 'string' ? input.body : undefined)
       const mediaAccess = input.networkPurpose === 'media' ? mediaEntry(parsedUrl.href) : undefined
 
@@ -740,6 +863,10 @@ export class PluginNetworkBridge {
     for (const [scopeId, entry] of [...this.mediaScopes.entries()]) {
       if (entry.ownerKey === ownerKey) this.mediaScopes.delete(scopeId)
     }
+    const callPrefix = `${ownerKey}:`
+    for (const key of [...this.callContexts.keys()]) {
+      if (key.startsWith(callPrefix)) this.callContexts.delete(key)
+    }
   }
 
   activeStreamCount(ownerKey?: string): number {
@@ -763,5 +890,6 @@ export class PluginNetworkBridge {
     }
     this.activeStreams.clear()
     this.mediaScopes.clear()
+    this.callContexts.clear()
   }
 }

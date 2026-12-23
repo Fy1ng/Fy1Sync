@@ -1,20 +1,9 @@
-import { randomBytes } from 'node:crypto'
 import { types as utilTypes } from 'node:util'
 import { ERROR_TEXT, FeatureApiError } from '../featureApiError'
 import { networkContext, type NetworkContext } from '../networkPolicy'
 import type { Resolver } from '../safeFetch'
 import type { PlatformHostRouter } from '../../electron/plugins/platformHost'
 import { SearchImageStore } from './imageStore'
-import {
-  BilibiliSearchSession,
-  SearchProviderError,
-  searchBilibili,
-  searchDouyu,
-  searchHuya,
-  searchTwitch,
-  searchYouTube,
-  type SearchProviderDeps,
-} from './providers'
 import { parseLiveSearchRequest } from './request'
 import {
   SEARCH_PLATFORMS,
@@ -35,6 +24,17 @@ const VALID_SEARCH_ERROR_CODES = new Set<LiveSearchPlatformErrorCode>([
   'unavailable',
   'plugin-required',
 ])
+
+export class SearchProviderError extends Error {
+  constructor(
+    readonly errorCode: LiveSearchPlatformErrorCode,
+    message: string,
+    cause?: unknown,
+  ) {
+    super(message, cause === undefined ? undefined : { cause })
+    this.name = 'SearchProviderError'
+  }
+}
 
 function normalizeSearchProviderError(error: unknown): SearchProviderError {
   if (error instanceof SearchProviderError) return error
@@ -63,8 +63,6 @@ export type PlatformSearchRunner = (
 export interface LiveSearchServiceOptions {
   images?: SearchImageStore
   platformHost?: PlatformHostRouter
-  builtinPlatformsEnabled?: boolean
-  bilibiliCookieHeader?: (url: string) => Promise<string>
   fetchImpl?: typeof fetch
   resolve?: Resolver
   networkFor?: (platform: LiveSearchPlatform) => NetworkContext
@@ -164,17 +162,14 @@ export function sortLiveSearchItems(items: readonly LiveSearchItem[], query: str
 export class LiveSearchService {
   readonly images: SearchImageStore
   private readonly lifetime = new AbortController()
-  private readonly bilibiliSession = new BilibiliSearchSession()
   private readonly cache = new Map<string, CacheEntry>()
   private readonly inflight = new Map<string, { epoch: number; promise: Promise<LiveSearchItem[]> }>()
   private readonly activeKeys = new Map<string, { latestGen: number; count: number }>()
   private readonly platformEpochs = new Map<string, number>()
   private readonly flightControllers = new Map<string, Set<AbortController>>()
   private nextGen = 0
-  private readonly douyuDeviceId = randomBytes(16).toString('hex')
   private readonly now: () => number
   private readonly cacheTtlMs: number
-  private readonly providerDeps: SearchProviderDeps
   private readonly releaseOwnerWatcher?: () => void
 
   constructor(private readonly options: LiveSearchServiceOptions = {}) {
@@ -194,15 +189,6 @@ export class LiveSearchService {
     })
     this.now = options.now ?? Date.now
     this.cacheTtlMs = options.cacheTtlMs ?? CACHE_TTL_MS
-    this.providerDeps = {
-      images: this.images,
-      bilibiliCookieHeader: options.bilibiliCookieHeader,
-      fetchImpl: options.fetchImpl,
-      resolve: options.resolve,
-      networkFor: options.networkFor,
-      now: this.now,
-      douyuDeviceId: this.douyuDeviceId,
-    }
     if (options.platformHost) {
       const syncPolicy = (platformId: string) => {
         const mediaHosts = options.platformHost!.getMediaHosts(platformId)
@@ -265,10 +251,9 @@ export class LiveSearchService {
         throw new FeatureApiError(prep.reason === 'aborted' ? 'cancelled' : 'plugin-host-unavailable')
       }
     }
-    const builtinEnabled = this.options.builtinPlatformsEnabled ?? this.options.platformHost?.builtinPlatformsEnabled ?? false
     const availableSearchPlatforms = this.options.platformHost
       ? this.options.platformHost.listSearchPlatforms()
-      : (builtinEnabled ? [...SEARCH_PLATFORMS] : [])
+      : (this.options.runner ? [...SEARCH_PLATFORMS] : [])
     const request = this.options.platformHost
       ? parseRequestWithAllowedPlatforms(raw, availableSearchPlatforms)
       : parseLiveSearchRequest(raw)
@@ -351,7 +336,6 @@ export class LiveSearchService {
     this.cache.clear()
     this.inflight.clear()
     this.activeKeys.clear()
-    this.bilibiliSession.clear()
     this.images.dispose()
   }
 
@@ -443,9 +427,7 @@ export class LiveSearchService {
     signal: AbortSignal,
   ): Promise<LiveSearchItem[]> {
     const platformHost = this.options.platformHost
-    const builtinEnabled = this.options.builtinPlatformsEnabled ?? platformHost?.builtinPlatformsEnabled ?? false
-
-    if (platformHost && (platformHost.isPluginOwned(platform) || !builtinEnabled)) {
+    if (platformHost) {
       const delegated = await platformHost.search(platform, { query, refresh }, signal)
       if (delegated.handled) {
         return delegated.items.map((item, idx) => ({
@@ -465,28 +447,12 @@ export class LiveSearchService {
           relevanceRank: typeof item.relevanceRank === 'number' ? item.relevanceRank : idx,
         }))
       }
+      throw new SearchProviderError('plugin-required', ERROR_TEXT['plugin-required'])
     }
 
     if (this.options.runner) {
       return this.options.runner(platform, query, signal)
     }
-    if (!builtinEnabled) {
-      throw new SearchProviderError('plugin-required', ERROR_TEXT['plugin-required'])
-    }
-    platformHost?.recordBuiltinCall(platform, 'search')
-    switch (platform) {
-      case 'douyu':
-        return searchDouyu(query, this.providerDeps, signal)
-      case 'huya':
-        return searchHuya(query, this.providerDeps, signal)
-      case 'bilibili':
-        return searchBilibili(query, this.providerDeps, this.bilibiliSession, signal)
-      case 'twitch':
-        return searchTwitch(query, this.providerDeps, signal)
-      case 'youtube':
-        return searchYouTube(query, this.providerDeps, signal)
-      default:
-        throw new SearchProviderError('unavailable', '暂不支持该平台搜索')
-    }
+    throw new SearchProviderError('plugin-required', ERROR_TEXT['plugin-required'])
   }
 }

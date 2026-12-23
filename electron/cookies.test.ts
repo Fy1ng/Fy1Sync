@@ -1397,13 +1397,28 @@ describe('display identity of a saved login', () => {
   it('flows manual Header / guessed JSON / Netscape / strict JSON through BrowserLoginImport -> LoginManager -> CookieStore -> HuyaMessageSender (H1)', async () => {
     const { BrowserLoginImport } = await import('./browserLoginImport')
     const { LoginManager } = await import('./login')
-    const { HuyaMessageSender } = await import('../server/huya/messageSender')
+    const { HuyaMessageSender } = await import('../plugins/platform-huya/src/backend/danmakuSender')
+    const { PluginAuthBridge } = await import('./plugins/authBridge')
+    const { PluginNetworkBridge } = await import('./plugins/networkBridge')
     const { resolveConfig } = await import('../server/config')
     const roomHtml = (await import('../server/huya/fixtures/huya-send-fixtures.json')).default.htmlRooms.normal
 
     const loginRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'fy1sync-h1-flow-'))
+    const manager = new LoginManager(loginRoot, { now: () => now })
+    const authBridge = new PluginAuthBridge({ logins: manager })
+    const fetchImpl = vi.fn<typeof fetch>(async (input) => {
+      const url = String(input)
+      if (url.includes('checkLogin')) return Response.json({ isLogined: true, uid: '54321', userNick: '虎牙测试号' })
+      if (url === 'https://www.huya.com/660000') return new Response(roomHtml)
+      throw new Error(`Unexpected ${url}`)
+    })
+    const networkBridge = new PluginNetworkBridge({
+      proxy: resolveConfig({}).proxy,
+      authBridge,
+      fetchImpl,
+      resolve: async () => ['93.184.216.34'],
+    })
     try {
-      const manager = new LoginManager(loginRoot, { now: () => now })
       const importer = new BrowserLoginImport({
         supported: true,
         read: async () => ({ cookies: [], skipped: 0 }),
@@ -1414,18 +1429,17 @@ describe('display identity of a saved login', () => {
         },
       })
       const createSocket = vi.fn(() => { throw new Error('must not open send socket for unverified scope') })
-      const fetchImpl = vi.fn<typeof fetch>(async (input) => {
-        const url = String(input)
-        if (url.includes('checkLogin')) return Response.json({ isLogined: true, uid: '54321', userNick: '虎牙测试号' })
-        if (url === 'https://www.huya.com/660000') return new Response(roomHtml)
-        throw new Error(`Unexpected ${url}`)
-      })
       const sender = new HuyaMessageSender({
-        proxy: resolveConfig({}).proxy,
-        cookieHeader: url => manager.cookieHeader('huya', url),
-        fetchImpl,
-        resolve: async () => ['93.184.216.34'],
-        createSocket,
+        net: {
+          request: req => networkBridge.request('test-h1:1', 1, req),
+          openSocket: createSocket as never,
+        },
+        auth: {
+          getStatus: platform => authBridge.getStatus(platform),
+          getCookieHeader: (platform, url, options) => authBridge.getCookieHeader(platform, url, options),
+          getPlatformCredentials: <T = unknown>(platform: string, scope?: string) =>
+            authBridge.getPlatformCredentials(platform, scope) as Promise<T | null>,
+        },
       })
 
       // A) Bare HTTP Cookie header -> unverified -> state.canSend=false, send refuses before WS, helpful import message.
@@ -1497,8 +1511,10 @@ describe('display identity of a saved login', () => {
 
       sender.dispose()
       importer.dispose()
-      manager.dispose()
     } finally {
+      networkBridge.dispose()
+      authBridge.dispose()
+      manager.dispose()
       fs.rmSync(loginRoot, { recursive: true, force: true })
     }
   })

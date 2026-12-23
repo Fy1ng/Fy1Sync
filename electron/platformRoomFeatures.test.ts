@@ -49,3 +49,82 @@ it('scopes room data and only opens the official links for the selected source',
     ])
   } finally { features.dispose(); relay.closeAll(); api.dispose() }
 })
+
+it('bounds delegated Bilibili lottery checkedAt clamping strictly to <= 5000ms positive clock skew (NB2)', async () => {
+  vi.useFakeTimers()
+  const now = 1_700_000_000_000
+  vi.setSystemTime(now)
+  const { createStubPlatformHost } = await import('./plugins/testPluginHost')
+  const api = new FeatureApi()
+  const relay = new DanmakuRelay()
+  let nextCheckedAt: number = now
+  const platformHost = createStubPlatformHost({
+    bilibili: {
+      id: 'bilibili',
+      label: '哔哩哔哩',
+      domains: ['live.bilibili.com'],
+      capabilities: ['room-features'],
+      roomFeatures: {
+        async handle(kind) {
+          expect(kind).toBe('bilibili-lottery-read')
+          return {
+            room: 'bilibili:21452505',
+            status: 'ok',
+            checkedAt: nextCheckedAt,
+            lotteries: [],
+          }
+        },
+      },
+    },
+  })
+  const source: ResolvedStream = {
+    platform: 'bilibili',
+    url: '/test-sources/official.mp4',
+    kind: 'progressive',
+    label: 'fixture',
+    channel: '21452505',
+    sourceRoom: 'bilibili:21452505',
+    requiresProxy: false,
+  }
+  const features = registerPlatformRoomFeatures({
+    api,
+    relay,
+    source: role => role === 'official' ? source : null,
+    openExternal: vi.fn(async () => {}),
+    network: networkContext,
+    enabled: true,
+    bilibiliAccount: vi.fn(async () => null),
+    bilibiliCookieHeader: async () => '',
+    proxy: { enabled: false, hosts: [], allowNonStandardPorts: false, maxRedirects: 0, requestTimeoutMs: 1000 },
+    platformHost,
+  })
+  const invoke = (args: unknown) => api.invoke('readBilibiliLottery', args, { senderId: 1 })
+  try {
+    // Boundary 1: now + 5000ms -> clamped to `now`.
+    nextCheckedAt = now + 5_000
+    const clamped = await invoke({ slot: 'official', watchId: 'w1', input: 'bilibili:21452505', reminders: false })
+    expect(clamped).toMatchObject({ ok: true, value: { checkedAt: now } })
+
+    // Boundary 2: now + 5001ms -> NOT clamped!
+    nextCheckedAt = now + 5_001
+    const beyondSkew = await invoke({ slot: 'official', watchId: 'w2', input: 'bilibili:21452505', reminders: false })
+    expect(beyondSkew).toMatchObject({ ok: true, value: { checkedAt: now + 5_001 } })
+
+    // Boundary 3: NaN -> NOT clamped!
+    nextCheckedAt = Number.NaN
+    const nanRes = await invoke({ slot: 'official', watchId: 'w3', input: 'bilibili:21452505', reminders: false })
+    expect(nanRes.ok).toBe(true)
+    if (nanRes.ok) expect(Number.isNaN((nanRes.value as { checkedAt: number }).checkedAt)).toBe(true)
+
+    // Boundary 4: Infinity -> NOT clamped!
+    nextCheckedAt = Number.POSITIVE_INFINITY
+    const infRes = await invoke({ slot: 'official', watchId: 'w4', input: 'bilibili:21452505', reminders: false })
+    expect(infRes).toMatchObject({ ok: true, value: { checkedAt: Number.POSITIVE_INFINITY } })
+  } finally {
+    features.dispose()
+    platformHost.dispose()
+    relay.closeAll()
+    api.dispose()
+    vi.useRealTimers()
+  }
+})

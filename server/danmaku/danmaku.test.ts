@@ -13,8 +13,8 @@ import {
   toChatMessage,
   unescapeStt,
 } from './douyuProtocol'
-import { DouyuDanmakuClient, type WebSocketLike } from './douyuClient'
 import { DanmakuRelay, MAX_ROOMS } from './relay'
+import type { DanmakuState } from './types'
 
 describe('encodeFrame', () => {
   it('writes the length twice, excluding the length field itself', () => {
@@ -194,35 +194,46 @@ describe('toChatMessage', () => {
   })
 })
 
-/** A socket whose listeners can be fired by hand, recording everything sent. */
-function fakeSocket(): WebSocketLike & {
-  fire: (type: string, event?: unknown) => void
-  sent: Buffer[]
-  closed: number
-} {
-  const listeners = new Map<string, Array<(event: any) => void>>()
-  const sent: Buffer[] = []
-  return {
-    sent,
+/** Fake upstream transport adapter for DanmakuRelay unit tests. */
+function fakeRelaySocket(room: string, events: {
+  onMessage: (message: NonNullable<ReturnType<typeof toChatMessage>>) => void
+  onState: (state: DanmakuState, detail?: string) => void
+}) {
+  let state: DanmakuState = 'idle'
+  const setState = (next: DanmakuState, detail?: string) => {
+    state = next
+    events.onState(next, detail)
+  }
+  const handle = {
     closed: 0,
-    send(data) {
-      sent.push(Buffer.from(data as Uint8Array))
+    get state() { return state },
+    connect() {
+      setState('connecting')
     },
     close() {
       this.closed += 1
+      setState('closed')
     },
-    addEventListener(type, listener) {
-      const list = listeners.get(type) ?? []
-      list.push(listener)
-      listeners.set(type, list)
-    },
-    fire(type, event = {}) {
-      for (const listener of listeners.get(type) ?? []) listener(event)
+    fire(type: string, event: { data?: Buffer | Uint8Array } = {}) {
+      if (type === 'open') return
+      if (type === 'message' && event.data) {
+        const { payloads } = decodeFrames(Buffer.from(event.data))
+        for (const payload of payloads) {
+          const fields = parseStt(payload)
+          if (fields.type === 'loginres') {
+            setState('connected')
+          } else if (fields.type === 'chatmsg') {
+            const msg = toChatMessage(fields, room, 1_000)
+            if (msg) events.onMessage(msg)
+          }
+        }
+      }
     },
   }
+  return handle
 }
 
-/** Manual clock so reconnect backoff and keepalive can be driven deterministically. */
+/** Manual clock so idle-close grace periods can be driven deterministically. */
 function fakeTimers() {
   let seq = 0
   let now = 0
@@ -264,426 +275,13 @@ function fakeTimers() {
   }
 }
 
-describe('DouyuDanmakuClient', () => {
-  /**
-   * A real WebSocket is a new object per connection, so each `connect()` gets a fresh
-   * double. `socket` is a getter for the live one; reusing a single instance would stack
-   * listeners and fire each handler once per past connection.
-   */
-  function setup() {
-    const sockets: Array<ReturnType<typeof fakeSocket>> = []
-    const timers = fakeTimers()
-    const messages: unknown[] = []
-    const states: Array<[string, string | undefined]> = []
-    const client = new DouyuDanmakuClient(
-      '288016',
-      {
-        onMessage: (message) => messages.push(message),
-        onState: (state, detail) => states.push([state, detail]),
-      },
-      {
-        createSocket: () => {
-          const socket = fakeSocket()
-          sockets.push(socket)
-          return socket
-        },
-        now: () => 5_000 + timers.now,
-        setTimer: timers.setTimer,
-        clearTimer: timers.clearTimer,
-      },
-    )
-    return {
-      timers,
-      messages,
-      states,
-      client,
-      sockets,
-      get socket() {
-        return sockets.at(-1)!
-      },
-    }
-  }
-
-  it('logs in and joins on open but confirms connection only on valid inbound traffic', () => {
-    const harness = setup()
-    harness.client.connect()
-    expect(harness.states.map(([state]) => state)).toEqual(['connecting'])
-    harness.socket.fire('open')
-    expect(harness.client.state).toBe('connecting')
-    expect(harness.socket.sent).toHaveLength(2)
-    expect(decodeFrames(harness.socket.sent[0]!).payloads[0]).toContain('type@=loginreq')
-    expect(decodeFrames(harness.socket.sent[1]!).payloads[0]).toContain('type@=joingroup')
-    harness.socket.fire('message', { data: encodeFrame('type@=loginres/userid@=0/', SERVER_MESSAGE_TYPE) })
-    expect(harness.client.state).toBe('connected')
-  })
-
-  it('emits chat messages from received frames', () => {
-    const harness = setup()
-    harness.client.connect()
-    harness.socket.fire('open')
-    harness.socket.fire('message', {
-      data: encodeFrame('type@=chatmsg/txt@=hello/nn@=a/', SERVER_MESSAGE_TYPE),
-    })
-    expect(harness.messages).toHaveLength(1)
-    expect(harness.messages[0]).toMatchObject({ text: 'hello', room: '288016', receivedAt: 5_000 })
-  })
-
-  it('reassembles a message split across two chunks', () => {
-    const harness = setup()
-    harness.client.connect()
-    harness.socket.fire('open')
-    const frame = encodeFrame('type@=chatmsg/txt@=split/', SERVER_MESSAGE_TYPE)
-    harness.socket.fire('message', { data: frame.subarray(0, 9) })
-    expect(harness.messages).toHaveLength(0)
-    harness.socket.fire('message', { data: frame.subarray(9) })
-    expect(harness.messages).toHaveLength(1)
-  })
-
-  it('accepts ArrayBuffer and typed-array payloads', () => {
-    const harness = setup()
-    harness.client.connect()
-    harness.socket.fire('open')
-    const frame = encodeFrame('type@=chatmsg/txt@=ab/', SERVER_MESSAGE_TYPE)
-    const copy = new Uint8Array(frame)
-    harness.socket.fire('message', { data: copy.buffer.slice(0) })
-    harness.socket.fire('message', { data: copy })
-    expect(harness.messages).toHaveLength(2)
-  })
-
-  it('ignores payload types it cannot read', () => {
-    const harness = setup()
-    harness.client.connect()
-    harness.socket.fire('open')
-    harness.socket.fire('message', { data: 42 })
-    harness.socket.fire('message', { data: null })
-    expect(harness.messages).toHaveLength(0)
-  })
-
-  it('sends a keepalive when the timer fires and re-arms', () => {
-    const harness = setup()
-    harness.client.connect()
-    harness.socket.fire('open')
-    harness.socket.fire('message', { data: encodeFrame('type@=loginres/userid@=0/', SERVER_MESSAGE_TYPE) })
-    expect(harness.timers.delays()).toEqual([40_000, 90_000])
-    harness.timers.advance(40_000)
-    expect(decodeFrames(harness.socket.sent[2]!).payloads[0]).toContain('type@=mrkl')
-    expect(harness.timers.delays().sort((a, b) => a - b)).toEqual([40_000, 50_000])
-  })
-
-  it('backs off exponentially across reconnects', () => {
-    const harness = setup()
-    harness.client.connect()
-    harness.socket.fire('open')
-    harness.socket.fire('close', { reason: 'gone' })
-    expect(harness.client.state).toBe('reconnecting')
-    expect(harness.timers.delays()).toEqual([1_000])
-
-    harness.timers.runAll() // reconnect -> connect()
-    harness.socket.fire('close', {})
-    expect(harness.timers.delays()).toEqual([2_000])
-    harness.timers.runAll()
-    harness.socket.fire('close', {})
-    expect(harness.timers.delays()).toEqual([4_000])
-  })
-
-  it('caps the backoff delay', () => {
-    const harness = setup()
-    harness.client.connect()
-    for (let i = 0; i < 12; i += 1) {
-      harness.socket.fire('close', {})
-      harness.timers.runAll()
-    }
-    harness.socket.fire('close', {})
-    expect(harness.timers.delays()).toEqual([30_000])
-  })
-
-  it('resets the backoff only after valid traffic on a stable connection', () => {
-    const harness = setup()
-    harness.client.connect()
-    harness.socket.fire('close', {})
-    harness.timers.runAll()
-    harness.socket.fire('close', {})
-    expect(harness.timers.delays()).toEqual([2_000])
-    harness.timers.runAll()
-    harness.socket.fire('open')
-    harness.socket.fire('message', { data: encodeFrame('type@=loginres/userid@=0/', SERVER_MESSAGE_TYPE) })
-    harness.timers.advance(30_000)
-    harness.socket.fire('message', { data: encodeFrame('type@=mrkl/', SERVER_MESSAGE_TYPE) })
-    harness.socket.fire('close', {})
-    expect(harness.timers.delays()).toEqual([1_000])
-  })
-
-  it('keeps increasing backoff when the transport repeatedly opens and promptly closes', () => {
-    const harness = setup()
-    harness.client.connect()
-    for (const delay of [1_000, 2_000, 4_000]) {
-      harness.socket.fire('open')
-      harness.socket.fire('message', { data: encodeFrame('type@=loginres/userid@=0/', SERVER_MESSAGE_TYPE) })
-      harness.socket.fire('close')
-      expect(harness.timers.delays()).toEqual([delay])
-      harness.timers.advance(delay)
-    }
-    harness.client.close()
-  })
-
-  it('times out a socket that never opens and reconnects through the normal backoff', () => {
-    const harness = setup()
-    harness.client.connect()
-    const stalled = harness.socket
-    harness.timers.advance(14_999)
-    expect(harness.client.state).toBe('connecting')
-    harness.timers.advance(1)
-    expect(stalled.closed).toBe(1)
-    expect(harness.client.state).toBe('reconnecting')
-    expect(harness.timers.delays()).toEqual([1_000])
-    harness.timers.advance(1_000)
-    expect(harness.sockets).toHaveLength(2)
-    harness.client.close()
-  })
-
-  it('requires a valid response after open instead of treating junk as login success', () => {
-    const harness = setup()
-    harness.client.connect()
-    harness.socket.fire('open')
-    harness.timers.advance(10_000)
-    harness.socket.fire('message', { data: encodeFrame('type@=unknown/value@=x/', SERVER_MESSAGE_TYPE) })
-    harness.socket.fire('message', { data: Buffer.from([1, 2, 3]) })
-    harness.timers.advance(5_000)
-    expect(harness.client.state).toBe('reconnecting')
-    expect(harness.states.at(-1)?.[1]).toContain('登录')
-    expect(harness.messages).toEqual([])
-    harness.client.close()
-  })
-
-  it('keeps a quiet room alive with the normal mrkl and keeplive replies', () => {
-    const harness = setup()
-    harness.client.connect()
-    harness.socket.fire('open')
-    harness.socket.fire('message', { data: encodeFrame('type@=loginres/userid@=0/', SERVER_MESSAGE_TYPE) })
-    for (let index = 0; index < 6; index++) {
-      harness.timers.advance(40_000)
-      harness.socket.fire('message', { data: encodeFrame(index % 2 ? 'type@=keeplive/tick@=123/' : 'type@=mrkl/', SERVER_MESSAGE_TYPE) })
-      expect(harness.client.state).toBe('connected')
-    }
-    expect(harness.messages).toEqual([])
-    expect(harness.sockets).toHaveLength(1)
-    expect(harness.socket.sent).toHaveLength(8)
-    harness.client.close()
-    expect(harness.timers.size).toBe(0)
-  })
-
-  it('reconnects a half-open socket after two unanswered heartbeat periods', () => {
-    const harness = setup()
-    harness.client.connect()
-    harness.socket.fire('open')
-    harness.socket.fire('message', { data: encodeFrame('type@=loginres/userid@=0/', SERVER_MESSAGE_TYPE) })
-    const inactive = harness.socket
-    harness.timers.advance(89_999)
-    expect(harness.client.state).toBe('connected')
-    expect(inactive.sent).toHaveLength(4)
-    harness.timers.advance(1)
-    expect(inactive.closed).toBe(1)
-    expect(harness.client.state).toBe('reconnecting')
-    expect(harness.states.at(-1)?.[1]).toContain('长时间')
-    expect(harness.timers.delays()).toEqual([1_000])
-    harness.client.close()
-  })
-
-  it('refreshes liveness on actual chat but not unknown or wrong-room frames', () => {
-    const harness = setup()
-    harness.client.connect()
-    harness.socket.fire('open')
-    harness.socket.fire('message', { data: encodeFrame('type@=loginres/userid@=0/', SERVER_MESSAGE_TYPE) })
-    harness.timers.advance(80_000)
-    harness.socket.fire('message', { data: encodeFrame('type@=chatmsg/txt@=still here/', SERVER_MESSAGE_TYPE) })
-    harness.timers.advance(80_000)
-    harness.socket.fire('message', { data: encodeFrame('type@=unknown/value@=x/', SERVER_MESSAGE_TYPE) })
-    harness.socket.fire('message', { data: encodeFrame('type@=chatmsg/rid@=123/txt@=other room/', SERVER_MESSAGE_TYPE) })
-    expect(harness.client.state).toBe('connected')
-    expect(harness.messages).toHaveLength(1)
-    harness.timers.advance(10_000)
-    expect(harness.client.state).toBe('reconnecting')
-    harness.client.close()
-  })
-
-  it.each(['type@=error/code@=59/', 'type@=loginres/code@=1/'])('reconnects an explicit protocol refusal: %s', payload => {
-    const harness = setup()
-    harness.client.connect()
-    harness.socket.fire('open')
-    harness.socket.fire('message', { data: encodeFrame(payload, SERVER_MESSAGE_TYPE) })
-    expect(harness.client.state).toBe('reconnecting')
-    expect(harness.messages).toEqual([])
-    expect(harness.timers.delays()).toEqual([1_000])
-    harness.client.close()
-  })
-
-  it('ignores a cancelled watchdog on the same socket and after replacement', () => {
-    const harness = setup()
-    harness.client.connect()
-    const initialWatchdog = harness.timers.callbacks()[0]!
-    harness.socket.fire('open')
-    harness.socket.fire('message', { data: encodeFrame('type@=loginres/userid@=0/', SERVER_MESSAGE_TYPE) })
-    initialWatchdog()
-    expect(harness.client.state).toBe('connected')
-    const oldCallbacks = harness.timers.callbacks()
-    harness.socket.fire('close')
-    harness.timers.advance(1_000)
-    for (const callback of oldCallbacks) callback()
-    expect(harness.client.state).toBe('connecting')
-    expect(harness.sockets).toHaveLength(2)
-    expect(harness.timers.delays()).toEqual([15_000])
-    harness.client.close()
-  })
-
-  it('ignores a stale close from a socket it already replaced', () => {
-    const harness = setup()
-    harness.client.connect()
-    const first = harness.socket
-    first.fire('close', {})
-    harness.timers.runAll()
-    expect(harness.sockets).toHaveLength(2)
-    // A real socket emits `close` after our own `close()` call; the backoff must not move.
-    first.fire('close', {})
-    first.fire('open')
-    expect(harness.client.state).toBe('connecting')
-    harness.socket.fire('close', {})
-    expect(harness.timers.delays()).toEqual([2_000])
-  })
-
-  it('reports the error detail on the reconnecting state', () => {
-    const harness = setup()
-    harness.client.connect()
-    harness.socket.fire('error', { message: 'ECONNRESET' })
-    expect(harness.states.at(-1)).toEqual(['reconnecting', 'ECONNRESET'])
-  })
-
-  it('schedules a reconnect when the socket cannot even be created', () => {
-    const timers = fakeTimers()
-    const states: string[] = []
-    const client = new DouyuDanmakuClient(
-      '1',
-      { onMessage: () => {}, onState: (state) => states.push(state) },
-      {
-        createSocket: () => {
-          throw new Error('dns')
-        },
-        setTimer: timers.setTimer,
-        clearTimer: timers.clearTimer,
-      },
-    )
-    client.connect()
-    expect(states).toEqual(['connecting', 'reconnecting'])
-    expect(timers.delays()).toEqual([1_000])
-  })
-
-  it('stops reconnecting once closed by the caller', () => {
-    const harness = setup()
-    harness.client.connect()
-    harness.socket.fire('open')
-    const socket = harness.socket
-    harness.client.close()
-    expect(harness.client.state).toBe('closed')
-    expect(harness.timers.size).toBe(0)
-    socket.fire('close', {})
-    expect(harness.client.state).toBe('closed')
-    expect(harness.timers.size).toBe(0)
-  })
-
-  it('does not open a second socket while one is live', () => {
-    const socket = fakeSocket()
-    let created = 0
-    const client = new DouyuDanmakuClient(
-      '1',
-      { onMessage: () => {}, onState: () => {} },
-      {
-        createSocket: () => {
-          created += 1
-          return socket
-        },
-      },
-    )
-    client.connect()
-    client.connect()
-    expect(created).toBe(1)
-    client.close()
-  })
-
-  it('survives a send on a socket that throws', () => {
-    const socket = fakeSocket()
-    socket.send = () => {
-      throw new Error('closed')
-    }
-    const client = new DouyuDanmakuClient(
-      '1',
-      { onMessage: () => {}, onState: () => {} },
-      { createSocket: () => socket },
-    )
-    client.connect()
-    expect(() => socket.fire('open')).not.toThrow()
-    client.close()
-  })
-
-  it('discards buffered bytes on teardown so frames cannot span connections', () => {
-    const harness = setup()
-    harness.client.connect()
-    harness.socket.fire('open')
-    const frame = encodeFrame('type@=chatmsg/txt@=x/', SERVER_MESSAGE_TYPE)
-    harness.socket.fire('message', { data: frame.subarray(0, 9) })
-    harness.socket.fire('close', {})
-    harness.timers.runAll()
-    harness.socket.fire('open')
-    // The tail of the old frame must not be glued onto the new connection's first bytes.
-    harness.socket.fire('message', { data: frame.subarray(9) })
-    expect(harness.messages).toHaveLength(0)
-  })
-
-  it('does not schedule a zombie reconnect when close() is called synchronously inside onState', () => {
-    const sockets: Array<ReturnType<typeof fakeSocket>> = []
-    const timers = fakeTimers()
-    const states: string[] = []
-    const client = new DouyuDanmakuClient(
-      '1',
-      {
-        onMessage: () => {},
-        onState: state => {
-          states.push(state)
-          if (state === 'reconnecting') client.close()
-        },
-      },
-      {
-        createSocket: () => { const s = fakeSocket(); sockets.push(s); return s },
-        setTimer: timers.setTimer,
-        clearTimer: timers.clearTimer,
-      },
-    )
-    client.connect()
-    sockets[0]!.fire('open')
-    sockets[0]!.fire('close', {})
-    expect(client.state).toBe('closed')
-    expect(timers.size).toBe(0)
-    expect(states).toEqual(['connecting', 'reconnecting', 'closed'])
-  })
-
-  it('triggers reconnect instead of stalling permanently on a corrupted or oversized frame header', () => {
-    const harness = setup()
-    harness.client.connect()
-    harness.socket.fire('open')
-    const badHeader = Buffer.alloc(12)
-    badHeader.writeUInt32LE(2_000_000, 0)
-    badHeader.writeUInt32LE(2_000_000, 4)
-    harness.socket.fire('message', { data: badHeader })
-    expect(harness.client.state).toBe('reconnecting')
-  })
-})
-
 describe('DanmakuRelay', () => {
   function relaySetup() {
-    const sockets: Array<ReturnType<typeof fakeSocket>> = []
+    const sockets: Array<ReturnType<typeof fakeRelaySocket>> = []
     const timers = fakeTimers()
     const relay = new DanmakuRelay({
-      builtinPlatformsEnabled: true,
-      createSocket: () => {
-        const socket = fakeSocket()
+      createClient: (_platform, room, events) => {
+        const socket = fakeRelaySocket(room, events)
         sockets.push(socket)
         return socket
       },

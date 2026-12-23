@@ -1,9 +1,16 @@
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { randomUUID } from 'node:crypto'
 import { networkContext, type NetworkContext } from '../../server/networkPolicy'
 import type { PlatformKind } from '../../server/platforms/types'
-import { getYouTubeExtractionBinding, type YouTubeExtractionBinding } from '../ytdlp'
+import { getYouTubeExtractionBinding, type YouTubeExtractionBinding, type YtDlpDiagnostic } from '../ytdlp'
 import type { PluginYtDlpRunRequest, PluginYtDlpRunResult } from '../../packages/plugin-sdk'
 import type { PluginAuthBridge } from './authBridge'
+
+export interface ToolsCallContextOverride {
+  readonly platform?: string
+  readonly network?: NetworkContext
+  readonly diagnostic?: (event: YtDlpDiagnostic) => void
+}
 
 const MAX_EXTRACTION_HANDLES = 64
 const EXTRACTION_HANDLE_TTL_MS = 15 * 60_000
@@ -34,6 +41,7 @@ export interface PluginToolsBridgeDeps {
     adaptive?: boolean,
     network?: NetworkContext,
     options?: { readonly allowGenericAnonymous?: boolean },
+    diagnostic?: (event: YtDlpDiagnostic) => void,
   ) => Promise<unknown>
   network?: (platform: PlatformKind | null) => NetworkContext
   authBridge?: PluginAuthBridge
@@ -50,6 +58,8 @@ export interface PluginToolsBridgeDeps {
 export class PluginToolsBridge {
   private readonly handles = new Map<string, MainYtDlpExtractionRecord>()
   private readonly activeAborts = new Map<string, { ownerKey: string; controller: AbortController }>()
+  private readonly contextStorage = new AsyncLocalStorage<ToolsCallContextOverride>()
+  private readonly callContexts = new Map<string, ToolsCallContextOverride>()
   private readonly now: () => number
   private offlineHandler?: PluginOfflineYtDlpHandler
   private disposed = false
@@ -57,6 +67,36 @@ export class PluginToolsBridge {
   constructor(private readonly deps: PluginToolsBridgeDeps = {}) {
     this.now = deps.now ?? Date.now
     this.offlineHandler = deps.offlineYtDlpHandler
+  }
+
+  runWithContext<T>(override: ToolsCallContextOverride, fn: () => Promise<T>): Promise<T> {
+    return this.contextStorage.run(override, () => fn())
+  }
+
+  getCurrentContextOverride(): ToolsCallContextOverride | undefined {
+    return this.contextStorage.getStore()
+  }
+
+  bindCallContext(ownerKey: string, callId: string, override: ToolsCallContextOverride): void {
+    this.callContexts.set(`${ownerKey}:${callId}`, override)
+  }
+
+  unbindCallContext(ownerKey: string, callId: string): void {
+    this.callContexts.delete(`${ownerKey}:${callId}`)
+  }
+
+  private resolveCallContext(
+    ownerKey: string,
+    platform: string,
+    parentCallId?: string,
+  ): ToolsCallContextOverride | undefined {
+    if (parentCallId) {
+      const bound = this.callContexts.get(`${ownerKey}:${parentCallId}`)
+      if (bound && (!bound.platform || bound.platform === platform)) return bound
+    }
+    const local = this.contextStorage.getStore()
+    if (local && (!local.platform || local.platform === platform)) return local
+    return undefined
   }
 
   setOfflineHandler(handler?: PluginOfflineYtDlpHandler): void {
@@ -77,6 +117,7 @@ export class PluginToolsBridge {
     generation: number,
     input: PluginYtDlpRunRequest,
     requestId?: string,
+    parentCallId?: string,
   ): Promise<PluginYtDlpRunResult> {
     if (this.disposed) throw new Error('工具桥接服务已关闭')
     if (!input || typeof input.url !== 'string' || !input.url.trim()) {
@@ -121,16 +162,20 @@ export class PluginToolsBridge {
           throw new Error('yt-dlp 工具服务不可用')
         }
         const netPlatform = allowGeneric ? null : (platform as PlatformKind)
-        const baseNet = this.deps.network?.(netPlatform) ?? networkContext(netPlatform)
-        const net: NetworkContext = {
-          ...baseNet,
-          signal: baseNet.signal ? AbortSignal.any([baseNet.signal, controller.signal]) : controller.signal,
-        }
+        const callCtx = this.resolveCallContext(ownerKey, platform, parentCallId)
+        const baseNet = callCtx?.network ?? this.deps.network?.(netPlatform) ?? networkContext(netPlatform)
+        const net: NetworkContext = abortKey
+          ? {
+              ...baseNet,
+              signal: baseNet.signal ? AbortSignal.any([baseNet.signal, controller.signal]) : controller.signal,
+            }
+          : baseNet
         info = await this.deps.runYtDlp(
           input.url,
           adaptive,
           net,
           allowGeneric ? { allowGenericAnonymous: true } : undefined,
+          callCtx?.diagnostic,
         )
       }
 
@@ -228,6 +273,10 @@ export class PluginToolsBridge {
         this.handles.delete(id)
       }
     }
+    const callPrefix = `${ownerKey}:`
+    for (const key of [...this.callContexts.keys()]) {
+      if (key.startsWith(callPrefix)) this.callContexts.delete(key)
+    }
   }
 
   activeHandleCount(): number {
@@ -240,5 +289,6 @@ export class PluginToolsBridge {
     for (const pending of this.activeAborts.values()) pending.controller.abort()
     this.activeAborts.clear()
     this.handles.clear()
+    this.callContexts.clear()
   }
 }

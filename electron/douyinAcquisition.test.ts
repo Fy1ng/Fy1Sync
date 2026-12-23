@@ -4,6 +4,7 @@ import * as platformResolvers from '../server/platforms'
 import { syntheticDouyinPage, syntheticDouyinRoom } from '../server/platforms/fixtures/douyinFixture'
 import { Acquisition } from './acquisition'
 import type { BufferInput, BufferState } from './bufferManager'
+import { createInProcessPluginHost } from './plugins/testPluginHost'
 
 vi.mock('node:dns/promises', () => ({ lookup: vi.fn(async () => [{ address: '8.8.8.8', family: 4 }]) }))
 afterEach(() => vi.restoreAllMocks())
@@ -27,14 +28,17 @@ describe('Douyin acquisition and refreshed playback inputs', () => {
       return { url: 'http://127.0.0.1:19000/media/fixture', proxyUrl: '', readBytes: () => id * 1024 }
     })
     const runYtDlp = vi.fn<Dependencies['runYtDlp']>()
-    const cookieHeader = vi.fn(async (platform: 'douyu' | 'douyin', url?: string) => {
+    const cookieHeader = vi.fn(async (platform: 'douyu' | 'bilibili' | 'huya' | 'douyin', url?: string) => {
       expect(platform).toBe('douyin')
       expect(url).toBe('https://live.douyin.com/100')
       return 'sessionid=LOGGED_IN_FIXTURE'
     })
-    const acquisition = new Acquisition({ proxy: resolveConfig({}).proxy, fetchImpl, mediaInput, runYtDlp,
-      builtinPlatformsEnabled: true,
-      logins: { cookieHeader, login: vi.fn(), logout: vi.fn(), loginStatus: vi.fn() },
+    const proxy = resolveConfig({}).proxy
+    const logins = { cookieHeader, login: vi.fn(), logout: vi.fn(), loginStatus: vi.fn() }
+    const host = createInProcessPluginHost({ proxy, fetchImpl, runYtDlp, logins, dns: async () => ['8.8.8.8'] })
+    const acquisition = new Acquisition({ proxy, fetchImpl, mediaInput, runYtDlp,
+      platformHost: host.platformHost,
+      logins,
       buffer: {
         subscribe: listener => { listeners.add(listener); return () => { listeners.delete(listener) } },
         start: vi.fn(async (role, resolve) => {
@@ -46,6 +50,8 @@ describe('Douyin acquisition and refreshed playback inputs', () => {
         stop: vi.fn(async () => {}),
       },
     })
+    const origDispose = acquisition.dispose.bind(acquisition)
+    acquisition.dispose = () => { origDispose(); host.dispose() }
     try {
       const initial = await acquisition.resolve('https://live.douyin.com/100', 'douyin', 'commentary')
       expect(initial).toMatchObject({ ok: true, stream: { platform: 'douyin', kind: 'hls', quality: 'origin',
@@ -105,13 +111,17 @@ describe('Douyin acquisition and refreshed playback inputs', () => {
       url: 'http://127.0.0.1:19000/media/fixture',
       proxyUrl: '',
     }))
+    const proxy = resolveConfig({}).proxy
+    const logins = { cookieHeader: vi.fn(async () => ''), login: vi.fn(), logout: vi.fn(), loginStatus: vi.fn() }
+    const runYtDlp = vi.fn()
+    const host = createInProcessPluginHost({ proxy, fetchImpl, runYtDlp, logins, dns: async () => ['8.8.8.8'] })
     const acquisition = new Acquisition({
-      proxy: resolveConfig({}).proxy,
+      proxy,
       fetchImpl,
       mediaInput,
-      runYtDlp: vi.fn(),
-      builtinPlatformsEnabled: true,
-      logins: { cookieHeader: vi.fn(async () => ''), login: vi.fn(), logout: vi.fn(), loginStatus: vi.fn() },
+      runYtDlp,
+      platformHost: host.platformHost,
+      logins,
       buffer: {
         subscribe: listener => { listeners.add(listener); return () => { listeners.delete(listener) } },
         start: vi.fn(async (role, resolve) => {
@@ -123,6 +133,8 @@ describe('Douyin acquisition and refreshed playback inputs', () => {
         stop: vi.fn(async () => {}),
       },
     })
+    const origDispose = acquisition.dispose.bind(acquisition)
+    acquisition.dispose = () => { origDispose(); host.dispose() }
     const unsub = acquisition.subscribe(state => subscriberStates.push(state))
     try {
       const initial = await acquisition.resolve('https://live.douyin.com/100', 'douyin', 'commentary')

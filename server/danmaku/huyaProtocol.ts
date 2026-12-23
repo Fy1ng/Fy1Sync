@@ -2,9 +2,14 @@
 import { createHash } from 'node:crypto'
 import { HuyaTarsReader, HuyaTarsWriter } from '../platforms/huyaWup'
 import type { HuyaDanmakuRoom } from '../platforms/huyaDanmaku'
-import type { HuyaVerifiedIdentity } from '../huya/messageSender'
 import { huyaSenderMetadata, readHuyaChatColor, type HuyaChatMessage } from './huyaMessage'
 import type { RoomSignal } from './types'
+
+export interface HuyaVerifiedIdentity {
+  readonly uid: string
+  readonly accountEpoch: number
+  readonly deriveEchoKey: (room: string, rawMessageId: unknown) => string | undefined
+}
 
 export const MAX_HUYA_FRAME = 1_048_576
 const MAX_COLLECTION = 256

@@ -2,7 +2,11 @@ import { EventEmitter } from 'node:events'
 import { describe, expect, it, vi } from 'vitest'
 import type { IpcMain, IpcMainInvokeEvent, WebContents } from 'electron'
 import { createDesktopService, type DesktopService } from '../server/api'
-import { BilibiliMessageSender } from '../server/bilibili/messageSender'
+import { BilibiliDanmakuSender } from '../plugins/platform-bilibili/src/backend/danmakuSender'
+import { HuyaRoomClient } from '../plugins/platform-huya/src/backend/danmakuClient'
+import { PluginAuthBridge } from './plugins/authBridge'
+import { PluginNetworkBridge } from './plugins/networkBridge'
+import { createStubPlatformHost } from './plugins/testPluginHost'
 import type { ProxyConfig } from '../server/config'
 import { installIpcHandlers, trustedSender, type IpcHandlerOptions } from './ipc'
 import type { FeatureEvent } from './featureContracts'
@@ -147,9 +151,16 @@ describe('app origin and document boundary', async () => {
       enabled: true, hosts: [], allowNonStandardPorts: false, maxRedirects: 0, requestTimeoutMs: 1000,
     }
     const post = vi.fn(() => Response.json({ code: 0, data: {} }))
-    const sender = new BilibiliMessageSender({
+    const authBridge = new PluginAuthBridge({
+      offlineAuthHandler: {
+        getStatus: () => ({ platform: 'bilibili', loggedIn: true, busy: false, revision: 'rev-1', accountEpoch: 1, uid: '42001' }),
+        getRevisionSync: () => ({ revision: 'rev-1', busy: false }),
+        getCookieHeader: async () => 'SESSDATA=synthetic; DedeUserID=42001; bili_jct=synthetic-csrf',
+      },
+    })
+    const networkBridge = new PluginNetworkBridge({
       proxy,
-      cookieHeader: async () => 'SESSDATA=synthetic; DedeUserID=42001; bili_jct=synthetic-csrf',
+      authBridge,
       network: () => ({ route: async url => {
         if (stage === 'proxy' && url.endsWith('/msg/send')) {
           enterLookup()
@@ -167,7 +178,41 @@ describe('app origin and document boundary', async () => {
       fetchImpl: async (_url, init) => init?.method === 'POST' ? post()
         : Response.json({ code: 0, data: { isLogin: true, mid: 42001 } }),
     })
-    const desktop = createDesktopService({ proxy, bilibiliMessages: sender, dataDir: '', registerMedia: vi.fn() })
+    const ownerKey = 'test.bilibili-ipc:1'
+    const sender = new BilibiliDanmakuSender({
+      net: {
+        request(input, signal) {
+          const reqId = signal ? `bili-ipc-${Math.random().toString(36).slice(2)}` : undefined
+          const onAbort = reqId ? () => networkBridge.abortRequest(ownerKey, reqId) : undefined
+          if (signal && onAbort) {
+            if (signal.aborted) return Promise.reject(Object.assign(new Error('请求已取消'), { code: 'aborted', dispatched: false }))
+            signal.addEventListener('abort', onAbort, { once: true })
+          }
+          return networkBridge.request(ownerKey, 1, {
+            ...input,
+            ...(reqId ? { requestId: reqId } : {}),
+          }).finally(() => {
+            if (signal && onAbort) signal.removeEventListener('abort', onAbort)
+          })
+        },
+      },
+      auth: {
+        getStatus: platform => authBridge.getStatus(platform),
+        getCookieHeader: (platform, url, options) => authBridge.getCookieHeader(platform, url, options),
+        getAuthorization: (platform, url) => authBridge.getAuthorization(platform, url),
+        getPlatformCredentials: <T = unknown>(platform: string, scope?: string) =>
+          authBridge.getPlatformCredentials(platform, scope) as Promise<T | null>,
+      },
+    })
+    const platformHost = createStubPlatformHost({
+      bilibili: {
+        danmakuSend: {
+          getState: (req, signal) => sender.getState(req, signal),
+          send: (req, signal) => sender.send(req, signal),
+        },
+      },
+    }, { networkBridge })
+    const desktop = createDesktopService({ proxy, platformHost, dataDir: '', registerMedia: vi.fn() })
     vi.mocked(f.service.invoke).mockImplementation(desktop.invoke)
     try {
       await f.call('subscribe', 'bilibili:600001', '1')
@@ -190,6 +235,9 @@ describe('app origin and document boundary', async () => {
       releaseLookup()
       sender.dispose()
       desktop.dispose()
+      platformHost.dispose()
+      networkBridge.dispose()
+      authBridge.dispose()
       f.installed.dispose()
     }
   })
@@ -1076,19 +1124,19 @@ describe('Huya dynamic Player IPC authorization and H2 navigation lock', () => {
 
   it('targets huyaDeliveryToken/huyaEchoKey/huya-echo-meta strictly to live player subscribers, keeping PiP, recent replay, and observeRaw clean', async () => {
     const { DanmakuRelay } = await import('../server/danmaku/relay')
-    let ports: Partial<Record<'cdnws' | 'slice', import('../server/danmaku/types').DanmakuClientEvents>> = {}
-    const decodedMeta = new WeakMap<import('../server/danmaku/types').ChatMessage, { echoKey: string; accountEpoch: number }>()
+    let ports: Partial<Record<'cdnws' | 'slice', import('../plugins/platform-huya/src/backend/danmakuClient').HuyaDanmakuEvents>> = {}
+    const decodedMeta = new WeakMap<import('../plugins/platform-huya/src/backend/danmakuProtocol').HuyaChatMessage, { echoKey: string; accountEpoch: number }>()
     const observedRaw: Array<import('../server/danmaku/types').ChatMessage> = []
     const relay = new DanmakuRelay({
-      builtinPlatformsEnabled: true,
-      huya: {
+      createClient: (_platform, room, events) => new HuyaRoomClient(room, events as never, {
+        net: { request: () => { throw new Error('unused net') } },
         decodedMeta,
         currentAccountEpoch: () => 1,
         createSource: (source, callbacks) => {
           ports[source] = callbacks
           return { get state() { return 'connected' as const }, connect: vi.fn(), close: vi.fn(), diagnostics: { requests: 1 } }
         },
-      },
+      }) as unknown as import('../server/danmaku/types').DanmakuClient,
     })
     relay.observe(event => { if (event.type === 'message') observedRaw.push(event.message) })
 
@@ -1119,7 +1167,7 @@ describe('Huya dynamic Player IPC authorization and H2 navigation lock', () => {
       expect(await call(pipWin, 'subscribe', 'huya:660000', '1')).toMatchObject({ ok: true })
 
       // 1) cdnws delivers message first (no echoKey yet) to live player1 + restricted pipWin.
-      const msg1: import('../server/danmaku/types').ChatMessage = {
+      const msg1: import('../plugins/platform-huya/src/backend/danmakuProtocol').HuyaChatMessage = {
         id: 'huya:660000:1400:701',
         platform: 'huya',
         room: '660000',
@@ -1262,7 +1310,7 @@ describe('Huya dynamic Player IPC authorization and H2 navigation lock', () => {
     const pipWin = windowFixture(12)
     const sendBili = vi.fn(async () => ({ status: 'accepted' as const, message: '', nextAllowedAt: null }))
     const setBiliColor = vi.fn(async () => ({ status: 'succeeded' as const, color: 65532, message: '已切换' }))
-    const getBiliColors = vi.fn(async (_room: string, _signal?: AbortSignal) => ({
+    const getBiliColors = vi.fn(async (_req: { room: string }, _signal?: AbortSignal) => ({
       platform: 'bilibili' as const, room: 'bilibili:600001', verified: true, defaultColor: 16777215, options: [], checkedAt: 1,
     }))
     const sendHuya = vi.fn(async () => ({ status: 'accepted' as const, message: '', nextAllowedAt: null, accountEpoch: 1 }))
@@ -1280,23 +1328,30 @@ describe('Huya dynamic Player IPC authorization and H2 navigation lock', () => {
       stateOf: vi.fn(() => relayState),
       closeAll: vi.fn(),
     }
+    const platformHost = createStubPlatformHost({
+      bilibili: {
+        danmakuSend: {
+          getState: vi.fn(async () => ({ platform: 'bilibili' as const, loggedIn: true, canSend: true, message: '' })),
+          send: sendBili,
+          getColors: getBiliColors,
+          setColor: setBiliColor,
+        },
+      },
+      huya: {
+        danmakuSend: {
+          getState: vi.fn(async () => ({ loggedIn: true, canSend: true, accountEpoch: 1, nextAllowedAt: null, message: '' })),
+          send: sendHuya,
+          getColors: getHuyaColors,
+        },
+      },
+    })
     const desktop = createDesktopService({
       dataDir: 'unused',
       proxy: resolveConfig({}).proxy,
       relay: relay as unknown as import('../server/danmaku/relay').DanmakuRelay,
       registerMedia: url => url,
+      platformHost,
       resolveHuyaRoom: async () => ({ room: '660000', presenterUid: 1n, topSid: 2n, subSid: 3n }),
-      bilibiliMessages: {
-        state: vi.fn(async () => ({ platform: 'bilibili' as const, loggedIn: true, canSend: true, message: '' })),
-        send: sendBili,
-        getDanmakuColors: getBiliColors,
-        setDanmakuColor: setBiliColor,
-      },
-      huyaMessages: {
-        state: vi.fn(async () => ({ loggedIn: true, canSend: true, accountEpoch: 1, nextAllowedAt: null, message: '' })),
-        send: sendHuya,
-        getDanmakuColors: getHuyaColors,
-      },
     })
     const handlers = new Map<string, (...args: any[]) => any>()
     const ipc = { handle: (name: string, fn: (...args: any[]) => any) => handlers.set(name, fn), removeHandler: (name: string) => handlers.delete(name) } as unknown as IpcMain
@@ -1329,13 +1384,11 @@ describe('Huya dynamic Player IPC authorization and H2 navigation lock', () => {
       expect(setBiliColor).toHaveBeenCalledWith(
         { room: 'bilibili:600001', expectedUid: '42001', color: 65532 },
         expect.any(AbortSignal),
-        expect.any(Function),
       )
       expect(await callFrom(playerWin, 'invoke', 'sendPlatformMessage', { room: 'bilibili:600001', expectedUid: '42001', text: '彩色', color: 65532 })).toMatchObject({ ok: true })
       expect(sendBili).toHaveBeenCalledWith(
         { room: 'bilibili:600001', expectedUid: '42001', text: '彩色', color: 65532 },
         expect.any(AbortSignal),
-        expect.any(Function),
       )
 
       // Disconnected room blocks setBilibiliDanmakuColor while allowing subscribed read.
@@ -1354,19 +1407,17 @@ describe('Huya dynamic Player IPC authorization and H2 navigation lock', () => {
         1,
         { room: 'huya:660000', expectedUid: '54321', expectedEpoch: 1, text: '虎牙彩色', color: 0x66ff99 },
         expect.any(AbortSignal),
-        expect.any(Function),
       )
       expect(sendHuya).toHaveBeenNthCalledWith(
         2,
         { room: 'huya:660000', expectedUid: '54321', expectedEpoch: 1, text: '默认白', color: -1 },
         expect.any(AbortSignal),
-        expect.any(Function),
       )
 
       // Unsubscribing aborts an in-flight room color read and rejects its late result.
       let capturedSignal: AbortSignal | undefined
       let resolveSlowColors!: (value: unknown) => void
-      getBiliColors.mockImplementationOnce((_room: string, signal?: AbortSignal) => {
+      getBiliColors.mockImplementationOnce((_req: { room: string }, signal?: AbortSignal) => {
         capturedSignal = signal
         return new Promise(resolve => { resolveSlowColors = resolve }) as never
       })
@@ -1380,6 +1431,128 @@ describe('Huya dynamic Player IPC authorization and H2 navigation lock', () => {
     } finally {
       installed.dispose()
       desktop.dispose()
+      platformHost.dispose()
+    }
+  })
+
+  it('separates Bilibili room format validation from plugin ownership when wired solely through PlatformHostRouter (B3)', async () => {
+    const { PlatformHostRouter } = await import('./plugins/platformHost')
+
+    // 1. Missing/disabled platform-bilibili -> valid `bilibili:25` returns `plugin-required` (NOT `bad-room`),
+    // while malformed `bilibili:abc` fails format validation with `bad-room` and 0 resolveRoom calls!
+    const missingHost = new PlatformHostRouter()
+    const missingResolveRoomSpy = vi.fn(async () => ({ ok: false as const, code: 'not-available', message: 'unexpected' }))
+    missingHost.bindTransport({
+      callPlatform: missingResolveRoomSpy,
+      openDanmakuSession: async () => ({ ok: true, value: {} }),
+      closeDanmakuSession: async () => {},
+      queryDanmakuSession: async () => ({ ok: true, value: null }),
+    })
+    const missingFixture = fixture({ platformHost: missingHost })
+    try {
+      expect(await missingFixture.call('subscribe', 'bilibili:25', '1')).toMatchObject({
+        ok: false,
+        code: 'plugin-required',
+      })
+      expect(await missingFixture.call('subscribe', 'bilibili:abc', '2')).toMatchObject({
+        ok: false,
+        code: 'bad-room',
+      })
+      expect(missingResolveRoomSpy).not.toHaveBeenCalled()
+      expect(missingFixture.subscribe).not.toHaveBeenCalled()
+    } finally {
+      missingFixture.installed.dispose()
+      missingHost.dispose()
+    }
+
+    // 2. While static catalog is still preparing (`deferCatalogReady: true`), `bilibili:25` waits for catalog
+    // readiness and normalizes through the installed Bilibili plugin, while `bilibili:abc` is rejected immediately
+    // with `bad-room` and 0 plugin `resolveRoom` calls in BOTH catalog-pending AND plugin-ready states!
+    const deferredHost = new PlatformHostRouter({ deferCatalogReady: true, readyTimeoutMs: 5_000 })
+    const resolveRoomSpy = vi.fn(async (_pluginId: string, _gen: number, platformId: string, op: string, args: unknown) => {
+      if (platformId === 'bilibili' && op === 'resolveRoom' && (args as { input?: string })?.input === '25') {
+        return {
+          ok: true as const,
+          value: { roomId: '21452505', canonicalRoom: 'bilibili:21452505', displayRoom: '25' },
+        }
+      }
+      return { ok: false as const, code: 'not-available', message: 'unexpected' }
+    })
+    deferredHost.bindTransport({
+      callPlatform: resolveRoomSpy,
+      openDanmakuSession: async () => ({ ok: true, value: {} }),
+      closeDanmakuSession: async () => {},
+      queryDanmakuSession: async () => ({ ok: true, value: null }),
+    })
+    let markCatalogWaiting!: () => void
+    const catalogWaiting = new Promise<void>(resolve => { markCatalogWaiting = resolve })
+    const origWhenCatalogPrepared = deferredHost.whenCatalogPrepared.bind(deferredHost)
+    vi.spyOn(deferredHost, 'whenCatalogPrepared').mockImplementation((sig, ms) => {
+      markCatalogWaiting()
+      return origWhenCatalogPrepared(sig, ms)
+    })
+    const deferredFixture = fixture({ platformHost: deferredHost })
+    try {
+      // Malformed room rejected while catalog is pending — 0 resolveRoom calls!
+      expect(await deferredFixture.call('subscribe', 'bilibili:abc', '2')).toMatchObject({
+        ok: false,
+        code: 'bad-room',
+      })
+      expect(resolveRoomSpy).not.toHaveBeenCalled()
+
+      const pendingSub = deferredFixture.call('subscribe', 'bilibili:25', '1')
+      // Deterministically wait until IPC handler enters `platformHost.whenCatalogPrepared(...)`!
+      await catalogWaiting
+      expect(resolveRoomSpy).not.toHaveBeenCalled()
+
+      deferredHost.beginPluginActivation('fy1.platform-bilibili', 1, [{
+        id: 'bilibili',
+        label: '哔哩哔哩',
+        domains: ['live.bilibili.com'],
+        capabilities: ['stream', 'danmaku'],
+      }])
+      deferredHost.registerPlatformDescriptor('fy1.platform-bilibili', 1, {
+        id: 'bilibili',
+        label: '哔哩哔哩',
+        domains: ['live.bilibili.com'],
+        mediaHosts: [],
+        socketHosts: [],
+        capabilities: ['stream', 'danmaku'],
+        methods: {
+          matchInput: false,
+          resolveRoom: true,
+          resolveStream: true,
+          danmaku: true,
+          danmakuQuery: false,
+          danmakuSend: false,
+          danmakuSendColors: false,
+          danmakuSendSetColor: false,
+          search: false,
+          roomMetadata: false,
+          following: false,
+          followingStatus: false,
+          roomFeatures: false,
+        },
+      }, false)
+      deferredHost.completePluginActivation('fy1.platform-bilibili', 1, true)
+      deferredHost.markCatalogPrepared()
+
+      expect(await pendingSub).toEqual({
+        ok: true,
+        value: { ok: true, room: 'bilibili:21452505' },
+      })
+      expect(resolveRoomSpy).toHaveBeenCalledTimes(1)
+      expect(deferredFixture.subscribe).toHaveBeenLastCalledWith('bilibili:21452505', expect.any(Object))
+
+      // Malformed room STILL rejected as `bad-room` with 0 additional plugin resolveRoom calls when plugin is ready!
+      expect(await deferredFixture.call('subscribe', 'bilibili:abc', '3')).toMatchObject({
+        ok: false,
+        code: 'bad-room',
+      })
+      expect(resolveRoomSpy).toHaveBeenCalledTimes(1)
+    } finally {
+      deferredFixture.installed.dispose()
+      deferredHost.dispose()
     }
   })
 })

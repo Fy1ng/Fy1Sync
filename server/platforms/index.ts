@@ -1,8 +1,5 @@
-/** Platform dispatch: pick a resolver from the user's input, or treat it as direct media. */
+/** Platform dispatch: delegate platform inputs to installed plugins, or resolve direct media URLs. */
 
-import { resolveBilibili, parseBilibiliRoom } from './bilibili'
-import { resolveDouyu, parseDouyuRoom } from './douyu'
-import { resolveDouyin } from './douyin'
 import {
   DASH_PATTERN,
   DASH_UNSUPPORTED_MESSAGE,
@@ -11,18 +8,21 @@ import {
   parseSourceInput,
 } from '../../src/core/mediaSources'
 import { isRtmpScheme, parseRtmpUrl } from '../../src/core/rtmpUrl'
-import { resolveHuya, parseHuyaRoom } from './huya'
-import { resolveTwitch, parseTwitchChannel } from './twitch'
-import { resolveYouTube, parseYouTubeUrl } from './youtube'
+import { parseBilibiliRoom } from './bilibiliHelpers'
+import { parseDouyuRoom } from './douyuRoom'
+import { parseHuyaRoom } from './huyaHelpers'
+import { parseTwitchChannel } from './twitchHelpers'
+import { parseYouTubeUrl } from './youtubeHelpers'
 import { failure, type PlatformKind, type ResolveResult, type ResolverDeps } from './types'
 import { mediaUrlCredentials } from '../mediaCredentials'
-import { pluginRequiredFailure, type DetectPlatformOptions, type PlatformHostRouter } from '../../electron/plugins/platformHost'
+import { pluginRequiredFailure, type DetectPlatformOptions, type PlatformHostRouter, type PlatformResolveContextOverrides } from '../../electron/plugins/platformHost'
 
 export interface ResolveStreamHostOptions {
   readonly platformHost?: PlatformHostRouter
-  readonly builtinPlatformsEnabled?: boolean
   readonly signal?: AbortSignal
   readonly ignoreFallback?: boolean
+  readonly extractionHandleId?: string
+  readonly contextOverrides?: PlatformResolveContextOverrides
 }
 
 export type { PlatformKind, QualityOption, ResolveResult, ResolvedStream, ResolverDeps, VideoCodec, YouTubeLowBitrateCodec } from './types'
@@ -75,10 +75,9 @@ export async function resolveStream(
   )
   const detectOptions = ignoreFallback ? { ignoreFallback: true } : undefined
   const platform = detectPlatform(input, explicit, platformHost, detectOptions)
-  const builtinEnabled = hostOptions?.builtinPlatformsEnabled ?? platformHost?.builtinPlatformsEnabled ?? false
 
   if (platform && platform !== 'direct') {
-    if (platformHost && (platformHost.isPluginOwned(platform) || !builtinEnabled)) {
+    if (platformHost) {
       const delegated = await platformHost.resolveStream(platform, {
         input,
         platform,
@@ -87,6 +86,7 @@ export async function resolveStream(
         ...(deps.preferHighestQuality !== undefined ? { preferHighestQuality: deps.preferHighestQuality } : {}),
         ...(deps.compactStream !== undefined ? { compactStream: deps.compactStream } : {}),
         ...(deps.hlsOnly !== undefined ? { hlsOnly: deps.hlsOnly } : {}),
+        ...(deps.youtubeAdaptive !== undefined ? { hint: { youtubeAdaptive: deps.youtubeAdaptive } } : {}),
         ...(deps.preferLowBitrateCodec !== undefined ? { preferLowBitrateCodec: deps.preferLowBitrateCodec } : {}),
         ...(deps.preferHardwareCodecs !== undefined ? { preferHardwareCodecs: deps.preferHardwareCodecs } : {}),
         ...(deps.excludeVideoCodecs?.length ? { excludeVideoCodecs: [...deps.excludeVideoCodecs] } : {}),
@@ -100,44 +100,28 @@ export async function resolveStream(
         ...(deps.lineAttempt !== undefined ? { lineAttempt: deps.lineAttempt } : {}),
         ...(deps.excludeEndpoints?.size ? { excludeEndpoints: [...deps.excludeEndpoints] } : {}),
         ...(deps.douyuRoomIdentity?.room ? { confirmedRoom: deps.douyuRoomIdentity.room } : {}),
-      }, hostOptions?.signal)
+        ...(hostOptions?.extractionHandleId ? { extractionHandleId: hostOptions.extractionHandleId } : {}),
+      }, hostOptions?.signal, hostOptions?.contextOverrides)
       if (delegated) return delegated
     }
-    if (!builtinEnabled) {
-      return pluginRequiredFailure(platform)
-    }
-    platformHost?.recordBuiltinCall(platform, 'stream')
+    return pluginRequiredFailure(platform)
   }
 
-  switch (platform) {
-    case 'youtube':
-      return resolveYouTube(input, deps)
-    case 'twitch':
-      return resolveTwitch(input, deps)
-    case 'douyu':
-      return resolveDouyu(input, deps)
-    case 'bilibili':
-      return resolveBilibili(input, deps)
-    case 'huya':
-      return resolveHuya(input, deps)
-    case 'douyin':
-      return resolveDouyin(input, deps)
-    case 'direct':
-      return resolveDirect(input, deps)
-    default: {
-      if (!explicit) {
-        const parsed = parseSourceInput(input, platformHost?.getDynamicMatchEntries(detectOptions))
-        if (!parsed.ok && (parsed.reason === 'unsupported-page' || parsed.reason === 'unsupported-scheme' || isRtmpScheme(input.trim()))) {
-          return failure('unsupported-url', parsed.message)
-        }
-      }
-      return failure(
-        'unsupported-url',
-        '无法识别该输入属于哪个平台',
-        '支持 YouTube、Twitch、斗鱼、虎牙、哔哩哔哩、抖音链接或视频直链',
-      )
+  if (platform === 'direct') {
+    return resolveDirect(input, deps)
+  }
+
+  if (!explicit) {
+    const parsed = parseSourceInput(input, platformHost?.getDynamicMatchEntries(detectOptions))
+    if (!parsed.ok && (parsed.reason === 'unsupported-page' || parsed.reason === 'unsupported-scheme' || isRtmpScheme(input.trim()))) {
+      return failure('unsupported-url', parsed.message)
     }
   }
+  return failure(
+    'unsupported-url',
+    '无法识别该输入属于哪个平台',
+    '支持 YouTube、Twitch、斗鱼、虎牙、哔哩哔哩、抖音链接或视频直链',
+  )
 }
 
 /**

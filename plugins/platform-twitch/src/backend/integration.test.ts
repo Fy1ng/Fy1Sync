@@ -130,7 +130,6 @@ function createStubAcquisition(platformHost: PlatformHostRouter) {
     proxy: { ...resolveConfig({}).proxy, hosts: ['*'] },
     dns: async () => ['93.184.216.34'],
     platformHost,
-    builtinPlatformsEnabled: false,
   })
   return { acquisition, capturedBufferInputs, capturedMediaAccess }
 }
@@ -440,12 +439,10 @@ describe('fy1.platform-twitch Real-Worker Pure-Core Integration', () => {
     const searchService = new LiveSearchService({
       images: imageStore,
       platformHost,
-      builtinPlatformsEnabled: false,
     })
     const followingService = new FollowingService({
       images: imageStore,
       platformHost,
-      builtinPlatformsEnabled: false,
     })
     const savedDir = makeTempDir('fy1-twitch-saved-')
     const savedStore = new SavedRoomsStore(savedDir, {
@@ -454,9 +451,7 @@ describe('fy1.platform-twitch Real-Worker Pure-Core Integration', () => {
     const collect = createRoomMetadataCollector({
       proxy: resolveConfig({}).proxy,
       userDataDir: savedDir,
-      resolveRoom: async () => { throw new Error('built-in resolveRoom must not run') },
       platformHost,
-      builtinPlatformsEnabled: false,
       fetchImpl: async () => new Response(PNG_BYTES, { status: 200, headers: { 'content-type': 'image/png' } }),
       resolve: async () => ['93.184.216.34'],
     })

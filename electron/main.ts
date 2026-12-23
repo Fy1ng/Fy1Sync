@@ -18,10 +18,7 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, watchFile, unwatchFile } fr
 import { readFile } from 'node:fs/promises'
 import { pathToFileURL } from 'node:url'
 import { createDouyuRoomResolver } from '../server/platforms/douyuRoom'
-import { createDesktopService, createResolverDeps } from '../server/api'
-import { resolveHuyaDanmakuRoom } from '../server/platforms/huyaDanmaku'
-import { resolveDouyinDanmakuRoom } from '../server/platforms/douyinDanmaku'
-import { createNetworkSocket } from '../server/danmaku/networkSocket'
+import { createDesktopService } from '../server/api'
 import { resolveConfig } from '../server/config'
 import { DanmakuRelay } from '../server/danmaku/relay'
 import { MediaRegistry } from '../server/mediaProxy'
@@ -70,10 +67,8 @@ import { DouyuTaskManager } from './douyuTasks'
 import { PrivateJsonStore } from './privateJsonStore'
 import { DouyuActions } from '../server/douyu/actions'
 import { DouyuMessageSender, NativeMessageSocket } from '../server/douyu/messageSender'
-import { DouyinMessageSender } from '../server/douyin/messageSender'
-import { BilibiliMessageSender } from '../server/bilibili/messageSender'
-import { createHuyaMainWiring, installMainTestHook, resolveIsolatedUserDataDir } from './huyaMainWiring'
-import type { HuyaSendFixtureScenario } from './huyaMessageFixtures'
+import { installMainTestHook, resolveIsolatedUserDataDir } from './isolatedUserData'
+import { HuyaMessageFixtures, type HuyaSendFixtureScenario } from './huyaMessageFixtures'
 import { douyinBrowserUserAgent } from '../server/douyin/httpContext'
 import { DouyinSigningStore } from './douyinSigningStore'
 import { DouyinHttpLogin } from '../server/douyin/httpLogin'
@@ -85,8 +80,6 @@ import { DouyuLotteryReader } from '../server/douyu/douyuLottery'
 import { registerPlatformRoomFeatures } from './platformRoomFeatures'
 import { bilibiliEmoteResponse } from './bilibiliEmoteRoute'
 import { GiftIconProxy } from './giftIconRoute'
-import { readBilibiliRoomIdentity } from '../server/platforms/bilibiliWeb'
-import { readHuyaOnTvPanel } from '../server/platforms/huyaOnTv'
 import type { DouyuGiftCatalog } from '../server/douyu/catalogReader'
 import type { DouyuMessageInput, DouyuRuntimeState, DouyuTaskStorage } from '../server/douyu/types'
 import { DouyuPluginBridge } from './plugins/douyuBridge'
@@ -96,7 +89,7 @@ import { PluginSocketBridge, type PluginOfflineSocketHandler } from './plugins/s
 import { PluginToolsBridge, type PluginOfflineYtDlpHandler } from './plugins/toolsBridge'
 import { OFFLINE_LAYER_PRIORITY, PluginOfflineFixtureRouter } from './plugins/offlineFixtureRouter'
 import { createSavedRoomOfflineNetHandler } from './plugins/savedRoomOfflineAdapter'
-import { PlatformHostRouter, resolveBuiltinPlatformsEnabled } from './plugins/platformHost'
+import { PlatformHostRouter } from './plugins/platformHost'
 import { PluginManager, PluginManagerError, resolveBundledPluginsDir, type PluginInstallTargetExpectation } from './plugins/pluginManager'
 import { createPluginHandlers } from './plugins/pluginHandlers'
 import { createRoomMetadataCollector } from '../server/platforms/roomMetadata'
@@ -843,52 +836,10 @@ async function start(): Promise<void> {
     youtubeRotator.startBackground(rotate => logins.rotateYoutubeCookiesInBackground(rotate))
   }
   let publishHuyaAccount: ((event: { accountEpoch: number }) => void) | undefined
-  let platformHostRef: PlatformHostRouter | undefined
-  let pluginAuthBridgeRef: PluginAuthBridge | undefined
-  const builtinPlatformsEnabled = resolveBuiltinPlatformsEnabled(process.env)
-  const isHuyaPluginAuthoritative = () => Boolean(platformHostRef?.isPluginOwned('huya') || !builtinPlatformsEnabled)
   const browserImportFixtures = !app.isPackaged && offlineE2e ? new BrowserImportFixtures() : null
   const douyinSendFixture = !app.isPackaged && offlineE2e ? new DouyinMessageFixtures() : null
   const bilibiliSendFixture = !app.isPackaged && offlineE2e ? new BilibiliMessageFixtures() : null
-  const douyinMessages = new DouyinMessageSender({ proxy, cookieHeader:url => douyinSendFixture?.enabled && !douyinSendFixture.usesStoredLogin ? douyinSendFixture.header(url) : logins.cookieHeader('douyin',url),
-    userAgent:douyinBrowserUserAgent(app.userAgentFallback),
-    isLoginBusy:() => logins.loginInProgress('douyin'),
-    signingMaterial:async (header,signal,accountUid) => {
-      if (douyinSendFixture?.enabled && !douyinSendFixture.usesStoredLogin) {
-        return douyinSendFixture.signingMaterial()
-      }
-      return logins.douyinSigningMaterial(header,signal,accountUid)
-    },
-    network:() => network.context('douyin'),
-    ...(douyinSendFixture ? { fetchImpl:douyinSendFixture.request, resolve:async () => ['93.184.216.34'] } : {}),
-  })
-  const bilibiliMessages = new BilibiliMessageSender({
-    proxy,
-    cookieHeader: url => bilibiliSendFixture?.enabled ? bilibiliSendFixture.header(url) : logins.cookieHeader('bilibili', url),
-    userAgent: douyinBrowserUserAgent(app.userAgentFallback),
-    isLoginBusy: () => logins.loginInProgress('bilibili'),
-    network: () => network.context('bilibili'),
-    ...(bilibiliSendFixture ? { fetchImpl: bilibiliSendFixture.request, resolve: async () => ['93.184.216.34'] } : {}),
-  })
-  const huyaWiring = createHuyaMainWiring({
-    packaged: app.isPackaged,
-    offlineE2e,
-    proxy,
-    cookieHeader: url => logins.cookieHeader('huya', url),
-    readCredentials: () => logins.readHuyaSendCredentials(),
-    currentCredentialRevision: () => logins.credentialRevision('huya'),
-    onAccountChange: event => {
-      pluginAuthBridgeRef?.syncExternalAccountEpoch('huya', event.accountEpoch)
-      if (!isHuyaPluginAuthoritative()) publishHuyaAccount?.(event)
-    },
-    onVerifiedNickname: (uid, nickname, credRev) => logins.updateVerifiedHuyaNickname(uid, nickname, credRev),
-    isLoginBusy: () => logins.loginInProgress('huya'),
-    network: () => network.context('huya'),
-    resolveLiveRoom: room => resolveHuyaDanmakuRoom(room, createResolverDeps(proxy, media.register).fetchText),
-    readLiveOnTvPanel: (room, signal) => readHuyaOnTvPanel(room, signal, network.context('huya')),
-  })
-  const huyaSendFixture = huyaWiring.fixture
-  const huyaMessages = huyaWiring.huyaMessages
+  const huyaSendFixture = !app.isPackaged && offlineE2e ? new HuyaMessageFixtures() : null
   const nativeFetch = globalThis.fetch
   if (offlineE2e) {
     globalThis.fetch = async (input, init) => {
@@ -1010,8 +961,8 @@ async function start(): Promise<void> {
     douyuAccounts,
     emitHostEvent: (topic, data) => pluginManager?.emitHostEvent(topic, data),
     ...(offlineFixtureRouter ? { offlineAuthHandler: offlineFixtureRouter.authHandler } : {}),
+    offlineFailClosed: app.isPackaged && offlineE2e,
   })
-  pluginAuthBridgeRef = pluginAuthBridge
   offlineFixtureRouter?.setAuthLayersChangedListener(() => {
     for (const platform of pluginAuthBridge.clearOfflineSyncCache(true)) {
       pluginToolsBridge?.invalidateAuth(platform)
@@ -1020,7 +971,7 @@ async function start(): Promise<void> {
   const notifyPluginAuthChanged = (platform: string, detail?: Record<string, unknown>) => {
     pluginToolsBridge?.invalidateAuth(platform)
     const accountEpoch = pluginAuthBridge.notifyAuthChanged(platform, detail)
-    if (platform === 'huya' && isHuyaPluginAuthoritative()) {
+    if (platform === 'huya') {
       publishHuyaAccount?.({ accountEpoch })
     }
     return accountEpoch
@@ -1028,7 +979,6 @@ async function start(): Promise<void> {
   let bilibiliLoginGeneration = 0
   const refreshBilibili = () => {
     bilibiliLoginGeneration++
-    bilibiliMessages.invalidate()
     platformRooms?.invalidateBilibili()
     relay.refreshPlatform('bilibili')
   }
@@ -1037,10 +987,9 @@ async function start(): Promise<void> {
       backend?.following.invalidate(platform)
       if (platform === 'douyu') return douyuAccounts ? douyuAccounts.loginActive() : Promise.reject(new DouyuAccountError('storage-failed'))
       if (platform === 'douyin') {
-        douyinMessages.invalidate()
         notifyPluginAuthChanged('douyin', { busy: true })
         try { return await logins.login(platform) }
-        finally { douyinMessages.invalidate(); backend?.following.invalidate('douyin'); relay.refreshPlatform('douyin'); notifyPluginAuthChanged('douyin') }
+        finally { backend?.following.invalidate('douyin'); relay.refreshPlatform('douyin'); notifyPluginAuthChanged('douyin') }
       }
       if (platform === 'bilibili') {
         refreshBilibili()
@@ -1048,9 +997,8 @@ async function start(): Promise<void> {
         try { return await logins.login(platform) } finally { refreshBilibili(); backend?.following.invalidate('bilibili'); notifyPluginAuthChanged('bilibili') }
       }
       if (platform === 'huya') {
-        huyaMessages.invalidate()
         notifyPluginAuthChanged('huya', { busy: true })
-        try { return await logins.login(platform) } finally { huyaMessages.invalidate(); backend?.following.invalidate('huya'); relay.refreshPlatform('huya'); notifyPluginAuthChanged('huya') }
+        try { return await logins.login(platform) } finally { backend?.following.invalidate('huya'); relay.refreshPlatform('huya'); notifyPluginAuthChanged('huya') }
       }
       notifyPluginAuthChanged(platform, { busy: true })
       try { return await logins.login(platform) } finally { backend?.following.invalidate(platform); notifyPluginAuthChanged(platform) }
@@ -1058,16 +1006,15 @@ async function start(): Promise<void> {
     async logout(platform: LoginPlatform) {
       backend?.following.invalidate(platform)
       if (platform === 'douyu') return douyuAccounts ? douyuAccounts.logoutActive() : Promise.reject(new DouyuAccountError('storage-failed'))
-      if (platform === 'douyin') { douyinMessages.invalidate(); notifyPluginAuthChanged('douyin', { busy: true }); try { await logins.logout(platform) } finally { douyinMessages.invalidate(); backend?.following.invalidate('douyin'); relay.refreshPlatform('douyin'); notifyPluginAuthChanged('douyin') } return }
+      if (platform === 'douyin') { notifyPluginAuthChanged('douyin', { busy: true }); try { await logins.logout(platform) } finally { backend?.following.invalidate('douyin'); relay.refreshPlatform('douyin'); notifyPluginAuthChanged('douyin') } return }
       if (platform === 'bilibili') {
         refreshBilibili()
         notifyPluginAuthChanged('bilibili', { busy: true })
         try { return await logins.logout(platform) } finally { refreshBilibili(); backend?.following.invalidate('bilibili'); notifyPluginAuthChanged('bilibili') }
       }
       if (platform === 'huya') {
-        huyaMessages.invalidate()
         notifyPluginAuthChanged('huya', { busy: true })
-        try { await logins.logout(platform) } finally { huyaMessages.invalidate(); backend?.following.invalidate('huya'); relay.refreshPlatform('huya'); notifyPluginAuthChanged('huya') }
+        try { await logins.logout(platform) } finally { backend?.following.invalidate('huya'); relay.refreshPlatform('huya'); notifyPluginAuthChanged('huya') }
         return
       }
       notifyPluginAuthChanged(platform, { busy: true })
@@ -1107,17 +1054,12 @@ async function start(): Promise<void> {
         relay.refreshPlatform('douyu')
         return { accountId }
       }
-      if (platform === 'douyin') douyinMessages.invalidate()
-      if (platform === 'bilibili') bilibiliMessages.invalidate()
-      if (platform === 'huya') huyaMessages.invalidate()
       backend?.following.invalidate(platform)
       notifyPluginAuthChanged(platform, { busy: true })
       try {
         const result = await logins.importCookies(platform, cookies, identity, signal, options?.douyinSigning, options?.cookieScope, options?.youtubeKeepalive)
         return result.signingReady === undefined ? {} : { signingReady: result.signingReady }
       } finally {
-        if (platform === 'douyin') douyinMessages.invalidate()
-        if (platform === 'huya') huyaMessages.invalidate()
         if (platform === 'huya' || platform === 'douyin') relay.refreshPlatform(platform)
         if (platform === 'bilibili') refreshBilibili()
         backend?.following.invalidate(platform)
@@ -1154,7 +1096,7 @@ async function start(): Promise<void> {
     diagnostic: e2e ? event => { youtubeDiagnostics.push(event); if (youtubeDiagnostics.length > 100) youtubeDiagnostics.shift() } : undefined,
   })
   pluginToolsBridge = new PluginToolsBridge({
-    runYtDlp: (url, adaptive, context, options) => ytdlp.resolve(url, adaptive, context, undefined, options),
+    runYtDlp: (url, adaptive, context, options, diagnostic) => ytdlp.resolve(url, adaptive, context, diagnostic, options),
     network: platform => network.mediaContext(platform),
     authBridge: pluginAuthBridge,
     ...(offlineFixtureRouter ? { offlineYtDlpHandler: offlineFixtureRouter.ytdlpHandler } : {}),
@@ -1250,12 +1192,10 @@ async function start(): Promise<void> {
     offlineE2e,
   })
   const platformHost = new PlatformHostRouter({
-    builtinPlatformsEnabled,
     networkBridge: pluginNetworkBridge,
     toolsBridge: pluginToolsBridge,
     deferCatalogReady: !initialPluginSafeMode && Boolean(bundledPluginsDir),
   })
-  platformHostRef = platformHost
   const bufferDiagnostics: unknown[] = []
   const trackStats = () => ({ segments: 0, bytes: 0, firstSq: null as number | null, lastSq: null as number | null, gaps: 0, repeated: 0, maxHeadLag: 0 })
   const adaptiveStats = { rounds: 0, statuses: {} as Record<string, number>, httpErrors: 0, probes: 0, reconnects: 0, fallback: false,
@@ -1327,7 +1267,7 @@ async function start(): Promise<void> {
     }
     return globalThis.fetch(input, init)
   }, offlineE2e ? async () => ['8.8.8.8'] : undefined)
-  const acquisition = new Acquisition({ buffer, logins: playbackLogins, diagnostics, platformHost, builtinPlatformsEnabled,
+  const acquisition = new Acquisition({ buffer, logins: playbackLogins, diagnostics, platformHost,
     runYtDlp: (url, adaptive, context, diagnostic) => ytdlp.resolve(url, adaptive, context, diagnostic), network: platform => network.mediaContext(platform),
     mediaInput: (url, headers, context, access) => gateway.register(url, headers, context, access), proxy, resolveDouyuRoom: offlineE2e ? roomResolver.resolve : undefined,
     preferHardwareCodecs: () => {
@@ -1345,33 +1285,8 @@ async function start(): Promise<void> {
       if (platform === 'youtube' && !offlineFixtureRouter?.hasTransportLayer()) await locateTool('yt-dlp', toolSettings, process.env, toolContext)
     },
   })
-  // Offline E2E drives events through the real IPC subscriptions, without a live room.
-  const resolveHuyaRoom = huyaWiring.resolveHuyaRoom
   const bilibiliCookieHeader = (url: string) => logins.loginInProgress('bilibili') ? Promise.resolve('') : playbackLogins.cookieHeader('bilibili', url)
-  const relay = new DanmakuRelay({ platformHost, builtinPlatformsEnabled, huya: huyaWiring.relayHuyaDeps,
-    bilibili: {
-      cookieHeader: bilibiliCookieHeader,
-      createSocket: url => bilibiliSendFixture?.enabled ? bilibiliSendFixture.socket() : createNetworkSocket(url, 'bilibili', { network: network.context('bilibili') }),
-      ...(offlineE2e ? {
-        resolveRoom: async room => {
-          if (bilibiliSendFixture?.enabled) return bilibiliSendFixture.danmakuRoom(room)
-          throw new Error('默认离线测试禁止真实哔哩哔哩弹幕查询')
-        },
-      } : {}),
-    },
-    douyin: {
-      resolveRoom: async webRoom => {
-        if (douyinSendFixture?.enabled) return douyinSendFixture.room(webRoom)
-        if (offlineE2e) throw new Error('默认离线测试禁止真实抖音弹幕查询')
-        const context = network.context('douyin')
-        const deps = createResolverDeps(proxy, media.register, undefined, context)
-        return resolveDouyinDanmakuRoom(webRoom, { ...deps,
-          cookieHeader: requestUrl => logins.cookieHeader('douyin', requestUrl),
-        })
-      },
-      createSocket: (url, headers) => douyinSendFixture?.enabled ? douyinSendFixture.socket() : createNetworkSocket(url, 'douyin', { headers, network: network.context('douyin') }),
-    },
-    ...(e2e ? { createSocket: () => ({ send() {}, close() {}, addEventListener() {} }) } : {}) })
+  const relay = new DanmakuRelay({ platformHost })
   preferences.onChanged = () => backend?.streams.refreshLimits()
   let douyuLotteryFixture: { payload: unknown; catalog?: DouyuGiftCatalog } | undefined
   const douyuLotteryOpened: string[] = []
@@ -1412,15 +1327,12 @@ async function start(): Promise<void> {
   const pluginAwareRoomMetadataCollector = createRoomMetadataCollector({
     proxy,
     userDataDir,
-    resolveRoom: roomResolver.resolve,
     platformHost,
-    builtinPlatformsEnabled,
   })
   backend = createBackendRuntime({
     userDataDir, bundledLogoDir, proxy, acquisition, relay, danmaku: danmakuFeatures, accounts: douyuAccounts, tasks: douyuTasks,
     sender: douyuMessageSender, resolveRoom: roomResolver.resolve, activityPreferences, ...backendConfig,
     platformHost,
-    builtinPlatformsEnabled,
     maxExtraStreams: preferences.extraStreamLimit,
     gatewayCoordinator: douyuGatewayCoordinator, networkRuntimePath, watchEnabled: !offlineE2e,
     onboardingBootstrap,
@@ -1441,7 +1353,6 @@ async function start(): Promise<void> {
     allowPrivate: () => {
       try { return preferences.mediaOptions().allowPrivate === true } catch { return false }
     },
-    bilibiliCookieHeader,
     liveSearchRunner: offlineE2e ? async () => [] : undefined,
     followingAuth: {
       localLoginStatus: () => logins.localLoginStatus(),
@@ -1800,7 +1711,6 @@ async function start(): Promise<void> {
     insights: backend.insights,
     resolveRoom: roomResolver.resolve,
     platformHost,
-    builtinPlatformsEnabled,
     emitHostEvent: (topic, data) => pluginManager?.emitHostEvent(topic, data),
     offlineFailClosed: offlineE2e,
     ...(offlineE2e ? {
@@ -2021,7 +1931,6 @@ async function start(): Promise<void> {
     } : {}),
     safeMode: initialPluginSafeMode,
     safeModeReason: initialPluginSafeMode ? '已通过 --safe-mode 参数启动插件安全模式' : undefined,
-    builtinPlatformsEnabled,
     platformHost,
     douyuBridge: douyuPluginBridge,
     networkBridge: pluginNetworkBridge,
@@ -2214,9 +2123,9 @@ async function start(): Promise<void> {
   }
   promoteNextQueuedPluginFile()
   const service = createDesktopService({
-    dataDir: process.env.STREAM_SYNC_DATA_DIR || userDataDir, proxy, relay, resolveDouyuRoom: roomResolver.resolve, resolveHuyaRoom,
+    dataDir: process.env.STREAM_SYNC_DATA_DIR || userDataDir, proxy, relay, resolveDouyuRoom: roomResolver.resolve,
     registerMedia: (url, access, headers) => media.register(url, headers, undefined, access), acquisition, decoderPreferences: effectiveDecoderPreferences, hardwareAcceleration, networkPreferences: preferences, tools, diagnostics, douyuAccounts, douyuTasks,
-    features, douyinMessages, huyaMessages, bilibiliMessages, platformHost, builtinPlatformsEnabled,
+    features, platformHost,
   })
   session.defaultSession.setPermissionRequestHandler((contents, permission, callback, details) => {
     callback(allowsAppPermission(permission, {
@@ -2398,11 +2307,6 @@ async function start(): Promise<void> {
     },
     onMainRoomChanged: room => platformRooms?.select(room),
     platformHost,
-    resolveBilibiliRoom: async room => {
-      if (bilibiliSendFixture?.enabled) return bilibiliSendFixture.resolveRoomNumber(room)
-      if (offlineE2e) throw new Error('默认离线测试禁止真实哔哩哔哩房间查询')
-      return (await readBilibiliRoomIdentity(room)).room
-    },
     allowMethod: (id, method, args) => backend?.pip.permits(id, method, args) === true,
     allowRoom: (id, room) => backend?.pip.permitsRoom(id, room) === true,
     allowEvent: (id, event) => {
@@ -2788,7 +2692,7 @@ async function start(): Promise<void> {
     } } : {}),
     setDouyinSendFixture(scenario: DouyinSendFixtureScenario = 'accepted') {
       if (!douyinSendFixture) throw new Error('Douyin send fixture is offline-only')
-      douyinMessages.invalidate(); douyinSendFixture.enable(scenario); notifyPluginAuthChanged('douyin')
+      douyinSendFixture.enable(scenario); notifyPluginAuthChanged('douyin')
     },
     getDouyinSendFixture() {
       if (!douyinSendFixture) throw new Error('Douyin send fixture is offline-only')
@@ -2796,7 +2700,7 @@ async function start(): Promise<void> {
     },
     setBilibiliSendFixture(scenario: BilibiliSendFixtureScenario = 'accepted') {
       if (!bilibiliSendFixture) throw new Error('Bilibili send fixture is offline-only')
-      bilibiliMessages.invalidate(); bilibiliSendFixture.enable(scenario); notifyPluginAuthChanged('bilibili')
+      bilibiliSendFixture.enable(scenario); notifyPluginAuthChanged('bilibili')
     },
     getBilibiliSendFixture() {
       if (!bilibiliSendFixture) throw new Error('Bilibili send fixture is offline-only')
@@ -2805,7 +2709,7 @@ async function start(): Promise<void> {
     ...(!app.isPackaged ? {
       setHuyaSendFixture(scenario: HuyaSendFixtureScenario = 'accepted') {
         if (!huyaSendFixture) throw new Error('Huya send fixture is offline-only')
-        huyaMessages.invalidate(); huyaSendFixture.enable(scenario); notifyPluginAuthChanged('huya')
+        huyaSendFixture.enable(scenario); notifyPluginAuthChanged('huya')
       },
       getHuyaSendFixture() {
         if (!huyaSendFixture) throw new Error('Huya send fixture is offline-only')
@@ -3067,9 +2971,6 @@ async function start(): Promise<void> {
     danmakuFeatures?.dispose()
     douyuTasks?.dispose()
     douyuMessageSender?.dispose()
-    douyinMessages.dispose()
-    huyaMessages.dispose()
-    bilibiliMessages.dispose()
     douyuGatewayCoordinator.dispose()
     unwatchFile(index)
     releaseEmbeddedLoginIpc?.()

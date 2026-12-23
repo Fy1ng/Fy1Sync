@@ -11,7 +11,7 @@ import { CookieStore } from './cookies'
 import { locateYouTubePotProvider } from './toolLocator'
 import adaptiveFixture from '../server/platforms/fixtures/youtube-adaptive-live.json'
 import { prepareScriptOnlyPotPlugin } from './potPlugin'
-import { youtubeAdaptiveFormats, youtubeFormats, youtubeSeparatedHlsFormats } from '../server/platforms/youtube'
+import { youtubeAdaptiveFormats, youtubeFormats, youtubeSeparatedHlsFormats } from '../server/platforms/youtubeHelpers'
 import { DEFAULT_MEDIA_NETWORK } from '../server/mediaNetworkOptions'
 
 vi.mock('./toolLocator', async (actual) => ({ ...await actual<object>(), locateTool: vi.fn(async () => '/tools/yt-dlp.exe'), locateYouTubePotProvider: vi.fn(async () => undefined) }))

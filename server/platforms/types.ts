@@ -175,6 +175,8 @@ export type ResolverDeps = {
   directLabel?: string
   /** Internal retry constraint after adaptive playback fails, never accepted from IPC. */
   hlsOnly?: boolean
+  /** Optional hint for YouTube extractor to skip adaptive probing without demoting separated HLS tiers. */
+  youtubeAdaptive?: boolean
   /** Internal retry constraint to exclude failed YouTube format IDs during HLS fallback. */
   excludeFormatIds?: readonly string[]
   /** Internal retry constraint to omit Dolby audio request when remux/playback is incompatible. */

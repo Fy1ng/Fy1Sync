@@ -19,7 +19,7 @@ describe('Huya cannot enter Douyu-only features', () => {
   it('blocks relay messages, gifts, signals and states before features, insights or catalog requests', async () => {
     const root = mkdtempSync(join(tmpdir(), 'fy1sync-h2-'))
     const clients = new Map<string, DanmakuClientEvents>()
-    const relay = new DanmakuRelay({ builtinPlatformsEnabled: true, createClient: (platform, room, events) => {
+    const relay = new DanmakuRelay({ createClient: (platform, room, events) => {
       clients.set(`${platform}:${room}`, events)
       return { state: 'idle', connect() {}, close() {} }
     } })

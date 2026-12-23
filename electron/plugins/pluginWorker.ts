@@ -5,6 +5,7 @@
  * danmaku sessions, sockets, or in-flight RPCs.
  */
 
+import { AsyncLocalStorage } from 'node:async_hooks'
 import fs from 'node:fs'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
@@ -47,7 +48,7 @@ type MainToWorkerMessage =
   | { type: 'unload'; requestId: string; pluginId: string }
   | { type: 'invoke'; requestId: string; pluginId: string; method: string; args: unknown }
   | { type: 'host-event'; topic: string; data: unknown }
-  | { type: 'host-reply'; requestId: string; ok: boolean; value?: unknown; code?: string; message?: string; dispatched?: boolean }
+  | { type: 'host-reply'; requestId: string; ok: boolean; value?: unknown; code?: string; stage?: string; status?: number; source?: string; message?: string; dispatched?: boolean }
   | { type: 'platform-call'; requestId: string; platformId: string; operation: PlatformCallOperation; args: unknown }
   | { type: 'platform-cancel'; requestId: string }
   | { type: 'platform-danmaku-open'; requestId: string; platformId: string; sessionId: string; room: string }
@@ -103,6 +104,7 @@ if (!port) {
 const plugins = new Map<string, LoadedPlugin>()
 const platformsById = new Map<string, { pluginId: string; provider: PluginPlatformProvider }>()
 const activePlatformControllers = new Map<string, AbortController>()
+const activePlatformCallId = new AsyncLocalStorage<string>()
 
 const pendingHostCalls = new Map<string, {
   resolve: (value: unknown) => void
@@ -132,12 +134,13 @@ function post(message: unknown): void {
 
 function callHost<T = unknown>(method: string, args?: unknown): Promise<T> {
   const requestId = randomUUID()
+  const parentCallId = activePlatformCallId.getStore()
   return new Promise<T>((resolve, reject) => {
     pendingHostCalls.set(requestId, {
       resolve: value => resolve(value as T),
       reject,
     })
-    post({ type: 'host-call', requestId, method, args })
+    post({ type: 'host-call', requestId, method, args, ...(parentCallId ? { parentCallId } : {}) })
   })
 }
 
@@ -149,6 +152,7 @@ function sendStreamRpc(
     return Promise.reject(Object.assign(new Error('流式请求已取消'), { code: 'aborted' }))
   }
   const requestId = randomUUID()
+  const parentCallId = activePlatformCallId.getStore()
   return new Promise((resolve, reject) => {
     const onAbort = () => {
       pendingStreamRequests.delete(requestId)
@@ -169,7 +173,7 @@ function sendStreamRpc(
         reject(err)
       },
     })
-    post({ ...payload, requestId })
+    post({ ...payload, requestId, ...(parentCallId ? { parentCallId } : {}) })
   })
 }
 
@@ -642,59 +646,48 @@ async function handlePlatformCall(msg: Extract<MainToWorkerMessage, { type: 'pla
   const args = (msg.args && typeof msg.args === 'object' ? msg.args : {}) as Record<string, unknown>
 
   try {
-    let value: unknown
-    switch (msg.operation) {
-      case 'matchInput':
-        if (!provider.matchInput) throw Object.assign(new Error('平台未实现 matchInput'), { code: 'not-available' })
-        value = await provider.matchInput(String(args.input ?? ''))
-        break
-      case 'resolveRoom':
-        if (!provider.resolveRoom) throw Object.assign(new Error('平台未实现 resolveRoom'), { code: 'not-available' })
-        value = await provider.resolveRoom(String(args.input ?? ''), controller.signal)
-        break
-      case 'resolveStream':
-        if (!provider.resolveStream) throw Object.assign(new Error('平台未实现 resolveStream'), { code: 'not-available' })
-        value = await provider.resolveStream(args as unknown as PluginStreamResolveRequest, controller.signal)
-        break
-      case 'danmakuSend.getState':
-        if (!provider.danmakuSend?.getState) throw Object.assign(new Error('平台未实现弹幕发送状态查询'), { code: 'not-available' })
-        value = await provider.danmakuSend.getState(args as { room?: string; refresh?: boolean }, controller.signal)
-        break
-      case 'danmakuSend.send':
-        if (!provider.danmakuSend?.send) throw Object.assign(new Error('平台未实现弹幕发送'), { code: 'not-available' })
-        value = await provider.danmakuSend.send(args, controller.signal)
-        break
-      case 'danmakuSend.getColors':
-        if (!provider.danmakuSend?.getColors) throw Object.assign(new Error('平台未实现弹幕颜色查询'), { code: 'not-available' })
-        value = await provider.danmakuSend.getColors(args as { room: string }, controller.signal)
-        break
-      case 'danmakuSend.setColor':
-        if (!provider.danmakuSend?.setColor) throw Object.assign(new Error('平台未实现弹幕颜色设置'), { code: 'not-available' })
-        value = await provider.danmakuSend.setColor(args as { room: string; color: number }, controller.signal)
-        break
-      case 'search.search':
-        if (!provider.search?.search) throw Object.assign(new Error('平台未实现搜索'), { code: 'not-available' })
-        value = await provider.search.search(args as { query: string; refresh?: boolean }, controller.signal)
-        break
-      case 'roomMetadata.collect':
-        if (!provider.roomMetadata?.collect) throw Object.assign(new Error('平台未实现房间资料读取'), { code: 'not-available' })
-        value = await provider.roomMetadata.collect(args as { input: string; roomId?: string; url?: string }, controller.signal)
-        break
-      case 'following.getSourceStatus':
-        if (!provider.following?.getSourceStatus) throw Object.assign(new Error('平台未实现关注状态查询'), { code: 'not-available' })
-        value = await provider.following.getSourceStatus(controller.signal)
-        break
-      case 'following.readFollowing':
-        if (!provider.following?.readFollowing) throw Object.assign(new Error('平台未实现关注读取'), { code: 'not-available' })
-        value = await provider.following.readFollowing(args as { accountId?: string; refresh?: boolean }, controller.signal)
-        break
-      case 'roomFeatures.handle':
-        if (!provider.roomFeatures?.handle) throw Object.assign(new Error('平台未实现房间扩展能力'), { code: 'not-available' })
-        value = await provider.roomFeatures.handle(String(args.kind ?? ''), args.args, controller.signal)
-        break
-      default:
-        throw Object.assign(new Error(`未知平台操作: ${String(msg.operation)}`), { code: 'not-available' })
-    }
+    const value = await activePlatformCallId.run(msg.requestId, async () => {
+      switch (msg.operation) {
+        case 'matchInput':
+          if (!provider.matchInput) throw Object.assign(new Error('平台未实现 matchInput'), { code: 'not-available' })
+          return await provider.matchInput(String(args.input ?? ''))
+        case 'resolveRoom':
+          if (!provider.resolveRoom) throw Object.assign(new Error('平台未实现 resolveRoom'), { code: 'not-available' })
+          return await provider.resolveRoom(String(args.input ?? ''), controller.signal)
+        case 'resolveStream':
+          if (!provider.resolveStream) throw Object.assign(new Error('平台未实现 resolveStream'), { code: 'not-available' })
+          return await provider.resolveStream(args as unknown as PluginStreamResolveRequest, controller.signal)
+        case 'danmakuSend.getState':
+          if (!provider.danmakuSend?.getState) throw Object.assign(new Error('平台未实现弹幕发送状态查询'), { code: 'not-available' })
+          return await provider.danmakuSend.getState(args as { room?: string; refresh?: boolean }, controller.signal)
+        case 'danmakuSend.send':
+          if (!provider.danmakuSend?.send) throw Object.assign(new Error('平台未实现弹幕发送'), { code: 'not-available' })
+          return await provider.danmakuSend.send(args, controller.signal)
+        case 'danmakuSend.getColors':
+          if (!provider.danmakuSend?.getColors) throw Object.assign(new Error('平台未实现弹幕颜色查询'), { code: 'not-available' })
+          return await provider.danmakuSend.getColors(args as { room: string }, controller.signal)
+        case 'danmakuSend.setColor':
+          if (!provider.danmakuSend?.setColor) throw Object.assign(new Error('平台未实现弹幕颜色设置'), { code: 'not-available' })
+          return await provider.danmakuSend.setColor(args as { room: string; color: number }, controller.signal)
+        case 'search.search':
+          if (!provider.search?.search) throw Object.assign(new Error('平台未实现搜索'), { code: 'not-available' })
+          return await provider.search.search(args as { query: string; refresh?: boolean }, controller.signal)
+        case 'roomMetadata.collect':
+          if (!provider.roomMetadata?.collect) throw Object.assign(new Error('平台未实现房间资料读取'), { code: 'not-available' })
+          return await provider.roomMetadata.collect(args as { input: string; roomId?: string; url?: string }, controller.signal)
+        case 'following.getSourceStatus':
+          if (!provider.following?.getSourceStatus) throw Object.assign(new Error('平台未实现关注状态查询'), { code: 'not-available' })
+          return await provider.following.getSourceStatus(controller.signal)
+        case 'following.readFollowing':
+          if (!provider.following?.readFollowing) throw Object.assign(new Error('平台未实现关注读取'), { code: 'not-available' })
+          return await provider.following.readFollowing(args as { accountId?: string; refresh?: boolean }, controller.signal)
+        case 'roomFeatures.handle':
+          if (!provider.roomFeatures?.handle) throw Object.assign(new Error('平台未实现房间扩展能力'), { code: 'not-available' })
+          return await provider.roomFeatures.handle(String(args.kind ?? ''), args.args, controller.signal)
+        default:
+          throw Object.assign(new Error(`未知平台操作: ${String(msg.operation)}`), { code: 'not-available' })
+      }
+    })
     post({ type: 'platform-reply', requestId: msg.requestId, ok: true, value })
   } catch (error) {
     const err = error as Error & { code?: string; detail?: unknown }
@@ -917,8 +910,11 @@ port.on('message', (event) => {
     if (msg.ok) {
       pending.resolve(msg.value)
     } else {
-      const err = new Error(msg.message ?? '宿主调用失败') as Error & { code?: string; dispatched?: boolean }
+      const err = new Error(msg.message ?? '宿主调用失败') as Error & { code?: string; stage?: string; status?: number; source?: string; dispatched?: boolean }
       err.code = msg.code ?? 'host-error'
+      if (msg.stage) err.stage = msg.stage
+      if (msg.status !== undefined) err.status = msg.status
+      if (msg.source) err.source = msg.source
       if (msg.dispatched !== undefined) err.dispatched = msg.dispatched
       pending.reject(err)
     }

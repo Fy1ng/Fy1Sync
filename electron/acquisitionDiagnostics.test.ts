@@ -8,6 +8,7 @@ import { Acquisition } from './acquisition'
 import { ToolError } from './toolLocator'
 import type { ToolsStatus } from './toolsService'
 import type { LoginStatus } from './cookies'
+import { createInProcessPluginHost } from './plugins/testPluginHost'
 
 const secret = 'PRIVATE_SENTINEL_Account123'
 const app: AcquisitionDiagnosticReport['app'] = { version: '0.3.0', electron: '44.9.3', node: '24.0.0', platform: 'win32', arch: 'x64', packaged: true }
@@ -119,9 +120,14 @@ describe('diagnostic service and acquisition integration', () => {
     const { diagnostics } = fixture()
     const buffer = { subscribe: vi.fn(() => () => {}), start: vi.fn(), stop: vi.fn(async () => {}) }
     const runYtDlp = vi.fn<ConstructorParameters<typeof Acquisition>[0]['runYtDlp']>()
-    const acquisition = new Acquisition({ buffer, diagnostics, runYtDlp, proxy: resolveConfig({}).proxy,
-      builtinPlatformsEnabled: true,
-      logins: { login: vi.fn(), logout: vi.fn(), loginStatus: vi.fn(), cookieHeader: vi.fn() } })
+    const proxy = resolveConfig({}).proxy
+    const logins = { login: vi.fn(), logout: vi.fn(), loginStatus: vi.fn(), cookieHeader: vi.fn() }
+    const host = createInProcessPluginHost({ proxy, runYtDlp, logins, dns: async () => ['8.8.8.8'] })
+    const acquisition = new Acquisition({ buffer, diagnostics, runYtDlp, proxy,
+      platformHost: host.platformHost,
+      logins })
+    const origDispose = acquisition.dispose.bind(acquisition)
+    acquisition.dispose = () => { origDispose(); host.dispose() }
     const service = createDesktopService({ dataDir: '.', proxy: resolveConfig({}).proxy, acquisition, diagnostics, registerMedia: () => '' })
     return { diagnostics, acquisition, service, buffer, runYtDlp }
   }

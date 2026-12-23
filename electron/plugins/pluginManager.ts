@@ -289,6 +289,7 @@ export interface PluginManagerOptions {
   coreBootContext?: CoreBootContext
   safeMode?: boolean
   safeModeReason?: string
+  /** Legacy transitional option retained as no-op after built-in platforms were retired. */
   builtinPlatformsEnabled?: boolean
   platformHost?: PlatformHostRouter
   douyuBridge?: DouyuPluginBridge
@@ -364,7 +365,6 @@ export class PluginManager {
     this.stagingRoot = path.join(this.pluginsRoot, 'staging')
     this.dataRoot = path.join(this.pluginsRoot, 'data')
     this.platformHost = options.platformHost ?? new PlatformHostRouter({
-      builtinPlatformsEnabled: options.builtinPlatformsEnabled,
       networkBridge: options.networkBridge,
       toolsBridge: options.toolsBridge,
     })
@@ -2710,7 +2710,8 @@ export class PluginManager {
         return
       }
       if (msg.type === 'host-stream-open' && typeof msg.requestId === 'string' && msg.input && typeof msg.input === 'object') {
-        void this.handleHostStreamOpen(instance, msg.requestId, msg.input as PluginNetStreamRequest)
+        const parentCallId = typeof msg.parentCallId === 'string' ? msg.parentCallId : undefined
+        void this.handleHostStreamOpen(instance, msg.requestId, msg.input as PluginNetStreamRequest, parentCallId)
         return
       }
       if (msg.type === 'host-stream-open-abort' && typeof msg.requestId === 'string') {
@@ -2756,7 +2757,8 @@ export class PluginManager {
         return
       }
       if (msg.type === 'host-call' && typeof msg.requestId === 'string' && typeof msg.method === 'string') {
-        void this.handleWorkerHostCall(instance, msg.requestId, msg.method, msg.args)
+        const parentCallId = typeof msg.parentCallId === 'string' ? msg.parentCallId : undefined
+        void this.handleWorkerHostCall(instance, msg.requestId, msg.method, msg.args, parentCallId)
       }
     })
 
@@ -2979,15 +2981,26 @@ export class PluginManager {
       return Promise.resolve({ ok: false, code: 'plugin-host-unavailable', message: '平台插件进程已重启或未运行' })
     }
     const requestId = randomUUID()
+    const netOverride = this.options.networkBridge?.getCurrentContextOverride()
+    const toolsOverride = this.options.toolsBridge?.getCurrentContextOverride()
+    if (netOverride) {
+      this.options.networkBridge!.bindCallContext(instance.ownerKey, requestId, netOverride)
+    }
+    if (toolsOverride) {
+      this.options.toolsBridge!.bindCallContext(instance.ownerKey, requestId, toolsOverride)
+    }
     return new Promise((resolve) => {
+      const cleanup = () => {
+        signal?.removeEventListener('abort', onAbort)
+        if (netOverride) this.options.networkBridge?.unbindCallContext(instance.ownerKey, requestId)
+        if (toolsOverride) this.options.toolsBridge?.unbindCallContext(instance.ownerKey, requestId)
+      }
       const onAbort = () => {
         if (!instance.pendingPlatformCalls.delete(requestId)) return
         clearTimeout(timer)
+        cleanup()
         try { instance.child.postMessage({ type: 'platform-cancel', requestId }) } catch { /* Ignore exit race. */ }
         resolve({ ok: false, code: 'cancelled', message: '操作已取消' })
-      }
-      const cleanup = () => {
-        signal?.removeEventListener('abort', onAbort)
       }
       const timer = setTimeout(() => {
         if (!instance.pendingPlatformCalls.delete(requestId)) return
@@ -3073,13 +3086,14 @@ export class PluginManager {
     instance: PluginWorkerInstance,
     requestId: string,
     input: PluginNetStreamRequest,
+    parentCallId?: string,
   ): Promise<void> {
     if (!this.options.networkBridge) {
       this.postToInstance(instance, { type: 'host-stream-chunk', requestId, ok: false, code: 'not-available', message: '网络流桥接不可用' })
       return
     }
     try {
-      const opened = await this.options.networkBridge.openStream(instance.ownerKey, input, requestId)
+      const opened = await this.options.networkBridge.openStream(instance.ownerKey, input, requestId, parentCallId)
       if (this.workers.get(instance.pluginId) !== instance || instance.exited) {
         void this.options.networkBridge.closeStream(instance.ownerKey, opened.streamId)
         return
@@ -3175,6 +3189,7 @@ export class PluginManager {
     requestId: string,
     method: string,
     rawArgs: unknown,
+    parentCallId?: string,
   ): Promise<void> {
     const reply = (payload: Record<string, unknown>) => {
       if (this.workers.get(instance.pluginId) !== instance || instance.exited) return
@@ -3203,7 +3218,7 @@ export class PluginManager {
       switch (method) {
         case 'net.request': {
           if (netBridge) {
-            const value = await netBridge.request(ownerKey, generation, args as unknown as PluginNetRequest)
+            const value = await netBridge.request(ownerKey, generation, args as unknown as PluginNetRequest, parentCallId)
             reply({ ok: true, value })
             return
           }
@@ -3280,7 +3295,7 @@ export class PluginManager {
         case 'tools.runYtDlp': {
           if (!toolsBridge || !args.input || typeof args.input !== 'object') throw new Error('yt-dlp 工具桥接不可用')
           const reqId = typeof args.requestId === 'string' ? args.requestId : undefined
-          const value = await toolsBridge.runYtDlp(pluginId, generation, args.input as PluginYtDlpRunRequest, reqId)
+          const value = await toolsBridge.runYtDlp(pluginId, generation, args.input as PluginYtDlpRunRequest, reqId, parentCallId)
           reply({ ok: true, value })
           return
         }
@@ -3370,14 +3385,36 @@ export class PluginManager {
           reply({ ok: false, code: 'unknown-host-method', message: `未知宿主接口: ${method}` })
       }
     } catch (error) {
-      const err = error as Error & { code?: string; dispatched?: boolean; failure?: { code?: string } }
-      const errorCode = typeof err?.code === 'string'
-        ? err.code
-        : (typeof err?.failure?.code === 'string' ? err.failure.code : 'host-error')
+      const err = error as Error & {
+        code?: string
+        reason?: string
+        stage?: string
+        status?: number
+        source?: string
+        dispatched?: boolean
+        failure?: { code?: string; stage?: string; status?: number; source?: string }
+      }
+      const errorCode = typeof err?.failure?.code === 'string'
+        ? err.failure.code
+        : (typeof err?.code === 'string'
+          ? err.code
+          : (typeof err?.reason === 'string' ? err.reason : 'host-error'))
+      const errorStage = typeof err?.failure?.stage === 'string'
+        ? err.failure.stage
+        : (typeof err?.stage === 'string' ? err.stage : undefined)
+      const errorStatus = typeof err?.failure?.status === 'number'
+        ? err.failure.status
+        : (typeof err?.status === 'number' ? err.status : undefined)
+      const errorSource = typeof err?.failure?.source === 'string'
+        ? err.failure.source
+        : (typeof err?.source === 'string' ? err.source : undefined)
       reply({
         ok: false,
         code: errorCode,
         message: error instanceof Error ? error.message : String(error),
+        ...(errorStage ? { stage: errorStage } : {}),
+        ...(errorStatus !== undefined ? { status: errorStatus } : {}),
+        ...(errorSource ? { source: errorSource } : {}),
         ...(err?.dispatched !== undefined ? { dispatched: err.dispatched } : {}),
       })
     }

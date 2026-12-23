@@ -15,6 +15,7 @@ import adaptiveFixture from '../server/platforms/fixtures/youtube-adaptive-live.
 import { DEFAULT_MEDIA_NETWORK } from '../server/mediaNetworkOptions'
 import { StreamFailureError } from '../server/networkFailure'
 import type { LoginPlatform, LoginStatus } from './login'
+import { createInProcessPluginHost } from './plugins/testPluginHost'
 
 vi.mock('node:dns/promises', () => ({ lookup: vi.fn(async () => [{ address: '8.8.8.8', family: 4 }]) }))
 
@@ -52,8 +53,37 @@ function harness(overrides: Partial<ConstructorParameters<typeof Acquisition>[0]
     { format_id: '301', protocol: 'm3u8_native', height: 1080, fps: 60, vcodec: 'avc1.64002a', acodec: 'mp4a.40.2', url: 'https://media.googlevideo.com/live.m3u8?signature=PRIVATE' },
     { format_id: '300', protocol: 'm3u8_native', height: 720, fps: 60, vcodec: 'avc1.64002a', acodec: 'mp4a.40.2', url: 'https://media.googlevideo.com/low.m3u8' },
   ] }))
-  const proxy = { ...resolveConfig({}).proxy, hosts: ['*'] }
-  const acquisition = new Acquisition({ buffer, logins, runYtDlp, proxy, dns: async () => ['8.8.8.8'], builtinPlatformsEnabled: true, ...overrides })
+  const proxy = overrides.proxy ?? { ...resolveConfig({}).proxy, hosts: ['*'] }
+  const effectiveDns = overrides.dns ?? (async () => ['8.8.8.8'])
+  const effectiveLogins = overrides.logins ?? logins
+  const effectiveRunYtDlp = overrides.runYtDlp ?? runYtDlp
+  const inProcessHost = overrides.platformHost
+    ? null
+    : createInProcessPluginHost({
+        proxy,
+        fetchImpl: overrides.fetchImpl,
+        dns: effectiveDns,
+        runYtDlp: effectiveRunYtDlp,
+        logins: effectiveLogins,
+        resolveDouyuRoom: overrides.resolveDouyuRoom,
+        network: overrides.network,
+      })
+  const acquisition = new Acquisition({
+    buffer,
+    logins,
+    runYtDlp,
+    proxy,
+    dns: effectiveDns,
+    platformHost: inProcessHost?.platformHost,
+    ...overrides,
+  })
+  if (inProcessHost) {
+    const origDispose = acquisition.dispose.bind(acquisition)
+    acquisition.dispose = () => {
+      origDispose()
+      inProcessHost.dispose()
+    }
+  }
   return { acquisition, buffer, logins, inputs, runYtDlp, proxy, emit, listeners,
     reconnect: async (hlsOnly?: boolean, options?: BufferResolveOptions) => resolver!(hlsOnly, options) }
 }
@@ -712,7 +742,7 @@ describe('main acquisition boundary', () => {
   it('keeps the previous producer reconnectable when a replacement fails resolution', async () => {
     const h = harness()
     await h.acquisition.resolve('https://www.youtube.com/watch?v=abcdefghijk', 'youtube', 'official')
-    h.runYtDlp.mockRejectedValueOnce(new Error('upstream failed'))
+    h.runYtDlp.mockRejectedValueOnce(new Error('upstream failed')).mockRejectedValueOnce(new Error('upstream failed'))
     expect((await h.acquisition.resolve('https://www.youtube.com/watch?v=klmnopqrstu', 'youtube', 'official')).ok).toBe(false)
     expect((await h.reconnect()).url).toContain('/live.m3u8')
   })
@@ -3212,6 +3242,7 @@ describe('domestic acquisition credential boundaries', () => {
     let finish!: (value: string) => void
     h.logins.cookieHeader.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
     const pending = h.acquisition.resolve('123456', platform, 'official', platform === 'bilibili' ? '150' : undefined)
+    await vi.waitFor(() => expect(finish).toBeTypeOf('function'))
     expect(fetchImpl).not.toHaveBeenCalled()
     finish('')
     expect((await pending).ok).toBe(true)
@@ -3325,7 +3356,7 @@ describe('confirmed Douyu selection pin', () => {
     const play = requests.filter(request => request.url.includes('getH5PlayV1'))
     expect(play).toHaveLength(3)
     expect(play.every(request => request.url.endsWith('/6979222'))).toBe(true)
-    const { buildDouyuAuth } = await import('../server/platforms/douyu')
+    const { buildDouyuAuth } = await import('../plugins/platform-douyu/src/backend/streamResolver')
     for (const request of play) {
       const body = new URLSearchParams(String(request.init?.body))
       expect(body.get('auth')).toBe(buildDouyuAuth('6979222', Number(body.get('tt')), seed))
@@ -3907,14 +3938,19 @@ describe('audit regressions: signal isolation, release hygiene, YouTube fallback
         ],
       }
     })
+    const acqLogins = { cookieHeader: vi.fn(async () => ''), login: vi.fn(), logout: vi.fn(), loginStatus: vi.fn() }
+    const acqProxy = { ...resolveConfig({}).proxy, hosts: ['*'] }
+    const acqDns = async () => ['8.8.8.8']
+    const acqNetwork = () => ({ route: async () => ({ kind: 'direct' as const }), media: { ...DEFAULT_MEDIA_NETWORK, routing: 'direct' as const, fallbackDirect: false, startupTimeoutMs: 0, reconnectAttempts: 1 } })
+    const acqHost = createInProcessPluginHost({ proxy: acqProxy, dns: acqDns, runYtDlp, logins: acqLogins, network: acqNetwork })
     const acq = new Acquisition({
       buffer,
       runYtDlp,
-      logins: { cookieHeader: vi.fn(async () => ''), login: vi.fn(), logout: vi.fn(), loginStatus: vi.fn() },
-      proxy: { ...resolveConfig({}).proxy, hosts: ['*'] },
-      dns: async () => ['8.8.8.8'],
-      builtinPlatformsEnabled: true,
-      network: () => ({ route: async () => ({ kind: 'direct' }), media: { ...DEFAULT_MEDIA_NETWORK, routing: 'direct', fallbackDirect: false, startupTimeoutMs: 0, reconnectAttempts: 1 } }),
+      logins: acqLogins,
+      proxy: acqProxy,
+      dns: acqDns,
+      platformHost: acqHost.platformHost,
+      network: acqNetwork,
     })
     const states: BufferState[] = []
     const unsub = acq.subscribe(state => states.push(state))
@@ -3955,6 +3991,7 @@ describe('audit regressions: signal isolation, release hygiene, YouTube fallback
     } finally {
       unsub()
       acq.dispose()
+      acqHost.dispose()
       await buffer.dispose()
       await rm(dir, { recursive: true, force: true })
     }
@@ -4060,18 +4097,24 @@ describe('audit regressions: signal isolation, release hygiene, YouTube fallback
       spawn: vi.fn() as never,
       killTree: async () => {},
     })
+    const deadlockRunYtDlp = vi.fn(async () => ({
+      is_live: true, id: 'abcdefghijk', live_status: 'is_live',
+      formats: [{ format_id: '301', protocol: 'm3u8_native', height: 1080, fps: 60, vcodec: 'avc1.64002a', acodec: 'mp4a.40.2', url: 'https://media.googlevideo.com/1080.m3u8' }],
+    }))
+    const deadlockLogins = { cookieHeader: vi.fn(async () => ''), login: vi.fn(), logout: vi.fn(), loginStatus: vi.fn() }
+    const deadlockProxy = { ...resolveConfig({}).proxy, hosts: ['*'] }
+    const deadlockDns = async () => ['8.8.8.8']
+    const deadlockNetwork = () => ({ route: async () => ({ kind: 'direct' as const }), media: { ...DEFAULT_MEDIA_NETWORK, startupTimeoutMs: 0 } })
+    const deadlockHost = createInProcessPluginHost({ proxy: deadlockProxy, dns: deadlockDns, runYtDlp: deadlockRunYtDlp, logins: deadlockLogins, network: deadlockNetwork })
     const acqDeadlock = new Acquisition({
       buffer: realBuffer,
-      runYtDlp: vi.fn(async () => ({
-        is_live: true, id: 'abcdefghijk', live_status: 'is_live',
-        formats: [{ format_id: '301', protocol: 'm3u8_native', height: 1080, fps: 60, vcodec: 'avc1.64002a', acodec: 'mp4a.40.2', url: 'https://media.googlevideo.com/1080.m3u8' }],
-      })),
-      logins: { cookieHeader: vi.fn(async () => ''), login: vi.fn(), logout: vi.fn(), loginStatus: vi.fn() },
-      proxy: { ...resolveConfig({}).proxy, hosts: ['*'] },
-      dns: async () => ['8.8.8.8'],
-      builtinPlatformsEnabled: true,
+      runYtDlp: deadlockRunYtDlp,
+      logins: deadlockLogins,
+      proxy: deadlockProxy,
+      dns: deadlockDns,
+      platformHost: deadlockHost.platformHost,
       readyTimeoutMs: 0,
-      network: () => ({ route: async () => ({ kind: 'direct' }), media: { ...DEFAULT_MEDIA_NETWORK, startupTimeoutMs: 0 } }),
+      network: deadlockNetwork,
     })
     vi.useFakeTimers()
     try {
@@ -4084,6 +4127,7 @@ describe('audit regressions: signal isolation, release hygiene, YouTube fallback
       vi.useRealTimers()
       unblockMakeDir()
       acqDeadlock.dispose()
+      deadlockHost.dispose()
       await realBuffer.dispose()
       await rm(dir, { recursive: true, force: true })
     }
@@ -5362,18 +5406,25 @@ describe('audit regressions: signal isolation, release hygiene, YouTube fallback
         return { youtube: { ...empty }, twitch: { ...empty }, douyu: { ...empty }, bilibili: { ...empty }, huya: { ...empty }, douyin: { ...empty } }
       }),
     }
+    const multiRunYtDlp = vi.fn(async () => multiCodecInfo)
+    const multiProxy = { ...resolveConfig({}).proxy, hosts: ['*'] }
+    const multiDns = async () => ['8.8.8.8']
+    const multiNetwork = () => ({
+      route: async () => ({ kind: 'direct' as const }),
+      media: { ...DEFAULT_MEDIA_NETWORK, youtubePreferLowBitrate: true },
+    })
+    const multiHost = createInProcessPluginHost({ proxy: multiProxy, dns: multiDns, runYtDlp: multiRunYtDlp, logins, network: multiNetwork })
     const acquisition = new Acquisition({
       buffer: manager,
       logins,
-      runYtDlp: vi.fn(async () => multiCodecInfo),
-      proxy: { ...resolveConfig({}).proxy, hosts: ['*'] },
-      dns: async () => ['8.8.8.8'],
-      builtinPlatformsEnabled: true,
-      network: () => ({
-        route: async () => ({ kind: 'direct' as const }),
-        media: { ...DEFAULT_MEDIA_NETWORK, youtubePreferLowBitrate: true },
-      }),
+      runYtDlp: multiRunYtDlp,
+      proxy: multiProxy,
+      dns: multiDns,
+      platformHost: multiHost.platformHost,
+      network: multiNetwork,
     })
+    const origMultiDispose = acquisition.dispose.bind(acquisition)
+    acquisition.dispose = () => { origMultiDispose(); multiHost.dispose() }
     acquisition.subscribe(s => states.push(s))
     try {
       // 1. Initial AV1 adaptive run publishes segments and commits activeSlot.
@@ -5583,7 +5634,7 @@ describe('audit regressions: signal isolation, release hygiene, YouTube fallback
       hBili.acquisition.dispose()
     }
 
-    // Douyu: stable runs reset lineAttempt to 0 (regular CDN, avoiding scdn), while consecutive unstable runs rotate regular CDNs before scdn.
+    // Douyu: stable runs reset lineAttempt to 0 (regular CDN, avoiding scdn), while consecutive unstable runs rotate across regular CDNs without ever drifting onto scdn.
     const seed = { rand_str: 'seed', key: 'key', enc_time: 1, is_special: 0, enc_data: 'enc' }
     const douyuCdns = [{ name: '线路1', cdn: 'ws-h5' }, { name: '线路5', cdn: 'tct-h5' }, { name: '共享', cdn: 'scdncth5' }]
     const hDouyu = harness({
@@ -5622,7 +5673,7 @@ describe('audit regressions: signal isolation, release hygiene, YouTube fallback
       const unstable2 = await hDouyu.reconnect(false, {
         lastRun: { published: false, stable: false, publishedDurationMs: 0, observedMedia: true, reason: 'upstream-ended' },
       })
-      expect(unstable2.url).toBe('https://scdncth5.douyucdn.invalid/live/stream.flv')
+      expect(unstable2.url).toBe('https://ws-h5.douyucdn.invalid/live/stream.flv')
 
       const stableAgain = await hDouyu.reconnect(false, {
         lastRun: { published: true, stable: true, publishedDurationMs: 60_000, observedMedia: true, reason: 'upstream-ended' },
@@ -6187,5 +6238,106 @@ describe('audit regressions: signal isolation, release hygiene, YouTube fallback
     } finally {
       hMixedTs.acquisition.dispose()
     }
+  })
+
+  it('rejects stale YouTube cache reuse when plugin returns a different or missing extractionHandleId (NB1)', async () => {
+    const { createStubPlatformHost } = await import('./plugins/testPluginHost')
+    const { PluginToolsBridge } = await import('./plugins/toolsBridge')
+
+    const makeInfo = () => ({
+      is_live: true,
+      id: 'abcdefghijk',
+      live_status: 'is_live',
+      formats: [
+        { format_id: '301', protocol: 'm3u8_native', height: 1080, fps: 60, vcodec: 'avc1.64002a', acodec: 'mp4a.40.2', url: 'https://media.googlevideo.com/1080.m3u8' },
+        { format_id: '300', protocol: 'm3u8_native', height: 720, fps: 60, vcodec: 'avc1.64002a', acodec: 'mp4a.40.2', url: 'https://media.googlevideo.com/720.m3u8' },
+      ],
+    })
+
+    const runCase = async (mode: 'match' | 'different' | 'missing') => {
+      const toolsBridge = new PluginToolsBridge({
+        runYtDlp: async () => makeInfo(),
+      })
+      const initialHandle = (await toolsBridge.runYtDlp('fy1.platform-youtube', 1, {
+        url: 'https://www.youtube.com/watch?v=abcdefghijk',
+        platform: 'youtube',
+      })).handleId
+      const freshHandle = (await toolsBridge.runYtDlp('fy1.platform-youtube', 1, {
+        url: 'https://www.youtube.com/watch?v=abcdefghijk',
+        platform: 'youtube',
+      })).handleId
+      expect(freshHandle).not.toBe(initialHandle)
+
+      let totalCalls = 0
+      const resolveCalls: Array<{ quality?: string; extractionHandleId?: string }> = []
+      const platformHost = createStubPlatformHost({
+        youtube: {
+          id: 'youtube',
+          label: 'YouTube',
+          domains: ['youtube.com', 'www.youtube.com', 'youtu.be'],
+          capabilities: ['stream'],
+          async resolveStream(req) {
+            totalCalls += 1
+            resolveCalls.push({ quality: req.quality, extractionHandleId: req.extractionHandleId })
+            const isInitial = totalCalls === 1
+            const returnedHandle = isInitial
+              ? initialHandle
+              : req.extractionHandleId
+                ? (mode === 'match' ? initialHandle : mode === 'different' ? freshHandle : undefined)
+                : freshHandle
+            const q = req.quality === '300' ? '300' : '301'
+            return {
+              ok: true,
+              stream: {
+                platform: 'youtube',
+                url: q === '300' ? 'https://media.googlevideo.com/720.m3u8' : 'https://media.googlevideo.com/1080.m3u8',
+                kind: 'hls',
+                label: 'YouTube Live',
+                channel: 'abcdefghijk',
+                requiresProxy: false,
+                quality: q,
+                qualities: [
+                  { id: '301', label: '1080p60', height: 1080, fps: 60 },
+                  { id: '300', label: '720p60', height: 720, fps: 60 },
+                ],
+                ...(returnedHandle ? { extractionHandleId: returnedHandle } : {}),
+              },
+            }
+          },
+        },
+      }, { toolsBridge })
+
+      const h = harness({ platformHost })
+      try {
+        expect((await h.acquisition.resolve('https://www.youtube.com/watch?v=abcdefghijk', 'youtube', 'official', '301', false)).ok).toBe(true)
+        expect(resolveCalls).toEqual([{ quality: '301', extractionHandleId: undefined }])
+
+        resolveCalls.length = 0
+        expect((await h.acquisition.switchQuality('official', '300')).ok).toBe(true)
+        return { resolveCalls, initialHandle }
+      } finally {
+        h.acquisition.dispose()
+        platformHost.dispose()
+        toolsBridge.dispose()
+      }
+    }
+
+    // Positive control: matching extractionHandleId counts as a cache hit (single resolveStream call, no re-extraction).
+    const matched = await runCase('match')
+    expect(matched.resolveCalls).toEqual([{ quality: '300', extractionHandleId: matched.initialHandle }])
+
+    // Mismatched extractionHandleId: MUST NOT count as an old cache hit -> clears cache and performs fresh extraction!
+    const different = await runCase('different')
+    expect(different.resolveCalls).toEqual([
+      { quality: '300', extractionHandleId: different.initialHandle },
+      { quality: '300', extractionHandleId: undefined },
+    ])
+
+    // Missing extractionHandleId: MUST NOT count as an old cache hit -> clears cache and performs fresh extraction!
+    const missing = await runCase('missing')
+    expect(missing.resolveCalls).toEqual([
+      { quality: '300', extractionHandleId: missing.initialHandle },
+      { quality: '300', extractionHandleId: undefined },
+    ])
   })
 })

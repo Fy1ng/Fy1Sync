@@ -12,6 +12,7 @@ import { ProxyError } from './safeFetch'
 import { resolveConfig, type ProxyConfig } from './config'
 import { DanmakuRelay } from './danmaku/relay'
 import { MAX_PLATFORM_RESPONSE_BYTES } from './platformResponse'
+import { createInProcessPluginHost, createStubPlatformHost } from '../electron/plugins/testPluginHost'
 
 // Public platform DNS is deterministic; no test contacts DNS or an upstream service.
 vi.mock('node:dns/promises', () => ({ lookup: vi.fn(async () => [{ address: '93.184.216.34', family: 4 }]) }))
@@ -80,13 +81,31 @@ describe('desktop main-process service', () => {
   let registered: string[]
   let fetchImpl: ReturnType<typeof vi.fn<typeof fetch>>
 
-  function setup(overrides: Partial<Parameters<typeof createDesktopService>[0]> = {}) {
-    return createDesktopService({
-      dataDir, proxy, fetchImpl,
-      builtinPlatformsEnabled: true,
+  function setup(overrides: Partial<Parameters<typeof createDesktopService>[0]> & { dns?: import('./safeFetch').Resolver } = {}) {
+    const { dns, ...serviceOverrides } = overrides
+    const effectiveProxy = serviceOverrides.proxy ?? proxy
+    const effectiveFetch = serviceOverrides.fetchImpl ?? fetchImpl
+    const inProcessHost = serviceOverrides.platformHost
+      ? null
+      : createInProcessPluginHost({
+          proxy: effectiveProxy,
+          fetchImpl: effectiveFetch,
+          dns: dns ?? (async () => ['93.184.216.34']),
+        })
+    const created = createDesktopService({
+      dataDir, proxy: effectiveProxy, fetchImpl: effectiveFetch,
+      ...(inProcessHost ? { platformHost: inProcessHost.platformHost } : {}),
       registerMedia: (url) => { registered.push(url); return `app://app/media/test-${registered.length}` },
-      ...overrides,
+      ...serviceOverrides,
     })
+    if (inProcessHost) {
+      const origDispose = created.dispose.bind(created)
+      created.dispose = () => {
+        origDispose()
+        inProcessHost.dispose()
+      }
+    }
+    return created
   }
 
   beforeEach(async () => {
@@ -121,40 +140,42 @@ describe('desktop main-process service', () => {
   })
 
   it('dispatches only validated Douyin actions with a live IPC subscription guard', async () => {
-    const state = vi.fn(async () => ({ loggedIn:true, canSend:true, uid:'12345', message:'可发送' }))
-    const send = vi.fn(async () => ({ status:'accepted' as const, message:'已受理',nextAllowedAt:null }))
-    const other = setup({ douyinMessages:{ state,send } })
+    const state = vi.fn(async () => ({ loggedIn: true, canSend: true, uid: '12345', message: '可发送' }))
+    const send = vi.fn(async () => ({ status: 'accepted' as const, message: '已受理', nextAllowedAt: null }))
+    const host = createStubPlatformHost({ douyin: { danmakuSend: { getState: state, send } } })
+    const other = setup({ platformHost: host })
     try {
-      expect(await other.invoke('getDouyinSendState',undefined)).toMatchObject({ ok:true,value:{ uid:'12345' } })
-      expect(state).toHaveBeenLastCalledWith(undefined,false)
-      expect(await other.invoke('getDouyinSendState',{ refresh:true })).toMatchObject({ ok:true,value:{ uid:'12345' } })
-      expect(state).toHaveBeenLastCalledWith(undefined,true)
-      expect(await other.invoke('getDouyinSendState',{ url:'https://evil.invalid' })).toMatchObject({ code:'invalid-arguments' })
-      for (const args of [null,[],{},true,{ refresh:false },{ refresh:true,cookie:'synthetic-secret' }]) {
-        expect(await other.invoke('getDouyinSendState',args)).toMatchObject({ code:'invalid-arguments' })
+      expect(await other.invoke('getDouyinSendState', undefined)).toMatchObject({ ok: true, value: { uid: '12345' } })
+      expect(state).toHaveBeenLastCalledWith({ refresh: false }, expect.any(AbortSignal))
+      expect(await other.invoke('getDouyinSendState', { refresh: true })).toMatchObject({ ok: true, value: { uid: '12345' } })
+      expect(state).toHaveBeenLastCalledWith({ refresh: true }, expect.any(AbortSignal))
+      expect(await other.invoke('getDouyinSendState', { url: 'https://evil.invalid' })).toMatchObject({ code: 'invalid-arguments' })
+      for (const args of [null, [], {}, true, { refresh: false }, { refresh: true, cookie: 'synthetic-secret' }]) {
+        expect(await other.invoke('getDouyinSendState', args)).toMatchObject({ code: 'invalid-arguments' })
       }
-      const input = { room:'douyin:100', expectedUid:'12345', text:'测试' }
-      expect(await other.invoke('sendDouyinMessage',input)).toMatchObject({ code:'room-changed' })
-      for (const args of [{ ...input,room:'100' },{ ...input,text:'x'.repeat(51) },{ ...input,cookie:'secret' }]) {
-        expect(await other.invoke('sendDouyinMessage',args,{ isCurrent:() => true })).toMatchObject({ code:'invalid-arguments' })
+      const input = { room: 'douyin:100', expectedUid: '12345', text: '测试' }
+      expect(await other.invoke('sendDouyinMessage', input)).toMatchObject({ code: 'room-changed' })
+      for (const args of [{ ...input, room: '100' }, { ...input, text: 'x'.repeat(51) }, { ...input, cookie: 'secret' }]) {
+        expect(await other.invoke('sendDouyinMessage', args, { isCurrent: () => true })).toMatchObject({ code: 'invalid-arguments' })
       }
       expect(send).not.toHaveBeenCalled()
       const isCurrent = () => true
-      expect(await other.invoke('sendDouyinMessage',input,{ isCurrent })).toMatchObject({ ok:true,value:{ status:'accepted' } })
-      expect(send).toHaveBeenCalledExactlyOnceWith(input,undefined,isCurrent)
+      expect(await other.invoke('sendDouyinMessage', input, { isCurrent })).toMatchObject({ ok: true, value: { status: 'accepted' } })
+      expect(send).toHaveBeenCalledExactlyOnceWith(input, expect.any(AbortSignal))
       expect(fetchImpl).not.toHaveBeenCalled()
-    } finally { other.dispose() }
+    } finally { other.dispose(); host.dispose() }
   })
 
   it('dispatches only validated Huya send actions with a live IPC subscription guard and abort signal', async () => {
     const state = vi.fn(async () => ({ loggedIn: true, canSend: true, accountEpoch: 1, nextAllowedAt: null, uid: '54321', message: '可发送普通文字弹幕' }))
     const send = vi.fn(async () => ({ status: 'accepted' as const, message: '', nextAllowedAt: null, accountEpoch: 1 }))
-    const other = setup({ huyaMessages: { state, send } })
+    const host = createStubPlatformHost({ huya: { danmakuSend: { getState: state, send } } })
+    const other = setup({ platformHost: host })
     try {
       expect(await other.invoke('getHuyaSendState', undefined)).toMatchObject({ ok: true, value: { uid: '54321', accountEpoch: 1 } })
-      expect(state).toHaveBeenLastCalledWith(undefined, false)
+      expect(state).toHaveBeenLastCalledWith({ refresh: false }, expect.any(AbortSignal))
       expect(await other.invoke('getHuyaSendState', { refresh: true })).toMatchObject({ ok: true, value: { uid: '54321', accountEpoch: 1 } })
-      expect(state).toHaveBeenLastCalledWith(undefined, true)
+      expect(state).toHaveBeenLastCalledWith({ refresh: true }, expect.any(AbortSignal))
       for (const args of [null, [], {}, true, { refresh: false }, { refresh: true, cookie: 'synthetic-secret' }, { url: 'https://evil.invalid' }]) {
         expect(await other.invoke('getHuyaSendState', args)).toMatchObject({ code: 'invalid-arguments' })
       }
@@ -181,9 +202,9 @@ describe('desktop main-process service', () => {
       const controller = new AbortController()
       expect(await other.invoke('sendHuyaMessage', { ...input, text: '  测试  ' }, { isCurrent, signal: controller.signal }))
         .toMatchObject({ ok: true, value: { status: 'accepted' } })
-      expect(send).toHaveBeenCalledExactlyOnceWith(input, controller.signal, isCurrent)
+      expect(send).toHaveBeenCalledExactlyOnceWith(input, controller.signal)
       expect(fetchImpl).not.toHaveBeenCalled()
-    } finally { other.dispose() }
+    } finally { other.dispose(); host.dispose() }
   })
 
   it('accepts Huya at the resolve IPC boundary without starting a Douyu relay', async () => {
@@ -327,11 +348,94 @@ describe('desktop main-process service', () => {
       }))
     })
 
-    it('keeps resolver API targets inside the safeFetch allow list', async () => {
-      const other = setup({ proxy: { ...proxy, hosts: ['8.8.8.8'] } })
-      expect(value(await other.invoke('resolve', { input: '288016', platform: 'douyu' }))).toMatchObject({ ok: false, failure: { code: 'upstream-error' } })
+    it('keeps resolver API targets inside the safeFetch allow list and network policy boundary', async () => {
+      // 1. End-to-end through service.invoke('resolve') -> PlatformHostRouter -> PluginNetworkBridge -> safeFetch:
+      // private/loopback DNS targets MUST fail closed before any upstream fetch!
+      const privateTarget = setup({ dns: async () => ['127.0.0.1'] })
+      try {
+        expect(value(await privateTarget.invoke('resolve', { input: '288016', platform: 'douyu' })))
+          .toMatchObject({ ok: false, failure: { code: 'upstream-error' } })
+        expect(fetchImpl).not.toHaveBeenCalled()
+      } finally {
+        privateTarget.dispose()
+      }
+
+      // 2. End-to-end through service.invoke('resolve') -> PlatformHostRouter -> PluginNetworkBridge -> safeFetch:
+      // register an API-purpose plugin using automatic redirect (NOT redirect:'manual') with restricted `proxy.hosts`.
+      const { PluginNetworkBridge } = await import('../electron/plugins/networkBridge')
+      const restrictedProxy: ProxyConfig = { ...proxy, hosts: ['allowed.example'] }
+      const allowFetch = vi.fn<typeof fetch>()
+      const allowNetBridge = new PluginNetworkBridge({
+        proxy: restrictedProxy,
+        fetchImpl: allowFetch,
+        resolve: async () => ['93.184.216.34'],
+      })
+      const allowHost = createStubPlatformHost({
+        allowtest: {
+          id: 'allowtest',
+          label: 'AllowTest',
+          domains: ['entry.example'],
+          capabilities: ['stream'],
+          async resolveStream() {
+            const resp = await allowNetBridge.request('fy1.allowtest', 1, {
+              url: 'https://entry.example/resolve',
+              platform: 'allowtest',
+            })
+            const data = JSON.parse(resp.bodyText) as { url: string }
+            return {
+              ok: true,
+              stream: {
+                platform: 'allowtest',
+                url: data.url,
+                kind: 'hls',
+                label: 'AllowTest Live',
+                channel: 'room',
+                requiresProxy: false,
+              },
+            }
+          },
+        },
+      })
+      const allowService = setup({ proxy: restrictedProxy, platformHost: allowHost, fetchImpl: allowFetch })
+      try {
+        // Positive control: 302 redirect to a hostname in `proxy.hosts` (`allowed.example`) succeeds!
+        allowFetch
+          .mockResolvedValueOnce(new Response(null, { status: 302, headers: { location: 'https://allowed.example/play' } }))
+          .mockResolvedValueOnce(new Response(JSON.stringify({ url: 'https://8.8.8.8/live.m3u8' }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          }))
+        expect(value(await allowService.invoke('resolve', { input: 'https://entry.example/room', platform: 'allowtest' })))
+          .toMatchObject({ ok: true, stream: { platform: 'allowtest', label: 'AllowTest Live' } })
+        expect(allowFetch).toHaveBeenCalledTimes(2)
+        expect(String(allowFetch.mock.calls[1]?.[0])).toBe('https://allowed.example/play')
+
+        // Negative control: 302 redirect to an unlisted public hostname (`evil.example`) MUST be rejected
+        // by safeFetch's hostname allow list BEFORE a second upstream fetch is ever attempted!
+        allowFetch.mockClear()
+        allowFetch
+          .mockResolvedValueOnce(new Response(null, { status: 302, headers: { location: 'https://evil.example/steal' } }))
+          .mockResolvedValueOnce(new Response(JSON.stringify({ url: 'https://8.8.8.8/evil.m3u8' }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          }))
+        expect(value(await allowService.invoke('resolve', { input: 'https://entry.example/room', platform: 'allowtest' })))
+          .toMatchObject({ ok: false, failure: { code: 'upstream-error' } })
+        expect(allowFetch).toHaveBeenCalledOnce()
+        expect(String(allowFetch.mock.calls[0]?.[0])).toBe('https://entry.example/resolve')
+      } finally {
+        allowService.dispose()
+        allowHost.dispose()
+        allowNetBridge.dispose()
+      }
+
+      // 3. Direct API policy allowlist enforced by createResolverDeps before any upstream fetch.
+      fetchImpl.mockClear()
+      const restricted = createResolverDeps({ ...proxy, hosts: ['8.8.8.8'] }, url => url, fetchImpl)
+      await expect(restricted.fetchText('https://www.douyu.com/288016')).rejects.toMatchObject({
+        name: 'StreamFailureError',
+      })
       expect(fetchImpl).not.toHaveBeenCalled()
-      other.dispose()
     })
 
     it('blocks a resolver redirect outside the allowed hostname', async () => {
