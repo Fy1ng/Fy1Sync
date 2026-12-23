@@ -151,6 +151,69 @@
   color: var(--ash);
 }
 
+.plugin-source-tag.is-bundled {
+  color: var(--lock);
+  border-color: color-mix(in srgb, var(--lock) 45%, transparent);
+  background: color-mix(in srgb, var(--lock) 10%, var(--panel));
+}
+
+.plugin-source-tag.is-hotfix {
+  color: var(--drift);
+  border-color: color-mix(in srgb, var(--drift) 48%, transparent);
+  background: color-mix(in srgb, var(--drift) 10%, var(--panel));
+}
+
+.plugin-bundled-restore {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.plugin-bundled-restore-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.plugin-bundled-restore-head h3 {
+  margin: 0 0 2px;
+}
+
+.plugin-bundled-restore-head p {
+  margin: 0;
+  font-size: 12px;
+}
+
+.plugin-bundled-restore-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.plugin-bundled-restore-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 12px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--line);
+  background: var(--panel-2);
+}
+
+.plugin-bundled-restore-info {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 12.5px;
+}
+
 .plugin-card-desc,
 .plugin-card-meta {
   margin: 0;

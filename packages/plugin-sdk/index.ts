@@ -8,6 +8,7 @@ export const OPEN_PLUGIN_SCHEMA_VERSION = 1 as const
 export const OPEN_PLUGIN_API_VERSION = 1 as const
 
 export type PluginSourceKind = 'installed' | 'dev'
+export type PluginOriginKind = 'bundled' | 'user' | 'dev'
 export type PluginRuntimeState = 'enabled' | 'disabled' | 'error'
 export type PluginHostProcessState = 'idle' | 'starting' | 'running' | 'restarting' | 'faulted'
 export type PluginLogLevel = 'info' | 'warn' | 'error'
@@ -71,6 +72,9 @@ export interface PluginSummary {
   readonly homepage?: string
   readonly license?: string
   readonly source: PluginSourceKind
+  readonly origin?: PluginOriginKind
+  readonly bundledVersion?: string
+  readonly bundledAvailable?: boolean
   readonly sourcePath: string
   readonly enabled: boolean
   readonly status: PluginRuntimeState
@@ -151,6 +155,25 @@ export interface PluginLogEntry {
   readonly detail?: unknown
 }
 
+export interface BundledPluginSummary {
+  readonly id: string
+  readonly name: string
+  readonly version: string
+  readonly dismissed: boolean
+}
+
+export interface PluginRestoreBundledFailure {
+  readonly id: string
+  readonly message: string
+}
+
+export interface PluginRestoreBundledResult {
+  readonly snapshot: PluginRuntimeSnapshot
+  readonly restored: readonly string[]
+  readonly skipped: readonly string[]
+  readonly failed: readonly PluginRestoreBundledFailure[]
+}
+
 export interface PluginRuntimeSnapshot {
   readonly safeMode: boolean
   readonly safeModeReason?: string
@@ -160,6 +183,8 @@ export interface PluginRuntimeSnapshot {
   readonly plugins: readonly PluginSummary[]
   readonly platforms?: readonly PluginPlatformCatalogEntry[]
   readonly builtinPlatformsEnabled?: boolean
+  readonly bundledPlugins?: readonly BundledPluginSummary[]
+  readonly registryRecovered?: boolean
 }
 
 export interface PluginEventPayload {

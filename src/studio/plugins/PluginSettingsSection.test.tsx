@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { StreamSyncerBridge } from '../../../electron/contracts'
 import type { PluginLogEntry } from '../../../packages/plugin-sdk'
@@ -199,5 +199,342 @@ describe('PluginSettingsSection logs', () => {
     expect(biliBadge).toHaveClass('is-failed')
     expect(screen.getByText('进程异常（已暂停）')).toBeInTheDocument()
     expect(screen.getByRole('alert')).toHaveTextContent('插件进程连续异常已暂停（累计 3 次）')
+  })
+
+  it('renders 官方预装 and 热修复覆盖 badges, drives real plugins-state transitions on single/partial/full restore, and reports partial failures accurately', async () => {
+    let featureListener: ((event: { topic: string; data: unknown }) => void) | null = null
+    let batchMode: 'partial-fail' | 'full-ok' = 'partial-fail'
+
+    let currentSnapshot = {
+      safeMode: false,
+      hostState: 'running' as const,
+      crashCount: 0,
+      registryRecovered: true as boolean | undefined,
+      plugins: [
+        {
+          id: 'fy1.platform-bilibili',
+          name: '哔哩哔哩平台插件',
+          version: '1.0.0',
+          source: 'installed' as const,
+          origin: 'bundled' as const,
+          bundledVersion: '1.0.0',
+          bundledAvailable: true,
+          sourcePath: '/plugins/installed/fy1.platform-bilibili/1.0.0-aaaaaaaa-11111111',
+          enabled: true,
+          status: 'enabled' as const,
+          generation: 1,
+          hasBackend: true,
+          hasFrontend: false,
+          styles: [] as string[],
+          hostState: 'running' as const,
+          installedAt: 1,
+          updatedAt: 1,
+        },
+        {
+          id: 'fy1.platform-douyin',
+          name: '抖音平台插件',
+          version: '1.0.2',
+          source: 'installed' as const,
+          origin: 'user' as const,
+          bundledVersion: '1.0.0',
+          bundledAvailable: true,
+          sourcePath: '/plugins/installed/fy1.platform-douyin/1.0.2-bbbbbbbb-22222222',
+          enabled: true,
+          status: 'enabled' as const,
+          generation: 1,
+          hasBackend: true,
+          hasFrontend: false,
+          styles: [] as string[],
+          hostState: 'running' as const,
+          installedAt: 2,
+          updatedAt: 2,
+        },
+      ],
+      bundledPlugins: [
+        { id: 'fy1.platform-bilibili', name: '哔哩哔哩平台插件', version: '1.0.0', dismissed: false },
+        { id: 'fy1.platform-douyin', name: '抖音平台插件', version: '1.0.0', dismissed: false },
+        { id: 'fy1.platform-huya', name: '虎牙平台插件', version: '1.0.0', dismissed: true },
+        { id: 'fy1.platform-twitch', name: 'Twitch 平台插件', version: '1.1.0', dismissed: false },
+        { id: 'fy1.platform-youtube', name: 'YouTube 平台插件', version: '1.0.0', dismissed: true },
+      ],
+    }
+
+    const emitState = () => {
+      featureListener?.({ topic: 'plugins-state', data: currentSnapshot })
+    }
+
+    const invoke = vi.fn(async (method: string, args?: unknown) => {
+      if (method === 'getPluginsState') return { ok: true, value: currentSnapshot }
+      if (method === 'restoreBundledPlugins') {
+        const req = (args ?? {}) as { id?: string }
+        if (req.id === 'fy1.platform-huya') {
+          currentSnapshot = {
+            ...currentSnapshot,
+            // Single restore keeps registryRecovered: true!
+            registryRecovered: true,
+            plugins: [
+              ...currentSnapshot.plugins,
+              {
+                id: 'fy1.platform-huya',
+                name: '虎牙平台插件',
+                version: '1.0.0',
+                source: 'installed',
+                origin: 'bundled',
+                bundledVersion: '1.0.0',
+                bundledAvailable: true,
+                sourcePath: '/plugins/installed/fy1.platform-huya/1.0.0-cccccccc-33333333',
+                enabled: true,
+                status: 'enabled',
+                generation: 1,
+                hasBackend: true,
+                hasFrontend: false,
+                styles: [],
+                hostState: 'running',
+                installedAt: 3,
+                updatedAt: 3,
+              },
+            ],
+            bundledPlugins: currentSnapshot.bundledPlugins.map(b =>
+              b.id === 'fy1.platform-huya' ? { ...b, dismissed: false } : b,
+            ),
+          }
+          emitState()
+          return { ok: true, value: { snapshot: currentSnapshot, restored: ['fy1.platform-huya'], skipped: [], failed: [] } }
+        }
+        if (batchMode === 'partial-fail') {
+          currentSnapshot = {
+            ...currentSnapshot,
+            registryRecovered: undefined,
+            plugins: [
+              ...currentSnapshot.plugins,
+              {
+                id: 'fy1.platform-twitch',
+                name: 'Twitch 平台插件',
+                version: '1.1.0',
+                source: 'installed',
+                origin: 'bundled',
+                bundledVersion: '1.1.0',
+                bundledAvailable: true,
+                sourcePath: '/plugins/installed/fy1.platform-twitch/1.1.0-dddddddd-44444444',
+                enabled: true,
+                status: 'enabled',
+                generation: 1,
+                hasBackend: true,
+                hasFrontend: false,
+                styles: [],
+                hostState: 'running',
+                installedAt: 4,
+                updatedAt: 4,
+              },
+            ],
+            bundledPlugins: currentSnapshot.bundledPlugins.map(b =>
+              b.id === 'fy1.platform-twitch' ? { ...b, dismissed: false } : b,
+            ),
+          }
+          emitState()
+          return {
+            ok: true,
+            value: {
+              snapshot: currentSnapshot,
+              restored: ['fy1.platform-twitch'],
+              skipped: ['fy1.platform-bilibili', 'fy1.platform-douyin', 'fy1.platform-huya'],
+              failed: [{ id: 'fy1.platform-youtube', message: '预装插件包 SHA-256 校验失败: platform-youtube.fy' }],
+            },
+          }
+        }
+        currentSnapshot = {
+          ...currentSnapshot,
+          registryRecovered: undefined,
+          plugins: [
+            ...currentSnapshot.plugins,
+            {
+              id: 'fy1.platform-youtube',
+              name: 'YouTube 平台插件',
+              version: '1.0.0',
+              source: 'installed',
+              origin: 'bundled',
+              bundledVersion: '1.0.0',
+              bundledAvailable: true,
+              sourcePath: '/plugins/installed/fy1.platform-youtube/1.0.0-eeeeeeee-55555555',
+              enabled: true,
+              status: 'enabled',
+              generation: 1,
+              hasBackend: true,
+              hasFrontend: false,
+              styles: [],
+              hostState: 'running',
+              installedAt: 5,
+              updatedAt: 5,
+            },
+          ],
+          bundledPlugins: currentSnapshot.bundledPlugins.map(b => ({ ...b, dismissed: false })),
+        }
+        emitState()
+        return {
+          ok: true,
+          value: {
+            snapshot: currentSnapshot,
+            restored: ['fy1.platform-youtube'],
+            skipped: ['fy1.platform-bilibili', 'fy1.platform-douyin', 'fy1.platform-huya', 'fy1.platform-twitch'],
+            failed: [],
+          },
+        }
+      }
+      if (method === 'getPluginLogs') return { ok: true, value: [] }
+      return { ok: true, value: args ?? {} }
+    })
+    vi.stubGlobal('streamSyncer', {
+      invoke: invoke as unknown as StreamSyncerBridge['invoke'],
+      subscribeDanmaku: () => () => {},
+      subscribeDouyuAccounts: () => () => {},
+      subscribeDouyuTasks: () => () => {},
+      subscribeFeatures: (listener) => {
+        featureListener = listener
+        return () => { featureListener = null }
+      },
+    } satisfies StreamSyncerBridge)
+
+    const session = new Session({ createSampler: () => null })
+    sessions.push(session)
+
+    await act(async () => {
+      pluginHost.start()
+      await pluginHost.whenReady(500)
+    })
+
+    render(
+      <SessionProvider session={session}>
+        <PluginSettingsSection />
+      </SessionProvider>,
+    )
+
+    const installedSection = screen.getByRole('region', { name: '已安装插件' })
+    expect(within(installedSection).getAllByText('官方预装')).toHaveLength(1)
+    expect(within(installedSection).getByText('热修复覆盖')).toBeInTheDocument()
+    expect(screen.getByText('插件注册表已从异常备份恢复')).toBeInTheDocument()
+
+    const restoreSection = screen.getByRole('region', { name: '可恢复的预装插件' })
+    expect(restoreSection).toHaveTextContent('虎牙平台插件')
+    expect(restoreSection).toHaveTextContent('Twitch 平台插件')
+    expect(restoreSection).toHaveTextContent('YouTube 平台插件')
+    expect(within(installedSection).queryByText('虎牙平台插件')).toBeNull()
+
+    // 1. Single-plugin restore moves Huya into Installed with 官方预装 badge, while keeping recovery banner & remaining restorable items!
+    const huyaRow = within(restoreSection).getByText('虎牙平台插件').closest('li')!
+    fireEvent.click(within(huyaRow).getByRole('button', { name: '恢复' }))
+    await waitFor(() => {
+      expect(invoke).toHaveBeenCalledWith('restoreBundledPlugins', { id: 'fy1.platform-huya' })
+      expect(within(installedSection).getByText('虎牙平台插件')).toBeInTheDocument()
+      expect(screen.getByText('已恢复预装插件「虎牙平台插件」')).toBeInTheDocument()
+      expect(within(restoreSection).getByRole('button', { name: '恢复全部预装插件' })).not.toBeDisabled()
+    })
+    expect(within(installedSection).getAllByText('官方预装')).toHaveLength(2)
+    expect(within(restoreSection).queryByText('虎牙平台插件')).toBeNull()
+    expect(screen.getByText('插件注册表已从异常备份恢复')).toBeInTheDocument()
+
+    // 2. Batch restore with partial failure adds Twitch to Installed, keeps YouTube restorable, and renders explicit partial failure error!
+    fireEvent.click(within(restoreSection).getByRole('button', { name: '恢复全部预装插件' }))
+    await waitFor(() => {
+      expect(invoke).toHaveBeenCalledWith('restoreBundledPlugins', undefined)
+      expect(within(installedSection).getByText('Twitch 平台插件')).toBeInTheDocument()
+      expect(screen.getByRole('alert')).toHaveTextContent('部分预装插件恢复失败')
+      expect(within(restoreSection).getByRole('button', { name: '恢复全部预装插件' })).not.toBeDisabled()
+    })
+    expect(screen.getByRole('alert')).toHaveTextContent('fy1.platform-youtube')
+    expect(within(restoreSection).getByText('YouTube 平台插件')).toBeInTheDocument()
+    expect(screen.queryByText('插件注册表已从异常备份恢复')).toBeNull()
+
+    // 3. Final batch restore succeeds for YouTube -> removes 可恢复的预装插件 section completely!
+    batchMode = 'full-ok'
+    fireEvent.click(within(restoreSection).getByRole('button', { name: '恢复全部预装插件' }))
+    await waitFor(() => {
+      expect(within(installedSection).getByText('YouTube 平台插件')).toBeInTheDocument()
+      expect(screen.queryByRole('region', { name: '可恢复的预装插件' })).toBeNull()
+    })
+    expect(screen.getByText('已恢复 1 个预装插件')).toBeInTheDocument()
+    expect(within(installedSection).getAllByText('官方预装')).toHaveLength(4)
+  })
+
+  it('always renders unlock action in recovery banner even when all bundled plugins were restored one by one and restorable list is empty', async () => {
+    let featureListener: ((event: { topic: string; data: unknown }) => void) | null = null
+    let currentSnapshot = {
+      safeMode: false,
+      hostState: 'running' as const,
+      crashCount: 0,
+      registryRecovered: true as boolean | undefined,
+      plugins: [
+        {
+          id: 'fy1.platform-bilibili',
+          name: '哔哩哔哩平台插件',
+          version: '1.0.0',
+          source: 'installed' as const,
+          origin: 'bundled' as const,
+          bundledVersion: '1.0.0',
+          bundledAvailable: true,
+          sourcePath: '/plugins/installed/fy1.platform-bilibili/1.0.0-aaaaaaaa-11111111',
+          enabled: true,
+          status: 'enabled' as const,
+          generation: 1,
+          hasBackend: true,
+          hasFrontend: false,
+          styles: [] as string[],
+          hostState: 'running' as const,
+          installedAt: 1,
+          updatedAt: 1,
+        },
+      ],
+      bundledPlugins: [
+        { id: 'fy1.platform-bilibili', name: '哔哩哔哩平台插件', version: '1.0.0', dismissed: false },
+      ],
+    }
+
+    const invoke = vi.fn(async (method: string) => {
+      if (method === 'getPluginsState') return { ok: true, value: currentSnapshot }
+      if (method === 'restoreBundledPlugins') {
+        currentSnapshot = { ...currentSnapshot, registryRecovered: undefined }
+        featureListener?.({ topic: 'plugins-state', data: currentSnapshot })
+        return {
+          ok: true,
+          value: { snapshot: currentSnapshot, restored: [], skipped: ['fy1.platform-bilibili'], failed: [] },
+        }
+      }
+      return { ok: true, value: [] }
+    })
+    vi.stubGlobal('streamSyncer', {
+      invoke: invoke as unknown as StreamSyncerBridge['invoke'],
+      subscribeDanmaku: () => () => {},
+      subscribeDouyuAccounts: () => () => {},
+      subscribeDouyuTasks: () => () => {},
+      subscribeFeatures: (listener) => {
+        featureListener = listener
+        return () => { featureListener = null }
+      },
+    } satisfies StreamSyncerBridge)
+
+    const session = new Session({ createSampler: () => null })
+    sessions.push(session)
+
+    await act(async () => {
+      pluginHost.start()
+      await pluginHost.whenReady(500)
+    })
+
+    render(
+      <SessionProvider session={session}>
+        <PluginSettingsSection />
+      </SessionProvider>,
+    )
+
+    // Restorable list is empty, yet recovery banner STILL shows the unlock button!
+    expect(screen.queryByRole('region', { name: '可恢复的预装插件' })).toBeNull()
+    expect(screen.getByText('插件注册表已从异常备份恢复')).toBeInTheDocument()
+    const unlockBtn = screen.getByRole('button', { name: '解除恢复锁定' })
+    fireEvent.click(unlockBtn)
+
+    await waitFor(() => {
+      expect(invoke).toHaveBeenCalledWith('restoreBundledPlugins', undefined)
+      expect(screen.queryByText('插件注册表已从异常备份恢复')).toBeNull()
+    })
+    expect(screen.getByText('已解除恢复锁定，所有预装插件均已就绪')).toBeInTheDocument()
   })
 })

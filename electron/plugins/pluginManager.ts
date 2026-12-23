@@ -4,8 +4,10 @@ import { createHash, randomUUID } from 'node:crypto'
 import type { UtilityProcess } from 'electron'
 import { PrivateJsonStore } from '../privateJsonStore'
 import {
+  comparePluginSemver,
   mimeTypeForPluginAsset,
   parsePluginManifest,
+  parsePluginSemver,
   PluginManifestError,
   resolveInsidePluginRoot,
 } from './manifest'
@@ -22,6 +24,7 @@ import {
   type PluginPlatformDescriptor,
 } from './platformHost'
 import type {
+  BundledPluginSummary,
   DouyuGiftPriceItem,
   DouyuWriteLeaseContext,
   PluginCallResult,
@@ -34,7 +37,10 @@ import type {
   PluginNetSocketAuthGuard,
   PluginNetSocketRequest,
   PluginNetStreamRequest,
+  PluginOriginKind,
   PluginPackagePreview,
+  PluginRestoreBundledFailure,
+  PluginRestoreBundledResult,
   PluginRuntimeSnapshot,
   PluginRuntimeState,
   PluginSourceKind,
@@ -61,6 +67,59 @@ export interface PluginInstallTargetExpectation {
 }
 
 const MAX_PACKAGE_ARCHIVE_BYTES = 32 * 1024 * 1024
+const BUNDLED_SLUG_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/
+const BUNDLED_PLUGIN_ID_RE = /^[a-z0-9][a-z0-9._-]{1,63}$/
+const BUNDLED_FILE_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.fy$/
+const BUNDLED_SHA256_RE = /^[a-f0-9]{64}$/
+const WINDOWS_RESERVED_BASENAME_RE = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)/i
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/
+export const FORBIDDEN_BUNDLED_PLUGIN_IDS: ReadonlySet<string> = new Set(['fy1.douyu-ex-pilot'])
+
+function normalizeRelPosix(relPath: string): string {
+  return relPath.replace(/\\/g, '/').replace(/\/+$/, '')
+}
+
+function normalizeComparableFsPath(absPath: string): string {
+  const resolved = path.resolve(absPath)
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved
+}
+
+function isStrictSubPath(parentAbs: string, candidateAbs: string): boolean {
+  const parentNorm = normalizeComparableFsPath(parentAbs)
+  const candNorm = normalizeComparableFsPath(candidateAbs)
+  if (parentNorm === candNorm) return false
+  const prefix = parentNorm.endsWith(path.sep) ? parentNorm : `${parentNorm}${path.sep}`
+  return candNorm.startsWith(prefix)
+}
+
+function makeVersionedInstallRelPath(pluginId: string, version: string, sha256: string): string {
+  const safeVersion = version.replace(/[^0-9A-Za-z._-]/g, '_').replace(/[. ]+$/, '') || '0.0.0'
+  const sha8 = sha256.slice(0, 8).toLowerCase()
+  const nonce8 = randomUUID().replace(/-/g, '').slice(0, 8)
+  return `${pluginId}/${safeVersion}-${sha8}-${nonce8}`
+}
+
+function derivePluginOrigin(record: Pick<InstalledPluginRecord, 'source' | 'origin'>): PluginOriginKind {
+  if (record.origin === 'bundled' || record.origin === 'user' || record.origin === 'dev') {
+    return record.origin
+  }
+  return record.source === 'dev' ? 'dev' : 'user'
+}
+
+export function resolveBundledPluginsDir(options: {
+  readonly env: NodeJS.ProcessEnv
+  readonly isPackaged: boolean
+  readonly mainDir: string
+  readonly e2e: boolean
+  readonly offlineE2e: boolean
+}): string | undefined {
+  if (options.env.STREAM_SYNC_DISABLE_BUNDLED_PLUGINS === '1') return undefined
+  const explicit = options.env.STREAM_SYNC_BUNDLED_PLUGINS_DIR?.trim()
+  if (explicit) return path.resolve(explicit)
+  if (options.isPackaged) return path.join(options.mainDir, '..', 'plugins')
+  if (!(options.e2e || options.offlineE2e)) return path.join(path.resolve(options.mainDir, '../..'), 'dist', 'plugins')
+  return undefined
+}
 
 /**
  * Reads a plugin package file through a single opened file descriptor with strict upper-bound
@@ -112,11 +171,53 @@ export interface InstalledPluginRecord {
   enabled: boolean
   installedAt: number
   updatedAt: number
+  origin?: PluginOriginKind
+  bundledVersion?: string
+  packageSha256?: string
+}
+
+export interface DismissedBundledRecord {
+  readonly dismissedAt: number
+  readonly version: string
+}
+
+interface PendingVerifyingBundledEntry {
+  readonly action: 'installed' | 'upgraded'
+  readonly previousDiskRecord?: InstalledPluginRecord
+  readonly stagedDir: string
+  userToggledEnabled?: boolean
+}
+
+interface PendingBundledStagingFile {
+  readonly version: 1
+  readonly coreVersion: string
+  readonly activeSlot: string
+  readonly stagedDirs: readonly string[]
+}
+
+export interface CoreBootContext {
+  readonly phase: 'committed' | 'verifying'
+  readonly version: string
+  readonly activeSlot: string
+}
+
+interface BundledManifestEntry {
+  readonly slug: string
+  readonly id: string
+  readonly name: string
+  readonly version: string
+  readonly file: string
+  readonly sha256: string
+  readonly bytes: number
 }
 
 interface PluginRegistryFile {
   version: 1
   plugins: InstalledPluginRecord[]
+  bundledInitialized?: boolean
+  dismissedBundled?: Record<string, DismissedBundledRecord>
+  bundledEnabledOverrides?: Record<string, boolean>
+  registryRecovered?: boolean
 }
 
 interface ManagedPlugin {
@@ -174,6 +275,8 @@ export interface PluginDiagnosticEvent {
 export interface PluginManagerOptions {
   userDataDir: string
   workerEntryPath: string
+  bundledPluginsDir?: string
+  coreBootContext?: CoreBootContext
   safeMode?: boolean
   safeModeReason?: string
   builtinPlatformsEnabled?: boolean
@@ -211,6 +314,8 @@ export class PluginManagerError extends Error {
 export class PluginManager {
   readonly platformHost: PlatformHostRouter
   private readonly registryStore: PrivateJsonStore<PluginRegistryFile>
+  private readonly pendingStagingStore: PrivateJsonStore<PendingBundledStagingFile>
+  private readonly pendingStagingFilePath: string
   private readonly pluginsRoot: string
   private readonly installedRoot: string
   private readonly stagingRoot: string
@@ -225,11 +330,22 @@ export class PluginManager {
   private workerGeneration = 0
   private readonly pluginLifecycleChains = new Map<string, Promise<void>>()
   private disposed = false
+  private registryWasQuarantined = false
+  private bundledInitialized = false
+  private pendingBundledInitialized = false
+  private dismissedBundled: Record<string, DismissedBundledRecord> = {}
+  private bundledEnabledOverrides: Record<string, boolean> = {}
+  private readonly pendingVerifyingBundled = new Map<string, PendingVerifyingBundledEntry>()
+  private readonly trackedStagedDirs = new Set<string>()
+  private coreBootCommitted: boolean
+  private bundledCatalog: BundledManifestEntry[] = []
+  private readonly bundledCatalogById = new Map<string, BundledManifestEntry>()
 
   constructor(private readonly options: PluginManagerOptions) {
     this.now = options.now ?? Date.now
     this.safeMode = Boolean(options.safeMode)
     this.safeModeReason = options.safeModeReason
+    this.coreBootCommitted = options.coreBootContext?.phase !== 'verifying'
     this.pluginsRoot = path.join(options.userDataDir, 'plugins')
     this.installedRoot = path.join(this.pluginsRoot, 'installed')
     this.stagingRoot = path.join(this.pluginsRoot, 'staging')
@@ -241,7 +357,13 @@ export class PluginManager {
     })
     this.bindPlatformHostTransport()
     this.registryStore = new PrivateJsonStore<PluginRegistryFile>(options.userDataDir, 'plugins/registry.json')
+    this.pendingStagingStore = new PrivateJsonStore<PendingBundledStagingFile>(
+      options.userDataDir,
+      'plugins/pending-bundled-staging.json',
+    )
+    this.pendingStagingFilePath = path.join(this.pluginsRoot, 'pending-bundled-staging.json')
     this.loadRegistryFromDisk()
+    this.loadBundledCatalog(false)
   }
 
   private bindPlatformHostTransport(): void {
@@ -264,32 +386,255 @@ export class PluginManager {
     })
   }
 
+  private resolveInstalledRelativeDir(relPath: string): string | null {
+    if (typeof relPath !== 'string' || !relPath.trim() || CONTROL_CHAR_RE.test(relPath)) return null
+    if (path.isAbsolute(relPath) || relPath.includes(':')) return null
+    const normalized = normalizeRelPosix(relPath)
+    if (!normalized) return null
+    const segments = normalized.split('/')
+    if (segments.some(seg => !seg || seg === '.' || seg === '..')) return null
+    const base = path.resolve(this.installedRoot)
+    const full = path.resolve(base, ...segments)
+    const rel = path.relative(base, full)
+    if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) return null
+    return full
+  }
+
+  private parseStoredPluginRecord(raw: unknown): InstalledPluginRecord | null {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+    const item = raw as Partial<InstalledPluginRecord>
+    if (typeof item.id !== 'string' || !item.id || typeof item.path !== 'string' || !item.path) return null
+    const source: PluginSourceKind = item.source === 'dev' ? 'dev' : 'installed'
+    if (source === 'installed' && !this.resolveInstalledRelativeDir(item.path)) return null
+    const origin: PluginOriginKind = item.origin === 'bundled' || item.origin === 'user' || item.origin === 'dev'
+      ? item.origin
+      : (source === 'dev' ? 'dev' : 'user')
+    return {
+      id: item.id,
+      source,
+      path: source === 'installed' ? normalizeRelPosix(item.path) : item.path,
+      enabled: Boolean(item.enabled),
+      installedAt: typeof item.installedAt === 'number' ? item.installedAt : this.now(),
+      updatedAt: typeof item.updatedAt === 'number' ? item.updatedAt : this.now(),
+      origin,
+      ...(typeof item.bundledVersion === 'string' && item.bundledVersion ? { bundledVersion: item.bundledVersion } : {}),
+      ...(typeof item.packageSha256 === 'string' && BUNDLED_SHA256_RE.test(item.packageSha256) ? { packageSha256: item.packageSha256 } : {}),
+    }
+  }
+
+  private collectRetainedInstallDirs(): { readonly all: string[]; readonly dev: string[] } {
+    const all: string[] = []
+    const dev: string[] = []
+    for (const entry of this.plugins.values()) {
+      // Protect BOTH installed AND active dev directories so taking over a plugin from a path
+      // inside `plugins/installed/` can NEVER prune the user's selected dev directory!
+      all.push(entry.rootDir)
+      if (entry.record.source === 'dev') dev.push(entry.rootDir)
+    }
+    for (const pending of this.pendingVerifyingBundled.values()) {
+      if (pending.previousDiskRecord && pending.previousDiskRecord.source === 'installed') {
+        const prevAbs = this.resolveInstalledRelativeDir(pending.previousDiskRecord.path)
+        if (prevAbs) all.push(prevAbs)
+      }
+      const stagedAbs = this.resolveInstalledRelativeDir(pending.stagedDir)
+      if (stagedAbs) all.push(stagedAbs)
+    }
+    return { all, dev }
+  }
+
+  private allocateUniqueVersionedInstallDir(pluginId: string, version: string, sha256: string): {
+    relInstallPath: string
+    finalDir: string
+  } {
+    for (let attempt = 0; attempt < 16; attempt++) {
+      const relInstallPath = makeVersionedInstallRelPath(pluginId, version, sha256)
+      const finalDir = path.join(this.installedRoot, ...relInstallPath.split('/'))
+      if (!fs.existsSync(finalDir) && !this.isInstallDirProtected(finalDir)) {
+        return { relInstallPath, finalDir }
+      }
+    }
+    throw new PluginManagerError('invalid-archive', '无法分配唯一的插件安装目录')
+  }
+
+  private savePendingStagingFile(): void {
+    const ctx = this.options.coreBootContext
+    if (!ctx || this.trackedStagedDirs.size === 0) {
+      this.clearPendingStagingFile()
+      return
+    }
+    this.pendingStagingStore.save({
+      version: 1,
+      coreVersion: ctx.version,
+      activeSlot: ctx.activeSlot,
+      stagedDirs: [...this.trackedStagedDirs],
+    })
+  }
+
+  private clearPendingStagingFile(): void {
+    this.trackedStagedDirs.clear()
+    try {
+      if (fs.existsSync(this.pendingStagingFilePath)) {
+        fs.rmSync(this.pendingStagingFilePath, { force: true })
+      }
+    } catch {
+      // Best-effort cleanup of sibling staging file.
+    }
+  }
+
+  private pruneOrphanedPendingStagingOnBoot(): void {
+    let raw: unknown
+    try {
+      raw = this.pendingStagingStore.load()
+    } catch {
+      this.clearPendingStagingFile()
+      return
+    }
+    if (raw === undefined) return
+    const candidates: string[] = []
+    if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+      const parsed = raw as Partial<PendingBundledStagingFile>
+      if (parsed.version === 1 && Array.isArray(parsed.stagedDirs)) {
+        for (const rel of parsed.stagedDirs) {
+          if (typeof rel === 'string' && this.resolveInstalledRelativeDir(rel)) {
+            candidates.push(normalizeRelPosix(rel))
+          }
+        }
+      }
+    }
+    this.clearPendingStagingFile()
+    for (const relPath of candidates) {
+      this.pruneUnreferencedInstallDir(relPath)
+    }
+  }
+
+  private isInstallDirProtected(candidateAbs: string): boolean {
+    const candNorm = normalizeComparableFsPath(candidateAbs)
+    const { all, dev } = this.collectRetainedInstallDirs()
+    for (const retainedAbs of all) {
+      if (normalizeComparableFsPath(retainedAbs) === candNorm) return true
+    }
+    for (const devAbs of dev) {
+      if (isStrictSubPath(devAbs, candidateAbs) || isStrictSubPath(candidateAbs, devAbs)) return true
+    }
+    return false
+  }
+
+  private pruneUnreferencedInstallDir(relPath: string): void {
+    const targetAbs = this.resolveInstalledRelativeDir(relPath)
+    if (!targetAbs || !fs.existsSync(targetAbs)) return
+    const { all: protectedDirs, dev: devDirs } = this.collectRetainedInstallDirs()
+    const targetNorm = normalizeComparableFsPath(targetAbs)
+    // Never delete or partially prune any directory that overlaps with an active dev directory!
+    for (const devAbs of devDirs) {
+      if (
+        normalizeComparableFsPath(devAbs) === targetNorm
+        || isStrictSubPath(devAbs, targetAbs)
+        || isStrictSubPath(targetAbs, devAbs)
+      ) {
+        return
+      }
+    }
+    for (const protectedAbs of protectedDirs) {
+      if (normalizeComparableFsPath(protectedAbs) === targetNorm || isStrictSubPath(protectedAbs, targetAbs)) {
+        return
+      }
+    }
+    const protectedInside = protectedDirs.filter(protectedAbs => isStrictSubPath(targetAbs, protectedAbs))
+    if (protectedInside.length > 0) {
+      // Legacy unversioned `<id>` directory containing a new `<id>/<ver>-<sha8>-<nonce8>` child:
+      // prune only legacy sibling entries without removing any active or retained child directory.
+      try {
+        for (const child of fs.readdirSync(targetAbs)) {
+          const childAbs = path.join(targetAbs, child)
+          const childNorm = normalizeComparableFsPath(childAbs)
+          const keep = protectedInside.some(p =>
+            normalizeComparableFsPath(p) === childNorm || isStrictSubPath(childAbs, p),
+          )
+          if (!keep) {
+            try { fs.rmSync(childAbs, { recursive: true, force: true }) } catch { /* Best-effort legacy prune. */ }
+          }
+        }
+      } catch { /* Best-effort legacy prune. */ }
+      return
+    }
+    try { fs.rmSync(targetAbs, { recursive: true, force: true }) } catch { /* Best-effort prune. */ }
+    const parentAbs = path.dirname(targetAbs)
+    const installedNorm = normalizeComparableFsPath(this.installedRoot)
+    if (
+      normalizeComparableFsPath(parentAbs) !== installedNorm
+      && isStrictSubPath(this.installedRoot, parentAbs)
+      && !this.isInstallDirProtected(parentAbs)
+    ) {
+      try {
+        if (fs.existsSync(parentAbs) && fs.readdirSync(parentAbs).length === 0) {
+          fs.rmdirSync(parentAbs)
+        }
+      } catch { /* Best-effort empty parent cleanup. */ }
+    }
+  }
+
+  private quarantineCorruptRegistry(message: string): void {
+    this.registryStore.quarantineCorrupt(this.now())
+    this.registryWasQuarantined = true
+    this.bundledInitialized = false
+    this.pendingBundledInitialized = false
+    this.dismissedBundled = {}
+    this.bundledEnabledOverrides = {}
+    this.pendingVerifyingBundled.clear()
+    this.clearPendingStagingFile()
+    this.appendLog('host', 'warn', message)
+    try {
+      this.saveRegistry()
+    } catch {
+      // Best-effort persistence of recovery marker; never crash constructor on read-only storage.
+    }
+  }
+
   private loadRegistryFromDisk(): void {
     let raw: unknown
     try {
       raw = this.registryStore.load()
     } catch {
-      this.registryStore.quarantineCorrupt(this.now())
-      this.appendLog('host', 'warn', '插件注册表损坏，已备份原文件并重置')
+      this.quarantineCorruptRegistry('插件注册表损坏，已备份原文件并重置')
       return
     }
-    if (!raw || typeof raw !== 'object') return
+    if (raw === undefined) return
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      this.quarantineCorruptRegistry('插件注册表格式异常，已备份原文件并重置')
+      return
+    }
     const parsed = raw as Partial<PluginRegistryFile>
-    if (parsed.version !== 1 || !Array.isArray(parsed.plugins)) return
-    for (const item of parsed.plugins) {
-      if (!item || typeof item !== 'object' || typeof item.id !== 'string' || typeof item.path !== 'string') continue
-      const source: PluginSourceKind = item.source === 'dev' ? 'dev' : 'installed'
-      const rootDir = source === 'dev'
-        ? path.resolve(item.path)
-        : path.resolve(this.installedRoot, item.path)
-      const record: InstalledPluginRecord = {
-        id: item.id,
-        source,
-        path: item.path,
-        enabled: Boolean(item.enabled),
-        installedAt: typeof item.installedAt === 'number' ? item.installedAt : this.now(),
-        updatedAt: typeof item.updatedAt === 'number' ? item.updatedAt : this.now(),
+    if (parsed.version !== 1 || !Array.isArray(parsed.plugins)) {
+      this.quarantineCorruptRegistry('插件注册表版本或结构异常，已备份原文件并重置')
+      return
+    }
+    this.bundledInitialized = parsed.bundledInitialized === true
+    this.registryWasQuarantined = parsed.registryRecovered === true
+    if (parsed.dismissedBundled && typeof parsed.dismissedBundled === 'object' && !Array.isArray(parsed.dismissedBundled)) {
+      const nextDismissed: Record<string, DismissedBundledRecord> = {}
+      for (const [id, entry] of Object.entries(parsed.dismissedBundled)) {
+        if (!BUNDLED_PLUGIN_ID_RE.test(id) || !entry || typeof entry !== 'object' || Array.isArray(entry)) continue
+        const rec = entry as Partial<DismissedBundledRecord>
+        if (typeof rec.dismissedAt === 'number' && typeof rec.version === 'string' && rec.version) {
+          nextDismissed[id] = { dismissedAt: rec.dismissedAt, version: rec.version }
+        }
       }
+      this.dismissedBundled = nextDismissed
+    }
+    if (parsed.bundledEnabledOverrides && typeof parsed.bundledEnabledOverrides === 'object' && !Array.isArray(parsed.bundledEnabledOverrides)) {
+      const nextOverrides: Record<string, boolean> = {}
+      for (const [id, val] of Object.entries(parsed.bundledEnabledOverrides)) {
+        if (!BUNDLED_PLUGIN_ID_RE.test(id) || typeof val !== 'boolean') continue
+        nextOverrides[id] = val
+      }
+      this.bundledEnabledOverrides = nextOverrides
+    }
+    for (const item of parsed.plugins) {
+      const record = this.parseStoredPluginRecord(item)
+      if (!record) continue
+      const rootDir = record.source === 'dev'
+        ? path.resolve(record.path)
+        : this.resolveInstalledRelativeDir(record.path)!
       const entry = this.inspectPluginEntry(record, rootDir, 1)
       this.plugins.set(record.id, entry)
       // Reserve declared platforms synchronously at boot BEFORE start() / worker ready!
@@ -320,9 +665,457 @@ export class PluginManager {
     }
   }
 
+  /**
+   * Build the committed on-disk plugin records for `registry.json`.
+   * Any bundled install/upgrade staged only in memory during `coreBootContext.phase === 'verifying'`
+   * is kept OUT of `registry.json` until `commitPendingBundledTx()`, so even a pre-Track-2 Slot A
+   * core rolling back on crash reads 100% intact committed records while preserving user toggles.
+   */
+  private buildDiskRegistryRecords(): InstalledPluginRecord[] {
+    const records: InstalledPluginRecord[] = []
+    for (const entry of this.plugins.values()) {
+      const pending = this.pendingVerifyingBundled.get(entry.record.id)
+      if (!pending) {
+        records.push(entry.record)
+        continue
+      }
+      if (!pending.previousDiskRecord) {
+        // Brand-new bundled plugin staged only during verifying: omit from registry.json until commit!
+        continue
+      }
+      // Upgraded bundled plugin during verifying: keep Slot A's committed path/version on disk,
+      // while persisting any explicit user enabled toggle made during verifying!
+      records.push({
+        ...pending.previousDiskRecord,
+        enabled: pending.userToggledEnabled !== undefined ? pending.userToggledEnabled : pending.previousDiskRecord.enabled,
+        ...(pending.userToggledEnabled !== undefined ? { updatedAt: entry.record.updatedAt } : {}),
+      })
+    }
+    return records
+  }
+
   private saveRegistry(): void {
-    const records = [...this.plugins.values()].map(entry => entry.record)
-    this.registryStore.save({ version: 1, plugins: records })
+    const records = this.buildDiskRegistryRecords()
+    const dismissedKeys = Object.keys(this.dismissedBundled)
+    const overrideKeys = Object.keys(this.bundledEnabledOverrides)
+    const payload: PluginRegistryFile = {
+      version: 1,
+      plugins: records,
+      ...(this.bundledInitialized ? { bundledInitialized: true } : {}),
+      ...(dismissedKeys.length > 0 ? { dismissedBundled: this.dismissedBundled } : {}),
+      ...(overrideKeys.length > 0 ? { bundledEnabledOverrides: this.bundledEnabledOverrides } : {}),
+      ...(this.registryWasQuarantined ? { registryRecovered: true } : {}),
+    }
+    this.registryStore.save(payload)
+  }
+
+  private loadBundledCatalog(logWarnings: boolean): { present: boolean; valid: boolean; entries: BundledManifestEntry[] } {
+    this.bundledCatalog = []
+    this.bundledCatalogById.clear()
+    const dir = this.options.bundledPluginsDir
+    if (!dir) return { present: false, valid: false, entries: [] }
+    const manifestPath = path.join(dir, 'manifest.json')
+    let text: string
+    try {
+      // ASAR-safe read: never use openSync/lstatSync physical-descriptor checks on bundled assets.
+      text = fs.readFileSync(manifestPath, 'utf8')
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | undefined)?.code
+      if (code !== 'ENOENT' && logWarnings) {
+        this.appendLog('host', 'warn', `读取预装插件清单失败: ${error instanceof Error ? error.message : String(error)}`)
+      }
+      return { present: false, valid: false, entries: [] }
+    }
+    let raw: unknown
+    try {
+      raw = JSON.parse(text) as unknown
+    } catch {
+      if (logWarnings) this.appendLog('host', 'warn', '预装插件清单 manifest.json 不是有效 JSON，已忽略')
+      return { present: true, valid: false, entries: [] }
+    }
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      if (logWarnings) this.appendLog('host', 'warn', '预装插件清单 manifest.json 格式无效，已忽略')
+      return { present: true, valid: false, entries: [] }
+    }
+    const obj = raw as { schemaVersion?: unknown; plugins?: unknown }
+    if (obj.schemaVersion !== 1 || !Array.isArray(obj.plugins)) {
+      if (logWarnings) this.appendLog('host', 'warn', '预装插件清单版本或结构无效，已忽略')
+      return { present: true, valid: false, entries: [] }
+    }
+    const seenIds = new Set<string>()
+    for (const rawItem of obj.plugins) {
+      if (!rawItem || typeof rawItem !== 'object' || Array.isArray(rawItem)) {
+        if (logWarnings) this.appendLog('host', 'warn', '预装插件清单包含无效条目，已跳过')
+        continue
+      }
+      const item = rawItem as Record<string, unknown>
+      const id = typeof item.id === 'string' ? item.id : ''
+      if (!BUNDLED_PLUGIN_ID_RE.test(id)) {
+        if (logWarnings) this.appendLog('host', 'warn', `预装插件清单包含非法插件 ID: ${String(item.id)}`)
+        continue
+      }
+      if (FORBIDDEN_BUNDLED_PLUGIN_IDS.has(id)) {
+        if (logWarnings) this.appendLog(id, 'warn', `已拒绝禁止随包预装的插件 ID: ${id}`)
+        continue
+      }
+      if (seenIds.has(id)) {
+        if (logWarnings) this.appendLog(id, 'warn', `预装插件清单包含重复插件 ID: ${id}，已忽略重复项`)
+        continue
+      }
+      const slug = typeof item.slug === 'string' ? item.slug : ''
+      const name = typeof item.name === 'string' ? item.name.trim() : ''
+      const version = typeof item.version === 'string' ? item.version : ''
+      const file = typeof item.file === 'string' ? item.file : ''
+      const sha256 = typeof item.sha256 === 'string' ? item.sha256 : ''
+      const bytes = item.bytes
+      if (
+        !BUNDLED_SLUG_RE.test(slug)
+        || !name || name.length > 64 || CONTROL_CHAR_RE.test(name)
+        || !parsePluginSemver(version)
+        || !BUNDLED_FILE_RE.test(file)
+        || file.includes('..')
+        || WINDOWS_RESERVED_BASENAME_RE.test(file)
+        || path.basename(file) !== file
+        || !BUNDLED_SHA256_RE.test(sha256)
+        || typeof bytes !== 'number' || !Number.isSafeInteger(bytes) || bytes < 22 || bytes > MAX_PACKAGE_ARCHIVE_BYTES
+      ) {
+        if (logWarnings) this.appendLog(id, 'warn', `预装插件条目字段校验失败，已跳过: ${id}`)
+        continue
+      }
+      seenIds.add(id)
+      const validated: BundledManifestEntry = { slug, id, name, version, file, sha256, bytes }
+      this.bundledCatalog.push(validated)
+      this.bundledCatalogById.set(id, validated)
+    }
+    return { present: true, valid: true, entries: this.bundledCatalog }
+  }
+
+  private readAndVerifyBundledPackage(entry: BundledManifestEntry): { archive: Buffer; sha256: string; manifest: PluginManifest } {
+    const dir = this.options.bundledPluginsDir
+    if (!dir) throw new PluginManagerError('invalid-archive', '未配置预装插件目录')
+    const packagePath = path.join(dir, entry.file)
+    let archive: Buffer
+    try {
+      // ASAR-safe buffer read: avoids openSync/lstatSync checks that break inside app.asar.
+      archive = fs.readFileSync(packagePath)
+    } catch {
+      throw new PluginManagerError('invalid-archive', `未找到预装插件包文件: ${entry.file}`)
+    }
+    if (archive.length !== entry.bytes || archive.length < 22 || archive.length > MAX_PACKAGE_ARCHIVE_BYTES) {
+      throw new PluginManagerError('invalid-archive', `预装插件包体积校验失败: ${entry.file}`)
+    }
+    const actualSha256 = createHash('sha256').update(archive).digest('hex')
+    if (actualSha256 !== entry.sha256) {
+      throw new PluginManagerError('invalid-archive', `预装插件包 SHA-256 校验失败: ${entry.file}`)
+    }
+    const manifest = inspectPluginZipManifest(archive)
+    if (manifest.id !== entry.id || manifest.version !== entry.version) {
+      throw new PluginManagerError('invalid-manifest', `预装插件包清单与 manifest.json 不匹配: ${entry.id}`)
+    }
+    return { archive, sha256: actualSha256, manifest }
+  }
+
+  /**
+   * Commit a verified Windows A/B core boot's deferred bundled plugin changes into `registry.json`
+   * (serialized inside each plugin's per-ID lifecycle queue so concurrent user actions are preserved),
+   * clear `pending-bundled-staging.json`, and prune old unreferenced immutable directories.
+   */
+  async commitPendingBundledTx(): Promise<void> {
+    this.coreBootCommitted = true
+    const pendingIds = [...this.pendingVerifyingBundled.keys()]
+    const hadPendingInitialized = this.pendingBundledInitialized
+    const pruneCandidates: string[] = [...this.trackedStagedDirs]
+
+    for (const pluginId of pendingIds) {
+      await this.enqueuePluginLifecycle(pluginId, async () => {
+        const pending = this.pendingVerifyingBundled.get(pluginId)
+        if (!pending) return
+        const live = this.plugins.get(pluginId)
+        const liveMatchesStaged = Boolean(
+          live
+          && live.record.source === 'installed'
+          && normalizeRelPosix(live.record.path) === normalizeRelPosix(pending.stagedDir),
+        )
+        const prevOverride = Object.hasOwn(this.bundledEnabledOverrides, pluginId)
+          ? this.bundledEnabledOverrides[pluginId]
+          : undefined
+        this.pendingVerifyingBundled.delete(pluginId)
+        try {
+          if (liveMatchesStaged) {
+            delete this.bundledEnabledOverrides[pluginId]
+            this.saveRegistry()
+            if (pending.previousDiskRecord?.source === 'installed') {
+              pruneCandidates.push(pending.previousDiskRecord.path)
+            }
+          } else {
+            pruneCandidates.push(pending.stagedDir)
+            if (pending.previousDiskRecord?.source === 'installed') {
+              pruneCandidates.push(pending.previousDiskRecord.path)
+            }
+          }
+        } catch (error) {
+          this.pendingVerifyingBundled.set(pluginId, pending)
+          if (prevOverride !== undefined) this.bundledEnabledOverrides[pluginId] = prevOverride
+          throw error
+        }
+      })
+    }
+
+    if (hadPendingInitialized && this.pendingVerifyingBundled.size === 0) {
+      this.pendingBundledInitialized = false
+      if (!this.bundledInitialized && !this.registryWasQuarantined) {
+        this.bundledInitialized = true
+        this.saveRegistry()
+      }
+    }
+
+    if (this.pendingVerifyingBundled.size === 0) {
+      this.clearPendingStagingFile()
+      for (const relPath of pruneCandidates) {
+        this.pruneUnreferencedInstallDir(relPath)
+      }
+      if (pendingIds.length > 0 || hadPendingInitialized) {
+        const ctx = this.options.coreBootContext
+        this.appendLog(
+          'host',
+          'info',
+          `核心更新健康提交完成${ctx ? ` (${ctx.activeSlot}@${ctx.version})` : ''}，已持久化预装插件状态并清理旧目录`,
+        )
+      }
+    }
+  }
+
+  /** Synchronize bundled `.fy` plugins from `bundledPluginsDir` following the rollback-safe lifecycle state machine. */
+  async syncBundledPlugins(options?: { readonly startWorkers?: boolean }): Promise<void> {
+    if (this.disposed || this.safeMode) return
+    const startWorkers = options?.startWorkers ?? true
+
+    // Prune any orphaned staged directories left over from an uncommitted/crashed verifying boot.
+    this.pruneOrphanedPendingStagingOnBoot()
+    if (this.disposed || this.safeMode) return
+
+    const catalog = this.loadBundledCatalog(true)
+    if (!catalog.present) return
+
+    if (this.registryWasQuarantined) {
+      this.appendLog('host', 'warn', '插件注册表曾从损坏备份恢复，已暂停自动恢复预装插件，请前往「设置 > 插件」手动恢复')
+      this.publishState()
+      return
+    }
+
+    const deferVerifyingPersist = !this.coreBootCommitted && this.options.coreBootContext?.phase === 'verifying'
+    let anyStateMutated = false
+    for (const entry of catalog.entries) {
+      if (this.disposed || this.safeMode) break
+      await this.enqueuePluginLifecycle(entry.id, async () => {
+        if (this.disposed || this.safeMode) return
+        if (Object.hasOwn(this.dismissedBundled, entry.id)) return
+
+        const existing = this.plugins.get(entry.id)
+        if (existing?.record.source === 'dev') return
+
+        let shouldInstall = false
+        if (!existing) {
+          shouldInstall = true
+        } else {
+          const existingVersion = existing.manifest?.version ?? existing.record.bundledVersion
+          if (!existingVersion) {
+            // Broken user plugin with unknown version: never clobber blindly.
+            return
+          }
+          const cmp = comparePluginSemver(entry.version, existingVersion)
+          if (cmp < 0) {
+            // User installed a newer hotfix: NEVER downgrade!
+            return
+          }
+          if (cmp === 0) {
+            const manifestFile = resolveInsidePluginRoot(existing.rootDir, 'plugin.json')
+            const healthyOnDisk = Boolean(
+              manifestFile
+              && fs.existsSync(existing.rootDir)
+              && isRegularFile(manifestFile)
+              && existing.status !== 'error',
+            )
+            if (healthyOnDisk) return
+            shouldInstall = true
+          } else {
+            shouldInstall = true
+          }
+        }
+
+        if (!shouldInstall) return
+
+        try {
+          const verified = this.readAndVerifyBundledPackage(entry)
+          const initialEnabled = Object.hasOwn(this.bundledEnabledOverrides, entry.id)
+            ? this.bundledEnabledOverrides[entry.id]!
+            : true
+          await this.installVerifiedPackageWithinLifecycle({
+            archive: verified.archive,
+            sha256: verified.sha256,
+            origin: 'bundled',
+            bundledVersion: entry.version,
+            defaultEnabled: initialEnabled,
+            startWorker: startWorkers,
+            deferVerifyingPersist: deferVerifyingPersist && !this.coreBootCommitted,
+            clearDismissedOnCommit: false,
+            detachPendingVerifying: false,
+            allowPlatformConflictDegrade: true,
+          })
+          anyStateMutated = true
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error)
+          this.appendLog(entry.id, 'error', `预装插件同步失败，已跳过: ${message}`)
+        }
+      })
+    }
+
+    if (!this.bundledInitialized) {
+      if (deferVerifyingPersist && !this.coreBootCommitted) {
+        this.pendingBundledInitialized = true
+      } else {
+        this.bundledInitialized = true
+        this.saveRegistry()
+        anyStateMutated = true
+      }
+    }
+
+    if (this.coreBootCommitted && (this.pendingVerifyingBundled.size > 0 || this.pendingBundledInitialized)) {
+      await this.commitPendingBundledTx()
+    }
+
+    if (anyStateMutated) {
+      this.publishState()
+    }
+  }
+
+  /**
+   * Explicitly restore one or all dismissed/missing bundled plugins.
+   * Single-ID restore preserves the global `registryRecovered` lock so other uninstalled plugins
+   * never auto-resurrect on restart; only batch restore (`pluginId === undefined`) clears it.
+   */
+  async restoreBundledPlugins(pluginId?: string): Promise<PluginRestoreBundledResult> {
+    this.ensureAlive()
+    if (this.options.douyuBridge?.hasActiveWrites()) {
+      throw new PluginManagerError('plugin-write-busy', '当前有正在进行的写入操作，请等待完成后再恢复预装插件')
+    }
+    const catalog = this.loadBundledCatalog(true)
+
+    let targets: BundledManifestEntry[]
+    if (pluginId !== undefined) {
+      const found = this.bundledCatalogById.get(pluginId)
+      if (!found) {
+        throw new PluginManagerError('plugin-not-found', '未找到对应的官方预装插件')
+      }
+      targets = [found]
+    } else {
+      targets = [...this.bundledCatalog]
+    }
+
+    const restored: string[] = []
+    const skipped: string[] = []
+    const failed: PluginRestoreBundledFailure[] = []
+
+    for (const entry of targets) {
+      if (this.disposed) break
+      await this.enqueuePluginLifecycle(entry.id, async () => {
+        if (this.disposed) return
+        const existing = this.plugins.get(entry.id)
+        const clearDismissedIfPresent = (): boolean => {
+          if (!Object.hasOwn(this.dismissedBundled, entry.id)) return true
+          const prevDismissed = this.dismissedBundled[entry.id]!
+          delete this.dismissedBundled[entry.id]
+          try {
+            this.saveRegistry()
+            return true
+          } catch (error) {
+            this.dismissedBundled[entry.id] = prevDismissed
+            const message = error instanceof Error ? error.message : String(error)
+            failed.push({ id: entry.id, message })
+            this.appendLog(entry.id, 'error', `清除预装插件忽略标记失败: ${message}`)
+            return false
+          }
+        }
+        if (existing?.record.source === 'dev') {
+          if (clearDismissedIfPresent()) skipped.push(entry.id)
+          return
+        }
+        if (existing) {
+          const existingVersion = existing.manifest?.version ?? existing.record.bundledVersion
+          if (existingVersion) {
+            const cmp = comparePluginSemver(entry.version, existingVersion)
+            if (cmp < 0) {
+              // Never downgrade a newer user hotfix!
+              if (clearDismissedIfPresent()) skipped.push(entry.id)
+              return
+            }
+            if (cmp === 0) {
+              const manifestFile = resolveInsidePluginRoot(existing.rootDir, 'plugin.json')
+              const healthyOnDisk = Boolean(
+                manifestFile
+                && fs.existsSync(existing.rootDir)
+                && isRegularFile(manifestFile)
+                && existing.status !== 'error',
+              )
+              if (healthyOnDisk) {
+                if (clearDismissedIfPresent()) skipped.push(entry.id)
+                return
+              }
+            }
+          }
+        }
+
+        try {
+          const verified = this.readAndVerifyBundledPackage(entry)
+          await this.installVerifiedPackageWithinLifecycle({
+            archive: verified.archive,
+            sha256: verified.sha256,
+            origin: 'bundled',
+            bundledVersion: entry.version,
+            defaultEnabled: true,
+            startWorker: !this.safeMode,
+            deferVerifyingPersist: false,
+            clearDismissedOnCommit: true,
+            detachPendingVerifying: true,
+            allowPlatformConflictDegrade: false,
+          })
+          restored.push(entry.id)
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error)
+          failed.push({ id: entry.id, message })
+          this.appendLog(entry.id, 'error', `恢复预装插件失败: ${message}`)
+        }
+      })
+    }
+
+    // ONLY batch restore ("恢复全部预装插件") clears the global quarantined recovery lock,
+    // and ONLY when a valid non-empty bundled manifest was loaded and the batch did not completely fail.
+    if (pluginId === undefined) {
+      const hasValidCatalog = catalog.present && catalog.valid && targets.length > 0
+      const totalFailure = targets.length > 0 && restored.length === 0 && skipped.length === 0 && failed.length > 0
+      if (hasValidCatalog && !totalFailure) {
+        let needSave = false
+        if (this.registryWasQuarantined) {
+          this.registryWasQuarantined = false
+          needSave = true
+        }
+        if (!this.bundledInitialized) {
+          this.bundledInitialized = true
+          needSave = true
+        }
+        if (needSave) {
+          this.saveRegistry()
+        }
+      }
+    }
+
+    this.publishState()
+    return {
+      snapshot: this.snapshot(),
+      restored,
+      skipped,
+      failed,
+    }
   }
 
   private inspectPluginEntry(
@@ -391,8 +1184,13 @@ export class PluginManager {
     }
   }
 
-  /** Activate all enabled backend plugins independently on boot (skipped in safe mode). */
+  /** Synchronize bundled plugins and activate all enabled backend plugins independently on boot (skipped in safe mode). */
   async start(): Promise<void> {
+    if (this.disposed || this.safeMode) {
+      this.publishState()
+      return
+    }
+    await this.syncBundledPlugins({ startWorkers: false })
     if (this.disposed || this.safeMode) {
       this.publishState()
       return
@@ -459,31 +1257,45 @@ export class PluginManager {
     const aggregate = this.computeAggregateHostState()
     const plugins: PluginSummary[] = [...this.plugins.values()]
       .sort((a, b) => a.record.installedAt - b.record.installedAt || a.record.id.localeCompare(b.record.id))
-      .map(entry => ({
-        id: entry.record.id,
-        name: entry.manifest?.name ?? entry.record.id,
-        version: entry.manifest?.version ?? '0.0.0',
-        ...(entry.manifest?.description ? { description: entry.manifest.description } : {}),
-        ...(entry.manifest?.author ? { author: entry.manifest.author } : {}),
-        ...(entry.manifest?.homepage ? { homepage: entry.manifest.homepage } : {}),
-        ...(entry.manifest?.license ? { license: entry.manifest.license } : {}),
-        source: entry.record.source,
-        sourcePath: entry.rootDir,
-        enabled: entry.record.enabled,
-        status: this.safeMode ? 'disabled' : entry.status,
-        generation: entry.generation,
-        hasBackend: Boolean(entry.manifest?.backend),
-        hasFrontend: Boolean(entry.manifest?.frontend),
-        ...(entry.manifest?.frontend ? { frontendEntry: entry.manifest.frontend } : {}),
-        styles: entry.manifest?.styles ? [...entry.manifest.styles] : [],
-        ...(entry.manifest?.platforms ? { platforms: entry.manifest.platforms } : {}),
-        ...(entry.manifest?.hostCapabilities ? { hostCapabilities: entry.manifest.hostCapabilities } : {}),
-        hostState: this.safeMode ? 'idle' : entry.hostState,
-        crashCount: entry.crashTimestamps.length,
-        ...(entry.lastError ? { lastError: entry.lastError } : {}),
-        installedAt: entry.record.installedAt,
-        updatedAt: entry.record.updatedAt,
-      }))
+      .map(entry => {
+        const bundledEntry = this.bundledCatalogById.get(entry.record.id)
+        const origin = derivePluginOrigin(entry.record)
+        const bundledVersion = bundledEntry?.version ?? entry.record.bundledVersion
+        return {
+          id: entry.record.id,
+          name: entry.manifest?.name ?? entry.record.id,
+          version: entry.manifest?.version ?? '0.0.0',
+          ...(entry.manifest?.description ? { description: entry.manifest.description } : {}),
+          ...(entry.manifest?.author ? { author: entry.manifest.author } : {}),
+          ...(entry.manifest?.homepage ? { homepage: entry.manifest.homepage } : {}),
+          ...(entry.manifest?.license ? { license: entry.manifest.license } : {}),
+          source: entry.record.source,
+          origin,
+          ...(bundledVersion ? { bundledVersion } : {}),
+          ...(bundledEntry ? { bundledAvailable: true } : {}),
+          sourcePath: entry.rootDir,
+          enabled: entry.record.enabled,
+          status: this.safeMode ? 'disabled' : entry.status,
+          generation: entry.generation,
+          hasBackend: Boolean(entry.manifest?.backend),
+          hasFrontend: Boolean(entry.manifest?.frontend),
+          ...(entry.manifest?.frontend ? { frontendEntry: entry.manifest.frontend } : {}),
+          styles: entry.manifest?.styles ? [...entry.manifest.styles] : [],
+          ...(entry.manifest?.platforms ? { platforms: entry.manifest.platforms } : {}),
+          ...(entry.manifest?.hostCapabilities ? { hostCapabilities: entry.manifest.hostCapabilities } : {}),
+          hostState: this.safeMode ? 'idle' : entry.hostState,
+          crashCount: entry.crashTimestamps.length,
+          ...(entry.lastError ? { lastError: entry.lastError } : {}),
+          installedAt: entry.record.installedAt,
+          updatedAt: entry.record.updatedAt,
+        }
+      })
+    const bundledPlugins: BundledPluginSummary[] = this.bundledCatalog.map(item => ({
+      id: item.id,
+      name: item.name,
+      version: item.version,
+      dismissed: Object.hasOwn(this.dismissedBundled, item.id),
+    }))
     return {
       safeMode: this.safeMode,
       ...(this.safeModeReason ? { safeModeReason: this.safeModeReason } : {}),
@@ -493,6 +1305,8 @@ export class PluginManager {
       plugins,
       platforms: this.platformHost.getPlatformCatalog(),
       builtinPlatformsEnabled: this.platformHost.builtinPlatformsEnabled,
+      ...(bundledPlugins.length > 0 ? { bundledPlugins } : {}),
+      ...(this.registryWasQuarantined ? { registryRecovered: true } : {}),
     }
   }
 
@@ -542,6 +1356,7 @@ export class PluginManager {
     const record: InstalledPluginRecord = {
       id: manifest.id,
       source: 'dev',
+      origin: 'dev',
       path: resolvedDir,
       enabled: willEnable,
       installedAt: existing?.record.installedAt ?? now,
@@ -563,8 +1378,42 @@ export class PluginManager {
       }
       inspected.crashTimestamps = []
       inspected.hostError = undefined
+      const prevEntry = this.plugins.get(record.id)
+      const prevPending = this.pendingVerifyingBundled.get(record.id)
+      const prevOverride = Object.hasOwn(this.bundledEnabledOverrides, record.id)
+        ? this.bundledEnabledOverrides[record.id]
+        : undefined
+      this.pendingVerifyingBundled.delete(record.id)
+      delete this.bundledEnabledOverrides[record.id]
       this.plugins.set(record.id, inspected)
-      this.saveRegistry()
+      try {
+        this.saveRegistry()
+      } catch (error) {
+        if (prevEntry) this.plugins.set(record.id, prevEntry)
+        else this.plugins.delete(record.id)
+        if (prevPending) this.pendingVerifyingBundled.set(record.id, prevPending)
+        if (prevOverride !== undefined) this.bundledEnabledOverrides[record.id] = prevOverride
+        throw error
+      }
+      if (prevPending) {
+        try {
+          this.trackedStagedDirs.delete(prevPending.stagedDir)
+          if (this.pendingVerifyingBundled.size === 0 && this.trackedStagedDirs.size === 0) {
+            this.clearPendingStagingFile()
+          } else if (this.options.coreBootContext?.phase === 'verifying' && !this.coreBootCommitted) {
+            this.savePendingStagingFile()
+          }
+        } catch (stagingError) {
+          const msg = stagingError instanceof Error ? stagingError.message : String(stagingError)
+          this.appendLog('host', 'warn', `更新预装暂存清单失败（不影响已提交的插件状态）: ${msg}`)
+        }
+      }
+      if (prevEntry && prevEntry.record.source === 'installed') {
+        this.pruneUnreferencedInstallDir(prevEntry.record.path)
+      }
+      if (prevPending?.previousDiskRecord?.source === 'installed') {
+        this.pruneUnreferencedInstallDir(prevPending.previousDiskRecord.path)
+      }
       if (!this.safeMode && record.enabled && manifest.backend) {
         await this.ensurePluginWorkerRunning(inspected, true, reservedGeneration)
       } else {
@@ -729,105 +1578,223 @@ export class PluginManager {
       throw new PluginManagerError('stale-plan', '插件包内容在确认前已发生变化，请关闭后重新打开核对')
     }
     this.assertExpectedInstallTarget(expectedTarget)
+    const sha256 = createHash('sha256').update(archive).digest('hex')
+    await this.enqueuePluginLifecycle(preverifiedManifest.id, async () => {
+      await this.installVerifiedPackageWithinLifecycle({
+        archive,
+        sha256,
+        expectedTarget,
+        origin: 'user',
+        defaultEnabled: true,
+        startWorker: true,
+        deferVerifyingPersist: false,
+        clearDismissedOnCommit: true,
+        detachPendingVerifying: true,
+        allowPlatformConflictDegrade: false,
+      })
+    })
+    return this.requireSummary(preverifiedManifest.id)
+  }
+
+  /**
+   * Extract a `.fy` archive into a brand-new unique immutable leaf directory (`<id>/<safeVersion>-<sha8>-<nonce8>/`),
+   * NEVER moving or deleting any currently-referenced directory beforehand.
+   * Persist `registry.json` (or sibling `pending-bundled-staging.json` during verifying) atomically FIRST,
+   * and prune unreferenced older directories AFTER commit.
+   * Caller MUST hold `enqueuePluginLifecycle(manifest.id)`.
+   */
+  private async installVerifiedPackageWithinLifecycle(input: {
+    readonly archive: Buffer
+    readonly sha256: string
+    readonly expectedTarget?: PluginInstallTargetExpectation
+    readonly origin: 'user' | 'bundled'
+    readonly bundledVersion?: string
+    readonly defaultEnabled?: boolean
+    readonly startWorker: boolean
+    readonly deferVerifyingPersist: boolean
+    readonly clearDismissedOnCommit: boolean
+    readonly detachPendingVerifying: boolean
+    readonly allowPlatformConflictDegrade: boolean
+  }): Promise<void> {
+    this.ensureAlive()
+    if (input.origin === 'user' && this.options.douyuBridge?.hasActiveWrites()) {
+      throw new PluginManagerError('plugin-write-busy', '当前有正在进行的写入操作，请等待完成后再安装或更新插件')
+    }
     fs.mkdirSync(this.stagingRoot, { recursive: true })
     fs.mkdirSync(this.installedRoot, { recursive: true })
     const stageDir = path.join(this.stagingRoot, randomUUID())
     try {
-      extractPluginZipToDirectory(archive, stageDir)
+      extractPluginZipToDirectory(input.archive, stageDir)
       const manifestPath = resolveInsidePluginRoot(stageDir, 'plugin.json')
       if (!manifestPath || !isRegularFile(manifestPath)) {
         throw new PluginManifestError('invalid-manifest', '插件包根目录缺少 plugin.json')
       }
       const manifest = parsePluginManifest(JSON.parse(fs.readFileSync(manifestPath, 'utf8')))
-      if (expectedTarget && expectedTarget.pluginId !== manifest.id) {
+      if (input.expectedTarget && input.expectedTarget.pluginId !== manifest.id) {
         throw new PluginManagerError('stale-plan', '插件包内容在确认前已发生变化，请关闭后重新打开核对')
       }
-      this.assertExpectedInstallTarget(expectedTarget)
-      const now = this.now()
-      const initialExisting = this.plugins.get(manifest.id)
-      const relInstallName = manifest.id
-      const finalDir = path.join(this.installedRoot, relInstallName)
-      const backupDir = path.join(this.stagingRoot, `backup-${manifest.id}-${randomUUID()}`)
+      this.assertExpectedInstallTarget(input.expectedTarget)
 
-      const tempRecord: InstalledPluginRecord = {
+      const now = this.now()
+      const existing = this.plugins.get(manifest.id)
+      const desiredEnabled = existing ? existing.record.enabled : (input.defaultEnabled ?? true)
+      const pluginParentDir = path.join(this.installedRoot, manifest.id)
+      fs.mkdirSync(pluginParentDir, { recursive: true })
+      const { relInstallPath, finalDir } = this.allocateUniqueVersionedInstallDir(manifest.id, manifest.version, input.sha256)
+
+      const previewRecord: InstalledPluginRecord = {
         id: manifest.id,
         source: 'installed',
-        path: relInstallName,
-        enabled: initialExisting ? initialExisting.record.enabled : true,
-        installedAt: initialExisting?.record.installedAt ?? now,
+        origin: input.origin,
+        path: relInstallPath,
+        enabled: desiredEnabled,
+        installedAt: existing?.record.installedAt ?? now,
         updatedAt: now,
+        ...(input.origin === 'bundled' && input.bundledVersion ? { bundledVersion: input.bundledVersion } : {}),
+        packageSha256: input.sha256,
       }
-      const preview = this.inspectPluginEntry(tempRecord, stageDir, (initialExisting?.generation ?? 0) + 1)
+      const preview = this.inspectPluginEntry(previewRecord, stageDir, (existing?.generation ?? 0) + 1)
       if (preview.status === 'error') {
         throw new PluginManagerError('invalid-manifest', preview.lastError ?? '插件包校验失败')
       }
-      if (tempRecord.enabled && !this.safeMode) {
-        this.assertPlatformNoConflict(manifest.id, manifest.platforms)
+
+      let effectiveEnabled = desiredEnabled
+      let conflictError: string | undefined
+      if (effectiveEnabled && !this.safeMode) {
+        try {
+          this.assertPlatformNoConflict(manifest.id, manifest.platforms)
+        } catch (error) {
+          if (input.allowPlatformConflictDegrade && error instanceof PluginManagerError && error.code === 'platform-conflict') {
+            effectiveEnabled = false
+            conflictError = error.message
+            this.appendLog(manifest.id, 'error', `预装插件平台声明冲突，已停用: ${error.message}`)
+          } else {
+            throw error
+          }
+        }
       }
 
-      await this.enqueuePluginLifecycle(manifest.id, async () => {
-        if (this.options.douyuBridge?.hasActiveWrites()) {
-          throw new PluginManagerError('plugin-write-busy', '当前有正在进行的写入操作，请等待完成后再安装或更新插件')
+      const prevPlatforms = existing?.manifest?.platforms
+      const prevWasRunning = Boolean(existing && existing.record.enabled && existing.manifest?.backend && existing.status !== 'error')
+      const prevDismissed = Object.hasOwn(this.dismissedBundled, manifest.id) ? this.dismissedBundled[manifest.id] : undefined
+      const prevOverride = Object.hasOwn(this.bundledEnabledOverrides, manifest.id) ? this.bundledEnabledOverrides[manifest.id] : undefined
+      const prevPending = this.pendingVerifyingBundled.get(manifest.id)
+      const prevTrackedStaged = new Set(this.trackedStagedDirs)
+
+      const commitRecord: InstalledPluginRecord = {
+        id: manifest.id,
+        source: 'installed',
+        origin: input.origin,
+        path: relInstallPath,
+        enabled: effectiveEnabled,
+        installedAt: existing?.record.installedAt ?? now,
+        updatedAt: now,
+        ...(input.origin === 'bundled' && input.bundledVersion ? { bundledVersion: input.bundledVersion } : {}),
+        packageSha256: input.sha256,
+      }
+
+      const renameDir = this.options.renameDir ?? fs.renameSync
+      let placedFinalDir = false
+      let stoppedExistingWorker = false
+      let reservedGeneration: number | undefined
+      let reservedBootZero = false
+      let installedEntry!: ManagedPlugin
+      const deferToVerifying = Boolean(
+        input.deferVerifyingPersist
+        && !this.coreBootCommitted
+        && this.options.coreBootContext?.phase === 'verifying',
+      )
+
+      try {
+        // NEVER move or remove any currently-referenced install directory; place into a fresh unique leaf!
+        renameDir(stageDir, finalDir)
+        placedFinalDir = true
+
+        installedEntry = this.inspectPluginEntry(commitRecord, finalDir, (existing?.generation ?? 0) + 1, existing)
+        if (conflictError) {
+          installedEntry.status = 'error'
+          installedEntry.lastError = conflictError
         }
-        this.assertExpectedInstallTarget(expectedTarget)
-        const existing = this.plugins.get(manifest.id)
-        const prevPlatforms = existing?.manifest?.platforms
-        const prevWasRunning = Boolean(existing && existing.record.enabled && existing.manifest?.backend && existing.status !== 'error')
-        const commitRecord: InstalledPluginRecord = {
-          id: manifest.id,
-          source: 'installed',
-          path: relInstallName,
-          enabled: existing ? existing.record.enabled : true,
-          installedAt: existing?.record.installedAt ?? now,
-          updatedAt: now,
+        installedEntry.crashTimestamps = []
+        installedEntry.hostError = undefined
+
+        if (effectiveEnabled && !this.safeMode) {
+          if (input.startWorker) {
+            reservedGeneration = this.reservePlatformsAtomically(manifest.id, manifest.platforms)
+          } else if (manifest.platforms?.length) {
+            this.platformHost.beginPluginActivation(manifest.id, 0, manifest.platforms)
+            reservedBootZero = true
+          }
         }
-        let reservedGeneration: number | undefined
-        if (commitRecord.enabled && !this.safeMode) {
-          reservedGeneration = this.reservePlatformsAtomically(manifest.id, manifest.platforms)
-        }
-        // Stop ONLY THIS plugin's worker before replacing files on Windows so sibling plugins stay untouched!
+
         const needBackendSwap = Boolean(existing?.manifest?.backend || manifest.backend)
         if (needBackendSwap && this.workers.has(manifest.id)) {
           await this.stopPluginWorker(manifest.id, true)
+          stoppedExistingWorker = true
         }
-        const renameDir = this.options.renameDir ?? fs.renameSync
-        let hadBackup = false
-        try {
-          if (fs.existsSync(finalDir)) {
-            renameDir(finalDir, backupDir)
-            hadBackup = true
+
+        this.plugins.set(commitRecord.id, installedEntry)
+        if (input.clearDismissedOnCommit) {
+          delete this.dismissedBundled[commitRecord.id]
+        }
+
+        if (deferToVerifying) {
+          const previousDiskRecord = prevPending
+            ? prevPending.previousDiskRecord
+            : (existing ? { ...existing.record } : undefined)
+          this.pendingVerifyingBundled.set(manifest.id, {
+            action: previousDiskRecord ? 'upgraded' : 'installed',
+            ...(previousDiskRecord ? { previousDiskRecord } : {}),
+            stagedDir: relInstallPath,
+            ...(prevPending?.userToggledEnabled !== undefined ? { userToggledEnabled: prevPending.userToggledEnabled } : {}),
+          })
+          this.trackedStagedDirs.add(relInstallPath)
+          // Persist ONLY the sibling staging metadata; keep registry.json pointing intact to Slot A!
+          this.savePendingStagingFile()
+        } else {
+          if (input.detachPendingVerifying) {
+            this.pendingVerifyingBundled.delete(manifest.id)
           }
-          renameDir(stageDir, finalDir)
-        } catch (error) {
-          let backupRestored = true
-          if (hadBackup && !fs.existsSync(finalDir) && fs.existsSync(backupDir)) {
-            try {
-              renameDir(backupDir, finalDir)
-            } catch {
-              backupRestored = false
-            }
-          }
+          delete this.bundledEnabledOverrides[commitRecord.id]
+          // STRICT IRREVERSIBLE COMMIT POINT: once saveRegistry() succeeds, never roll back memory or delete finalDir!
+          this.saveRegistry()
+        }
+      } catch (error) {
+        if (existing) this.plugins.set(manifest.id, existing)
+        else this.plugins.delete(manifest.id)
+        if (prevDismissed) this.dismissedBundled[manifest.id] = prevDismissed
+        else delete this.dismissedBundled[manifest.id]
+        if (prevOverride !== undefined) this.bundledEnabledOverrides[manifest.id] = prevOverride
+        else delete this.bundledEnabledOverrides[manifest.id]
+        if (prevPending) this.pendingVerifyingBundled.set(manifest.id, prevPending)
+        else this.pendingVerifyingBundled.delete(manifest.id)
+        this.trackedStagedDirs.clear()
+        for (const item of prevTrackedStaged) this.trackedStagedDirs.add(item)
+
+        if (placedFinalDir && fs.existsSync(finalDir)) {
+          try { fs.rmSync(finalDir, { recursive: true, force: true }) } catch { /* Best-effort rollback cleanup. */ }
+        }
+
+        if (stoppedExistingWorker || reservedGeneration !== undefined || reservedBootZero) {
           if (!existing) {
-            if (reservedGeneration !== undefined) {
-              this.platformHost.releasePlugin(manifest.id)
-            }
+            this.platformHost.releasePlugin(manifest.id)
           } else if (existing.record.enabled && !this.safeMode) {
             if (prevPlatforms?.length) {
               const rollbackGen = ++this.workerGeneration
               this.platformHost.beginPluginActivation(manifest.id, rollbackGen, prevPlatforms)
-              if (backupRestored && prevWasRunning) {
+              if (prevWasRunning) {
                 await this.ensurePluginWorkerRunning(existing, true, rollbackGen)
               } else {
                 this.platformHost.completePluginActivation(
                   manifest.id,
                   rollbackGen,
                   false,
-                  backupRestored ? (existing.lastError ?? '插件后端不可用') : '插件更新回滚失败',
+                  existing.lastError ?? '插件后端不可用',
                 )
               }
             } else {
               this.platformHost.releasePlugin(manifest.id)
-              if (backupRestored && prevWasRunning) {
+              if (prevWasRunning) {
                 await this.ensurePluginWorkerRunning(existing, true)
               }
             }
@@ -835,17 +1802,34 @@ export class PluginManager {
           } else {
             this.platformHost.releasePlugin(manifest.id)
           }
-          throw error
         }
-        if (hadBackup) {
-          try { fs.rmSync(backupDir, { recursive: true, force: true }) } catch { /* Best-effort cleanup. */ }
-        }
+        throw error
+      }
 
-        const installedEntry = this.inspectPluginEntry(commitRecord, finalDir, (existing?.generation ?? 0) + 1, existing)
-        installedEntry.crashTimestamps = []
-        installedEntry.hostError = undefined
-        this.plugins.set(commitRecord.id, installedEntry)
-        this.saveRegistry()
+      // Post-commit best-effort cleanup ONLY (never rolls back committed registry.json or deletes finalDir!).
+      if (!deferToVerifying) {
+        if (prevPending) {
+          try {
+            this.trackedStagedDirs.delete(prevPending.stagedDir)
+            if (this.pendingVerifyingBundled.size === 0 && this.trackedStagedDirs.size === 0) {
+              this.clearPendingStagingFile()
+            } else if (this.options.coreBootContext?.phase === 'verifying' && !this.coreBootCommitted) {
+              this.savePendingStagingFile()
+            }
+          } catch (stagingError) {
+            const msg = stagingError instanceof Error ? stagingError.message : String(stagingError)
+            this.appendLog('host', 'warn', `更新预装暂存清单失败（不影响已提交的插件状态）: ${msg}`)
+          }
+        }
+        if (existing && existing.record.source === 'installed') {
+          this.pruneUnreferencedInstallDir(existing.record.path)
+        }
+        if (prevPending?.previousDiskRecord?.source === 'installed') {
+          this.pruneUnreferencedInstallDir(prevPending.previousDiskRecord.path)
+        }
+      }
+
+      if (input.startWorker) {
         if (!this.safeMode && installedEntry.record.enabled && installedEntry.manifest?.backend && installedEntry.status !== 'error') {
           await this.ensurePluginWorkerRunning(installedEntry, true, reservedGeneration)
         } else {
@@ -861,8 +1845,22 @@ export class PluginManager {
           }
           this.publishState()
         }
-      })
-      return this.requireSummary(manifest.id)
+      } else {
+        if (!installedEntry.record.enabled) {
+          this.platformHost.releasePlugin(commitRecord.id)
+        } else if (
+          !this.safeMode
+          && installedEntry.manifest?.platforms?.length
+          && (installedEntry.status === 'error' || !installedEntry.manifest.backend)
+        ) {
+          this.platformHost.completePluginActivation(
+            commitRecord.id,
+            0,
+            false,
+            installedEntry.lastError ?? '插件后端入口缺失或不可用',
+          )
+        }
+      }
     } catch (error) {
       if (error instanceof PluginManagerError || error instanceof PluginManifestError || error instanceof ZipExtractError) {
         throw error
@@ -905,8 +1903,29 @@ export class PluginManager {
       }
       refreshed.crashTimestamps = []
       refreshed.hostError = undefined
+      const pending = this.pendingVerifyingBundled.get(pluginId)
+      const prevUserToggle = pending?.userToggledEnabled
+      const prevOverride = Object.hasOwn(this.bundledEnabledOverrides, pluginId)
+        ? this.bundledEnabledOverrides[pluginId]
+        : undefined
+      if (pending) {
+        pending.userToggledEnabled = enabled
+        if (!pending.previousDiskRecord) {
+          // Brand-new verifying bundled plugin: persist toggle via additive bundledEnabledOverrides
+          // without exposing any uncommitted staged path in registry.json's plugins array!
+          this.bundledEnabledOverrides[pluginId] = enabled
+        }
+      }
       this.plugins.set(pluginId, refreshed)
-      this.saveRegistry()
+      try {
+        this.saveRegistry()
+      } catch (error) {
+        this.plugins.set(pluginId, current)
+        if (pending) pending.userToggledEnabled = prevUserToggle
+        if (prevOverride !== undefined) this.bundledEnabledOverrides[pluginId] = prevOverride
+        else delete this.bundledEnabledOverrides[pluginId]
+        throw error
+      }
 
       if (this.safeMode) {
         this.publishState()
@@ -998,11 +2017,50 @@ export class PluginManager {
       }
       await this.stopPluginWorker(pluginId, true)
       this.platformHost.releasePlugin(pluginId)
+      const prevDismissed = Object.hasOwn(this.dismissedBundled, pluginId) ? this.dismissedBundled[pluginId] : undefined
+      const prevOverride = Object.hasOwn(this.bundledEnabledOverrides, pluginId)
+        ? this.bundledEnabledOverrides[pluginId]
+        : undefined
+      const prevPending = this.pendingVerifyingBundled.get(pluginId)
+      const bundledMeta = this.bundledCatalogById.get(pluginId)
+      if (current.record.origin === 'bundled' || bundledMeta) {
+        this.dismissedBundled[pluginId] = {
+          dismissedAt: this.now(),
+          version: current.record.bundledVersion ?? bundledMeta?.version ?? current.manifest?.version ?? '0.0.0',
+        }
+      }
+      delete this.bundledEnabledOverrides[pluginId]
+      this.pendingVerifyingBundled.delete(pluginId)
       this.plugins.delete(pluginId)
-      this.saveRegistry()
+      try {
+        this.saveRegistry()
+      } catch (error) {
+        this.plugins.set(pluginId, current)
+        if (prevDismissed) this.dismissedBundled[pluginId] = prevDismissed
+        else delete this.dismissedBundled[pluginId]
+        if (prevOverride !== undefined) this.bundledEnabledOverrides[pluginId] = prevOverride
+        if (prevPending) this.pendingVerifyingBundled.set(pluginId, prevPending)
+        throw error
+      }
+      if (prevPending) {
+        try {
+          this.trackedStagedDirs.delete(prevPending.stagedDir)
+          if (this.pendingVerifyingBundled.size === 0 && this.trackedStagedDirs.size === 0) {
+            this.clearPendingStagingFile()
+          } else if (this.options.coreBootContext?.phase === 'verifying' && !this.coreBootCommitted) {
+            this.savePendingStagingFile()
+          }
+        } catch (stagingError) {
+          const msg = stagingError instanceof Error ? stagingError.message : String(stagingError)
+          this.appendLog('host', 'warn', `更新预装暂存清单失败（不影响已提交的插件状态）: ${msg}`)
+        }
+      }
       // NEVER delete a developer's source directory on uninstall.
-      if (current.record.source === 'installed' && fs.existsSync(current.rootDir)) {
-        try { fs.rmSync(current.rootDir, { recursive: true, force: true }) } catch { /* Best-effort cleanup. */ }
+      if (current.record.source === 'installed') {
+        this.pruneUnreferencedInstallDir(current.record.path)
+      }
+      if (prevPending?.previousDiskRecord?.source === 'installed') {
+        this.pruneUnreferencedInstallDir(prevPending.previousDiskRecord.path)
       }
       if (removeData) {
         const pluginDataDir = path.join(this.dataRoot, pluginId)

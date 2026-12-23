@@ -10,7 +10,7 @@ import {
 } from '../../packages/plugin-sdk'
 
 const PLUGIN_ID_RE = /^[a-z0-9][a-z0-9._-]{1,63}$/
-const SEMVER_RE = /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-[0-9A-Za-z.-]{1,32})?$/
+const SEMVER_RE = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$/
 const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/
 const HOST_PATTERN_RE = /^(?:\*\.)?[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/
 const CAPABILITY_NAME_RE = /^[a-z][a-z0-9._-]{1,47}$/
@@ -21,6 +21,68 @@ export class PluginManifestError extends Error {
     super(message)
     this.name = 'PluginManifestError'
   }
+}
+
+export interface ParsedPluginSemver {
+  readonly major: bigint
+  readonly minor: bigint
+  readonly patch: bigint
+  readonly prerelease: readonly string[]
+}
+
+/** Parse a plugin SemVer string matching `parsePluginManifest` rules (strict SemVer 2.0.0 without build metadata). */
+export function parsePluginSemver(value: unknown): ParsedPluginSemver | null {
+  if (typeof value !== 'string' || value.length > 64) return null
+  const match = SEMVER_RE.exec(value)
+  if (!match) return null
+  const prereleaseRaw = match[4]
+  if (prereleaseRaw !== undefined && prereleaseRaw.length > 32) return null
+  const prerelease = prereleaseRaw ? prereleaseRaw.split('.') : []
+  if (prerelease.some(part => /^0[0-9]+$/.test(part))) return null
+  return {
+    major: BigInt(match[1]!),
+    minor: BigInt(match[2]!),
+    patch: BigInt(match[3]!),
+    prerelease,
+  }
+}
+
+/** SemVer 2.0.0 precedence comparison for plugin versions. Returns -1, 0, or 1. */
+export function comparePluginSemver(left: string, right: string): -1 | 0 | 1 {
+  const a = parsePluginSemver(left)
+  const b = parsePluginSemver(right)
+  if (!a || !b) {
+    throw new PluginManifestError('invalid-manifest', `插件版本号无效: ${!a ? left : right}`)
+  }
+  if (a.major !== b.major) return a.major < b.major ? -1 : 1
+  if (a.minor !== b.minor) return a.minor < b.minor ? -1 : 1
+  if (a.patch !== b.patch) return a.patch < b.patch ? -1 : 1
+
+  const aPre = a.prerelease
+  const bPre = b.prerelease
+  if (aPre.length === 0 || bPre.length === 0) {
+    if (aPre.length === bPre.length) return 0
+    return aPre.length > 0 ? -1 : 1
+  }
+  const len = Math.max(aPre.length, bPre.length)
+  for (let i = 0; i < len; i++) {
+    const x = aPre[i]
+    const y = bPre[i]
+    if (x === y) continue
+    if (x === undefined) return -1
+    if (y === undefined) return 1
+    const numX = /^[0-9]+$/.test(x)
+    const numY = /^[0-9]+$/.test(y)
+    if (numX !== numY) return numX ? -1 : 1
+    if (numX) {
+      const bx = BigInt(x)
+      const by = BigInt(y)
+      if (bx !== by) return bx < by ? -1 : 1
+      continue
+    }
+    return x < y ? -1 : 1
+  }
+  return 0
 }
 
 /** Normalize and validate a relative POSIX asset path inside a plugin root directory. */
@@ -211,9 +273,10 @@ export function parsePluginManifest(raw: unknown): PluginManifest {
   if (!name) {
     throw new PluginManifestError('invalid-manifest', '插件名称不能为空')
   }
-  if (typeof obj.version !== 'string' || !SEMVER_RE.test(obj.version)) {
+  if (!parsePluginSemver(obj.version)) {
     throw new PluginManifestError('invalid-manifest', '插件版本号必须符合 SemVer 格式 (如 1.0.0)')
   }
+  const version = obj.version as string
   const description = readOptionalText(obj.description, 'description', 256)
   const author = readOptionalText(obj.author, 'author', 64)
   const license = readOptionalText(obj.license, 'license', 64)
@@ -281,7 +344,7 @@ export function parsePluginManifest(raw: unknown): PluginManifest {
     apiVersion: OPEN_PLUGIN_API_VERSION,
     id: obj.id,
     name,
-    version: obj.version,
+    version,
     ...(description ? { description } : {}),
     ...(author ? { author } : {}),
     ...(homepage ? { homepage } : {}),

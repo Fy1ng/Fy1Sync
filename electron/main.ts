@@ -95,7 +95,7 @@ import { PluginNetworkBridge, type PluginOfflineNetHandler, type PluginOfflineSt
 import { PluginSocketBridge, type PluginOfflineSocketHandler } from './plugins/socketBridge'
 import { PluginToolsBridge, type PluginOfflineYtDlpHandler } from './plugins/toolsBridge'
 import { PlatformHostRouter } from './plugins/platformHost'
-import { PluginManager, PluginManagerError, type PluginInstallTargetExpectation } from './plugins/pluginManager'
+import { PluginManager, PluginManagerError, resolveBundledPluginsDir, type PluginInstallTargetExpectation } from './plugins/pluginManager'
 import { createPluginHandlers } from './plugins/pluginHandlers'
 import { createRoomMetadataCollector } from '../server/platforms/roomMetadata'
 import {
@@ -1897,9 +1897,24 @@ async function start(): Promise<void> {
   })
   pluginNetworkBridge.setDouyuBridge(douyuPluginBridge)
   pluginSocketBridge.setDouyuBridge(douyuPluginBridge)
+  const bundledPluginsDir = resolveBundledPluginsDir({
+    env: process.env,
+    isPackaged: app.isPackaged,
+    mainDir: __dirname,
+    e2e,
+    offlineE2e,
+  })
   pluginManager = new PluginManager({
     userDataDir,
     workerEntryPath: join(__dirname, 'plugin-worker.cjs'),
+    bundledPluginsDir,
+    ...(coreBoot ? {
+      coreBootContext: {
+        phase: coreBoot.phase,
+        version: coreBoot.version,
+        activeSlot: coreBoot.activeSlot,
+      },
+    } : {}),
     safeMode: initialPluginSafeMode,
     safeModeReason: initialPluginSafeMode ? '已通过 --safe-mode 参数启动插件安全模式' : undefined,
     builtinPlatformsEnabled,
@@ -2946,6 +2961,12 @@ async function start(): Promise<void> {
       if (coreBoot?.phase === 'verifying') {
         const commitResult = coreBoot.commitHealthy()
         if (commitResult.committed) {
+          void pluginManager?.commitPendingBundledTx().catch((error) => {
+            crashLogger.warn('plugin-bundled-tx-commit-failed', error, {
+              version: coreBoot.version,
+              activeSlot: coreBoot.activeSlot,
+            })
+          })
           crashLogger.info('core-update-committed', {
             version: coreBoot.version,
             activeSlot: coreBoot.activeSlot,
