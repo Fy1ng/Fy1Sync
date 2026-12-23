@@ -559,20 +559,7 @@ function PluginManagerPane({
               const isRemoving = confirmUninstall === plugin.id
               const canOpen = openablePluginIds.has(plugin.id)
               const declaredPlatforms = plugin.platforms ?? []
-              const isDormantPlugin = Boolean(
-                !runtime.safeMode
-                && plugin.enabled
-                && plugin.status === 'enabled'
-                && plugin.hasBackend
-                && plugin.hostState === 'idle'
-                && declaredPlatforms.some(p =>
-                  platforms.some(item => item.id === p.id && item.ownerPluginId === plugin.id && item.state === 'dormant'),
-                ),
-              )
-              const pluginHostBadge = isDormantPlugin
-                ? '待命（按需启动）'
-                : (plugin.hostState ? PLUGIN_HOST_STATE_BADGE[plugin.hostState] : undefined)
-              const pluginHostBadgeClass = isDormantPlugin ? 'dormant' : plugin.hostState
+              const pluginHostBadge = plugin.hostState ? PLUGIN_HOST_STATE_BADGE[plugin.hostState] : undefined
               return (
                 <li
                   key={plugin.id}
@@ -601,7 +588,7 @@ function PluginManagerPane({
                         <span className="plugin-source-tag">{plugin.license}</span>
                       )}
                       {pluginHostBadge && (
-                        <span className={`plugin-host-badge is-${pluginHostBadgeClass}`}>
+                        <span className={`plugin-host-badge is-${plugin.hostState}`}>
                           {pluginHostBadge}
                         </span>
                       )}

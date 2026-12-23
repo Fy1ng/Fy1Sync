@@ -566,7 +566,8 @@ test.describe('pure-core platform plugins (fy1.platform-bilibili)', () => {
         const card = coldSettings.locator('.plugin-card').filter({ hasText: plugin.name })
         await expect(card).toHaveCount(1)
         await expect(card).toContainText('官方预装')
-        await expect(card).toContainText('待命（按需启动）')
+        await expect(card).toHaveAttribute('data-host-state', 'idle')
+        await expect(card).not.toContainText('待命（按需启动）')
       }
       await expect(coldSettings.locator('.plugin-card').filter({ hasText: 'DouyuEx' })).toHaveCount(0)
       await expect(coldSettings).not.toContainText('宿主状态')

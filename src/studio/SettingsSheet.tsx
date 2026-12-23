@@ -275,7 +275,20 @@ export function SettingsSheet({ target, room, onClose, onWatch, onFill, onStartO
   }, [effectiveSection])
   useEffect(() => () => { bodyAnimRef.current?.cancel() }, [])
   return (
-    <Sheet title="设置" onClose={onClose} wide>
+    <Sheet
+      title="设置"
+      onClose={onClose}
+      wide
+      headerActions={
+        <button
+          type="button"
+          className="settings-feedback-jump"
+          onClick={jumpToFeedback}
+        >
+          反馈问题
+        </button>
+      }
+    >
       <div className="settings">
         <div className="settings-header-bar">
           <nav ref={tabsRef} className="settings-tabs" role="tablist" aria-label="设置分区" data-sliding={tabBox ? 'true' : undefined}>
@@ -364,13 +377,6 @@ export function SettingsSheet({ target, room, onClose, onWatch, onFill, onStartO
                 </div>
               )}
             </div>
-            <button
-              type="button"
-              className="settings-feedback-jump"
-              onClick={jumpToFeedback}
-            >
-              反馈问题
-            </button>
           </div>
         </div>
         <div ref={bodyRef} className="settings-body" role="tabpanel" aria-label={sections.find((item) => item.id === effectiveSection)?.label}>

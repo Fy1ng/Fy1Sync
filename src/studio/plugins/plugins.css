@@ -50,12 +50,6 @@
   color: var(--ash);
 }
 
-.plugin-host-badge.is-dormant {
-  color: var(--chalk);
-  border-color: color-mix(in srgb, var(--lock) 28%, var(--line));
-  background: color-mix(in srgb, var(--lock) 6%, var(--panel-2));
-}
-
 .plugin-host-badge.is-faulted {
   color: var(--tally);
   border-color: color-mix(in srgb, var(--tally) 45%, transparent);

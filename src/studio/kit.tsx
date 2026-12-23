@@ -611,11 +611,13 @@ function isFocusableTrigger(el: HTMLElement | null): el is HTMLElement {
   return true
 }
 
-export function Sheet({ title, onClose, onEscape, children, wide = false }: {
+export function Sheet({ title, onClose, onEscape, headerActions, children, wide = false }: {
   title: string
   onClose: () => void
   /** Return true to consume Escape internally (e.g. step back from a sub-view) without closing the sheet. */
   onEscape?: () => boolean | void
+  /** Optional controls rendered directly to the left of the close button in the sheet header. */
+  headerActions?: React.ReactNode
   children: React.ReactNode
   wide?: boolean
 }): React.ReactNode {
@@ -833,9 +835,12 @@ export function Sheet({ title, onClose, onEscape, children, wide = false }: {
     >
       <header className="sheet-head">
         <h2>{title}</h2>
-        <button type="button" className="icon-btn" onClick={onClose} aria-label="关闭">
-          <Icon name="close" />
-        </button>
+        <div className="sheet-head-actions">
+          {headerActions}
+          <button type="button" className="icon-btn" onClick={onClose} aria-label="关闭">
+            <Icon name="close" />
+          </button>
+        </div>
       </header>
       {shown && children}
     </dialog>

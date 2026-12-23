@@ -5164,7 +5164,15 @@ html[data-titlebar='custom']:not(:has(:fullscreen)) .notice-center {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 12px;
   padding: 14px 12px 10px 24px;
+}
+
+.studio .sheet-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
 }
 
 .studio .sheet-head h2 {

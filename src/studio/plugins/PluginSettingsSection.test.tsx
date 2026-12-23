@@ -687,7 +687,7 @@ describe('PluginSettingsSection logs', () => {
     })
   })
 
-  it('displays 待命（按需启动） badge for dormant platform plugins while omitting toolbar host status banner', () => {
+  it('omits toolbar host status and dormant standby badge for dormant platform plugins without marking platform failed', () => {
     const session = new Session({ createSampler: () => null })
     sessions.push(session)
 
@@ -748,7 +748,9 @@ describe('PluginSettingsSection logs', () => {
     )
 
     expect(screen.queryByText(/宿主状态/)).toBeNull()
-    expect(screen.getByText('待命（按需启动）')).toBeInTheDocument()
+    expect(screen.queryByText(/待命/)).toBeNull()
+    const card = screen.getByText('哔哩哔哩平台插件').closest('li')!
+    expect(card).toHaveAttribute('data-host-state', 'idle')
     const platformBadge = screen.getByText('平台：哔哩哔哩')
     expect(platformBadge).not.toHaveClass('is-failed')
     expect(screen.queryByRole('alert')).toBeNull()
