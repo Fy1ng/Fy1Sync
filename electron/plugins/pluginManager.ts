@@ -1534,13 +1534,25 @@ export class PluginManager {
         await this.stopPluginWorker(record.id, true)
         if (!record.enabled) {
           this.platformHost.releasePlugin(record.id)
-        } else if (!this.safeMode && reservedGeneration !== undefined && manifest.platforms?.length) {
-          this.platformHost.completePluginActivation(record.id, reservedGeneration, false, '插件声明了平台但缺少后端入口')
+        } else if (!this.safeMode) {
+          if (reservedGeneration !== undefined && manifest.platforms?.length) {
+            this.emitReleasedOnly(deferredEvents)
+            this.platformHost.completePluginActivation(record.id, reservedGeneration, false, '插件声明了平台但缺少后端入口')
+          } else {
+            this.platformHost.emitOwnerChanges(deferredEvents)
+          }
         }
         this.publishState()
       }
     })
     return this.requireSummary(record.id)
+  }
+
+  private emitReleasedOnly(events: readonly PlatformOwnerChangeEvent[]): void {
+    const released = events.filter(event => event.reason === 'released')
+    if (released.length > 0) {
+      this.platformHost.emitOwnerChanges(released)
+    }
   }
 
   private assertPlatformNoConflict(pluginId: string, platforms?: PluginManifest['platforms']): void {
@@ -1867,8 +1879,8 @@ export class PluginManager {
             })
             reservedGeneration = reserved.generation
             deferredEvents = reserved.events
-          } else if (manifest.platforms?.length) {
-            if (isLazyPlatformPlugin(manifest) && installedEntry.status !== 'error') {
+          } else if (manifest.platforms?.length || ownershipSnapshot.entries.length > 0) {
+            if (!manifest.platforms?.length || (isLazyPlatformPlugin(manifest) && installedEntry.status !== 'error')) {
               deferredEvents = this.reserveDormantPlatformsAtomically(manifest.id, manifest.platforms, {
                 emit: false,
                 terminatePrevious: false,
@@ -2002,13 +2014,18 @@ export class PluginManager {
         } else {
           if (!installedEntry.record.enabled) {
             this.platformHost.releasePlugin(commitRecord.id)
-          } else if (!this.safeMode && reservedGeneration !== undefined && installedEntry.manifest?.platforms?.length) {
-            this.platformHost.completePluginActivation(
-              commitRecord.id,
-              reservedGeneration,
-              false,
-              installedEntry.lastError ?? '插件后端入口缺失或不可用',
-            )
+          } else if (!this.safeMode) {
+            if (reservedGeneration !== undefined && installedEntry.manifest?.platforms?.length) {
+              this.emitReleasedOnly(deferredEvents)
+              this.platformHost.completePluginActivation(
+                commitRecord.id,
+                reservedGeneration,
+                false,
+                installedEntry.lastError ?? '插件后端入口缺失或不可用',
+              )
+            } else {
+              this.platformHost.emitOwnerChanges(deferredEvents)
+            }
           }
           this.publishState()
         }
@@ -2021,6 +2038,7 @@ export class PluginManager {
           && installedEntry.manifest?.platforms?.length
           && (installedEntry.status === 'error' || !installedEntry.manifest.backend)
         ) {
+          this.emitReleasedOnly(deferredEvents)
           this.platformHost.completePluginActivation(
             commitRecord.id,
             0,
@@ -2155,12 +2173,15 @@ export class PluginManager {
       } else {
         this.platformHost.finalizeReplacedOwnership(pluginId, ownershipSnapshot)
         if (reservedGeneration !== undefined && effectivePlatforms?.length) {
+          this.emitReleasedOnly(deferredEvents)
           this.platformHost.completePluginActivation(
             pluginId,
             reservedGeneration,
             false,
             refreshed.lastError ?? '插件后端入口缺失或不可用',
           )
+        } else {
+          this.platformHost.emitOwnerChanges(deferredEvents)
         }
         this.publishState()
       }
@@ -2263,13 +2284,18 @@ export class PluginManager {
         this.platformHost.finalizeReplacedOwnership(pluginId, ownershipSnapshot)
         if (!refreshed.record.enabled) {
           this.platformHost.releasePlugin(pluginId)
-        } else if (!this.safeMode && reservedGeneration !== undefined && effectivePlatforms?.length) {
-          this.platformHost.completePluginActivation(
-            pluginId,
-            reservedGeneration,
-            false,
-            refreshed.lastError ?? '插件后端入口缺失或不可用',
-          )
+        } else if (!this.safeMode) {
+          if (reservedGeneration !== undefined && effectivePlatforms?.length) {
+            this.emitReleasedOnly(deferredEvents)
+            this.platformHost.completePluginActivation(
+              pluginId,
+              reservedGeneration,
+              false,
+              refreshed.lastError ?? '插件后端入口缺失或不可用',
+            )
+          } else {
+            this.platformHost.emitOwnerChanges(deferredEvents)
+          }
         }
         refreshed.hostState = 'idle'
         this.publishState()

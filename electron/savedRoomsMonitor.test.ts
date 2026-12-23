@@ -372,4 +372,80 @@ describe('saved room live notices', () => {
     expect(saved[0]).toMatchObject({ metadata: { status: 'live' }, refreshError: null })
     expect(f.changed).toHaveBeenCalledExactlyOnceWith(saved)
   })
+
+  it('does not spin on 0ms timers when waitReady fails and applies bounded backoff on timeout', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(NOW)
+
+    // Case A: waitReady returns `{ ok: false, reason: 'failed' }` -> 1 call per explicit trigger, ZERO spin loop!
+    let rawA: SavedRoomsStorage | undefined
+    const storeA = new SavedRoomsStore('', {
+      store: { load: () => structuredClone(rawA), save: (next: SavedRoomsStorage) => { rawA = structuredClone(next) } },
+      notificationStore: { load: () => undefined, save: () => {} },
+      id: () => 'fail-room-1',
+    })
+    const roomA = storeA.save({ role: 'official', platform: 'douyu', input: '100', label: '失败屏障测试' })
+    storeA.setNotify({ id: roomA.id, notify: true })
+    const collectA = vi.fn<RoomMetadataCollector>(async () => metadata({ collectedAt: Date.now() }))
+    const waitReadyA = vi.fn(async () => ({ ok: false as const, reason: 'failed' as const, message: 'catalog failed' }))
+    const monitorA = new SavedRoomsMonitor({ store: storeA, collect: collectA, changed: () => {}, waitReady: waitReadyA })
+    monitors.push(monitorA)
+
+    monitorA.start()
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(waitReadyA).toHaveBeenCalledTimes(1)
+    expect(collectA).toHaveBeenCalledTimes(0)
+
+    monitorA.setPanelOpen(true)
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(waitReadyA).toHaveBeenCalledTimes(2)
+    expect(collectA).toHaveBeenCalledTimes(0)
+
+    monitorA.changed()
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(waitReadyA).toHaveBeenCalledTimes(3)
+    expect(collectA).toHaveBeenCalledTimes(0)
+
+    monitorA.resumePlatform('douyu')
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(waitReadyA).toHaveBeenCalledTimes(4)
+    expect(collectA).toHaveBeenCalledTimes(0)
+
+    // Case B: waitReady returns `{ ok: false, reason: 'timeout' }` -> backs off by 5_000ms instead of 0ms spin, and recovers when ready!
+    let rawB: SavedRoomsStorage | undefined
+    const storeB = new SavedRoomsStore('', {
+      store: { load: () => structuredClone(rawB), save: (next: SavedRoomsStorage) => { rawB = structuredClone(next) } },
+      notificationStore: { load: () => undefined, save: () => {} },
+      id: () => 'timeout-room-1',
+    })
+    const roomB = storeB.save({ role: 'official', platform: 'douyu', input: '100', label: '超时屏障测试' })
+    storeB.setNotify({ id: roomB.id, notify: true })
+    const collectB = vi.fn<RoomMetadataCollector>(async () => metadata({ collectedAt: Date.now() }))
+    let readyNow = false
+    const waitReadyB = vi.fn(async () => (
+      readyNow
+        ? { ok: true as const }
+        : { ok: false as const, reason: 'timeout' as const, message: 'still initializing' }
+    ))
+    const monitorB = new SavedRoomsMonitor({ store: storeB, collect: collectB, changed: () => {}, waitReady: waitReadyB })
+    monitors.push(monitorB)
+
+    monitorB.start()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(waitReadyB).toHaveBeenCalledTimes(1)
+    expect(collectB).toHaveBeenCalledTimes(0)
+
+    await vi.advanceTimersByTimeAsync(4_999)
+    expect(waitReadyB).toHaveBeenCalledTimes(1)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(waitReadyB).toHaveBeenCalledTimes(2)
+    expect(collectB).toHaveBeenCalledTimes(0)
+
+    await vi.advanceTimersByTimeAsync(4_999)
+    expect(waitReadyB).toHaveBeenCalledTimes(2)
+    readyNow = true
+    await vi.advanceTimersByTimeAsync(1)
+    expect(waitReadyB).toHaveBeenCalledTimes(3)
+    expect(collectB).toHaveBeenCalledTimes(1)
+  })
 })

@@ -77,6 +77,7 @@ export class DanmakuRelay {
   constructor(private readonly deps: DanmakuRelayDeps = {}) {
     if (deps.platformHost) {
       this.releaseOwnerWatcher = deps.platformHost.onPlatformOwnerChanged(({ platformId, pluginId, reason }) => {
+        if (!deps.platformHost!.isCatalogPrepared()) return
         const nextSig = this.ownerSignature(platformId)
         for (const room of [...this.rooms.values()]) {
           if (room.identity.platform !== platformId) continue
@@ -162,14 +163,25 @@ export class DanmakuRelay {
 
     if (!room) {
       room = this.openRoom(roomId)
-    } else if (room.idleTimer !== null) {
-      this.clearTimer(room.idleTimer)
-      room.idleTimer = null
-      if (identity.platform === 'douyin' && room.ownerSignature !== 'catalog-pending') {
-        // An explicit disconnect/reconnect must refresh session metadata and login state.
-        room.recent = []
-        room.client.close()
-        room.client.connect()
+    } else {
+      if (room.idleTimer !== null) {
+        this.clearTimer(room.idleTimer)
+        room.idleTimer = null
+        if (identity.platform === 'douyin' && room.ownerSignature !== 'catalog-pending' && room.ownerSignature !== 'catalog-failed') {
+          // An explicit disconnect/reconnect must refresh session metadata and login state.
+          room.recent = []
+          room.client.close()
+          room.client.connect()
+        }
+      }
+      if (room.ownerSignature === 'catalog-failed' && this.deps.platformHost?.isCatalogPrepared()) {
+        if (room.subscribers.size === 0) {
+          room.client.close()
+          this.rooms.delete(room.key)
+          room = this.openRoom(roomId)
+        } else {
+          this.rebuildRoomClient(room, this.ownerSignature(identity.platform))
+        }
       }
     }
 
@@ -216,18 +228,30 @@ export class DanmakuRelay {
 
   /** Migrate all active rooms for `platform` to its current platform owner while preserving subscribers. */
   migratePlatform(platform: DanmakuPlatform): void {
-    const nextSig = this.ownerSignature(platform)
+    const catalogPending = Boolean(this.deps.platformHost && !this.deps.platformHost.isCatalogPrepared())
+    const nextSig = catalogPending ? 'catalog-pending' : this.ownerSignature(platform)
     for (const room of [...this.rooms.values()]) {
       if (room.identity.platform !== platform) continue
+      if (catalogPending) {
+        if (room.ownerSignature === 'catalog-pending') continue
+        this.startCatalogWait(room)
+        continue
+      }
       this.rebuildRoomClient(room, nextSig)
     }
   }
 
   /** Refresh live receive sessions after a login change without dropping subscribers. */
   refreshPlatform(platform: DanmakuPlatform): void {
-    const nextSig = this.ownerSignature(platform)
+    const catalogPending = Boolean(this.deps.platformHost && !this.deps.platformHost.isCatalogPrepared())
+    const nextSig = catalogPending ? 'catalog-pending' : this.ownerSignature(platform)
     for (const room of [...this.rooms.values()]) {
       if (!room.key.startsWith(`${platform}:`)) continue
+      if (catalogPending) {
+        if (room.ownerSignature === 'catalog-pending') continue
+        this.startCatalogWait(room)
+        continue
+      }
       if (room.ownerSignature !== nextSig) {
         this.rebuildRoomClient(room, nextSig)
         continue

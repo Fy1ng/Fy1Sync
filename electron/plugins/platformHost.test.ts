@@ -5277,4 +5277,322 @@ export function activate(ctx) {
       await manager.dispose()
     }
   }, 25_000)
+
+  it('[Track3-R6] emits released owner-change events when reload/upgrade drops platforms on non-worker or error branches', async () => {
+    const userDataDir = makeTempDir('fy1-t3-r6-ud-')
+    const devDir = writeDevPlugin(
+      {
+        schemaVersion: 1,
+        apiVersion: 1,
+        id: 'fy1.dev-drop',
+        name: 'Dev Drop',
+        version: '1.0.0',
+        backend: 'backend.mjs',
+        platforms: [
+          { id: 'dropa', label: 'DropA', domains: ['dropa.example'], capabilities: ['stream', 'danmaku'] },
+          { id: 'dropb', label: 'DropB', domains: ['dropb.example'], capabilities: ['stream', 'danmaku'] },
+        ],
+      },
+      `
+export function activate(ctx) {
+  for (const id of ['dropa', 'dropb']) {
+    ctx.platform.register({
+      id,
+      label: id.toUpperCase(),
+      domains: [id + '.example'],
+      capabilities: ['stream', 'danmaku'],
+      danmaku: {
+        async openSession(_req, emit) {
+          emit.state('connected');
+          emit.message({ id: id + '-1', text: 'hi-' + id, username: 'U', color: 0xffffff, level: 1, receivedAt: Date.now(), room: id + ':1', system: false, platform: id });
+        },
+        async closeSession() {},
+      },
+    });
+  }
+}
+`,
+    )
+    // Add a valid frontend asset so dropping backend + platforms remains a valid frontend-only plugin!
+    fs.writeFileSync(path.join(devDir, 'frontend.mjs'), 'export function mount() {}')
+
+    const events: Array<{ platformId: string; pluginId: string | null; state: string; reason: string }> = []
+    const platformHost = new PlatformHostRouter({ builtinPlatformsEnabled: false })
+    platformHost.onPlatformOwnerChanged(ev => {
+      events.push({ platformId: ev.platformId, pluginId: ev.pluginId, state: ev.state, reason: ev.reason })
+    })
+    const manager = new PluginManager({
+      userDataDir,
+      workerEntryPath: builtWorkerPath,
+      platformHost,
+      builtinPlatformsEnabled: false,
+      forkWorker: (e) => forkRealPluginWorker(e),
+    })
+    const relay = new DanmakuRelay({ platformHost })
+
+    try {
+      await manager.start()
+      await manager.loadDevDirectory(devDir)
+      expect(platformHost.getPlatformState('dropa')).toBe('ready')
+      expect(platformHost.getPlatformState('dropb')).toBe('ready')
+
+      const dmMsgsB: string[] = []
+      const unsubB = relay.subscribe('dropb:1', {
+        write: (ev, data) => { if (ev === 'danmaku') dmMsgsB.push((data as ChatMessage).text) },
+        close: () => {},
+      })!
+      await waitFor(() => dmMsgsB.includes('hi-dropb'))
+
+      // Case 1: Reload drops `'dropb'` while keeping `'dropa'` AND removing backend (missing backend -> error/failed branch).
+      events.length = 0
+      fs.writeFileSync(path.join(devDir, 'plugin.json'), JSON.stringify({
+        schemaVersion: 1,
+        apiVersion: 1,
+        id: 'fy1.dev-drop',
+        name: 'Dev Drop',
+        version: '1.0.1',
+        frontend: 'frontend.mjs',
+        platforms: [
+          { id: 'dropa', label: 'DropA', domains: ['dropa.example'], capabilities: ['stream', 'danmaku'] },
+        ],
+      }))
+      await manager.reloadPlugin('fy1.dev-drop')
+
+      expect(events).toContainEqual({ platformId: 'dropb', pluginId: null, state: 'missing', reason: 'released' })
+      expect(events).toContainEqual({ platformId: 'dropa', pluginId: 'fy1.dev-drop', state: 'failed', reason: 'failed' })
+      expect(platformHost.isPluginOwned('dropb')).toBe(false)
+      await waitFor(() => relay.stateOf('dropb:1') === 'closed')
+
+      // Case 2: Reload drops ALL remaining platforms (`platforms: []`, frontend-only non-worker branch) -> emits `'released'` for `'dropa'`!
+      events.length = 0
+      fs.writeFileSync(path.join(devDir, 'plugin.json'), JSON.stringify({
+        schemaVersion: 1,
+        apiVersion: 1,
+        id: 'fy1.dev-drop',
+        name: 'Dev Drop',
+        version: '1.0.2',
+        frontend: 'frontend.mjs',
+      }))
+      await manager.reloadPlugin('fy1.dev-drop')
+      expect(events).toContainEqual({ platformId: 'dropa', pluginId: null, state: 'missing', reason: 'released' })
+      expect(platformHost.isPluginOwned('dropa')).toBe(false)
+
+      // Case 3: Installed `.fy` archive upgrade (`installPackageBuffer`, `startWorker: true`) drops platform while switching to frontend-only!
+      const v1Zip = createZipBuffer({
+        'plugin.json': JSON.stringify({
+          schemaVersion: 1,
+          apiVersion: 1,
+          id: 'fy1.pkg-drop',
+          name: 'Pkg Drop',
+          version: '1.0.0',
+          backend: 'backend.mjs',
+          platforms: [{ id: 'pkgdrop', label: 'PkgDrop', domains: ['pkgdrop.example'], capabilities: ['stream', 'danmaku'] }],
+        }),
+        'backend.mjs': `
+export function activate(ctx) {
+  ctx.platform.register({
+    id: 'pkgdrop',
+    label: 'PkgDrop',
+    domains: ['pkgdrop.example'],
+    capabilities: ['stream', 'danmaku'],
+    danmaku: {
+      async openSession(_req, emit) {
+        emit.state('connected');
+        emit.message({ id: 'pkg-1', text: 'hi-pkgdrop', username: 'U', color: 0xffffff, level: 1, receivedAt: Date.now(), room: 'pkgdrop:1', system: false, platform: 'pkgdrop' });
+      },
+      async closeSession() {},
+    },
+  });
+}
+`,
+      })
+      await manager.installPackageBuffer(v1Zip)
+      expect(platformHost.getPlatformState('pkgdrop')).toBe('ready')
+      const pkgMsgs: string[] = []
+      const unsubPkg = relay.subscribe('pkgdrop:1', {
+        write: (ev, data) => { if (ev === 'danmaku') pkgMsgs.push((data as ChatMessage).text) },
+        close: () => {},
+      })!
+      await waitFor(() => pkgMsgs.includes('hi-pkgdrop'))
+
+      events.length = 0
+      const v2Zip = createZipBuffer({
+        'plugin.json': JSON.stringify({
+          schemaVersion: 1,
+          apiVersion: 1,
+          id: 'fy1.pkg-drop',
+          name: 'Pkg Drop',
+          version: '1.0.1',
+          frontend: 'frontend.mjs',
+        }),
+        'frontend.mjs': 'export function mount() {}',
+      })
+      await manager.installPackageBuffer(v2Zip)
+      expect(events).toContainEqual({ platformId: 'pkgdrop', pluginId: null, state: 'missing', reason: 'released' })
+      expect(platformHost.isPluginOwned('pkgdrop')).toBe(false)
+      await waitFor(() => relay.stateOf('pkgdrop:1') === 'closed')
+
+      unsubB()
+      unsubPkg()
+    } finally {
+      relay.closeAll()
+      await manager.dispose()
+    }
+  }, 25_000)
+
+  it('[Track3-R7] DanmakuRelay preserves catalog-pending across migratePlatform/refreshPlatform and recovers catalog-failed rooms on subscribe once catalog prepares', async () => {
+    const { createHash } = await import('node:crypto')
+    const userDataDir = makeTempDir('fy1-t3-r7-ud-')
+    const bundledDir = makeTempDir('fy1-t3-r7-bundled-')
+    const openCountFile = path.join(userDataDir, 'r7-open.txt')
+    fs.writeFileSync(openCountFile, '0')
+
+    const mockZip = createZipBuffer({
+      'plugin.json': JSON.stringify({
+        schemaVersion: 1,
+        apiVersion: 1,
+        id: 'fy1.platform-r7dm',
+        name: 'R7DM',
+        version: '1.0.0',
+        backend: 'backend.mjs',
+        platforms: [{ id: 'r7dm', label: 'R7DM', domains: ['r7dm.example'], capabilities: ['danmaku'] }],
+      }),
+      'backend.mjs': `
+import fs from 'node:fs';
+export function activate(ctx) {
+  ctx.platform.register({
+    id: 'r7dm',
+    label: 'R7DM',
+    domains: ['r7dm.example'],
+    capabilities: ['danmaku'],
+    danmaku: {
+      async openSession(_req, emit) {
+        const next = Number(fs.readFileSync(${JSON.stringify(openCountFile)}, 'utf8').trim()) + 1;
+        fs.writeFileSync(${JSON.stringify(openCountFile)}, String(next));
+        emit.state('connected');
+        emit.message({ id: 'r7-' + next, text: 'r7-msg-' + next, username: 'U', color: 0xffffff, level: 1, receivedAt: Date.now(), room: 'r7dm:1', system: false, platform: 'r7dm' });
+      },
+      async closeSession() {},
+    },
+  });
+}
+`,
+    })
+    fs.writeFileSync(path.join(bundledDir, 'platform-r7dm.fy'), mockZip)
+    fs.writeFileSync(path.join(bundledDir, 'manifest.json'), JSON.stringify({
+      schemaVersion: 1,
+      plugins: [{
+        slug: 'platform-r7dm',
+        id: 'fy1.platform-r7dm',
+        name: 'R7DM',
+        version: '1.0.0',
+        file: 'platform-r7dm.fy',
+        sha256: createHash('sha256').update(mockZip).digest('hex'),
+        bytes: mockZip.length,
+      }],
+    }))
+
+    // Part A: refreshPlatform + migratePlatform while catalog is pending MUST NOT overwrite `'catalog-pending'`!
+    let forkCountA = 0
+    let builtinCallsA = 0
+    const hostA = new PlatformHostRouter({ builtinPlatformsEnabled: true, deferCatalogReady: true, readyTimeoutMs: 5_000 })
+    const managerA = new PluginManager({
+      userDataDir,
+      workerEntryPath: builtWorkerPath,
+      bundledPluginsDir: bundledDir,
+      platformHost: hostA,
+      builtinPlatformsEnabled: true,
+      forkWorker: (e) => { forkCountA += 1; return forkRealPluginWorker(e) },
+    })
+    const relayA = new DanmakuRelay({
+      platformHost: hostA,
+      createClient: () => {
+        builtinCallsA += 1
+        return { state: 'connected', connect() {}, close() {} }
+      },
+    })
+
+    try {
+      const msgsA: string[] = []
+      const unsubA = relayA.subscribe('r7dm:1', {
+        write: (ev, data) => { if (ev === 'danmaku') msgsA.push((data as ChatMessage).text) },
+        close: () => {},
+      })!
+      expect(relayA.stateOf('r7dm:1')).toBe('connecting')
+
+      // Trigger BOTH refreshPlatform and migratePlatform while catalog is still pending!
+      relayA.refreshPlatform('r7dm')
+      relayA.migratePlatform('r7dm')
+      expect(relayA.stateOf('r7dm:1')).toBe('connecting')
+      expect(builtinCallsA).toBe(0)
+      expect(forkCountA).toBe(0)
+
+      // Now finish catalog seeding -> pending room connects strictly once to real plugin worker!
+      await managerA.prepareStaticCatalog()
+      await waitFor(() => msgsA.includes('r7-msg-1'))
+      expect(forkCountA).toBe(1)
+      expect(Number(fs.readFileSync(openCountFile, 'utf8').trim())).toBe(1)
+      expect(builtinCallsA).toBe(0)
+      unsubA()
+    } finally {
+      relayA.closeAll()
+      await managerA.dispose()
+    }
+
+    // Part B: Room timed out into `'catalog-failed'`, then catalog later becomes ready -> new `subscribe()` rebuilds & connects cleanly!
+    const udB = makeTempDir('fy1-t3-r7-udb-')
+    let forkCountB = 0
+    let builtinCallsB = 0
+    const hostB = new PlatformHostRouter({ builtinPlatformsEnabled: false, deferCatalogReady: true, readyTimeoutMs: 50 })
+    const managerB = new PluginManager({
+      userDataDir: udB,
+      workerEntryPath: builtWorkerPath,
+      bundledPluginsDir: bundledDir,
+      platformHost: hostB,
+      builtinPlatformsEnabled: false,
+      forkWorker: (e) => { forkCountB += 1; return forkRealPluginWorker(e) },
+    })
+    const relayB = new DanmakuRelay({
+      platformHost: hostB,
+      createClient: () => {
+        builtinCallsB += 1
+        return { state: 'connected', connect() {}, close() {} }
+      },
+    })
+
+    try {
+      const states1: string[] = []
+      const msgs1: string[] = []
+      const unsub1 = relayB.subscribe('r7dm:1', {
+        write: (ev, data) => {
+          if (ev === 'state') states1.push((data as { state: string }).state)
+          if (ev === 'danmaku') msgs1.push((data as ChatMessage).text)
+        },
+        close: () => {},
+      })!
+      await waitFor(() => states1.includes('closed'))
+      expect(relayB.stateOf('r7dm:1')).toBe('closed')
+      expect(forkCountB).toBe(0)
+
+      // Now catalog finishes preparing!
+      await managerB.prepareStaticCatalog()
+      expect(hostB.isCatalogPrepared()).toBe(true)
+
+      // A new subscriber joins the existing `'catalog-failed'` room -> rebuilds cleanly and delivers live messages to both!
+      const msgs2: string[] = []
+      const unsub2 = relayB.subscribe('r7dm:1', {
+        write: (ev, data) => { if (ev === 'danmaku') msgs2.push((data as ChatMessage).text) },
+        close: () => {},
+      })!
+      await waitFor(() => msgs1.includes('r7-msg-2') && msgs2.includes('r7-msg-2'))
+      expect(forkCountB).toBe(1)
+      expect(builtinCallsB).toBe(0)
+
+      unsub1()
+      unsub2()
+    } finally {
+      relayB.closeAll()
+      await managerB.dispose()
+    }
+  }, 25_000)
 })
