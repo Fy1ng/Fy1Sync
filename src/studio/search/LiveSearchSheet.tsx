@@ -107,6 +107,32 @@ function findSavedMatch(rooms: readonly SavedRoom[] | null, item: LiveSearchItem
 
 const OVERSEAS_SEARCH_PLATFORMS = new Set<string>(['twitch', 'youtube'])
 
+interface SearchPlatformSignature {
+  readonly source: 'plugin' | 'builtin'
+  readonly ownerPluginId: string | null
+  readonly activeGeneration: number | null
+  readonly failed: boolean
+}
+
+function buildSearchPlatformSignatures(
+  searchablePlatforms: readonly LiveSearchPlatform[],
+  pluginSnapshot: Pick<PluginHostViewSnapshot, 'platforms'>,
+): Map<LiveSearchPlatform, SearchPlatformSignature> {
+  const byId = new Map(pluginSnapshot.platforms.map(entry => [entry.id, entry]))
+  const signatures = new Map<LiveSearchPlatform, SearchPlatformSignature>()
+  for (const platform of searchablePlatforms) {
+    const entry = byId.get(platform)
+    const gen = entry?.ownerGeneration
+    signatures.set(platform, {
+      source: entry?.source ?? 'builtin',
+      ownerPluginId: entry?.ownerPluginId ?? null,
+      activeGeneration: typeof gen === 'number' && gen > 0 ? gen : null,
+      failed: entry?.state === 'failed',
+    })
+  }
+  return signatures
+}
+
 /**
  * Derive live search-capable platforms from the current plugin catalog snapshot, matching Main's
  * `PlatformHostRouter.listSearchPlatforms()` ordering and pure-core filtering rules.
@@ -258,6 +284,7 @@ export function LiveSearchSheet({
   const inputRef = useRef<HTMLInputElement | null>(null)
   const searchGenRef = useRef(0)
   const platformSeqRef = useRef<Partial<Record<LiveSearchPlatform, number>>>({})
+  const prevPlatformSignaturesRef = useRef<Map<LiveSearchPlatform, SearchPlatformSignature> | null>(null)
   const busyActionsRef = useRef<Set<string>>(new Set())
   const mountedRef = useRef(true)
 
@@ -279,6 +306,79 @@ export function LiveSearchSheet({
       setPlatformFilter('all')
     }
   }, [platformFilter, searchablePlatforms])
+
+  useEffect(() => {
+    const current = buildSearchPlatformSignatures(searchablePlatforms, pluginSnapshot)
+    const previous = prevPlatformSignaturesRef.current
+    prevPlatformSignaturesRef.current = current
+    if (!previous) return
+
+    const invalidated = new Set<LiveSearchPlatform>()
+    for (const [platform, prevSig] of previous.entries()) {
+      const nextSig = current.get(platform)
+      if (!nextSig) {
+        invalidated.add(platform)
+        continue
+      }
+      if (
+        prevSig.source !== nextSig.source
+        || prevSig.ownerPluginId !== nextSig.ownerPluginId
+        || prevSig.failed !== nextSig.failed
+      ) {
+        invalidated.add(platform)
+        continue
+      }
+      const isDormantBootWake = prevSig.activeGeneration === null && nextSig.activeGeneration !== null
+      if (!isDormantBootWake && prevSig.activeGeneration !== nextSig.activeGeneration) {
+        invalidated.add(platform)
+      }
+    }
+    for (const platform of current.keys()) {
+      if (!previous.has(platform)) {
+        invalidated.add(platform)
+      }
+    }
+    if (invalidated.size === 0) return
+
+    for (const platform of invalidated) {
+      platformSeqRef.current[platform] = (platformSeqRef.current[platform] ?? 0) + 1
+    }
+    setResultsByPlatform(prev => {
+      let changed = false
+      const next: Partial<Record<LiveSearchPlatform, LiveSearchItem[]>> = { ...prev }
+      for (const platform of invalidated) {
+        if (Object.hasOwn(next, platform)) {
+          delete next[platform]
+          changed = true
+        }
+      }
+      return changed ? next : prev
+    })
+    setPlatformStates(prev => {
+      let changed = false
+      const next: Partial<Record<LiveSearchPlatform, LiveSearchPlatformState>> = { ...prev }
+      for (const platform of invalidated) {
+        if (Object.hasOwn(next, platform)) {
+          delete next[platform]
+          changed = true
+        }
+      }
+      return changed ? next : prev
+    })
+    setLoadingPlatforms(prev => {
+      let changed = false
+      for (const platform of invalidated) {
+        if (prev.has(platform)) {
+          changed = true
+          break
+        }
+      }
+      if (!changed) return prev
+      const next = new Set(prev)
+      for (const platform of invalidated) next.delete(platform)
+      return next
+    })
+  }, [pluginSnapshot, searchablePlatforms])
 
   const effectivePlatformFilter: PlatformFilter = platformFilter === 'all' || searchablePlatforms.includes(platformFilter)
     ? platformFilter

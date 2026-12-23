@@ -22,6 +22,7 @@ export interface ResolveStreamHostOptions {
   readonly platformHost?: PlatformHostRouter
   readonly builtinPlatformsEnabled?: boolean
   readonly signal?: AbortSignal
+  readonly ignoreFallback?: boolean
 }
 
 export type { PlatformKind, QualityOption, ResolveResult, ResolvedStream, ResolverDeps, VideoCodec, YouTubeLowBitrateCodec } from './types'
@@ -68,7 +69,12 @@ export async function resolveStream(
       }
     }
   }
-  const platform = detectPlatform(input, explicit, platformHost)
+  const ignoreFallback = Boolean(
+    hostOptions?.ignoreFallback
+    || (deps.directHeaders && Object.keys(deps.directHeaders).length > 0),
+  )
+  const detectOptions = ignoreFallback ? { ignoreFallback: true } : undefined
+  const platform = detectPlatform(input, explicit, platformHost, detectOptions)
   const builtinEnabled = hostOptions?.builtinPlatformsEnabled ?? platformHost?.builtinPlatformsEnabled ?? true
 
   if (platform && platform !== 'direct') {
@@ -120,7 +126,7 @@ export async function resolveStream(
       return resolveDirect(input, deps)
     default: {
       if (!explicit) {
-        const parsed = parseSourceInput(input, platformHost?.getDynamicMatchEntries())
+        const parsed = parseSourceInput(input, platformHost?.getDynamicMatchEntries(detectOptions))
         if (!parsed.ok && (parsed.reason === 'unsupported-page' || parsed.reason === 'unsupported-scheme' || isRtmpScheme(input.trim()))) {
           return failure('unsupported-url', parsed.message)
         }

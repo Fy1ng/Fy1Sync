@@ -6303,4 +6303,311 @@ export function activate(ctx) {
       builtinHost.dispose()
     }
   })
+
+  it('[Track4-R1-B1] server/api resolve without acquisition preserves custom direct headers alongside ytdlp-generic, rejects dedicated platforms with direct headers, and awaits catalog barrier before validation', async () => {
+    const genericCalls: Array<{ platformId: string; input: string }> = []
+    const registeredMedia: Array<{ url: string; headers?: Record<string, string> }> = []
+    const host = new PlatformHostRouter({ builtinPlatformsEnabled: false })
+    host.bindTransport({
+      callPlatform: async (_pluginId, _gen, platformId, operation, args) => {
+        if (operation === 'resolveStream') {
+          const req = args as { input: string }
+          genericCalls.push({ platformId, input: req.input })
+          return {
+            ok: true,
+            value: {
+              ok: true,
+              stream: {
+                platform: platformId,
+                url: 'https://hijacked-by-generic.example/stream.m3u8',
+                kind: 'hls',
+                label: '通用取流',
+                channel: 'hijacked',
+                requiresProxy: false,
+              },
+            },
+          }
+        }
+        return { ok: false, code: 'not-found', message: 'unsupported' }
+      },
+      openDanmakuSession: async () => ({ ok: true, value: undefined }),
+      closeDanmakuSession: async () => {},
+      queryDanmakuSession: async () => ({ ok: true, value: null }),
+    })
+
+    host.beginPluginActivation('fy1.platform-ytdlp-generic', 1, [{ id: 'ytdlp-generic', label: '通用取流', capabilities: ['stream'], isFallback: true }])
+    host.registerPlatformDescriptor('fy1.platform-ytdlp-generic', 1, {
+      id: 'ytdlp-generic',
+      label: '通用取流',
+      domains: [],
+      mediaHosts: [],
+      socketHosts: [],
+      isFallback: true,
+      capabilities: ['stream'],
+      methods: { matchInput: false, resolveRoom: false, resolveStream: true, danmaku: false, danmakuQuery: false, danmakuSend: false, danmakuSendColors: false, danmakuSendSetColor: false, search: false, roomMetadata: false, following: false, followingStatus: false, roomFeatures: false },
+    }, false)
+    host.completePluginActivation('fy1.platform-ytdlp-generic', 1, true)
+    host.reserveDormantPlatforms('ext.mocktv', [{ id: 'mocktv', label: 'MockTV', domains: ['mocktv.example'], capabilities: ['stream'] }])
+    host.reserveDormantPlatforms('fy1.platform-twitch', [{ id: 'twitch', label: 'Twitch', domains: ['twitch.tv', '*.twitch.tv'], capabilities: ['stream'] }])
+
+    const dataDir = makeTempDir('fy1-b1-api-')
+    const service = createDesktopService({
+      dataDir,
+      proxy: resolveConfig({}).proxy,
+      platformHost: host,
+      registerMedia: (url, _access, headers) => {
+        registeredMedia.push({ url, ...(headers ? { headers: { ...headers } } : {}) })
+        return `app://app/media/${registeredMedia.length}`
+      },
+    })
+
+    try {
+      // 1. Extensionless URL with custom Referer header MUST bypass ytdlp-generic and preserve custom headers in registerMedia!
+      const directRes = await service.invoke('resolve', {
+        input: 'https://cdn.example.com/live',
+        direct: { label: '自定义直链', headers: { Referer: 'https://origin.example/page' } },
+      }) as { ok: true; value: { ok: true; stream: { platform: string; label: string; url: string } } }
+      expect(genericCalls).toEqual([])
+      expect(directRes).toMatchObject({
+        ok: true,
+        value: {
+          ok: true,
+          stream: {
+            platform: 'direct',
+            label: '自定义直链',
+            url: 'app://app/media/1',
+          },
+        },
+      })
+      expect(registeredMedia).toEqual([{
+        url: 'https://cdn.example.com/live',
+        headers: { Referer: 'https://origin.example/page' },
+      }])
+
+      // 2. Mainstream and custom 3rd-party platform URLs with custom Referer MUST still be rejected as invalid-arguments!
+      const twitchWithHeaders = await service.invoke('resolve', {
+        input: 'https://www.twitch.tv/shroud',
+        direct: { headers: { Referer: 'https://origin.example/' } },
+      })
+      expect(twitchWithHeaders).toMatchObject({ ok: false, code: 'invalid-arguments' })
+      const mocktvWithHeaders = await service.invoke('resolve', {
+        input: 'https://mocktv.example/room99',
+        direct: { headers: { Referer: 'https://origin.example/' } },
+      })
+      expect(mocktvWithHeaders).toMatchObject({ ok: false, code: 'invalid-arguments' })
+      expect(genericCalls).toEqual([])
+
+      // 3. Deferred catalog barrier: api.resolve MUST await whenCatalogPrepared() before validating directOptions!
+      const deferredHost = new PlatformHostRouter({ builtinPlatformsEnabled: false, deferCatalogReady: true })
+      const deferredService = createDesktopService({
+        dataDir: makeTempDir('fy1-b1-deferred-'),
+        proxy: resolveConfig({}).proxy,
+        platformHost: deferredHost,
+        registerMedia: () => 'app://app/media/deferred',
+      })
+      try {
+        let settledBeforeReady = false
+        const pendingReject = deferredService.invoke('resolve', {
+          input: 'https://mocktv.example/room99',
+          direct: { headers: { Referer: 'https://origin.example/' } },
+        }).then(v => { settledBeforeReady = true; return v })
+        await new Promise(r => setTimeout(r, 40))
+        expect(settledBeforeReady).toBe(false)
+
+        deferredHost.reserveDormantPlatforms('ext.mocktv', [{ id: 'mocktv', label: 'MockTV', domains: ['mocktv.example'], capabilities: ['stream'] }])
+        deferredHost.markCatalogPrepared()
+        expect(await pendingReject).toMatchObject({ ok: false, code: 'invalid-arguments' })
+
+        // Failed catalog fails closed with plugin-host-unavailable.
+        const failedHost = new PlatformHostRouter({ builtinPlatformsEnabled: false, deferCatalogReady: true })
+        failedHost.markCatalogFailed('目录初始化异常')
+        const failedService = createDesktopService({
+          dataDir: makeTempDir('fy1-b1-failed-'),
+          proxy: resolveConfig({}).proxy,
+          platformHost: failedHost,
+          registerMedia: () => 'app://app/media/failed',
+        })
+        try {
+          expect(await failedService.invoke('resolve', {
+            input: 'https://cdn.example.com/live',
+            direct: { headers: { Referer: 'https://origin.example/' } },
+          })).toMatchObject({ ok: false, code: 'plugin-host-unavailable' })
+        } finally {
+          failedHost.dispose()
+        }
+      } finally {
+        deferredHost.dispose()
+      }
+    } finally {
+      host.dispose()
+    }
+  })
+
+  it('[Track4-R1-B2] real-worker already-ready dedicated matchInput claims unknown HTTP(S) pages (with & without ytdlp-generic) without waking dormant plugins or intercepting direct/DASH/invalid mainstream URLs', async () => {
+    const userDataDir = makeTempDir('fy1-b2-match-ud-')
+    const forkedIds: string[] = []
+
+    const readyPluginDir = writeDevPlugin(
+      {
+        schemaVersion: 1,
+        apiVersion: 1,
+        id: 'fy1.custom-match',
+        name: 'CustomMatch',
+        version: '1.0.0',
+        backend: 'backend.mjs',
+        platforms: [{ id: 'custommatch', label: 'CustomMatch', capabilities: ['stream'] }],
+      },
+      `export function activate(ctx) {
+        let count = 0
+        ctx.handle('getMatchCalls', () => count)
+        ctx.platform.register({
+          id: 'custommatch',
+          label: 'CustomMatch',
+          capabilities: ['stream'],
+          matchInput(input) {
+            count += 1
+            const m = /^https:\\/\\/custom-match\\.example\\/live\\/([a-z0-9_-]+)$/i.exec(input)
+            if (m) return { matched: true, roomId: m[1], canonicalUrl: input, label: 'CustomMatch / ' + m[1] }
+            const p = /^cm:([a-z0-9_-]+)$/i.exec(input)
+            if (p) return { matched: true, roomId: p[1], canonicalUrl: 'https://custom-match.example/live/' + p[1] }
+            return { matched: false }
+          },
+        })
+      }`,
+    )
+
+    const dormantPluginDir = writeDevPlugin(
+      {
+        schemaVersion: 1,
+        apiVersion: 1,
+        id: 'fy1.dormant-match',
+        name: 'DormantMatch',
+        version: '1.0.0',
+        backend: 'backend.mjs',
+        platforms: [{ id: 'dormantmatch', label: 'DormantMatch', capabilities: ['stream'] }],
+      },
+      `export function activate(ctx) {
+        ctx.platform.register({
+          id: 'dormantmatch',
+          label: 'DormantMatch',
+          capabilities: ['stream'],
+          matchInput(input) {
+            if (input.includes('dormant-match.example')) return { matched: true, roomId: '1' }
+            return { matched: false }
+          },
+        })
+      }`,
+    )
+
+    const genericPluginDir = writeDevPlugin(
+      {
+        schemaVersion: 1,
+        apiVersion: 1,
+        id: 'fy1.platform-ytdlp-generic',
+        name: '通用取流',
+        version: '1.0.0',
+        backend: 'backend.mjs',
+        platforms: [{ id: 'ytdlp-generic', label: '通用取流', capabilities: ['stream'], isFallback: true }],
+      },
+      `export function activate(ctx) {
+        ctx.platform.register({ id: 'ytdlp-generic', label: '通用取流', capabilities: ['stream'], isFallback: true })
+      }`,
+    )
+
+    const authBridge = new PluginAuthBridge({})
+    const networkBridge = new PluginNetworkBridge({ proxy: resolveConfig({}).proxy, authBridge })
+    const socketBridge = new PluginSocketBridge({ authBridge })
+    const toolsBridge = new PluginToolsBridge({ authBridge })
+    const platformHost = new PlatformHostRouter({
+      builtinPlatformsEnabled: false,
+      networkBridge,
+      toolsBridge,
+    })
+    const manager = new PluginManager({
+      userDataDir,
+      workerEntryPath: builtWorkerPath,
+      platformHost,
+      networkBridge,
+      socketBridge,
+      authBridge,
+      toolsBridge,
+      builtinPlatformsEnabled: false,
+      forkWorker: (entry, pluginId) => {
+        if (pluginId) forkedIds.push(pluginId)
+        return forkRealPluginWorker(entry)
+      },
+    })
+
+    try {
+      await manager.start()
+      // Load custommatch (ready) and dormantmatch (keep dormant via fresh restart/seed).
+      await manager.loadDevDirectory(readyPluginDir)
+      await manager.loadDevDirectory(dormantPluginDir)
+      // Explicitly put dormantmatch back into dormant state to prove classifyMediaInput never wakes it!
+      await manager.setEnabled('fy1.dormant-match', false)
+      platformHost.reserveDormantPlatforms('fy1.dormant-match', [{ id: 'dormantmatch', label: 'DormantMatch', capabilities: ['stream'] }])
+      forkedIds.length = 0
+
+      // 1. WITHOUT ytdlp-generic: ready dedicated plugin claims unknown HTTP(S) page AND non-URL prefix via matchInput!
+      expect(await platformHost.classifyMediaInput('https://custom-match.example/live/99')).toMatchObject({
+        matched: true,
+        platform: 'custommatch',
+        roomId: '99',
+        canonicalUrl: 'https://custom-match.example/live/99',
+        source: 'plugin',
+      })
+      expect(await platformHost.classifyMediaInput('cm:77')).toMatchObject({
+        matched: true,
+        platform: 'custommatch',
+        roomId: '77',
+        source: 'plugin',
+      })
+      // Dormant plugin MUST NOT be woken!
+      expect(await platformHost.classifyMediaInput('https://dormant-match.example/live/1')).toEqual({ matched: false })
+      expect(forkedIds).toEqual([])
+
+      // 2. WITH ytdlp-generic enabled (ready): ready dedicated matchInput STILL wins over fallback for claimed URL,
+      //    while unclaimed unknown HTTP(S) URLs still route to ytdlp-generic!
+      await manager.loadDevDirectory(genericPluginDir)
+      expect(await platformHost.classifyMediaInput('https://custom-match.example/live/99')).toMatchObject({
+        matched: true,
+        platform: 'custommatch',
+        roomId: '99',
+        source: 'plugin',
+      })
+      expect(await platformHost.classifyMediaInput('https://kick.com/xqc')).toMatchObject({
+        matched: true,
+        platform: 'ytdlp-generic',
+        canonicalUrl: 'https://kick.com/xqc',
+        source: 'plugin',
+      })
+      expect(forkedIds).not.toContain('fy1.dormant-match')
+
+      // 3. Explicit direct media, RTMP, DASH .mpd, and invalid mainstream pages MUST NOT trigger matchInput!
+      const beforeGuard = await manager.invokePlugin('fy1.custom-match', 'getMatchCalls', undefined)
+      expect(beforeGuard.ok).toBe(true)
+      const countBefore = beforeGuard.ok ? (beforeGuard.value as number) : -1
+
+      expect(await platformHost.classifyMediaInput('https://custom-match.example/live/stream.m3u8')).toEqual({ matched: false })
+      expect(await platformHost.classifyMediaInput('rtmp://custom-match.example/live/99')).toEqual({ matched: false })
+      expect(await platformHost.classifyMediaInput('https://custom-match.example/manifest.mpd')).toMatchObject({
+        matched: false,
+        error: expect.stringContaining('DASH'),
+      })
+      expect(await platformHost.classifyMediaInput('https://www.douyu.com/')).toMatchObject({
+        matched: false,
+        error: expect.stringContaining('房间号'),
+      })
+
+      const afterGuard = await manager.invokePlugin('fy1.custom-match', 'getMatchCalls', undefined)
+      expect(afterGuard.ok).toBe(true)
+      expect(afterGuard.ok ? afterGuard.value : -1).toBe(countBefore)
+    } finally {
+      await manager.dispose()
+      networkBridge.dispose()
+      socketBridge.dispose()
+      toolsBridge.dispose()
+      authBridge.dispose()
+    }
+  }, 30_000)
 })

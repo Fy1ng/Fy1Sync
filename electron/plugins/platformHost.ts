@@ -11,6 +11,7 @@ import type {
 import { ERROR_TEXT, FeatureApiError } from '../../server/featureApiError'
 import {
   extractFallbackHttpUrl,
+  isExplicitDirectMediaInput,
   parseSourceInput,
   type DynamicPlatformMatchEntry,
 } from '../../src/core/mediaSources'
@@ -1407,6 +1408,43 @@ export class PlatformHostRouter {
     return parsed.platform
   }
 
+  /** Invoke `matchInput` only on already-ready non-fallback platform plugins (never wakes dormant workers). */
+  private async tryReadyDedicatedMatchInput(
+    trimmed: string,
+    signal?: AbortSignal,
+  ): Promise<PluginInputClassification | null> {
+    if (!this.transport || signal?.aborted) return null
+    for (const owner of this.ownership.values()) {
+      if (signal?.aborted) return null
+      if (this.isFallbackOwner(owner)) continue
+      if (owner.state !== 'ready' || !owner.descriptor?.methods.matchInput) continue
+      const res = await this.transport.callPlatform(
+        owner.pluginId,
+        owner.generation,
+        owner.platformId,
+        'matchInput',
+        { input: trimmed },
+        signal,
+        DEFAULT_MATCH_INPUT_TIMEOUT_MS,
+      )
+      if (signal?.aborted) return null
+      if (res.ok && res.value && typeof res.value === 'object') {
+        const matched = res.value as { matched?: boolean; roomId?: string; canonicalUrl?: string; label?: string }
+        if (matched.matched) {
+          return {
+            matched: true,
+            platform: owner.platformId,
+            label: matched.label ?? owner.descriptor.label,
+            ...(matched.roomId ? { roomId: matched.roomId } : {}),
+            ...(matched.canonicalUrl ? { canonicalUrl: matched.canonicalUrl } : {}),
+            source: 'plugin',
+          }
+        }
+      }
+    }
+    return null
+  }
+
   /** Async input classification sharing canonical URL rules + ready plugin `matchInput` hooks. */
   async classifyMediaInput(input: string, signal?: AbortSignal): Promise<PluginInputClassification> {
     if (this.catalogState !== 'ready') {
@@ -1415,52 +1453,45 @@ export class PlatformHostRouter {
         return { matched: false, error: prep.message }
       }
     }
+    if (signal?.aborted) return { matched: false }
     const trimmed = input.trim()
     if (!trimmed || trimmed.startsWith('/')) return { matched: false }
 
     const parsed = parseSourceInput(input, this.getDynamicMatchEntries())
     if (!parsed.ok) {
       // Allow already-ready dedicated plugins with `matchInput` to claim custom non-URL prefixes / formats.
-      if (parsed.reason === 'not-a-url' && !/^[1-9]\d{0,11}$/.test(trimmed) && this.transport) {
-        for (const owner of this.ownership.values()) {
-          if (this.isFallbackOwner(owner)) continue
-          if (owner.state !== 'ready' || !owner.descriptor?.methods.matchInput) continue
-          const res = await this.transport.callPlatform(
-            owner.pluginId,
-            owner.generation,
-            owner.platformId,
-            'matchInput',
-            { input: trimmed },
-            undefined,
-            DEFAULT_MATCH_INPUT_TIMEOUT_MS,
-          )
-          if (res.ok && res.value && typeof res.value === 'object') {
-            const matched = res.value as { matched?: boolean; roomId?: string; canonicalUrl?: string; label?: string }
-            if (matched.matched) {
-              return {
-                matched: true,
-                platform: owner.platformId,
-                label: matched.label ?? owner.descriptor.label,
-                ...(matched.roomId ? { roomId: matched.roomId } : {}),
-                ...(matched.canonicalUrl ? { canonicalUrl: matched.canonicalUrl } : {}),
-                source: 'plugin',
-              }
-            }
-          }
-        }
+      if (
+        parsed.reason === 'not-a-url'
+        && !/^[1-9]\d{0,11}$/.test(trimmed)
+        && !isExplicitDirectMediaInput(input)
+      ) {
+        const dynamicMatch = await this.tryReadyDedicatedMatchInput(trimmed, signal)
+        if (dynamicMatch) return dynamicMatch
       }
       return parsed.reason === 'unsupported-page'
         ? { matched: false, error: parsed.message }
         : { matched: false }
     }
 
-    if (parsed.platform === 'direct' || parsed.platform === 'test' || parsed.platform === 'file') {
+    if (parsed.platform === 'test' || parsed.platform === 'file') {
+      return { matched: false }
+    }
+    if (parsed.platform === 'direct') {
+      if (!isExplicitDirectMediaInput(input)) {
+        const dynamicMatch = await this.tryReadyDedicatedMatchInput(trimmed, signal)
+        if (dynamicMatch) return dynamicMatch
+      }
       return { matched: false }
     }
 
     const owner = this.ownership.get(parsed.platform)
     if (owner) {
       if (this.isFallbackOwner(owner)) {
+        if (!isExplicitDirectMediaInput(input)) {
+          const dynamicMatch = await this.tryReadyDedicatedMatchInput(trimmed, signal)
+          if (dynamicMatch) return dynamicMatch
+          if (signal?.aborted) return { matched: false }
+        }
         return {
           matched: true,
           platform: owner.platformId,
@@ -1476,7 +1507,8 @@ export class PlatformHostRouter {
       // Only await/invoke dynamic `matchInput` RPC when the worker is already `'ready'` or currently `'activating'`.
       let settled: PlatformOwnership | null = owner
       if (owner.state === 'activating') {
-        settled = await this.whenPlatformReady(owner.platformId, undefined, DEFAULT_MATCH_INPUT_TIMEOUT_MS)
+        settled = await this.whenPlatformReady(owner.platformId, signal, DEFAULT_MATCH_INPUT_TIMEOUT_MS)
+        if (signal?.aborted) return { matched: false }
       }
       if (settled && settled.state === 'ready' && settled.descriptor?.methods.matchInput && this.transport) {
         const res = await this.transport.callPlatform(
@@ -1485,7 +1517,7 @@ export class PlatformHostRouter {
           settled.platformId,
           'matchInput',
           { input: trimmed },
-          undefined,
+          signal,
           DEFAULT_MATCH_INPUT_TIMEOUT_MS,
         )
         if (res.ok && res.value && typeof res.value === 'object') {
