@@ -296,6 +296,13 @@ export function inspectFyArchiveBuffer(archive, label = 'plugin.fy') {
     }
     const localNameLen = archive.readUInt16LE(localOffset + 26)
     const localExtraLen = archive.readUInt16LE(localOffset + 28)
+    if (localOffset + 30 + localNameLen > cdOffset) {
+      throw new Error(`Invalid .fy archive (${label}): local file header name out of bounds for "${relPath}"`)
+    }
+    const localRawName = archive.subarray(localOffset + 30, localOffset + 30 + localNameLen).toString('utf8')
+    if (localRawName !== rawName) {
+      throw new Error(`Invalid .fy archive (${label}): local file header name "${localRawName}" mismatches central directory "${rawName}"`)
+    }
     const dataStart = localOffset + 30 + localNameLen + localExtraLen
     const dataEnd = dataStart + compressedSize
     if (dataEnd > cdOffset) {
@@ -814,7 +821,7 @@ export async function verifyAsarBundledPlugins({
     throw new Error(`Missing "plugins" directory inside ASAR (${resolvedAsarPath})`)
   }
 
-  const rootDirInfo = asar.statFile(resolvedAsarPath, 'plugins')
+  const rootDirInfo = asar.statFile(resolvedAsarPath, 'plugins', false)
   if (!rootDirInfo || typeof rootDirInfo.files !== 'object' || rootDirInfo.unpacked === true || typeof rootDirInfo.link === 'string') {
     throw new Error(`ASAR "plugins" entry must be a packed directory (${resolvedAsarPath})`)
   }
@@ -822,7 +829,7 @@ export async function verifyAsarBundledPlugins({
   const actualPluginFiles = new Set()
   for (const entryName of pluginEntries) {
     if (entryName === 'plugins') continue
-    const info = asar.statFile(resolvedAsarPath, entryName)
+    const info = asar.statFile(resolvedAsarPath, entryName, false)
     if (!info || typeof info !== 'object') {
       throw new Error(`Unable to stat ASAR entry "${entryName}" (${resolvedAsarPath})`)
     }
@@ -862,7 +869,7 @@ export async function verifyAsarBundledPlugins({
     }
   }
 
-  const manifestRawBytes = asar.extractFile(resolvedAsarPath, 'plugins/manifest.json')
+  const manifestRawBytes = asar.extractFile(resolvedAsarPath, 'plugins/manifest.json', false)
   let rawManifest
   try {
     rawManifest = JSON.parse(manifestRawBytes.toString('utf8'))
@@ -875,7 +882,7 @@ export async function verifyAsarBundledPlugins({
   const inspectedBySlug = new Map()
   for (const entry of manifest.plugins) {
     const asarEntryPath = `plugins/${entry.file}`
-    const archiveBuffer = asar.extractFile(resolvedAsarPath, asarEntryPath)
+    const archiveBuffer = asar.extractFile(resolvedAsarPath, asarEntryPath, false)
     const inspected = assertManifestEntryMatchesArchive(entry, archiveBuffer, `${resolvedAsarPath}:${asarEntryPath}`)
     inspectedBySlug.set(entry.slug, inspected)
     totalBytes += archiveBuffer.length

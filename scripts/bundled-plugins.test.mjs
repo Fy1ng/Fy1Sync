@@ -5,6 +5,7 @@ import { createRequire } from 'node:module'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
+import { Readable } from 'node:stream'
 import { fileURLToPath } from 'node:url'
 import {
   packCoreUpdateBuffer,
@@ -17,6 +18,7 @@ import {
   FORBIDDEN_BUNDLED_IDS,
   FORBIDDEN_BUNDLED_SLUGS,
   expectedAsarBundledPluginPaths,
+  inspectFyArchiveBuffer,
   loadBundledPluginConfig,
   stageBundledPlugins,
   verifyAsarBundledPlugins,
@@ -26,7 +28,7 @@ import { assertLinuxAsarEntries, LINUX_ASAR_ENTRY } from './check-package-linux.
 import { assertMacAsarEntries, MAC_ASAR_ENTRY } from './check-package-mac.mjs'
 
 const require = createRequire(import.meta.url)
-const { createPackage, extractFile, listPackage } = require('@electron/asar')
+const { createPackage, createPackageFromStreams, extractFile, listPackage } = require('@electron/asar')
 const repoRoot = path.resolve(fileURLToPath(new URL('../', import.meta.url)))
 
 const EXPECTED_SEVEN_SLUGS = [
@@ -392,6 +394,62 @@ test('buildAllPlugins({ bundledOnly: true }) writes ONLY official bundled .fy ar
     const verified = await verifyBundledPluginsDir({ dir: outRoot, rootDir: repoRoot })
     assert.equal(verified.manifest.plugins.length, 7)
     assert.ok(!verified.files.includes('douyu-ex-pilot.fy'))
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true })
+  }
+})
+
+test('verifyAsarBundledPlugins rejects ASAR symlink entries even when target has valid matching .fy bytes, and ZIP inspection rejects local/central filename mismatch', async () => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'fy1sync-bundled-symlink-'))
+  try {
+    const singleConfigPath = path.join(tmpDir, 'bundled-single.json')
+    await writeFile(singleConfigPath, JSON.stringify({ schemaVersion: 1, plugins: ['platform-bilibili'] }, null, 2), 'utf8')
+    const stagedDir = path.join(tmpDir, 'staged-single')
+    await stageBundledPlugins({ rootDir: repoRoot, outputDir: stagedDir, configPath: singleConfigPath })
+
+    const manifestBytes = await readFile(path.join(stagedDir, 'manifest.json'))
+    const fyBytes = await readFile(path.join(stagedDir, 'platform-bilibili.fy'))
+    const fakeStat = size => ({ size, mode: 0o644 })
+    const dirStat = { size: 0, mode: 0o755 }
+
+    // 1. Real ASAR where `plugins/platform-bilibili.fy` is a symlink -> `client/assets/copy.js` (valid bytes & allowed path!).
+    const symlinkAsarPath = path.join(tmpDir, 'symlink-plugin.asar')
+    await createPackageFromStreams(symlinkAsarPath, [
+      { type: 'directory', path: 'client', unpacked: false, stat: dirStat, streamGenerator: () => Readable.from([]) },
+      { type: 'directory', path: 'client/assets', unpacked: false, stat: dirStat, streamGenerator: () => Readable.from([]) },
+      { type: 'file', path: 'client/assets/copy.js', unpacked: false, stat: fakeStat(fyBytes.length), streamGenerator: () => Readable.from([fyBytes]) },
+      { type: 'directory', path: 'plugins', unpacked: false, stat: dirStat, streamGenerator: () => Readable.from([]) },
+      { type: 'file', path: 'plugins/manifest.json', unpacked: false, stat: fakeStat(manifestBytes.length), streamGenerator: () => Readable.from([manifestBytes]) },
+      { type: 'link', path: 'plugins/platform-bilibili.fy', symlink: 'client/assets/copy.js', unpacked: false, stat: fakeStat(0), streamGenerator: () => Readable.from([]) },
+    ])
+    await assert.rejects(
+      () => verifyAsarBundledPlugins({ asarPath: symlinkAsarPath, rootDir: repoRoot, configPath: singleConfigPath }),
+      /must not be a symlink/,
+    )
+
+    // 2. ZIP archive where local file header filename differs from central directory filename -> rejected.
+    const validZip = createZipBuffer([
+      {
+        name: 'plugin.json',
+        data: Buffer.from(JSON.stringify({
+          schemaVersion: 1,
+          apiVersion: 1,
+          id: 'fy1.platform-bilibili',
+          name: 'Test',
+          version: '1.0.0',
+          backend: 'backend.mjs',
+        }), 'utf8'),
+      },
+      { name: 'backend.mjs', data: Buffer.from('export function activate() {}\n', 'utf8') },
+    ])
+    const mismatchedZip = Buffer.from(validZip)
+    // First local file header starts at offset 0; filename begins at byte 30 ("plugin.json" -> "pluxin.json").
+    assert.equal(mismatchedZip.subarray(30, 41).toString('utf8'), 'plugin.json')
+    mismatchedZip.write('pluxin.json', 30, 'utf8')
+    assert.throws(
+      () => inspectFyArchiveBuffer(mismatchedZip, 'mismatch.fy'),
+      /mismatches central directory/,
+    )
   } finally {
     await rm(tmpDir, { recursive: true, force: true })
   }

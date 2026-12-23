@@ -860,17 +860,18 @@ export async function buildAllPlugins(options = {}) {
     if (existsSync(resolvedConfigPath)) {
       const config = loadBundledPluginConfig(repoRoot, resolvedConfigPath)
       const builtBySlug = new Map(results.map(item => [item.dirName, item]))
-      const allBundledPresent = config.plugins.every(slug => builtBySlug.has(slug))
-      if (allBundledPresent) {
-        const bundledItems = await Promise.all(
-          config.plugins.map(async slug => ({
-            slug,
-            buffer: await readFile(builtBySlug.get(slug).archivePath),
-          })),
-        )
-        const { manifest } = buildBundledManifest(bundledItems, config.configPath)
-        await writeFile(path.join(outRoot, 'manifest.json'), JSON.stringify(manifest, null, 2) + '\n', 'utf8')
+      const missingBundled = config.plugins.filter(slug => !builtBySlug.has(slug))
+      if (missingBundled.length > 0) {
+        throw new Error(`Full plugin build is missing configured bundled plugin(s): ${missingBundled.join(', ')}`)
       }
+      const bundledItems = await Promise.all(
+        config.plugins.map(async slug => ({
+          slug,
+          buffer: await readFile(builtBySlug.get(slug).archivePath),
+        })),
+      )
+      const { manifest } = buildBundledManifest(bundledItems, config.configPath)
+      await writeFile(path.join(outRoot, 'manifest.json'), JSON.stringify(manifest, null, 2) + '\n', 'utf8')
     }
   }
 
