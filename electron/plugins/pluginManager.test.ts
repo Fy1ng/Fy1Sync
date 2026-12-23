@@ -1515,4 +1515,367 @@ describe('PluginManager bundled plugin lifecycle, immutable dirs, and cross-slot
       await manager.dispose()
     }
   })
+
+  it('13. [B1] persists verifying-phase disabled toggle for brand-new bundled plugins across restart and rollback/re-upgrade without exposing staged paths', async () => {
+    const userDataDir = makeTempDir('fy1-b13-ud-')
+    const registryPath = path.join(userDataDir, 'plugins', 'registry.json')
+
+    const slotABundled = createBundledPluginsFixture([
+      { slug: 'platform-bilibili', id: 'fy1.platform-bilibili', name: 'B站', version: '1.0.0' },
+    ])
+    const slotBBundled = createBundledPluginsFixture([
+      { slug: 'platform-bilibili', id: 'fy1.platform-bilibili', name: 'B站', version: '1.0.0' },
+      { slug: 'platform-new', id: 'fy1.platform-new', name: '新平台', version: '1.0.0' },
+    ])
+
+    // Seed Slot A first.
+    const slotAInit = new PluginManager({
+      userDataDir,
+      workerEntryPath: path.join(userDataDir, 'plugin-worker.cjs'),
+      bundledPluginsDir: slotABundled,
+      coreBootContext: { phase: 'committed', activeSlot: 'a', version: '0.9.2' },
+      forkWorker: createFakeWorkerFactory(),
+    })
+    try {
+      await slotAInit.start()
+    } finally {
+      await slotAInit.dispose()
+    }
+
+    // Boot Slot B verifying -> seeds brand-new fy1.platform-new -> user disables it before commit!
+    const slotB1 = new PluginManager({
+      userDataDir,
+      workerEntryPath: path.join(userDataDir, 'plugin-worker.cjs'),
+      bundledPluginsDir: slotBBundled,
+      coreBootContext: { phase: 'verifying', activeSlot: 'b', version: '0.9.3' },
+      forkWorker: createFakeWorkerFactory(),
+    })
+    try {
+      await slotB1.start()
+      expect(slotB1.snapshot().plugins.find(p => p.id === 'fy1.platform-new')?.enabled).toBe(true)
+      await slotB1.setEnabled('fy1.platform-new', false)
+
+      // Raw registry.json MUST NOT contain fy1.platform-new in plugins[] (pre-Track-2 Slot A safety!),
+      // while persisting bundledEnabledOverrides['fy1.platform-new'] === false!
+      const rawDisk = JSON.parse(fs.readFileSync(registryPath, 'utf8')) as {
+        plugins: Array<{ id: string }>
+        bundledEnabledOverrides?: Record<string, boolean>
+      }
+      expect(rawDisk.plugins.find(p => p.id === 'fy1.platform-new')).toBeUndefined()
+      expect(rawDisk.bundledEnabledOverrides).toEqual({ 'fy1.platform-new': false })
+    } finally {
+      await slotB1.dispose()
+    }
+
+    // Case (a): Early clean shutdown + Slot B restarts verifying -> fy1.platform-new MUST stay disabled & spawn no worker!
+    const workersRestart: Array<{ pluginId?: string; worker: FakeWorker }> = []
+    const slotB2 = new PluginManager({
+      userDataDir,
+      workerEntryPath: path.join(userDataDir, 'plugin-worker.cjs'),
+      bundledPluginsDir: slotBBundled,
+      coreBootContext: { phase: 'verifying', activeSlot: 'b', version: '0.9.3' },
+      forkWorker: createFakeWorkerFactory(workersRestart),
+    })
+    try {
+      await slotB2.start()
+      expect(slotB2.snapshot().plugins.find(p => p.id === 'fy1.platform-new')?.enabled).toBe(false)
+      expect(workersRestart.some(w => w.pluginId === 'fy1.platform-new')).toBe(false)
+    } finally {
+      await slotB2.dispose()
+    }
+
+    // Case (b): Rollback to Slot A (no staged path in plugins[]!) -> then re-upgrade to Slot B and commit!
+    const slotARollback = new PluginManager({
+      userDataDir,
+      workerEntryPath: path.join(userDataDir, 'plugin-worker.cjs'),
+      bundledPluginsDir: slotABundled,
+      coreBootContext: { phase: 'committed', activeSlot: 'a', version: '0.9.2' },
+      forkWorker: createFakeWorkerFactory(),
+    })
+    try {
+      await slotARollback.start()
+      expect(slotARollback.snapshot().plugins.find(p => p.id === 'fy1.platform-new')).toBeUndefined()
+    } finally {
+      await slotARollback.dispose()
+    }
+
+    const slotBCommit = new PluginManager({
+      userDataDir,
+      workerEntryPath: path.join(userDataDir, 'plugin-worker.cjs'),
+      bundledPluginsDir: slotBBundled,
+      coreBootContext: { phase: 'verifying', activeSlot: 'b', version: '0.9.3' },
+      forkWorker: createFakeWorkerFactory(),
+    })
+    try {
+      await slotBCommit.start()
+      expect(slotBCommit.snapshot().plugins.find(p => p.id === 'fy1.platform-new')?.enabled).toBe(false)
+      await slotBCommit.commitPendingBundledTx()
+      const committedDisk = JSON.parse(fs.readFileSync(registryPath, 'utf8')) as {
+        plugins: Array<{ id: string; enabled: boolean }>
+        bundledEnabledOverrides?: Record<string, boolean>
+      }
+      expect(committedDisk.plugins.find(p => p.id === 'fy1.platform-new')?.enabled).toBe(false)
+      expect(committedDisk.bundledEnabledOverrides).toBeUndefined()
+    } finally {
+      await slotBCommit.dispose()
+    }
+  })
+
+  it('14. [B2] treats saveRegistry() as irreversible commit boundary when pending-bundled-staging.json update fails post-commit', async () => {
+    const userDataDir = makeTempDir('fy1-b14-ud-')
+    const registryPath = path.join(userDataDir, 'plugins', 'registry.json')
+
+    const slotABundled = createBundledPluginsFixture([
+      { slug: 'platform-bilibili', id: 'fy1.platform-bilibili', name: 'B站', version: '1.0.0' },
+      { slug: 'platform-huya', id: 'fy1.platform-huya', name: '虎牙', version: '1.0.0' },
+    ])
+    const slotBBundled = createBundledPluginsFixture([
+      { slug: 'platform-bilibili', id: 'fy1.platform-bilibili', name: 'B站', version: '1.1.0' },
+      { slug: 'platform-huya', id: 'fy1.platform-huya', name: '虎牙', version: '1.1.0' },
+    ])
+    const manualHotfixZip = buildPluginPackageZip({
+      id: 'fy1.platform-bilibili',
+      name: 'B站手动热修复',
+      version: '1.2.0',
+      frontendCode: 'export const committed = true;',
+    })
+
+    // Seed Slot A 1.0.0
+    const mA = new PluginManager({
+      userDataDir,
+      workerEntryPath: path.join(userDataDir, 'plugin-worker.cjs'),
+      bundledPluginsDir: slotABundled,
+      coreBootContext: { phase: 'committed', activeSlot: 'a', version: '0.9.2' },
+      forkWorker: createFakeWorkerFactory(),
+    })
+    try { await mA.start() } finally { await mA.dispose() }
+
+    // Boot Slot B verifying with BOTH plugins pending in pendingVerifyingBundled!
+    const mB = new PluginManager({
+      userDataDir,
+      workerEntryPath: path.join(userDataDir, 'plugin-worker.cjs'),
+      bundledPluginsDir: slotBBundled,
+      coreBootContext: { phase: 'verifying', activeSlot: 'b', version: '0.9.3' },
+      forkWorker: createFakeWorkerFactory(),
+    })
+    let committedHotfixDir = ''
+    try {
+      await mB.start()
+      // Fail ONLY the post-commit pending-bundled-staging.json write (NOT registry.json)!
+      const origSave = PrivateJsonStore.prototype.save
+      const saveSpy = vi.spyOn(PrivateJsonStore.prototype, 'save').mockImplementation(function (this: unknown, value: unknown) {
+        const rec = value as { stagedDirs?: unknown }
+        if (rec && typeof rec === 'object' && Array.isArray(rec.stagedDirs)) {
+          throw new Error('injected-staging-file-write-failure')
+        }
+        return origSave.call(this as PrivateJsonStore<unknown>, value)
+      })
+      try {
+        const installed = await mB.installPackageBuffer(manualHotfixZip)
+        expect(installed).toMatchObject({ id: 'fy1.platform-bilibili', version: '1.2.0', origin: 'user' })
+        committedHotfixDir = installed.sourcePath
+      } finally {
+        saveSpy.mockRestore()
+      }
+
+      // Memory, on-disk registry.json, AND committed install directory MUST ALL stay consistent & intact!
+      expect(fs.existsSync(path.join(committedHotfixDir, 'plugin.json'))).toBe(true)
+      expect(fs.existsSync(path.join(committedHotfixDir, 'frontend.mjs'))).toBe(true)
+      const disk = JSON.parse(fs.readFileSync(registryPath, 'utf8')) as { plugins: Array<{ id: string; path: string; origin?: string }> }
+      const biliDisk = disk.plugins.find(p => p.id === 'fy1.platform-bilibili')!
+      expect(biliDisk.origin).toBe('user')
+      expect(path.resolve(userDataDir, 'plugins', 'installed', biliDisk.path)).toBe(committedHotfixDir)
+    } finally {
+      await mB.dispose()
+    }
+
+    // Restart loads the committed 1.2.0 manual install cleanly!
+    const mRestart = new PluginManager({
+      userDataDir,
+      workerEntryPath: path.join(userDataDir, 'plugin-worker.cjs'),
+      bundledPluginsDir: slotABundled,
+      coreBootContext: { phase: 'committed', activeSlot: 'a', version: '0.9.2' },
+      forkWorker: createFakeWorkerFactory(),
+    })
+    try {
+      await mRestart.start()
+      expect(mRestart.snapshot().plugins.find(p => p.id === 'fy1.platform-bilibili')).toMatchObject({
+        version: '1.2.0',
+        origin: 'user',
+        sourcePath: committedHotfixDir,
+        status: 'enabled',
+      })
+    } finally {
+      await mRestart.dispose()
+    }
+  })
+
+  it('15. [B3] protects active dev directories when overlapping current installed dir, verifying previous dir, or nested subdir', async () => {
+    const userDataDir = makeTempDir('fy1-b15-ud-')
+
+    // Case (a): dev dir points directly to current installed version dir
+    const pkgA = buildPluginPackageZip({
+      id: 'fy1.overlap-a',
+      name: 'Overlap A',
+      version: '1.0.0',
+      frontendCode: 'export const a = 1;',
+    })
+    // Case (c): dev dir is a nested subdir inside installed version dir
+    const pkgC = buildPluginPackageZip({
+      id: 'fy1.overlap-c',
+      name: 'Overlap C',
+      version: '1.0.0',
+      frontendCode: 'export const c = 1;',
+    })
+    // Case (b): verifying previous Slot A dir for fy1.overlap-b
+    const slotABundled = createBundledPluginsFixture([
+      { slug: 'overlap-b', id: 'fy1.overlap-b', name: 'Overlap B', version: '1.0.0', frontendCode: 'export const b = 1;' },
+    ])
+    const slotBBundled = createBundledPluginsFixture([
+      { slug: 'overlap-b', id: 'fy1.overlap-b', name: 'Overlap B', version: '1.1.0', frontendCode: 'export const b = 2;' },
+    ])
+
+    let bV1Dir = ''
+    const m1 = new PluginManager({
+      userDataDir,
+      workerEntryPath: path.join(userDataDir, 'plugin-worker.cjs'),
+      bundledPluginsDir: slotABundled,
+      coreBootContext: { phase: 'committed', activeSlot: 'a', version: '0.9.2' },
+      forkWorker: createFakeWorkerFactory(),
+    })
+    let aDir = ''
+    let cNestedDir = ''
+    try {
+      await m1.start()
+      bV1Dir = m1.snapshot().plugins.find(p => p.id === 'fy1.overlap-b')!.sourcePath
+      aDir = (await m1.installPackageBuffer(pkgA)).sourcePath
+      const cDir = (await m1.installPackageBuffer(pkgC)).sourcePath
+
+      // Add local developer edits in (a) current dir and create nested dev plugin inside (c) dir.
+      fs.writeFileSync(path.join(aDir, 'local-edit.txt'), 'keep-a')
+      cNestedDir = path.join(cDir, 'nested-dev')
+      fs.mkdirSync(cNestedDir, { recursive: true })
+      fs.writeFileSync(path.join(cNestedDir, 'plugin.json'), JSON.stringify({
+        schemaVersion: 1,
+        apiVersion: 1,
+        id: 'fy1.overlap-c',
+        name: 'Nested Dev C',
+        version: '1.0.1',
+        frontend: 'frontend.mjs',
+      }))
+      fs.writeFileSync(path.join(cNestedDir, 'frontend.mjs'), 'export const nested = true;')
+      fs.writeFileSync(path.join(cNestedDir, 'local-edit.txt'), 'keep-c')
+
+      // Take over (a) and (c) as dev directories -> files MUST stay 100% untouched!
+      await m1.loadDevDirectory(aDir)
+      await m1.loadDevDirectory(cNestedDir)
+      expect(fs.readFileSync(path.join(aDir, 'local-edit.txt'), 'utf8')).toBe('keep-a')
+      expect(fs.existsSync(path.join(aDir, 'plugin.json'))).toBe(true)
+      expect(fs.readFileSync(path.join(cNestedDir, 'local-edit.txt'), 'utf8')).toBe('keep-c')
+      expect(fs.existsSync(path.join(cNestedDir, 'plugin.json'))).toBe(true)
+    } finally {
+      await m1.dispose()
+    }
+
+    // Case (b): Slot B verifying upgrades fy1.overlap-b (retaining bV1Dir as previousDiskRecord),
+    // then developer loads bV1Dir as dev dir -> bV1Dir MUST NOT be pruned!
+    fs.writeFileSync(path.join(bV1Dir, 'local-edit.txt'), 'keep-b')
+    const m2 = new PluginManager({
+      userDataDir,
+      workerEntryPath: path.join(userDataDir, 'plugin-worker.cjs'),
+      bundledPluginsDir: slotBBundled,
+      coreBootContext: { phase: 'verifying', activeSlot: 'b', version: '0.9.3' },
+      forkWorker: createFakeWorkerFactory(),
+    })
+    try {
+      await m2.start()
+      expect(m2.snapshot().plugins.find(p => p.id === 'fy1.overlap-b')?.version).toBe('1.1.0')
+      await m2.loadDevDirectory(bV1Dir)
+      expect(fs.readFileSync(path.join(bV1Dir, 'local-edit.txt'), 'utf8')).toBe('keep-b')
+      expect(fs.existsSync(path.join(bV1Dir, 'plugin.json'))).toBe(true)
+    } finally {
+      await m2.dispose()
+    }
+  })
+
+  it('16. [NB2] keeps registryRecovered lock intact when batch restoreBundledPlugins runs with missing, corrupt, or empty manifest', async () => {
+    for (const mode of ['missing', 'corrupt', 'empty'] as const) {
+      const userDataDir = makeTempDir(`fy1-b16-${mode}-ud-`)
+      const pluginsDir = path.join(userDataDir, 'plugins')
+      fs.mkdirSync(pluginsDir, { recursive: true })
+      fs.writeFileSync(path.join(pluginsDir, 'registry.json'), '{corrupt')
+
+      const bundledDir = makeTempDir(`fy1-b16-${mode}-bd-`)
+      if (mode === 'corrupt') {
+        fs.writeFileSync(path.join(bundledDir, 'manifest.json'), '{bad-json')
+      } else if (mode === 'empty') {
+        fs.writeFileSync(path.join(bundledDir, 'manifest.json'), JSON.stringify({ schemaVersion: 1, plugins: [] }))
+      }
+
+      const manager = new PluginManager({
+        userDataDir,
+        workerEntryPath: path.join(userDataDir, 'plugin-worker.cjs'),
+        bundledPluginsDir: bundledDir,
+        forkWorker: createFakeWorkerFactory(),
+      })
+      try {
+        await manager.start()
+        expect(manager.snapshot().registryRecovered).toBe(true)
+        const res = await manager.restoreBundledPlugins()
+        expect(res.restored).toEqual([])
+        expect(res.snapshot.registryRecovered).toBe(true)
+      } finally {
+        await manager.dispose()
+      }
+    }
+  })
+
+  it('17. [NB3] rolls back dismissedBundled and continues batch restore when clearing dismissed fails on an already-installed skipped plugin', async () => {
+    const userDataDir = makeTempDir('fy1-b17-ud-')
+    const devDirA = createDevPluginDir('fy1.platform-bilibili')
+    const bundledDir = createBundledPluginsFixture([
+      { slug: 'platform-bilibili', id: 'fy1.platform-bilibili', name: 'B站', version: '1.0.0' },
+      { slug: 'platform-huya', id: 'fy1.platform-huya', name: '虎牙', version: '1.0.0' },
+    ])
+
+    // Seed both -> uninstall both (both dismissed) -> load dev dir for Bilibili (still dismissed + source === 'dev').
+    const m1 = new PluginManager({
+      userDataDir,
+      workerEntryPath: path.join(userDataDir, 'plugin-worker.cjs'),
+      bundledPluginsDir: bundledDir,
+      forkWorker: createFakeWorkerFactory(),
+    })
+    try {
+      await m1.start()
+      await m1.uninstallPlugin('fy1.platform-bilibili')
+      await m1.uninstallPlugin('fy1.platform-huya')
+      await m1.loadDevDirectory(devDirA)
+      expect(m1.snapshot().bundledPlugins?.find(b => b.id === 'fy1.platform-bilibili')?.dismissed).toBe(true)
+
+      // Inject a single saveRegistry() failure on the skipped Bilibili clearDismissed call!
+      const origSave = PrivateJsonStore.prototype.save
+      let failedOnce = false
+      const saveSpy = vi.spyOn(PrivateJsonStore.prototype, 'save').mockImplementation(function (this: unknown, value: unknown) {
+        if (!failedOnce) {
+          failedOnce = true
+          throw new Error('injected-dismissed-clear-write-failure')
+        }
+        return origSave.call(this as PrivateJsonStore<unknown>, value)
+      })
+      try {
+        const res = await m1.restoreBundledPlugins()
+        // Bilibili failed cleanly with rolled-back dismissed: true, while Huya STILL restored cleanly!
+        expect(res.failed).toHaveLength(1)
+        expect(res.failed[0]!.id).toBe('fy1.platform-bilibili')
+        expect(res.restored).toEqual(['fy1.platform-huya'])
+        expect(res.snapshot.plugins.map(p => p.id).sort()).toEqual(['fy1.platform-bilibili', 'fy1.platform-huya'])
+        expect(res.snapshot.bundledPlugins?.find(b => b.id === 'fy1.platform-bilibili')?.dismissed).toBe(true)
+        expect(res.snapshot.bundledPlugins?.find(b => b.id === 'fy1.platform-huya')?.dismissed).toBe(false)
+      } finally {
+        saveSpy.mockRestore()
+      }
+    } finally {
+      await m1.dispose()
+    }
+  })
 })

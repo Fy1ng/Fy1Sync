@@ -392,7 +392,11 @@ function PluginManagerPane({
       if (restored.length > 0) {
         setNotice(pluginName ? `已恢复预装插件「${pluginName}」` : `已恢复 ${restored.length} 个预装插件`)
       } else if (skipped.length > 0) {
-        setNotice(pluginName ? `「${pluginName}」已有更新版本或开发目录，未覆盖` : '所有预装插件均已是最新或由更高版本/开发目录接管')
+        setNotice(
+          pluginName
+            ? `「${pluginName}」已有更新版本或开发目录，未覆盖`
+            : (runtime.registryRecovered ? '已解除恢复锁定，所有预装插件均已就绪' : '所有预装插件均已是最新或由更高版本/开发目录接管'),
+        )
       } else {
         setNotice('没有需要恢复的预装插件')
       }
@@ -423,8 +427,20 @@ function PluginManagerPane({
         <div className="plugin-banner is-warn" role="status">
           <div>
             <strong>插件注册表已从异常备份恢复</strong>
-            <p className="muted">为避免静默覆盖旧配置，本次启动未自动重新安装官方预装插件。可在下方按需手动恢复。</p>
+            <p className="muted">
+              {restorableBundled.length > 0
+                ? '为避免静默覆盖旧配置，本次启动未自动重新安装官方预装插件。可在下方按需手动恢复，或一键恢复全部并解除锁定。'
+                : '所有预装插件均已安装或恢复，可点击右侧按钮解除恢复锁定。'}
+            </p>
           </div>
+          <button
+            type="button"
+            className="btn-solid small"
+            disabled={!!busyAction}
+            onClick={() => handleRestoreBundled()}
+          >
+            {restorableBundled.length > 0 ? '恢复全部并解除锁定' : '解除恢复锁定'}
+          </button>
         </div>
       )}
 

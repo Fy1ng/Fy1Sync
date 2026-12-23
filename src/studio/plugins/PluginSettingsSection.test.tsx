@@ -454,4 +454,87 @@ describe('PluginSettingsSection logs', () => {
     expect(screen.getByText('已恢复 1 个预装插件')).toBeInTheDocument()
     expect(within(installedSection).getAllByText('官方预装')).toHaveLength(4)
   })
+
+  it('always renders unlock action in recovery banner even when all bundled plugins were restored one by one and restorable list is empty', async () => {
+    let featureListener: ((event: { topic: string; data: unknown }) => void) | null = null
+    let currentSnapshot = {
+      safeMode: false,
+      hostState: 'running' as const,
+      crashCount: 0,
+      registryRecovered: true as boolean | undefined,
+      plugins: [
+        {
+          id: 'fy1.platform-bilibili',
+          name: '哔哩哔哩平台插件',
+          version: '1.0.0',
+          source: 'installed' as const,
+          origin: 'bundled' as const,
+          bundledVersion: '1.0.0',
+          bundledAvailable: true,
+          sourcePath: '/plugins/installed/fy1.platform-bilibili/1.0.0-aaaaaaaa-11111111',
+          enabled: true,
+          status: 'enabled' as const,
+          generation: 1,
+          hasBackend: true,
+          hasFrontend: false,
+          styles: [] as string[],
+          hostState: 'running' as const,
+          installedAt: 1,
+          updatedAt: 1,
+        },
+      ],
+      bundledPlugins: [
+        { id: 'fy1.platform-bilibili', name: '哔哩哔哩平台插件', version: '1.0.0', dismissed: false },
+      ],
+    }
+
+    const invoke = vi.fn(async (method: string) => {
+      if (method === 'getPluginsState') return { ok: true, value: currentSnapshot }
+      if (method === 'restoreBundledPlugins') {
+        currentSnapshot = { ...currentSnapshot, registryRecovered: undefined }
+        featureListener?.({ topic: 'plugins-state', data: currentSnapshot })
+        return {
+          ok: true,
+          value: { snapshot: currentSnapshot, restored: [], skipped: ['fy1.platform-bilibili'], failed: [] },
+        }
+      }
+      return { ok: true, value: [] }
+    })
+    vi.stubGlobal('streamSyncer', {
+      invoke: invoke as unknown as StreamSyncerBridge['invoke'],
+      subscribeDanmaku: () => () => {},
+      subscribeDouyuAccounts: () => () => {},
+      subscribeDouyuTasks: () => () => {},
+      subscribeFeatures: (listener) => {
+        featureListener = listener
+        return () => { featureListener = null }
+      },
+    } satisfies StreamSyncerBridge)
+
+    const session = new Session({ createSampler: () => null })
+    sessions.push(session)
+
+    await act(async () => {
+      pluginHost.start()
+      await pluginHost.whenReady(500)
+    })
+
+    render(
+      <SessionProvider session={session}>
+        <PluginSettingsSection />
+      </SessionProvider>,
+    )
+
+    // Restorable list is empty, yet recovery banner STILL shows the unlock button!
+    expect(screen.queryByRole('region', { name: '可恢复的预装插件' })).toBeNull()
+    expect(screen.getByText('插件注册表已从异常备份恢复')).toBeInTheDocument()
+    const unlockBtn = screen.getByRole('button', { name: '解除恢复锁定' })
+    fireEvent.click(unlockBtn)
+
+    await waitFor(() => {
+      expect(invoke).toHaveBeenCalledWith('restoreBundledPlugins', undefined)
+      expect(screen.queryByText('插件注册表已从异常备份恢复')).toBeNull()
+    })
+    expect(screen.getByText('已解除恢复锁定，所有预装插件均已就绪')).toBeInTheDocument()
+  })
 })
