@@ -31,6 +31,7 @@ export class SavedRoomsMonitor {
     changed: (rooms: SavedRoom[]) => void
     live?: (event: SavedRoomLiveEvent) => void
     noticesEnabled?: () => boolean
+    waitReady?: (signal: AbortSignal) => Promise<void | { readonly ok: boolean; readonly reason?: string; readonly message?: string }>
     now?: () => number
     enabled?: boolean
     intervalMs?: number
@@ -43,7 +44,24 @@ export class SavedRoomsMonitor {
     }
   }
 
-  start(): void { this.schedule(1_000) }
+  start(): void {
+    if (this.options.waitReady) {
+      void this.options.waitReady(this.lifetime.signal).then(res => {
+        if (this.lifetime.signal.aborted) return
+        if (res && res.ok === false) {
+          // Fail closed on timeout/failed catalog: never collect() on incomplete platform ownership.
+          // For transient startup timeout, retry scheduling later; failed catalog stays idle until recovered.
+          if (res.reason === 'timeout') {
+            this.schedule(Math.min(this.options.intervalMs ?? INTERVAL, 5_000))
+          }
+          return
+        }
+        this.schedule(1_000)
+      }, () => {})
+      return
+    }
+    this.schedule(1_000)
+  }
 
   setPanelOpen(open: boolean): void {
     if (this.panelOpen === open) return
@@ -71,7 +89,30 @@ export class SavedRoomsMonitor {
   }
 
   async refresh(args?: { id?: string }, automatic = false): Promise<SavedRoom[]> {
-    if (this.lifetime.signal.aborted) return this.options.store.list()
+    return (await this.refreshInternal(args, automatic)).rooms
+  }
+
+  private async refreshInternal(
+    args?: { id?: string },
+    automatic = false,
+  ): Promise<{ rooms: SavedRoom[]; blockedReason: 'failed' | 'timeout' | 'aborted' | null }> {
+    if (this.lifetime.signal.aborted) {
+      return { rooms: this.options.store.list(), blockedReason: 'aborted' }
+    }
+    if (this.options.waitReady) {
+      const res = await this.options.waitReady(this.lifetime.signal)
+      if (this.lifetime.signal.aborted) {
+        return { rooms: this.options.store.list(), blockedReason: 'aborted' }
+      }
+      if (res && res.ok === false) {
+        // Skip this refresh cycle cleanly without touching collect() or persisting false failures.
+        const blockedReason: 'failed' | 'timeout' | 'aborted' =
+          res.reason === 'timeout' ? 'timeout'
+          : res.reason === 'aborted' ? 'aborted'
+          : 'failed'
+        return { rooms: this.options.store.list(), blockedReason }
+      }
+    }
     const currentRooms = this.options.store.peek()
     const matching = args?.id === undefined ? currentRooms : currentRooms.filter(room => room.id === args.id)
     if (args?.id && !matching.length) throw new SavedRoomsError('invalid-arguments')
@@ -90,7 +131,7 @@ export class SavedRoomsMonitor {
       return this.enqueue(key, structuredClone(room))
     }))
     await this.flushStore()
-    return this.options.store.list()
+    return { rooms: this.options.store.list(), blockedReason: null }
   }
 
   dispose(): void {
@@ -257,9 +298,23 @@ export class SavedRoomsMonitor {
     const delay = Math.max(minDelay, earliestDue - now)
     this.timer = setTimeout(() => {
       this.timer = undefined
-      void this.refresh(undefined, true).catch(() => undefined).finally(() => {
-        if (this.scheduleGen === gen) this.schedule()
-      })
+      void this.refreshInternal(undefined, true).then(
+        ({ blockedReason }) => {
+          if (this.scheduleGen !== gen || this.lifetime.signal.aborted) return
+          if (blockedReason === 'failed' || blockedReason === 'aborted') {
+            // Stay idle without spinning on 0ms timers until recovered or explicitly triggered again.
+            return
+          }
+          if (blockedReason === 'timeout') {
+            this.schedule(Math.min(this.options.intervalMs ?? INTERVAL, 5_000))
+            return
+          }
+          this.schedule()
+        },
+        () => {
+          if (this.scheduleGen === gen && !this.lifetime.signal.aborted) this.schedule()
+        },
+      )
     }, delay)
     this.timer.unref?.()
   }

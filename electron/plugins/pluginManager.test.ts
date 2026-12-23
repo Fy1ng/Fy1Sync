@@ -1878,4 +1878,66 @@ describe('PluginManager bundled plugin lifecycle, immutable dirs, and cross-slot
       await m1.dispose()
     }
   })
+
+  it('18. [Track3] seeds and restores backend-only bundled platform plugins as dormant (0 idle workers) while keeping frontend/non-platform plugins eager', async () => {
+    const userDataDir = makeTempDir('fy1-b18-ud-')
+    const biliPlatformZip = buildPluginPackageZip({
+      id: 'fy1.platform-bilibili',
+      name: 'B站平台',
+      version: '1.0.0',
+      backendCode: 'export function activate() {}',
+      platforms: [{ id: 'bilibili', label: '哔哩哔哩', domains: ['live.bilibili.com'], capabilities: ['stream'] }],
+    })
+    const uiPluginZip = buildPluginPackageZip({
+      id: 'fy1.ui-helper',
+      name: '前端助手',
+      version: '1.0.0',
+      backendCode: 'export function activate() {}',
+      frontendCode: 'export function activate() {}',
+    })
+    const bundledDir = createBundledPluginsFixture([
+      { slug: 'platform-bilibili', id: 'fy1.platform-bilibili', name: 'B站平台', version: '1.0.0', archive: biliPlatformZip },
+      { slug: 'ui-helper', id: 'fy1.ui-helper', name: '前端助手', version: '1.0.0', archive: uiPluginZip },
+    ])
+
+    const workers: Array<{ pluginId?: string; worker: FakeWorker }> = []
+    const manager = new PluginManager({
+      userDataDir,
+      workerEntryPath: path.join(userDataDir, 'plugin-worker.cjs'),
+      bundledPluginsDir: bundledDir,
+      forkWorker: createFakeWorkerFactory(workers),
+    })
+    try {
+      // Static catalog barrier is deferred until prepareStaticCatalog() / start() runs.
+      expect(manager.platformHost.isCatalogPrepared()).toBe(false)
+      await manager.prepareStaticCatalog()
+      expect(manager.platformHost.isCatalogPrepared()).toBe(true)
+      expect(workers).toHaveLength(0)
+      expect(manager.platformHost.getPlatformCatalog().find(p => p.id === 'bilibili')?.state).toBe('dormant')
+
+      // start() spawns ONLY eager non-platform/frontend plugin; backend-only platform plugin stays dormant!
+      await manager.start()
+      expect(workers.map(w => w.pluginId)).toEqual(['fy1.ui-helper'])
+      expect(manager.snapshot().plugins.find(p => p.id === 'fy1.platform-bilibili')).toMatchObject({
+        enabled: true,
+        status: 'enabled',
+        hostState: 'idle',
+      })
+      expect(manager.snapshot().plugins.find(p => p.id === 'fy1.ui-helper')).toMatchObject({
+        enabled: true,
+        status: 'enabled',
+        hostState: 'running',
+      })
+
+      // Uninstall & restore bundled platform plugin -> stays dormant with 0 extra worker spawn!
+      await manager.uninstallPlugin('fy1.platform-bilibili', false)
+      expect(manager.platformHost.isPluginOwned('bilibili')).toBe(false)
+      const restored = await manager.restoreBundledPlugins('fy1.platform-bilibili')
+      expect(restored.restored).toEqual(['fy1.platform-bilibili'])
+      expect(manager.platformHost.getPlatformCatalog().find(p => p.id === 'bilibili')?.state).toBe('dormant')
+      expect(workers.map(w => w.pluginId)).toEqual(['fy1.ui-helper'])
+    } finally {
+      await manager.dispose()
+    }
+  })
 })

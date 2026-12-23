@@ -408,6 +408,16 @@ function PluginManagerPane({
     () => (runtime.bundledPlugins ?? []).filter(item => item.dismissed || !installedPluginIds.has(item.id)),
     [runtime.bundledPlugins, installedPluginIds],
   )
+  const hasDormantPlatformPlugin = useMemo(
+    () => platforms.some(item => item.source === 'plugin' && item.state === 'dormant'),
+    [platforms],
+  )
+  const hostStateLabel = runtime.hostState === 'idle' && hasDormantPlatformPlugin
+    ? '待命（按需启动）'
+    : HOST_STATE_LABEL[runtime.hostState]
+  const hostStateClass = runtime.hostState === 'idle' && hasDormantPlatformPlugin
+    ? 'dormant'
+    : runtime.hostState
 
   return (
     <div className="settings-page plugin-settings">
@@ -471,8 +481,8 @@ function PluginManagerPane({
             </button>
           </div>
           <div className="plugin-host-meta">
-            <span className={`plugin-host-badge is-${runtime.hostState}`}>
-              宿主状态：{HOST_STATE_LABEL[runtime.hostState]}
+            <span className={`plugin-host-badge is-${hostStateClass}`}>
+              宿主状态：{hostStateLabel}
             </span>
           </div>
         </div>
@@ -493,8 +503,21 @@ function PluginManagerPane({
               const combinedError = plugin.lastError || uiError
               const isRemoving = confirmUninstall === plugin.id
               const canOpen = openablePluginIds.has(plugin.id)
-              const pluginHostBadge = plugin.hostState ? PLUGIN_HOST_STATE_BADGE[plugin.hostState] : undefined
               const declaredPlatforms = plugin.platforms ?? []
+              const isDormantPlugin = Boolean(
+                !runtime.safeMode
+                && plugin.enabled
+                && plugin.status === 'enabled'
+                && plugin.hasBackend
+                && plugin.hostState === 'idle'
+                && declaredPlatforms.some(p =>
+                  platforms.some(item => item.id === p.id && item.ownerPluginId === plugin.id && item.state === 'dormant'),
+                ),
+              )
+              const pluginHostBadge = isDormantPlugin
+                ? '待命（按需启动）'
+                : (plugin.hostState ? PLUGIN_HOST_STATE_BADGE[plugin.hostState] : undefined)
+              const pluginHostBadgeClass = isDormantPlugin ? 'dormant' : plugin.hostState
               return (
                 <li key={plugin.id} className="plugin-card" data-status={plugin.status} data-host-state={plugin.hostState}>
                   <div className="plugin-card-head">
@@ -517,7 +540,7 @@ function PluginManagerPane({
                         <span className="plugin-source-tag">{plugin.license}</span>
                       )}
                       {pluginHostBadge && (
-                        <span className={`plugin-host-badge is-${plugin.hostState}`}>
+                        <span className={`plugin-host-badge is-${pluginHostBadgeClass}`}>
                           {pluginHostBadge}
                         </span>
                       )}

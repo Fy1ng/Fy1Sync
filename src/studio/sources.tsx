@@ -160,7 +160,7 @@ export function isPlatformMissingPlugin(
   const entry = pluginSnapshot.platforms.find(item => item.id === platform)
   if (entry) {
     if (entry.state === 'missing') return true
-    if (entry.state === 'ready' || entry.state === 'activating') return false
+    if (entry.state === 'ready' || entry.state === 'activating' || entry.state === 'dormant') return false
   }
   return pluginSnapshot.builtinPlatformsEnabled === false
 }

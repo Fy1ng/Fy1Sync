@@ -257,6 +257,13 @@ export class LiveSearchService {
 
   async search(raw: unknown): Promise<LiveSearchResponse> {
     this.lifetime.signal.throwIfAborted()
+    if (this.options.platformHost?.whenCatalogPrepared) {
+      const prep = await this.options.platformHost.whenCatalogPrepared(this.lifetime.signal)
+      this.lifetime.signal.throwIfAborted()
+      if (!prep.ok) {
+        throw new FeatureApiError(prep.reason === 'aborted' ? 'cancelled' : 'plugin-host-unavailable')
+      }
+    }
     const availableSearchPlatforms = this.options.platformHost
       ? this.options.platformHost.listSearchPlatforms()
       : (this.options.builtinPlatformsEnabled === false ? [] : [...SEARCH_PLATFORMS])

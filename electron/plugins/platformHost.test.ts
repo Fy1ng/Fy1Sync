@@ -2,7 +2,7 @@ import { fork, type ChildProcess } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { crc32 } from 'node:zlib'
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 import { build as viteBuild } from 'vite'
@@ -26,6 +26,7 @@ import { PluginAuthBridge } from './authBridge'
 import { DouyuPluginBridge } from './douyuBridge'
 import { compactBilibiliOutboundCookieHeader, PluginNetworkBridge } from './networkBridge'
 import { getPluginStreamExtractionHandle, PlatformHostRouter } from './platformHost'
+import { createPluginHandlers } from './pluginHandlers'
 import { PluginManager, type PluginWorkerProcessLike } from './pluginManager'
 import { PluginSocketBridge } from './socketBridge'
 import { PluginToolsBridge } from './toolsBridge'
@@ -40,6 +41,34 @@ function makeTempDir(prefix = 'fy1-ph-test-'): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix))
   tempDirs.push(dir)
   return dir
+}
+
+function createZipBuffer(entries: Record<string, string>): Buffer {
+  const files = Object.entries(entries).map(([name, text]) => ({ name, data: Buffer.from(text, 'utf8') }))
+  const local: Buffer[] = []
+  const central: Buffer[] = []
+  let offset = 0
+  for (const f of files) {
+    const nameBuf = Buffer.from(f.name, 'utf8')
+    const crc = crc32(f.data) >>> 0
+    const lh = Buffer.alloc(30)
+    lh.writeUInt32LE(0x04034b50, 0); lh.writeUInt16LE(20, 4); lh.writeUInt16LE(0x0800, 6)
+    lh.writeUInt32LE(crc, 14); lh.writeUInt32LE(f.data.length, 18); lh.writeUInt32LE(f.data.length, 22)
+    lh.writeUInt16LE(nameBuf.length, 26)
+    local.push(lh, nameBuf, f.data)
+    const ch = Buffer.alloc(46)
+    ch.writeUInt32LE(0x02014b50, 0); ch.writeUInt16LE((3 << 8) | 20, 4); ch.writeUInt16LE(20, 6)
+    ch.writeUInt16LE(0x0800, 8); ch.writeUInt32LE(crc, 16); ch.writeUInt32LE(f.data.length, 20)
+    ch.writeUInt32LE(f.data.length, 24); ch.writeUInt16LE(nameBuf.length, 28)
+    ch.writeUInt32LE((0o100644 << 16) >>> 0, 38); ch.writeUInt32LE(offset, 42)
+    central.push(ch, nameBuf)
+    offset += lh.length + nameBuf.length + f.data.length
+  }
+  const cd = Buffer.concat(central)
+  const eocd = Buffer.alloc(22)
+  eocd.writeUInt32LE(0x06054b50, 0); eocd.writeUInt16LE(files.length, 8); eocd.writeUInt16LE(files.length, 10)
+  eocd.writeUInt32LE(cd.length, 12); eocd.writeUInt32LE(offset, 16)
+  return Buffer.concat([...local, cd, eocd])
 }
 
 /**
@@ -1766,18 +1795,19 @@ export function activate(ctx) {
     })
 
     try {
-      // BEFORE start() AND before worker emits `ready`, ownership MUST already be `'activating'`!
-      expect(bootHost.getPlatformCatalog().find(p => p.id === 'bilibili')?.state).toBe('activating')
+      // BEFORE start(): backend-only platform plugin ownership MUST already be reserved as `'dormant'` (0 idle worker)!
+      expect(bootHost.getPlatformCatalog().find(p => p.id === 'bilibili')?.state).toBe('dormant')
 
       const builtinSpy = vi.fn(async () => { throw new Error('built-in resolver must never run during cold-start') })
       const startPromise = bootManager.start()
-      // Fire resolveStream BEFORE worker has emitted `ready`!
+      // Fire resolveStream BEFORE worker has emitted `ready` -> triggers lazy wake (`dormant -> activating`)!
       const coldResolvePromise = resolveStream(
         'https://live.bilibili.com/777',
         makeStubResolverDeps({ fetchJson: builtinSpy, fetchText: builtinSpy }),
         undefined,
         { platformHost: bootHost, builtinPlatformsEnabled: true },
       )
+      await waitFor(() => bootHost.getPlatformCatalog().find(p => p.id === 'bilibili')?.state === 'activating')
       await new Promise(r => setTimeout(r, 80))
       expect(builtinSpy).not.toHaveBeenCalled()
       expect(bootHost.getInvocationStats().totalBuiltinCalls).toBe(0)
@@ -3667,4 +3697,2394 @@ export function activate(ctx) {
       networkBridge.dispose()
     }
   })
+
+  it('[Track3-1] spawns 0 official platform workers at cold start (all 7 official .fy + douyu-ex-pilot), classifies statically with 0 wakeups, and wakes ONLY ytdlp-generic on unknown URL', async () => {
+    const builtPluginsDir = makeTempDir('fy1-t3-built-plugins-')
+    const buildPluginsModuleUrl = pathToFileURL(path.join(REPO_ROOT, 'scripts', 'build-plugins.mjs')).href
+    const { buildAllPlugins } = await import(/* @vite-ignore */ buildPluginsModuleUrl) as {
+      buildAllPlugins: (opts: { repoRoot: string; outRoot: string }) => Promise<Array<{ dirName: string; id: string; archivePath: string }>>
+    }
+    const built = await buildAllPlugins({ repoRoot: REPO_ROOT, outRoot: builtPluginsDir })
+    const douyuExArchive = built.find(item => item.id === 'fy1.douyu-ex-pilot')?.archivePath
+    expect(douyuExArchive).toBeDefined()
+    expect(fs.existsSync(path.join(builtPluginsDir, 'manifest.json'))).toBe(true)
+
+    const OFFICIAL_PLATFORM_PLUGIN_IDS = [
+      'fy1.platform-douyu',
+      'fy1.platform-bilibili',
+      'fy1.platform-huya',
+      'fy1.platform-douyin',
+      'fy1.platform-twitch',
+      'fy1.platform-youtube',
+      'fy1.platform-ytdlp-generic',
+    ] as const
+    const OFFICIAL_PLATFORMS = ['douyu', 'bilibili', 'huya', 'douyin', 'twitch', 'youtube', 'ytdlp-generic'] as const
+
+    const userDataDir = makeTempDir('fy1-t3-cold-ud-')
+    const makeDouyuBridge = (host?: PlatformHostRouter) => new DouyuPluginBridge({
+      userDataDir,
+      proxy: resolveConfig({}).proxy,
+      emitHostEvent: () => {},
+      resolveRoom: async () => ({ ok: false as const, failure: { code: 'upstream-error' as const, message: 'built-in disabled' } }),
+      ...(host ? { platformHost: host } : {}),
+      builtinPlatformsEnabled: false,
+    })
+    // Pre-install `douyu-ex-pilot` into registry so cold start exercises 7 bundled lazy platform plugins + 1 eager UI plugin simultaneously!
+    const seedDouyuBridge = makeDouyuBridge()
+    const seedExManager = new PluginManager({
+      userDataDir,
+      workerEntryPath: builtWorkerPath,
+      douyuBridge: seedDouyuBridge,
+      forkWorker: (entry) => forkRealPluginWorker(entry),
+    })
+    try {
+      await seedExManager.start()
+      await seedExManager.installPackageFromFile(douyuExArchive!)
+    } finally {
+      await seedExManager.dispose()
+      seedDouyuBridge.dispose()
+    }
+
+    const forkedIds: string[] = []
+    const toolsBridge = new PluginToolsBridge({
+      runYtDlp: async () => { throw new Error('real yt-dlp must not run in unit test') },
+      offlineYtDlpHandler: async (req) => ({
+        title: 'Kick Live',
+        uploader: 'xQc',
+        is_live: true,
+        formats: [{
+          format_id: 'best',
+          url: 'https://edge.kick.example/xqc.m3u8',
+          protocol: 'm3u8_native',
+          height: 1080,
+          fps: 60,
+          vcodec: 'avc1.64002a',
+          acodec: 'mp4a.40.2',
+          http_headers: { 'User-Agent': 'KickTestUA/1.0' },
+        }],
+        webpage_url: req.url,
+      }),
+    })
+    const networkBridge = new PluginNetworkBridge({ proxy: resolveConfig({}).proxy })
+    const authBridge = new PluginAuthBridge({})
+    const platformHost = new PlatformHostRouter({
+      builtinPlatformsEnabled: false,
+      networkBridge,
+      toolsBridge,
+    })
+    const douyuBridge = makeDouyuBridge(platformHost)
+    const manager = new PluginManager({
+      userDataDir,
+      workerEntryPath: builtWorkerPath,
+      bundledPluginsDir: builtPluginsDir,
+      platformHost,
+      douyuBridge,
+      networkBridge,
+      authBridge,
+      toolsBridge,
+      builtinPlatformsEnabled: false,
+      forkWorker: (entry, pluginId) => {
+        if (pluginId) forkedIds.push(pluginId)
+        return forkRealPluginWorker(entry)
+      },
+    })
+
+    try {
+      await manager.start()
+
+      // 1. ZERO official platform workers forked at cold start; ONLY `fy1.douyu-ex-pilot` ran eagerly!
+      const officialForksAtBoot = forkedIds.filter(id => (OFFICIAL_PLATFORM_PLUGIN_IDS as readonly string[]).includes(id))
+      expect(officialForksAtBoot).toEqual([])
+      expect(forkedIds).toEqual(['fy1.douyu-ex-pilot'])
+
+      const snap = manager.snapshot()
+      expect(snap.plugins.find(p => p.id === 'fy1.douyu-ex-pilot')).toMatchObject({
+        enabled: true,
+        status: 'enabled',
+        hostState: 'running',
+      })
+      for (const id of OFFICIAL_PLATFORM_PLUGIN_IDS) {
+        expect(snap.plugins.find(p => p.id === id)).toMatchObject({
+          enabled: true,
+          status: 'enabled',
+          hostState: 'idle',
+        })
+      }
+
+      // 2. All 7 platforms are immediately present in static catalog as `'dormant'`!
+      const catalog = platformHost.getPlatformCatalog()
+      for (const p of OFFICIAL_PLATFORMS) {
+        expect(catalog.find(entry => entry.id === p)).toMatchObject({
+          id: p,
+          source: 'plugin',
+          state: 'dormant',
+        })
+      }
+
+      // 3. Static `detectPlatform`, `getFallbackPlatformId`, and `classifyMediaInput` work with ZERO worker wakeups!
+      expect(platformHost.getFallbackPlatformId()).toBe('ytdlp-generic')
+      expect(platformHost.detectPlatform('https://www.douyu.com/6657')).toBe('douyu')
+      expect(platformHost.detectPlatform('https://live.bilibili.com/777')).toBe('bilibili')
+      expect(platformHost.detectPlatform('https://www.huya.com/660000')).toBe('huya')
+      expect(platformHost.detectPlatform('https://live.douyin.com/100')).toBe('douyin')
+      expect(platformHost.detectPlatform('https://www.twitch.tv/shroud')).toBe('twitch')
+      expect(platformHost.detectPlatform('https://www.youtube.com/watch?v=abcdefghijk')).toBe('youtube')
+      expect(platformHost.detectPlatform('https://kick.com/xqc')).toBe('ytdlp-generic')
+
+      expect(await platformHost.classifyMediaInput('https://kick.com/xqc')).toMatchObject({
+        matched: true,
+        platform: 'ytdlp-generic',
+        canonicalUrl: 'https://kick.com/xqc',
+        source: 'plugin',
+      })
+      expect(await platformHost.classifyMediaInput('https://live.bilibili.com/777')).toMatchObject({
+        matched: true,
+        platform: 'bilibili',
+        source: 'plugin',
+      })
+      expect(forkedIds).toEqual(['fy1.douyu-ex-pilot'])
+
+      // 4. Resolving unknown URL (`https://kick.com/xqc`) wakes ONLY `fy1.platform-ytdlp-generic` (other 6 stay `'dormant'`)!
+      const wakeStart = Date.now()
+      const kickRes = await resolveStream(
+        'https://kick.com/xqc',
+        makeStubResolverDeps(),
+        undefined,
+        { platformHost, builtinPlatformsEnabled: false },
+      )
+      const firstWakeLatencyMs = Date.now() - wakeStart
+      expect(kickRes.ok).toBe(true)
+      if (kickRes.ok) {
+        expect(kickRes.stream.platform).toBe('ytdlp-generic')
+        expect(kickRes.stream.url).toBe('https://edge.kick.example/xqc.m3u8')
+      }
+      expect(firstWakeLatencyMs).toBeLessThan(8_000)
+
+      const platformForksAfterKick = forkedIds.filter(id => (OFFICIAL_PLATFORM_PLUGIN_IDS as readonly string[]).includes(id))
+      expect(platformForksAfterKick).toEqual(['fy1.platform-ytdlp-generic'])
+      expect(platformHost.getPlatformCatalog().find(e => e.id === 'ytdlp-generic')?.state).toBe('ready')
+      for (const p of ['douyu', 'bilibili', 'huya', 'douyin', 'twitch', 'youtube'] as const) {
+        expect(platformHost.getPlatformCatalog().find(e => e.id === p)?.state).toBe('dormant')
+      }
+    } finally {
+      await manager.dispose()
+      douyuBridge.dispose()
+      networkBridge.dispose()
+      authBridge.dispose()
+      toolsBridge.dispose()
+    }
+
+    // 5. Subsequent cold boot from persisted `registry.json` ALSO spawns 0 official platform workers!
+    const restartForks: string[] = []
+    const host2 = new PlatformHostRouter({ builtinPlatformsEnabled: false })
+    const douyuBridge2 = makeDouyuBridge(host2)
+    const manager2 = new PluginManager({
+      userDataDir,
+      workerEntryPath: builtWorkerPath,
+      bundledPluginsDir: builtPluginsDir,
+      platformHost: host2,
+      douyuBridge: douyuBridge2,
+      builtinPlatformsEnabled: false,
+      forkWorker: (entry, pluginId) => {
+        if (pluginId) restartForks.push(pluginId)
+        return forkRealPluginWorker(entry)
+      },
+    })
+    try {
+      await manager2.start()
+      expect(restartForks).toEqual(['fy1.douyu-ex-pilot'])
+      for (const p of OFFICIAL_PLATFORMS) {
+        expect(host2.getPlatformCatalog().find(e => e.id === p)?.state).toBe('dormant')
+      }
+    } finally {
+      await manager2.dispose()
+      douyuBridge2.dispose()
+    }
+  }, 60_000)
+
+  it('[Track3-2] startup barrier prevents false plugin-required before prepareStaticCatalog finishes across resolveStream, classifyMediaInput, SavedRoomsMonitor, and IPC handlers', async () => {
+    const userDataDir = makeTempDir('fy1-t3-barrier-ud-')
+    const bundledDir = makeTempDir('fy1-t3-barrier-bundled-')
+
+    const makeZip = (manifest: Record<string, unknown>, backendCode: string): Buffer => {
+      const files = [
+        { name: 'plugin.json', data: Buffer.from(JSON.stringify(manifest)) },
+        { name: 'backend.mjs', data: Buffer.from(backendCode) },
+      ]
+      const local: Buffer[] = []
+      const central: Buffer[] = []
+      let offset = 0
+      for (const f of files) {
+        const nameBuf = Buffer.from(f.name, 'utf8')
+        const crc = crc32(f.data) >>> 0
+        const lh = Buffer.alloc(30)
+        lh.writeUInt32LE(0x04034b50, 0); lh.writeUInt16LE(20, 4); lh.writeUInt16LE(0x0800, 6)
+        lh.writeUInt32LE(crc, 14); lh.writeUInt32LE(f.data.length, 18); lh.writeUInt32LE(f.data.length, 22)
+        lh.writeUInt16LE(nameBuf.length, 26)
+        local.push(lh, nameBuf, f.data)
+        const ch = Buffer.alloc(46)
+        ch.writeUInt32LE(0x02014b50, 0); ch.writeUInt16LE((3 << 8) | 20, 4); ch.writeUInt16LE(20, 6)
+        ch.writeUInt16LE(0x0800, 8); ch.writeUInt32LE(crc, 16); ch.writeUInt32LE(f.data.length, 20)
+        ch.writeUInt32LE(f.data.length, 24); ch.writeUInt16LE(nameBuf.length, 28)
+        ch.writeUInt32LE((0o100644 << 16) >>> 0, 38); ch.writeUInt32LE(offset, 42)
+        central.push(ch, nameBuf)
+        offset += lh.length + nameBuf.length + f.data.length
+      }
+      const cd = Buffer.concat(central)
+      const eocd = Buffer.alloc(22)
+      eocd.writeUInt32LE(0x06054b50, 0); eocd.writeUInt16LE(files.length, 8); eocd.writeUInt16LE(files.length, 10)
+      eocd.writeUInt32LE(cd.length, 12); eocd.writeUInt32LE(offset, 16)
+      return Buffer.concat([...local, cd, eocd])
+    }
+
+    const { createHash } = await import('node:crypto')
+    const biliZip = makeZip(
+      {
+        schemaVersion: 1,
+        apiVersion: 1,
+        id: 'fy1.platform-bilibili',
+        name: 'B站预装插件',
+        version: '1.0.0',
+        backend: 'backend.mjs',
+        platforms: [{
+          id: 'bilibili',
+          label: '哔哩哔哩',
+          domains: ['live.bilibili.com'],
+          capabilities: ['stream', 'room-metadata'],
+          supportsRoomId: true,
+        }],
+      },
+      `
+export function activate(ctx) {
+  ctx.platform.register({
+    id: 'bilibili',
+    label: '哔哩哔哩',
+    domains: ['live.bilibili.com'],
+    capabilities: ['stream', 'room-metadata'],
+    async resolveStream() {
+      return { ok: true, stream: { platform: 'bilibili', url: 'https://cdn.bili.example/barrier.m3u8', kind: 'hls', label: 'BiliBarrier', channel: '777', requiresProxy: true } };
+    },
+    roomMetadata: {
+      async collect() {
+        return { roomId: '777', url: 'https://live.bilibili.com/777', nickname: 'Barrier主播', title: '开播中', status: 'live', lastStartedAt: Date.now() };
+      },
+    },
+  });
+}
+`,
+    )
+    const genericZip = makeZip(
+      {
+        schemaVersion: 1,
+        apiVersion: 1,
+        id: 'fy1.platform-ytdlp-generic',
+        name: '通用取流',
+        version: '1.0.0',
+        backend: 'backend.mjs',
+        platforms: [{ id: 'ytdlp-generic', label: '通用取流', capabilities: ['stream'], isFallback: true }],
+      },
+      `export function activate(ctx) { ctx.platform.register({ id: 'ytdlp-generic', label: '通用取流', capabilities: ['stream'], isFallback: true }); }`,
+    )
+    fs.writeFileSync(path.join(bundledDir, 'platform-bilibili.fy'), biliZip)
+    fs.writeFileSync(path.join(bundledDir, 'platform-ytdlp-generic.fy'), genericZip)
+    fs.writeFileSync(path.join(bundledDir, 'manifest.json'), JSON.stringify({
+      schemaVersion: 1,
+      plugins: [
+        {
+          slug: 'platform-bilibili',
+          id: 'fy1.platform-bilibili',
+          name: 'B站预装插件',
+          version: '1.0.0',
+          file: 'platform-bilibili.fy',
+          sha256: createHash('sha256').update(biliZip).digest('hex'),
+          bytes: biliZip.length,
+        },
+        {
+          slug: 'platform-ytdlp-generic',
+          id: 'fy1.platform-ytdlp-generic',
+          name: '通用取流',
+          version: '1.0.0',
+          file: 'platform-ytdlp-generic.fy',
+          sha256: createHash('sha256').update(genericZip).digest('hex'),
+          bytes: genericZip.length,
+        },
+      ],
+    }))
+
+    // Model electron/main.ts startup order: PlatformHostRouter & SavedRoomsMonitor exist BEFORE prepareStaticCatalog()!
+    const platformHost = new PlatformHostRouter({ builtinPlatformsEnabled: false, deferCatalogReady: true })
+    const savedStore = new SavedRoomsStore(userDataDir)
+    savedStore.save({ role: 'official', input: 'https://live.bilibili.com/777', platform: 'bilibili', label: 'B站收藏' })
+    const collect = createRoomMetadataCollector({
+      proxy: resolveConfig({}).proxy,
+      userDataDir,
+      resolveRoom: async () => { throw new Error('built-in must not run') },
+      platformHost,
+      builtinPlatformsEnabled: false,
+    })
+    const monitor = new SavedRoomsMonitor({
+      store: savedStore,
+      collect,
+      waitReady: (signal) => platformHost.whenCatalogPrepared(signal),
+      changed: () => {},
+    })
+
+    const forkedIds: string[] = []
+    const manager = new PluginManager({
+      userDataDir,
+      workerEntryPath: builtWorkerPath,
+      bundledPluginsDir: bundledDir,
+      platformHost,
+      builtinPlatformsEnabled: false,
+      forkWorker: (entry, pluginId) => {
+        if (pluginId) forkedIds.push(pluginId)
+        return forkRealPluginWorker(entry)
+      },
+    })
+    const handlers = createPluginHandlers({
+      manager,
+      choosePackageFile: async () => null,
+      chooseDevDirectory: async () => null,
+      exitSafeModeAndRestart: async () => ({ restarting: false }),
+      getPlatformCatalog: () => platformHost.getPlatformCatalog(),
+      classifyMediaInput: input => platformHost.classifyMediaInput(input),
+    })
+
+    try {
+      expect(platformHost.isCatalogPrepared()).toBe(false)
+
+      // Fire ALL platform consumers BEFORE prepareStaticCatalog() runs!
+      let settledEarly = false
+      const pClassify = platformHost.classifyMediaInput('https://kick.com/xqc').then(v => { settledEarly = true; return v })
+      const pResolve = resolveStream('https://live.bilibili.com/777', makeStubResolverDeps(), undefined, { platformHost, builtinPlatformsEnabled: false })
+        .then(v => { settledEarly = true; return v })
+      const pMonitor = monitor.refresh().then(v => { settledEarly = true; return v })
+      const pIpcCatalog = Promise.resolve(handlers.getPlatformCatalog!(undefined, {})).then(v => { settledEarly = true; return v })
+
+      await new Promise(r => setTimeout(r, 60))
+      expect(settledEarly).toBe(false)
+      expect(forkedIds).toEqual([])
+
+      // Release startup barrier via prepareStaticCatalog() (no eager start needed)!
+      await manager.prepareStaticCatalog()
+      expect(platformHost.isCatalogPrepared()).toBe(true)
+
+      const [classified, resolved, rooms, ipcCatalog] = await Promise.all([pClassify, pResolve, pMonitor, pIpcCatalog])
+      expect(classified).toMatchObject({ matched: true, platform: 'ytdlp-generic', source: 'plugin' })
+      expect(resolved).toMatchObject({ ok: true, stream: { platform: 'bilibili', url: 'https://cdn.bili.example/barrier.m3u8' } })
+      expect(rooms[0]?.metadata).toMatchObject({ roomId: '777', nickname: 'Barrier主播', status: 'live' })
+      expect(ipcCatalog.some(e => e.id === 'bilibili')).toBe(true)
+      expect(ipcCatalog.some(e => e.id === 'ytdlp-generic')).toBe(true)
+
+      // Strictly 1 worker forked (bilibili only, shared by resolveStream + monitor.refresh); ytdlp-generic stayed dormant!
+      expect(forkedIds).toEqual(['fy1.platform-bilibili'])
+      expect(platformHost.getPlatformCatalog().find(e => e.id === 'ytdlp-generic')?.state).toBe('dormant')
+      expect(platformHost.getInvocationStats().totalBuiltinCalls).toBe(0)
+    } finally {
+      monitor.dispose()
+      await manager.dispose()
+    }
+  }, 20_000)
+
+  it('[Track3-3] coalesces 5 concurrent callers to strictly 1 worker fork and isolates single-caller AbortSignal cancellation', async () => {
+    const userDataDir = makeTempDir('fy1-t3-sf-ud-')
+    const slowPluginDir = writeDevPlugin(
+      {
+        schemaVersion: 1,
+        apiVersion: 1,
+        id: 'fy1.lazy-singleflight',
+        name: 'Lazy SingleFlight',
+        version: '1.0.0',
+        backend: 'backend.mjs',
+        platforms: [{ id: 'sftv', label: 'SFTV', domains: ['sftv.example'], capabilities: ['stream', 'search'] }],
+      },
+      `
+export async function activate(ctx) {
+  await new Promise(r => setTimeout(r, 180));
+  ctx.platform.register({
+    id: 'sftv',
+    label: 'SFTV',
+    domains: ['sftv.example'],
+    capabilities: ['stream', 'search'],
+    async resolveRoom(input) {
+      return { roomId: input, canonicalRoom: 'sftv:' + input };
+    },
+    async resolveStream(req) {
+      return { ok: true, stream: { platform: 'sftv', url: 'https://sftv.example/' + req.input + '.m3u8', kind: 'hls', label: 'SF', channel: req.input, requiresProxy: true } };
+    },
+    search: {
+      async search(req) {
+        return [{ roomId: 'sf1', url: 'https://sftv.example/sf1', nickname: 'SFHost', title: req.query, status: 'live', viewerCount: 10 }];
+      },
+    },
+  });
+}
+`,
+    )
+
+    // Seed plugin in registry, then cold-boot so it starts `'dormant'`!
+    const seed = new PluginManager({ userDataDir, workerEntryPath: builtWorkerPath, forkWorker: e => forkRealPluginWorker(e) })
+    try {
+      await seed.start()
+      await seed.loadDevDirectory(slowPluginDir)
+    } finally {
+      await seed.dispose()
+    }
+
+    let forkCount = 0
+    const platformHost = new PlatformHostRouter({ builtinPlatformsEnabled: false })
+    const manager = new PluginManager({
+      userDataDir,
+      workerEntryPath: builtWorkerPath,
+      platformHost,
+      builtinPlatformsEnabled: false,
+      forkWorker: (entry) => {
+        forkCount += 1
+        return forkRealPluginWorker(entry)
+      },
+    })
+
+    try {
+      await manager.start()
+      expect(forkCount).toBe(0)
+      expect(platformHost.getPlatformCatalog().find(e => e.id === 'sftv')?.state).toBe('dormant')
+
+      // Fire 5 concurrent calls while dormant; abort caller #1 mid-activation!
+      const ac1 = new AbortController()
+      const c1 = platformHost.resolveStream('sftv', { input: 'r1', platform: 'sftv' }, ac1.signal)
+      const c2 = platformHost.resolveStream('sftv', { input: 'r2', platform: 'sftv' })
+      const c3 = platformHost.resolveStream('sftv', { input: 'r3', platform: 'sftv' })
+      const c4 = platformHost.resolveRoom('sftv', 'r4')
+      const c5 = platformHost.search('sftv', { query: 'test' })
+
+      await waitFor(() => platformHost.getPlatformCatalog().find(e => e.id === 'sftv')?.state === 'activating')
+      ac1.abort()
+
+      const [r1, r2, r3, r4, r5] = await Promise.all([c1, c2, c3, c4, c5])
+      expect(forkCount).toBe(1)
+      expect(r1).toMatchObject({ ok: false, failure: { reason: 'cancelled' } })
+      expect(r2).toMatchObject({ ok: true, stream: { url: 'https://sftv.example/r2.m3u8' } })
+      expect(r3).toMatchObject({ ok: true, stream: { url: 'https://sftv.example/r3.m3u8' } })
+      expect(r4).toMatchObject({ handled: true, ok: true, resolution: { roomId: 'r4', canonicalRoom: 'sftv:r4' } })
+      expect(r5).toMatchObject({ handled: true, items: [expect.objectContaining({ nickname: 'SFHost' })] })
+    } finally {
+      await manager.dispose()
+    }
+  }, 20_000)
+
+  it('[Track3-4] wakes dormant plugin cleanly on concurrent first-call Search, Following, and DanmakuRelay with strictly 1 worker and 1 openSession', async () => {
+    const userDataDir = makeTempDir('fy1-t3-sfd-ud-')
+    const openCountFile = path.join(userDataDir, 'lazy-open-count.txt')
+    const pluginDir = writeDevPlugin(
+      {
+        schemaVersion: 1,
+        apiVersion: 1,
+        id: 'fy1.lazy-sfd',
+        name: 'Lazy SFD',
+        version: '1.0.0',
+        backend: 'backend.mjs',
+        platforms: [{ id: 'lazytv', label: 'LazyTV', domains: ['lazytv.example'], capabilities: ['search', 'following', 'danmaku'] }],
+      },
+      `
+import fs from 'node:fs';
+export async function activate(ctx) {
+  await new Promise(r => setTimeout(r, 140));
+  ctx.platform.register({
+    id: 'lazytv',
+    label: 'LazyTV',
+    domains: ['lazytv.example'],
+    capabilities: ['search', 'following', 'danmaku'],
+    search: {
+      async search(req) {
+        return [{ roomId: 'l1', url: 'https://lazytv.example/l1', nickname: 'LazySearchHost', title: req.query, status: 'live', viewerCount: 55 }];
+      },
+    },
+    following: {
+      async readFollowing() {
+        return {
+          platform: 'lazytv',
+          checkedAt: Date.now(),
+          coverage: 'all-pages',
+          feedScope: 'all',
+          supportsLiveStatus: true,
+          channels: [{ id: 'lazytv:1', platform: 'lazytv', input: 'https://lazytv.example/1', roomId: '1', nickname: 'LazyFollowed', title: 'On Air', status: 'live' }],
+        };
+      },
+    },
+    danmaku: {
+      async openSession(_req, emit) {
+        const prev = fs.existsSync(${JSON.stringify(openCountFile)}) ? Number(fs.readFileSync(${JSON.stringify(openCountFile)}, 'utf8') || '0') : 0;
+        fs.writeFileSync(${JSON.stringify(openCountFile)}, String(prev + 1));
+        emit.state('connected');
+      },
+      async closeSession() {},
+    },
+  });
+}
+`,
+    )
+
+    const seed = new PluginManager({ userDataDir, workerEntryPath: builtWorkerPath, forkWorker: e => forkRealPluginWorker(e) })
+    try {
+      await seed.start()
+      await seed.loadDevDirectory(pluginDir)
+    } finally {
+      await seed.dispose()
+    }
+
+    let forkCount = 0
+    const platformHost = new PlatformHostRouter({ builtinPlatformsEnabled: false })
+    const manager = new PluginManager({
+      userDataDir,
+      workerEntryPath: builtWorkerPath,
+      platformHost,
+      builtinPlatformsEnabled: false,
+      forkWorker: (entry) => {
+        forkCount += 1
+        return forkRealPluginWorker(entry)
+      },
+    })
+    const searchService = new LiveSearchService({ platformHost, builtinPlatformsEnabled: false })
+    const followingService = new FollowingService({ platformHost, builtinPlatformsEnabled: false })
+    const relay = new DanmakuRelay({ platformHost })
+
+    try {
+      await manager.start()
+      expect(forkCount).toBe(0)
+      expect(platformHost.getPlatformCatalog().find(e => e.id === 'lazytv')?.state).toBe('dormant')
+
+      const dmStates: string[] = []
+      const searchPromise = searchService.search({ query: 'hello', platforms: ['lazytv'] })
+      const followingPromise = followingService.read({ platform: 'lazytv' as FollowingPlatform }, 1)
+      const unsub = relay.subscribe('lazytv:room1', {
+        write: (ev, data) => { if (ev === 'state') dmStates.push((data as { state: string }).state) },
+        close: () => {},
+      })!
+
+      const [searchRes, followingRes] = await Promise.all([searchPromise, followingPromise])
+      await waitFor(() => dmStates.includes('connected'))
+      await new Promise(r => setTimeout(r, 60))
+
+      expect(forkCount).toBe(1)
+      expect(searchRes.platforms[0]?.ok).toBe(true)
+      expect(searchRes.items[0]?.nickname).toBe('LazySearchHost')
+      expect(followingRes.channels[0]?.nickname).toBe('LazyFollowed')
+      expect(dmStates.includes('closed')).toBe(false)
+      expect(Number(fs.readFileSync(openCountFile, 'utf8') || '0')).toBe(1)
+      unsub()
+    } finally {
+      relay.closeAll()
+      searchService.dispose()
+      followingService.dispose()
+      await manager.dispose()
+    }
+  }, 20_000)
+
+  it('[Track3-5] handles disable/uninstall/reload/crash circuit-breaker/safeMode cleanly from both dormant and ready states', async () => {
+    const userDataDir = makeTempDir('fy1-t3-life-ud-')
+    const tagFile = path.join(userDataDir, 'life-tag.txt')
+    fs.writeFileSync(tagFile, 'v1')
+
+    const lifePluginDir = writeDevPlugin(
+      {
+        schemaVersion: 1,
+        apiVersion: 1,
+        id: 'fy1.lazy-life',
+        name: 'Lazy Life',
+        version: '1.0.0',
+        backend: 'backend.mjs',
+        platforms: [{ id: 'lifetv', label: 'LifeTV', domains: ['life.example'], capabilities: ['stream', 'danmaku', 'search'] }],
+      },
+      `
+import fs from 'node:fs';
+export function activate(ctx) {
+  const tag = fs.readFileSync(${JSON.stringify(tagFile)}, 'utf8').trim();
+  ctx.handle('crashNow', () => {
+    setTimeout(() => process.exit(1), 5);
+    return { crashing: true };
+  });
+  ctx.platform.register({
+    id: 'lifetv',
+    label: 'LifeTV',
+    domains: ['life.example'],
+    capabilities: ['stream', 'danmaku', 'search'],
+    async resolveStream() {
+      return { ok: true, stream: { platform: 'lifetv', url: 'https://life.example/' + tag + '.m3u8', kind: 'hls', label: tag, channel: '1', requiresProxy: true } };
+    },
+    danmaku: {
+      async openSession(_req, emit) {
+        emit.state('connected');
+        emit.message({ id: 'm-' + tag + '-' + Date.now(), text: 'msg-' + tag, username: 'U', color: 0xffffff, level: 1, receivedAt: Date.now(), room: 'lifetv:1', system: false, platform: 'lifetv' });
+      },
+      async closeSession() {},
+    },
+    search: {
+      async search() {
+        return [{ roomId: '1', url: 'https://life.example/1', nickname: 'Host-' + tag, title: 'T', status: 'live', viewerCount: 1 }];
+      },
+    },
+  });
+}
+`,
+    )
+
+    // Seed plugin into registry so cold start begins in `'dormant'`!
+    const seed = new PluginManager({ userDataDir, workerEntryPath: builtWorkerPath, forkWorker: e => forkRealPluginWorker(e) })
+    try {
+      await seed.start()
+      await seed.loadDevDirectory(lifePluginDir)
+    } finally {
+      await seed.dispose()
+    }
+
+    let forkCount = 0
+    const platformHost = new PlatformHostRouter({ builtinPlatformsEnabled: false })
+    const manager = new PluginManager({
+      userDataDir,
+      workerEntryPath: builtWorkerPath,
+      platformHost,
+      builtinPlatformsEnabled: false,
+      forkWorker: (entry) => {
+        forkCount += 1
+        return forkRealPluginWorker(entry)
+      },
+    })
+    const relay = new DanmakuRelay({ platformHost })
+    const searchService = new LiveSearchService({ platformHost, builtinPlatformsEnabled: false })
+
+    try {
+      await manager.start()
+      expect(forkCount).toBe(0)
+      expect(platformHost.getPlatformCatalog().find(e => e.id === 'lifetv')?.state).toBe('dormant')
+
+      // 1. Disable & re-enable from `'dormant'` -> 0 worker spawns!
+      await manager.setEnabled('fy1.lazy-life', false)
+      expect(platformHost.isPluginOwned('lifetv')).toBe(false)
+      expect(forkCount).toBe(0)
+      await manager.setEnabled('fy1.lazy-life', true)
+      expect(platformHost.getPlatformCatalog().find(e => e.id === 'lifetv')?.state).toBe('dormant')
+      expect(forkCount).toBe(0)
+
+      // 2. Reload from `'dormant'` -> stays `'dormant'`, 0 worker spawns!
+      await manager.reloadPlugin('fy1.lazy-life')
+      expect(platformHost.getPlatformCatalog().find(e => e.id === 'lifetv')?.state).toBe('dormant')
+      expect(forkCount).toBe(0)
+
+      // 3. Activate via Search, then reload while IDLE (0 live danmaku sessions) -> returns to `'dormant'` (0 new worker spawn) & invalidates cache!
+      const s1 = await searchService.search({ query: 'q', platforms: ['lifetv'] })
+      expect(s1.items[0]?.nickname).toBe('Host-v1')
+      expect(forkCount).toBe(1)
+      const genBeforeIdleReload = platformHost.getPlatformCatalog().find(e => e.id === 'lifetv')!.ownerGeneration!
+
+      fs.writeFileSync(tagFile, 'v2')
+      await manager.reloadPlugin('fy1.lazy-life')
+      expect(platformHost.getPlatformCatalog().find(e => e.id === 'lifetv')?.state).toBe('dormant')
+      expect(manager.snapshot().plugins.find(p => p.id === 'fy1.lazy-life')?.hostState).toBe('idle')
+      expect(forkCount).toBe(1) // Still 1 — idle reload did NOT spawn an idle worker!
+      // Terminated generation cannot register late descriptors!
+      const lateReg = platformHost.registerPlatformDescriptor(
+        'fy1.lazy-life',
+        genBeforeIdleReload,
+        {
+          id: 'lifetv',
+          label: 'Stale',
+          domains: ['life.example'],
+          mediaHosts: [],
+          socketHosts: [],
+          capabilities: ['stream'],
+          methods: {
+            matchInput: false, resolveRoom: false, resolveStream: true, danmaku: false,
+            danmakuQuery: false, danmakuSend: false, danmakuSendColors: false, danmakuSendSetColor: false,
+            search: false, roomMetadata: false, following: false, followingStatus: false, roomFeatures: false,
+          },
+        },
+        true,
+      )
+      expect(lateReg.ok).toBe(false)
+
+      // Next search wakes fresh v2 worker (cache was invalidated by reload!).
+      const s2 = await searchService.search({ query: 'q', platforms: ['lifetv'] })
+      expect(s2.items[0]?.nickname).toBe('Host-v2')
+      expect(forkCount).toBe(2)
+
+      // 4. Reload while LIVE danmaku session is open -> IMMEDIATELY re-activates so live danmaku recovers seamlessly to v3!
+      const dmTexts: string[] = []
+      const unsub = relay.subscribe('lifetv:1', {
+        write: (ev, data) => { if (ev === 'danmaku') dmTexts.push((data as ChatMessage).text) },
+        close: () => {},
+      })!
+      await waitFor(() => dmTexts.includes('msg-v2'))
+      fs.writeFileSync(tagFile, 'v3')
+      await manager.reloadPlugin('fy1.lazy-life')
+      expect(platformHost.getPlatformCatalog().find(e => e.id === 'lifetv')?.state).toBe('ready')
+      expect(forkCount).toBe(3)
+      await waitFor(() => dmTexts.includes('msg-v3'))
+      unsub()
+      relay.closeIdleRoom('lifetv:1')
+
+      // 5. Crash circuit-breaker on activated lazy plugin (3 crashes in 60s -> `'failed'`, no crash-loop on subsequent calls!).
+      expect((await manager.invokePlugin('fy1.lazy-life', 'crashNow', undefined)).ok).toBe(true)
+      await waitFor(() => manager.snapshot().plugins.find(p => p.id === 'fy1.lazy-life')?.hostState === 'running'
+        && manager.snapshot().plugins.find(p => p.id === 'fy1.lazy-life')?.crashCount === 1, 6_000)
+      expect((await manager.invokePlugin('fy1.lazy-life', 'crashNow', undefined)).ok).toBe(true)
+      await waitFor(() => manager.snapshot().plugins.find(p => p.id === 'fy1.lazy-life')?.hostState === 'running'
+        && manager.snapshot().plugins.find(p => p.id === 'fy1.lazy-life')?.crashCount === 2, 6_000)
+      expect((await manager.invokePlugin('fy1.lazy-life', 'crashNow', undefined)).ok).toBe(true)
+      await waitFor(() => manager.snapshot().plugins.find(p => p.id === 'fy1.lazy-life')?.hostState === 'faulted'
+        && manager.snapshot().plugins.find(p => p.id === 'fy1.lazy-life')?.crashCount === 3, 6_000)
+
+      expect(platformHost.getPlatformCatalog().find(e => e.id === 'lifetv')?.state).toBe('failed')
+      const forksAtFault = forkCount
+      const afterFaultRes = await platformHost.resolveStream('lifetv', { input: 'https://life.example/1', platform: 'lifetv' })
+      expect(afterFaultRes?.ok).toBe(false)
+      expect(forkCount).toBe(forksAtFault) // Zero crash-loop spawns!
+
+      // 6. Uninstall from `'dormant'` state (recover first via reload -> idle reload -> uninstall -> 0 spawn!).
+      await manager.reloadPlugin('fy1.lazy-life') // recovers from faulted
+      await manager.reloadPlugin('fy1.lazy-life') // idle reload -> returns to dormant
+      expect(platformHost.getPlatformCatalog().find(e => e.id === 'lifetv')?.state).toBe('dormant')
+      const forksBeforeUninstall = forkCount
+      await manager.uninstallPlugin('fy1.lazy-life', false)
+      expect(platformHost.isPluginOwned('lifetv')).toBe(false)
+      expect(forkCount).toBe(forksBeforeUninstall)
+    } finally {
+      relay.closeAll()
+      searchService.dispose()
+      await manager.dispose()
+    }
+
+    // 7. safeMode: NEVER registers platform ownership or spawns any worker!
+    const safeUserDataDir = makeTempDir('fy1-t3-safe-ud-')
+    const safeSeed = new PluginManager({ userDataDir: safeUserDataDir, workerEntryPath: builtWorkerPath, forkWorker: e => forkRealPluginWorker(e) })
+    try {
+      await safeSeed.start()
+      await safeSeed.loadDevDirectory(lifePluginDir)
+    } finally {
+      await safeSeed.dispose()
+    }
+    let safeForks = 0
+    const safeHost = new PlatformHostRouter({ builtinPlatformsEnabled: false })
+    const safeManager = new PluginManager({
+      userDataDir: safeUserDataDir,
+      workerEntryPath: builtWorkerPath,
+      platformHost: safeHost,
+      safeMode: true,
+      builtinPlatformsEnabled: false,
+      forkWorker: (e) => { safeForks += 1; return forkRealPluginWorker(e) },
+    })
+    try {
+      await safeManager.start()
+      expect(safeHost.isPluginOwned('lifetv')).toBe(false)
+      expect(safeHost.isCatalogPrepared()).toBe(true)
+      expect(safeForks).toBe(0)
+    } finally {
+      await safeManager.dispose()
+    }
+  }, 30_000)
+
+  it('[Track3-R1] startup barrier fails closed on timeout, syncBundledPlugins failure, and isolates single-caller AbortSignal', async () => {
+    // Part A: Timeout with builtinPlatformsEnabled: true -> ZERO silent built-in fallbacks, NO false plugin-required!
+    const timeoutUd = makeTempDir('fy1-t3-r1-to-')
+    const timeoutHost = new PlatformHostRouter({
+      builtinPlatformsEnabled: true,
+      deferCatalogReady: true,
+      readyTimeoutMs: 70,
+    })
+    const savedStore = new SavedRoomsStore(timeoutUd)
+    savedStore.save({ role: 'official', input: 'https://live.bilibili.com/777', platform: 'bilibili', label: 'B站收藏' })
+    const savedRoom = savedStore.list()[0]!
+
+    let monitorCollectCalls = 0
+    const monitor = new SavedRoomsMonitor({
+      store: savedStore,
+      collect: async () => {
+        monitorCollectCalls += 1
+        throw new Error('monitor collect must not run when barrier times out')
+      },
+      waitReady: (signal) => timeoutHost.whenCatalogPrepared(signal),
+      changed: () => {},
+    })
+    const metadataCollect = createRoomMetadataCollector({
+      proxy: resolveConfig({}).proxy,
+      userDataDir: timeoutUd,
+      resolveRoom: async () => { throw new Error('built-in resolveRoom must not run') },
+      platformHost: timeoutHost,
+      builtinPlatformsEnabled: true,
+    })
+    let searchRunnerCalls = 0
+    const searchService = new LiveSearchService({
+      platformHost: timeoutHost,
+      builtinPlatformsEnabled: true,
+      runner: async () => {
+        searchRunnerCalls += 1
+        return []
+      },
+    })
+    const followingService = new FollowingService({
+      platformHost: timeoutHost,
+      builtinPlatformsEnabled: true,
+    })
+    let builtinDanmakuCreated = 0
+    const relay = new DanmakuRelay({
+      platformHost: timeoutHost,
+      createClient: () => {
+        builtinDanmakuCreated += 1
+        return { state: 'connected', connect() {}, close() {} }
+      },
+    })
+    const timeoutManager = new PluginManager({
+      userDataDir: timeoutUd,
+      workerEntryPath: builtWorkerPath,
+      bundledPluginsDir: makeTempDir('fy1-t3-r1-empty-b-'),
+      platformHost: timeoutHost,
+      builtinPlatformsEnabled: true,
+      forkWorker: (e) => forkRealPluginWorker(e),
+    })
+    const timeoutHandlers = createPluginHandlers({
+      manager: timeoutManager,
+      choosePackageFile: async () => null,
+      chooseDevDirectory: async () => null,
+      exitSafeModeAndRestart: async () => ({ restarting: false }),
+      getPlatformCatalog: () => timeoutHost.getPlatformCatalog(),
+      classifyMediaInput: input => timeoutHost.classifyMediaInput(input),
+    })
+
+    try {
+      // Single-caller abort isolation BEFORE timeout fires: aborting caller A returns 'aborted' without affecting caller B!
+      const acA = new AbortController()
+      const waiterA = timeoutHost.whenCatalogPrepared(acA.signal, 5_000)
+      const waiterB = timeoutHost.whenCatalogPrepared(undefined, 220)
+      acA.abort()
+      const resA = await waiterA
+      expect(resA).toMatchObject({ ok: false, reason: 'aborted' })
+
+      const dmStates: Array<{ state: string; detail?: string }> = []
+      const unsub = relay.subscribe('bilibili:777', {
+        write: (ev, data) => {
+          if (ev === 'state') dmStates.push(data as { state: string; detail?: string })
+        },
+        close: () => {},
+      })!
+
+      const [resolved, classified, refreshedRooms] = await Promise.all([
+        resolveStream('https://live.bilibili.com/777', makeStubResolverDeps(), undefined, {
+          platformHost: timeoutHost,
+          builtinPlatformsEnabled: true,
+        }),
+        timeoutHost.classifyMediaInput('https://live.bilibili.com/777'),
+        monitor.refresh(),
+      ])
+
+      expect(resolved.ok).toBe(false)
+      if (!resolved.ok) {
+        expect(resolved.failure.code).toBe('upstream-error')
+        expect(resolved.failure.reason).toBe('catalog-unavailable')
+        expect(resolved.failure.code).not.toBe('plugin-required')
+      }
+      expect(classified.matched).toBe(false)
+      expect(classified.pluginRequired).toBeFalsy()
+      expect(classified.error).toBeTruthy()
+      expect(refreshedRooms).toHaveLength(1)
+      expect(monitorCollectCalls).toBe(0)
+      expect(savedStore.list()[0]?.refreshError).toBeUndefined()
+      expect(savedStore.list()[0]?.lastAttemptAt).toBeUndefined()
+
+      await expect(metadataCollect(savedRoom, new AbortController().signal)).rejects.toMatchObject({
+        code: 'plugin-host-unavailable',
+      })
+      await expect(searchService.search({ query: 'hero', platforms: ['bilibili'] })).rejects.toMatchObject({
+        code: 'plugin-host-unavailable',
+      })
+      await expect(followingService.listSources()).rejects.toMatchObject({
+        code: 'plugin-host-unavailable',
+      })
+      await expect(followingService.read({ platform: 'bilibili' })).rejects.toMatchObject({
+        code: 'plugin-host-unavailable',
+      })
+      await expect(timeoutHandlers.getPluginsState!(undefined, {})).rejects.toMatchObject({
+        code: 'plugin-host-unavailable',
+      })
+      await expect(timeoutHandlers.getPlatformCatalog!(undefined, {})).rejects.toMatchObject({
+        code: 'plugin-host-unavailable',
+      })
+
+      await waitFor(() => dmStates.some(s => s.state === 'closed'))
+      const closedDm = dmStates.find(s => s.state === 'closed')!
+      expect(closedDm.detail).toContain('初始化')
+      expect(closedDm.detail).not.toContain('尚未安装')
+      expect(builtinDanmakuCreated).toBe(0)
+      expect(searchRunnerCalls).toBe(0)
+      expect(timeoutHost.getInvocationStats().totalBuiltinCalls).toBe(0)
+      expect(await waiterB).toMatchObject({ ok: false, reason: 'timeout' })
+      unsub()
+    } finally {
+      relay.closeAll()
+      monitor.dispose()
+      searchService.dispose()
+      followingService.dispose()
+      await timeoutManager.dispose()
+    }
+
+    // Part B: syncBundledPlugins failure with builtinPlatformsEnabled: false -> stays 'failed' (NEVER marked ready in finally!)
+    const failUd = makeTempDir('fy1-t3-r1-fail-')
+    const failBundled = makeTempDir('fy1-t3-r1-fail-b-')
+    const failHost = new PlatformHostRouter({
+      builtinPlatformsEnabled: false,
+      deferCatalogReady: true,
+    })
+    const failManager = new PluginManager({
+      userDataDir: failUd,
+      workerEntryPath: builtWorkerPath,
+      bundledPluginsDir: failBundled,
+      platformHost: failHost,
+      builtinPlatformsEnabled: false,
+      forkWorker: (e) => forkRealPluginWorker(e),
+    })
+    vi.spyOn(failManager, 'syncBundledPlugins').mockRejectedValueOnce(new Error('disk-io-boom'))
+
+    const failStore = new SavedRoomsStore(failUd)
+    failStore.save({ role: 'official', input: 'https://live.bilibili.com/888', platform: 'bilibili', label: 'B站888' })
+    const failRoom = failStore.list()[0]!
+    let failCollectCalls = 0
+    const failMonitor = new SavedRoomsMonitor({
+      store: failStore,
+      collect: async () => {
+        failCollectCalls += 1
+        throw new Error('must not run')
+      },
+      waitReady: (signal) => failHost.whenCatalogPrepared(signal),
+      changed: () => {},
+    })
+    const failMeta = createRoomMetadataCollector({
+      proxy: resolveConfig({}).proxy,
+      userDataDir: failUd,
+      resolveRoom: async () => { throw new Error('must not run') },
+      platformHost: failHost,
+      builtinPlatformsEnabled: false,
+    })
+    const failSearch = new LiveSearchService({ platformHost: failHost, builtinPlatformsEnabled: false })
+    const failFollowing = new FollowingService({ platformHost: failHost, builtinPlatformsEnabled: false })
+    const failRelay = new DanmakuRelay({ platformHost: failHost })
+    const failHandlers = createPluginHandlers({
+      manager: failManager,
+      choosePackageFile: async () => null,
+      chooseDevDirectory: async () => null,
+      exitSafeModeAndRestart: async () => ({ restarting: false }),
+      getPlatformCatalog: () => failHost.getPlatformCatalog(),
+      classifyMediaInput: input => failHost.classifyMediaInput(input),
+    })
+
+    try {
+      await expect(failManager.prepareStaticCatalog()).rejects.toThrow('disk-io-boom')
+      expect(failHost.isCatalogPrepared()).toBe(false)
+      expect(failHost.getCatalogState()).toBe('failed')
+      expect(failHost.getCatalogError()).toContain('disk-io-boom')
+
+      const resStream = await resolveStream('https://live.bilibili.com/888', makeStubResolverDeps(), undefined, {
+        platformHost: failHost,
+        builtinPlatformsEnabled: false,
+      })
+      expect(resStream.ok).toBe(false)
+      if (!resStream.ok) {
+        expect(resStream.failure.code).toBe('upstream-error')
+        expect(resStream.failure.reason).toBe('catalog-unavailable')
+        expect(resStream.failure.message).toContain('disk-io-boom')
+      }
+
+      const classified = await failHost.classifyMediaInput('https://live.bilibili.com/888')
+      expect(classified.matched).toBe(false)
+      expect(classified.pluginRequired).toBeFalsy()
+      expect(classified.error).toContain('disk-io-boom')
+
+      await failMonitor.refresh()
+      expect(failCollectCalls).toBe(0)
+      await expect(failMeta(failRoom, new AbortController().signal)).rejects.toMatchObject({
+        code: 'plugin-host-unavailable',
+      })
+      await expect(failSearch.search({ query: 'hero', platforms: ['bilibili'] })).rejects.toMatchObject({
+        code: 'plugin-host-unavailable',
+      })
+      await expect(failFollowing.read({ platform: 'bilibili' })).rejects.toMatchObject({
+        code: 'plugin-host-unavailable',
+      })
+      await expect(failHandlers.getPlatformCatalog!(undefined, {})).rejects.toMatchObject({
+        code: 'plugin-host-unavailable',
+      })
+
+      const failDmStates: Array<{ state: string; detail?: string }> = []
+      const unsub = failRelay.subscribe('bilibili:888', {
+        write: (ev, data) => {
+          if (ev === 'state') failDmStates.push(data as { state: string; detail?: string })
+        },
+        close: () => {},
+      })!
+      await waitFor(() => failDmStates.some(s => s.state === 'closed'))
+      expect(failDmStates.find(s => s.state === 'closed')?.detail).toContain('disk-io-boom')
+      expect(failHost.getInvocationStats().totalBuiltinCalls).toBe(0)
+      unsub()
+    } finally {
+      failRelay.closeAll()
+      failMonitor.dispose()
+      failSearch.dispose()
+      failFollowing.dispose()
+      await failManager.dispose()
+    }
+
+    // Part C: Acquisition cancels an old slot attempt waiting on startup catalog barrier IMMEDIATELY
+    // when replaced by a newer request, without disturbing the replacement attempt!
+    const acqHost = new PlatformHostRouter({ builtinPlatformsEnabled: false, deferCatalogReady: true, readyTimeoutMs: 5_000 })
+    const stubBuffer = {
+      start: vi.fn(async () => ({ url: '/buffer/official/index.m3u8', generation: 'g1' })),
+      stop: vi.fn(async () => {}),
+      subscribe: vi.fn(() => () => {}),
+    }
+    const stubLogins = {
+      login: vi.fn(),
+      loginStatus: vi.fn(() => ({})),
+      logout: vi.fn(),
+      cookieHeader: vi.fn(async () => ''),
+    }
+    const acq = new Acquisition({
+      buffer: stubBuffer as unknown as ConstructorParameters<typeof Acquisition>[0]['buffer'],
+      logins: stubLogins as unknown as ConstructorParameters<typeof Acquisition>[0]['logins'],
+      runYtDlp: vi.fn(async () => { throw new Error('built-in yt-dlp must not run') }),
+      proxy: { ...resolveConfig({}).proxy, hosts: ['*'] },
+      platformHost: acqHost,
+      builtinPlatformsEnabled: false,
+    })
+    try {
+      const t0 = Date.now()
+      const pOld = acq.resolve('https://live.bilibili.com/111', undefined, 'official')
+      const pNew = acq.resolve('/test-sources/local.mp4', 'direct', 'official')
+      const [oldRes, newRes] = await Promise.all([pOld, pNew])
+      expect(Date.now() - t0).toBeLessThan(1_000) // Cancelled immediately, NOT waiting 5s!
+      expect(oldRes.ok).toBe(false)
+      if (!oldRes.ok) {
+        expect(oldRes.failure.message).toContain('替换')
+      }
+      expect(newRes.ok).toBe(true)
+      expect(acqHost.getInvocationStats().totalBuiltinCalls).toBe(0)
+    } finally {
+      acq.dispose()
+      acqHost.dispose()
+    }
+  }, 20_000)
+
+  it('[Track3-R2] setEnabled(true) and restoreBundledPlugins on a lazy platform plugin automatically recover active Main + PiP Danmaku subscriptions', async () => {
+    const { createHash } = await import('node:crypto')
+    const userDataDir = makeTempDir('fy1-t3-r2-ud-')
+    const bundledDir = makeTempDir('fy1-t3-r2-bundled-')
+    const counterFile = path.join(userDataDir, 'dm-open-count.txt')
+    fs.writeFileSync(counterFile, '0')
+
+    const mockDmZip = createZipBuffer({
+      'plugin.json': JSON.stringify({
+        schemaVersion: 1,
+        apiVersion: 1,
+        id: 'fy1.platform-mockdm',
+        name: 'MockDM 平台',
+        version: '1.0.0',
+        backend: 'backend.mjs',
+        platforms: [{ id: 'mockdm', label: 'MockDM', domains: ['mockdm.example'], capabilities: ['stream', 'danmaku'] }],
+      }),
+      'backend.mjs': `
+import fs from 'node:fs';
+export function activate(ctx) {
+  ctx.platform.register({
+    id: 'mockdm',
+    label: 'MockDM',
+    domains: ['mockdm.example'],
+    capabilities: ['stream', 'danmaku'],
+    async resolveStream() {
+      return { ok: true, stream: { platform: 'mockdm', url: 'https://mockdm.example/live.m3u8', kind: 'hls', label: 'MockDM', channel: '100', requiresProxy: true } };
+    },
+    danmaku: {
+      async openSession(_req, emit) {
+        const next = Number(fs.readFileSync(${JSON.stringify(counterFile)}, 'utf8').trim()) + 1;
+        fs.writeFileSync(${JSON.stringify(counterFile)}, String(next));
+        emit.state('connected');
+        emit.message({ id: 'live-' + next, text: 'live-msg-' + next, username: '主播', color: 0xffffff, level: 1, receivedAt: Date.now(), room: 'mockdm:100', system: false, platform: 'mockdm' });
+      },
+      async closeSession() {},
+    },
+  });
+}
+`,
+    })
+    fs.writeFileSync(path.join(bundledDir, 'platform-mockdm.fy'), mockDmZip)
+    fs.writeFileSync(path.join(bundledDir, 'manifest.json'), JSON.stringify({
+      schemaVersion: 1,
+      plugins: [{
+        slug: 'platform-mockdm',
+        id: 'fy1.platform-mockdm',
+        name: 'MockDM 平台',
+        version: '1.0.0',
+        file: 'platform-mockdm.fy',
+        sha256: createHash('sha256').update(mockDmZip).digest('hex'),
+        bytes: mockDmZip.length,
+      }],
+    }))
+
+    let forkCount = 0
+    const platformHost = new PlatformHostRouter({ builtinPlatformsEnabled: false, deferCatalogReady: true })
+    const manager = new PluginManager({
+      userDataDir,
+      workerEntryPath: builtWorkerPath,
+      bundledPluginsDir: bundledDir,
+      platformHost,
+      builtinPlatformsEnabled: false,
+      forkWorker: (e) => {
+        forkCount += 1
+        return forkRealPluginWorker(e)
+      },
+    })
+    const relay = new DanmakuRelay({ platformHost })
+
+    try {
+      await manager.start()
+      expect(forkCount).toBe(0)
+
+      const mainMsgs: string[] = []
+      const pipMsgs: string[] = []
+      const mainStates: string[] = []
+      const unsubMain = relay.subscribe('mockdm:100', {
+        write: (ev, data) => {
+          if (ev === 'danmaku') mainMsgs.push((data as ChatMessage).text)
+          if (ev === 'state') mainStates.push((data as { state: string }).state)
+        },
+        close: () => {},
+      })!
+      const unsubPip = relay.subscribe('mockdm:100', {
+        write: (ev, data) => {
+          if (ev === 'danmaku') pipMsgs.push((data as ChatMessage).text)
+        },
+        close: () => {},
+      })!
+
+      await waitFor(() => mainMsgs.includes('live-msg-1') && pipMsgs.includes('live-msg-1'))
+      expect(forkCount).toBe(1)
+      expect(Number(fs.readFileSync(counterFile, 'utf8').trim())).toBe(1)
+
+      // (a) Disable -> Re-enable lazy plugin: active Main + PiP subscribers MUST auto-recover with strictly 1 worker & 1 openSession!
+      await manager.setEnabled('fy1.platform-mockdm', false)
+      await waitFor(() => relay.stateOf('mockdm:100') === 'closed')
+      await manager.setEnabled('fy1.platform-mockdm', true)
+      await waitFor(() => mainMsgs.includes('live-msg-2') && pipMsgs.includes('live-msg-2'), 10_000)
+      expect(forkCount).toBe(2)
+      expect(Number(fs.readFileSync(counterFile, 'utf8').trim())).toBe(2)
+
+      // (b) Uninstall -> restoreBundledPlugins lazy plugin: active Main + PiP subscribers MUST auto-recover with strictly 1 worker & 1 openSession!
+      await manager.uninstallPlugin('fy1.platform-mockdm', false)
+      await waitFor(() => relay.stateOf('mockdm:100') === 'closed')
+      const restored = await manager.restoreBundledPlugins('fy1.platform-mockdm')
+      expect(restored.restored).toEqual(['fy1.platform-mockdm'])
+      await waitFor(() => mainMsgs.includes('live-msg-3') && pipMsgs.includes('live-msg-3'), 10_000)
+      expect(forkCount).toBe(3)
+      expect(Number(fs.readFileSync(counterFile, 'utf8').trim())).toBe(3)
+
+      unsubMain()
+      unsubPip()
+    } finally {
+      relay.closeAll()
+      await manager.dispose()
+    }
+  }, 30_000)
+
+  it('[Track3-R3] duplicate setEnabled(id, true) while lazy activation is starting keeps worker/generation intact AND publishes starting before running', async () => {
+    const userDataDir = makeTempDir('fy1-t3-r3-ud-')
+    const openCountFile = path.join(userDataDir, 'slow-open-count.txt')
+    fs.writeFileSync(openCountFile, '0')
+    const slowPluginDir = writeDevPlugin(
+      {
+        schemaVersion: 1,
+        apiVersion: 1,
+        id: 'fy1.lazy-slow-enable',
+        name: 'Lazy Slow Enable',
+        version: '1.0.0',
+        backend: 'backend.mjs',
+        platforms: [{ id: 'slowtv', label: 'SlowTV', domains: ['slowtv.example'], capabilities: ['stream', 'danmaku'] }],
+      },
+      `
+import fs from 'node:fs';
+export async function activate(ctx) {
+  await new Promise(r => setTimeout(r, 240));
+  ctx.platform.register({
+    id: 'slowtv',
+    label: 'SlowTV',
+    domains: ['slowtv.example'],
+    capabilities: ['stream', 'danmaku'],
+    async resolveStream() {
+      return { ok: true, stream: { platform: 'slowtv', url: 'https://slowtv.example/live.m3u8', kind: 'hls', label: 'Slow', channel: '1', requiresProxy: true } };
+    },
+    danmaku: {
+      async openSession(_req, emit) {
+        const next = Number(fs.readFileSync(${JSON.stringify(openCountFile)}, 'utf8').trim()) + 1;
+        fs.writeFileSync(${JSON.stringify(openCountFile)}, String(next));
+        emit.state('connected');
+        emit.message({ id: 'slow-' + next, text: 'slow-msg-' + next, username: 'U', color: 0xffffff, level: 1, receivedAt: Date.now(), room: 'slowtv:1', system: false, platform: 'slowtv' });
+      },
+      async closeSession() {},
+    },
+  });
+}
+`,
+    )
+
+    const seed = new PluginManager({ userDataDir, workerEntryPath: builtWorkerPath, forkWorker: e => forkRealPluginWorker(e) })
+    try {
+      await seed.start()
+      await seed.loadDevDirectory(slowPluginDir)
+    } finally {
+      await seed.dispose()
+    }
+
+    let forkCount = 0
+    const observedHostStates: string[] = []
+    const ownerEvents: Array<{ state: string; reason: string; generation: number | null }> = []
+    const platformHost = new PlatformHostRouter({ builtinPlatformsEnabled: false })
+    platformHost.onPlatformOwnerChanged(ev => {
+      if (ev.platformId === 'slowtv') {
+        ownerEvents.push({ state: ev.state, reason: ev.reason, generation: ev.generation })
+      }
+    })
+    const manager = new PluginManager({
+      userDataDir,
+      workerEntryPath: builtWorkerPath,
+      platformHost,
+      builtinPlatformsEnabled: false,
+      onStateChanged: (snap) => {
+        const st = snap.plugins.find(p => p.id === 'fy1.lazy-slow-enable')?.hostState
+        if (st) observedHostStates.push(st)
+      },
+      forkWorker: (e) => {
+        forkCount += 1
+        return forkRealPluginWorker(e)
+      },
+    })
+    const relay = new DanmakuRelay({ platformHost })
+
+    try {
+      await manager.start()
+      expect(forkCount).toBe(0)
+      expect(platformHost.getPlatformState('slowtv')).toBe('dormant')
+      ownerEvents.length = 0
+      observedHostStates.length = 0
+
+      const dmMsgs: string[] = []
+      const unsub = relay.subscribe('slowtv:1', {
+        write: (ev, data) => { if (ev === 'danmaku') dmMsgs.push((data as ChatMessage).text) },
+        close: () => {},
+      })!
+
+      // NB3: Settings UI immediately receives `'starting'` snapshot before activation finishes!
+      await waitFor(() => observedHostStates.includes('starting'))
+      expect(observedHostStates.includes('running')).toBe(false)
+      const startingGen = platformHost.getPlatformCatalog().find(p => p.id === 'slowtv')?.ownerGeneration
+      expect(typeof startingGen).toBe('number')
+      expect(startingGen!).toBeGreaterThan(0)
+
+      // Blocker 3: Fire duplicate `setEnabled(id, true)` while activation is `'starting'`!
+      const dupEnableSummary = await manager.setEnabled('fy1.lazy-slow-enable', true)
+      await waitFor(() => dmMsgs.includes('slow-msg-1'))
+
+      // Verify starting was published BEFORE running (NB3)
+      const firstStartingIdx = observedHostStates.indexOf('starting')
+      const firstRunningIdx = observedHostStates.indexOf('running')
+      expect(firstStartingIdx).toBeGreaterThanOrEqual(0)
+      expect(firstRunningIdx).toBeGreaterThan(firstStartingIdx)
+
+      // Verify worker was NOT orphaned and ownership was NOT reset back to dormant!
+      expect(dupEnableSummary.hostState).toBe('running')
+      expect(manager.snapshot().plugins.find(p => p.id === 'fy1.lazy-slow-enable')?.hostState).toBe('running')
+      expect(platformHost.getPlatformState('slowtv')).toBe('ready')
+      expect(platformHost.getPlatformCatalog().find(p => p.id === 'slowtv')?.ownerGeneration).toBe(startingGen)
+      expect(forkCount).toBe(1)
+      expect(Number(fs.readFileSync(openCountFile, 'utf8').trim())).toBe(1)
+      expect(ownerEvents.some(e => e.state === 'dormant')).toBe(false)
+
+      // Verify the single live worker still serves calls directly with 0 extra forks!
+      const resolved = await platformHost.resolveStream('slowtv', { input: 'https://slowtv.example/1', platform: 'slowtv' })
+      expect(resolved?.ok).toBe(true)
+      expect(forkCount).toBe(1)
+
+      unsub()
+    } finally {
+      relay.closeAll()
+      await manager.dispose()
+    }
+  }, 20_000)
+
+  it('[Track3-R4] concurrent idle lazy reloadPlugin atomically resolves cross-plugin conflict and rolls back cleanly on conflict or registry failure', async () => {
+    const userDataDir = makeTempDir('fy1-t3-r4-ud-')
+    const alphaDir = writeDevPlugin(
+      {
+        schemaVersion: 1,
+        apiVersion: 1,
+        id: 'fy1.dev-alpha',
+        name: 'Dev Alpha',
+        version: '1.0.0',
+        backend: 'backend.mjs',
+        platforms: [{ id: 'alphatv', label: 'AlphaTV', domains: ['alpha.example'], capabilities: ['stream'] }],
+      },
+      `
+export function activate(ctx) {
+  ctx.platform.register({
+    id: 'alphatv',
+    label: 'AlphaTV',
+    domains: ['alpha.example'],
+    capabilities: ['stream'],
+    async resolveStream() {
+      return { ok: true, stream: { platform: 'alphatv', url: 'https://alpha.example/live.m3u8', kind: 'hls', label: 'Alpha', channel: '1', requiresProxy: true } };
+    },
+  });
+}
+`,
+    )
+    const betaDir = writeDevPlugin(
+      {
+        schemaVersion: 1,
+        apiVersion: 1,
+        id: 'fy1.dev-beta',
+        name: 'Dev Beta',
+        version: '1.0.0',
+        backend: 'backend.mjs',
+        platforms: [{ id: 'betatv', label: 'BetaTV', domains: ['beta.example'], capabilities: ['stream'] }],
+      },
+      `
+export function activate(ctx) {
+  ctx.platform.register({
+    id: 'betatv',
+    label: 'BetaTV',
+    domains: ['beta.example'],
+    capabilities: ['stream'],
+    async resolveStream() {
+      return { ok: true, stream: { platform: 'betatv', url: 'https://beta.example/live.m3u8', kind: 'hls', label: 'Beta', channel: '1', requiresProxy: true } };
+    },
+  });
+}
+`,
+    )
+
+    const platformHost = new PlatformHostRouter({ builtinPlatformsEnabled: false })
+    const manager = new PluginManager({
+      userDataDir,
+      workerEntryPath: builtWorkerPath,
+      platformHost,
+      builtinPlatformsEnabled: false,
+      forkWorker: (e) => forkRealPluginWorker(e),
+    })
+
+    try {
+      await manager.start()
+      await manager.loadDevDirectory(alphaDir)
+      await manager.loadDevDirectory(betaDir)
+
+      // Both workers are running & ready (so idle lazy reload will hit `await stopPluginWorker`!).
+      expect(platformHost.getPlatformState('alphatv')).toBe('ready')
+      expect(platformHost.getPlatformState('betatv')).toBe('ready')
+      const alphaBefore = manager.snapshot().plugins.find(p => p.id === 'fy1.dev-alpha')!
+      const betaBefore = manager.snapshot().plugins.find(p => p.id === 'fy1.dev-beta')!
+      const alphaGenBefore = platformHost.getPlatformCatalog().find(p => p.id === 'alphatv')!.ownerGeneration!
+      const betaGenBefore = platformHost.getPlatformCatalog().find(p => p.id === 'betatv')!.ownerGeneration!
+
+      // Mutate BOTH dev manifests on disk to add the exact same newly claimed platform `'sharedtv'`!
+      fs.writeFileSync(path.join(alphaDir, 'plugin.json'), JSON.stringify({
+        schemaVersion: 1,
+        apiVersion: 1,
+        id: 'fy1.dev-alpha',
+        name: 'Dev Alpha',
+        version: '1.0.1',
+        backend: 'backend.mjs',
+        platforms: [
+          { id: 'alphatv', label: 'AlphaTV', domains: ['alpha.example'], capabilities: ['stream'] },
+          { id: 'sharedtv', label: 'SharedTV', domains: ['shared.example'], capabilities: ['stream'] },
+        ],
+      }))
+      fs.writeFileSync(path.join(betaDir, 'plugin.json'), JSON.stringify({
+        schemaVersion: 1,
+        apiVersion: 1,
+        id: 'fy1.dev-beta',
+        name: 'Dev Beta',
+        version: '1.0.1',
+        backend: 'backend.mjs',
+        platforms: [
+          { id: 'betatv', label: 'BetaTV', domains: ['beta.example'], capabilities: ['stream'] },
+          { id: 'sharedtv', label: 'SharedTV', domains: ['shared.example'], capabilities: ['stream'] },
+        ],
+      }))
+
+      // Fire BOTH reloads concurrently!
+      const [alphaRes, betaRes] = await Promise.allSettled([
+        manager.reloadPlugin('fy1.dev-alpha'),
+        manager.reloadPlugin('fy1.dev-beta'),
+      ])
+      const fulfilledCount = [alphaRes, betaRes].filter(r => r.status === 'fulfilled').length
+      const rejected = [alphaRes, betaRes].filter((r): r is PromiseRejectedResult => r.status === 'rejected')
+      expect(fulfilledCount).toBe(1)
+      expect(rejected).toHaveLength(1)
+      expect((rejected[0]!.reason as { code?: string }).code).toBe('platform-conflict')
+
+      const winnerId = alphaRes.status === 'fulfilled' ? 'fy1.dev-alpha' : 'fy1.dev-beta'
+      const loserId = alphaRes.status === 'rejected' ? 'fy1.dev-alpha' : 'fy1.dev-beta'
+      const loserPlat = loserId === 'fy1.dev-alpha' ? 'alphatv' : 'betatv'
+      const loserBefore = loserId === 'fy1.dev-alpha' ? alphaBefore : betaBefore
+      const loserGenBefore = loserId === 'fy1.dev-alpha' ? alphaGenBefore : betaGenBefore
+
+      // Winner owns sharedtv in dormant state, idle worker stopped.
+      expect(platformHost.getOwnerPluginId('sharedtv')).toBe(winnerId)
+      expect(platformHost.getPlatformState('sharedtv')).toBe('dormant')
+      expect(manager.snapshot().plugins.find(p => p.id === winnerId)?.hostState).toBe('idle')
+
+      // Loser's record, updatedAt, generation, original platform ownership, AND live worker remain 100% intact!
+      const loserAfter = manager.snapshot().plugins.find(p => p.id === loserId)!
+      expect(loserAfter.generation).toBe(loserBefore.generation)
+      expect(loserAfter.updatedAt).toBe(loserBefore.updatedAt)
+      expect(loserAfter.version).toBe('1.0.0')
+      expect(loserAfter.hostState).toBe('running')
+      expect(platformHost.getOwnerPluginId(loserPlat)).toBe(loserId)
+      expect(platformHost.getPlatformState(loserPlat)).toBe('ready')
+      expect(platformHost.getPlatformCatalog().find(p => p.id === loserPlat)?.ownerGeneration).toBe(loserGenBefore)
+
+      // Loser's live worker still resolves streams without error!
+      const loserStream = await platformHost.resolveStream(loserPlat, { input: `https://${loserPlat}.example/1`, platform: loserPlat })
+      expect(loserStream?.ok).toBe(true)
+
+      // Also verify saveRegistry() failure rollback leaves loser intact without leaking any new platform!
+      fs.writeFileSync(path.join(loserId === 'fy1.dev-alpha' ? alphaDir : betaDir, 'plugin.json'), JSON.stringify({
+        schemaVersion: 1,
+        apiVersion: 1,
+        id: loserId,
+        name: loserBefore.name,
+        version: '1.0.2',
+        backend: 'backend.mjs',
+        platforms: [
+          { id: loserPlat, label: loserPlat, domains: [`${loserPlat}.example`], capabilities: ['stream'] },
+          { id: 'rollbacktv', label: 'RollbackTV', domains: ['rollback.example'], capabilities: ['stream'] },
+        ],
+      }))
+      const saveSpy = vi.spyOn(manager as unknown as { saveRegistry: () => void }, 'saveRegistry').mockImplementationOnce(() => {
+        throw new Error('simulated-registry-write-error')
+      })
+      await expect(manager.reloadPlugin(loserId)).rejects.toThrow('simulated-registry-write-error')
+      saveSpy.mockRestore()
+
+      expect(platformHost.isPluginOwned('rollbacktv')).toBe(false)
+      expect(platformHost.getOwnerPluginId(loserPlat)).toBe(loserId)
+      expect(platformHost.getPlatformState(loserPlat)).toBe('ready')
+      expect(platformHost.getPlatformCatalog().find(p => p.id === loserPlat)?.ownerGeneration).toBe(loserGenBefore)
+      expect(manager.snapshot().plugins.find(p => p.id === loserId)?.updatedAt).toBe(loserBefore.updatedAt)
+      expect(manager.snapshot().plugins.find(p => p.id === loserId)?.version).toBe('1.0.0')
+    } finally {
+      await manager.dispose()
+    }
+  }, 25_000)
+
+  it('[Track3-R5] NB1 FollowingService cancels/releases callers waiting on barrier AND NB2 DanmakuRelay awaits catalog barrier cleanly', async () => {
+    const userDataDir = makeTempDir('fy1-t3-r5-ud-')
+    const bundledDir = makeTempDir('fy1-t3-r5-bundled-')
+    const { createHash } = await import('node:crypto')
+    const openCountFile = path.join(userDataDir, 'nb2-open.txt')
+    fs.writeFileSync(openCountFile, '0')
+
+    const mockZip = createZipBuffer({
+      'plugin.json': JSON.stringify({
+        schemaVersion: 1,
+        apiVersion: 1,
+        id: 'fy1.platform-nbtest',
+        name: 'NBTest',
+        version: '1.0.0',
+        backend: 'backend.mjs',
+        platforms: [{ id: 'nbplat', label: 'NBPlat', domains: ['nb.example'], capabilities: ['danmaku', 'following'] }],
+      }),
+      'backend.mjs': `
+import fs from 'node:fs';
+export function activate(ctx) {
+  ctx.platform.register({
+    id: 'nbplat',
+    label: 'NBPlat',
+    domains: ['nb.example'],
+    capabilities: ['danmaku', 'following'],
+    danmaku: {
+      async openSession(_req, emit) {
+        const next = Number(fs.readFileSync(${JSON.stringify(openCountFile)}, 'utf8').trim()) + 1;
+        fs.writeFileSync(${JSON.stringify(openCountFile)}, String(next));
+        emit.state('connected');
+        emit.message({ id: 'nb-' + next, text: 'nb-hello-' + next, username: 'U', color: 0xffffff, level: 1, receivedAt: Date.now(), room: 'nbplat:7', system: false, platform: 'nbplat' });
+      },
+      async closeSession() {},
+    },
+    following: {
+      async getSourceStatus() {
+        return { platform: 'nbplat', loggedIn: true, busy: false, feedScope: 'all', supportsLiveStatus: true };
+      },
+      async readFollowing() {
+        return {
+          platform: 'nbplat',
+          checkedAt: Date.now(),
+          coverage: 'complete',
+          feedScope: 'all',
+          supportsLiveStatus: true,
+          channels: [{ id: 'nbplat:7', platform: 'nbplat', input: 'https://nb.example/7', roomId: '7', nickname: 'NB主播', title: '开播中', status: 'live' }],
+          notice: null,
+        };
+      },
+    },
+  });
+}
+`,
+    })
+    fs.writeFileSync(path.join(bundledDir, 'platform-nbtest.fy'), mockZip)
+    fs.writeFileSync(path.join(bundledDir, 'manifest.json'), JSON.stringify({
+      schemaVersion: 1,
+      plugins: [{
+        slug: 'platform-nbtest',
+        id: 'fy1.platform-nbtest',
+        name: 'NBTest',
+        version: '1.0.0',
+        file: 'platform-nbtest.fy',
+        sha256: createHash('sha256').update(mockZip).digest('hex'),
+        bytes: mockZip.length,
+      }],
+    }))
+
+    let forkCount = 0
+    let builtinRelayClientCalls = 0
+    const platformHost = new PlatformHostRouter({
+      builtinPlatformsEnabled: false,
+      deferCatalogReady: true,
+      readyTimeoutMs: 5_000,
+    })
+    const manager = new PluginManager({
+      userDataDir,
+      workerEntryPath: builtWorkerPath,
+      bundledPluginsDir: bundledDir,
+      platformHost,
+      builtinPlatformsEnabled: false,
+      forkWorker: (e) => {
+        forkCount += 1
+        return forkRealPluginWorker(e)
+      },
+    })
+    const following = new FollowingService({ platformHost, builtinPlatformsEnabled: false })
+    const relay = new DanmakuRelay({
+      platformHost,
+      createClient: () => {
+        builtinRelayClientCalls += 1
+        return { state: 'connected', connect() {}, close() {} }
+      },
+    })
+
+    try {
+      expect(platformHost.isCatalogPrepared()).toBe(false)
+
+      // NB1: Start 3 FollowingService.read() calls while catalog is pending; cancel #1 and releaseSender #2!
+      const t0 = Date.now()
+      const pCancel = following.read({ platform: 'nbplat' as FollowingPlatform, requestId: 'req-nb1-cancel' }, 101)
+      const pRelease = following.read({ platform: 'nbplat' as FollowingPlatform, requestId: 'req-nb1-release' }, 102)
+      const pSibling = following.read({ platform: 'nbplat' as FollowingPlatform, requestId: 'req-nb1-keep' }, 103)
+
+      expect(following.cancel('req-nb1-cancel', 101)).toEqual({ cancelled: true })
+      following.releaseSender(102)
+
+      await expect(pCancel).rejects.toMatchObject({ code: 'cancelled' })
+      await expect(pRelease).rejects.toMatchObject({ code: 'cancelled' })
+      expect(Date.now() - t0).toBeLessThan(1_000) // Cancelled immediately without waiting 5s barrier timeout!
+
+      // NB2 (success path): Subscribe DanmakuRelay while catalog is still pending!
+      const dmMsgs: string[] = []
+      const unsub = relay.subscribe('nbplat:7', {
+        write: (ev, data) => { if (ev === 'danmaku') dmMsgs.push((data as ChatMessage).text) },
+        close: () => {},
+      })!
+      expect(relay.stateOf('nbplat:7')).toBe('connecting')
+      expect(builtinRelayClientCalls).toBe(0)
+      expect(forkCount).toBe(0)
+
+      // Release startup barrier -> both sibling Following read AND pending Danmaku room succeed with strictly 1 worker & 1 openSession!
+      await manager.prepareStaticCatalog()
+      const siblingResult = await pSibling
+      expect(siblingResult.channels).toHaveLength(1)
+      expect(siblingResult.channels[0]?.nickname).toBe('NB主播')
+      await waitFor(() => dmMsgs.includes('nb-hello-1'))
+      expect(forkCount).toBe(1)
+      expect(Number(fs.readFileSync(openCountFile, 'utf8').trim())).toBe(1)
+      expect(builtinRelayClientCalls).toBe(0)
+      unsub()
+    } finally {
+      relay.closeAll()
+      following.dispose()
+      await manager.dispose()
+    }
+  }, 25_000)
+
+  it('[Track3-R6] emits released owner-change events when reload/upgrade drops platforms on non-worker or error branches', async () => {
+    const userDataDir = makeTempDir('fy1-t3-r6-ud-')
+    const devDir = writeDevPlugin(
+      {
+        schemaVersion: 1,
+        apiVersion: 1,
+        id: 'fy1.dev-drop',
+        name: 'Dev Drop',
+        version: '1.0.0',
+        backend: 'backend.mjs',
+        platforms: [
+          { id: 'dropa', label: 'DropA', domains: ['dropa.example'], capabilities: ['stream', 'danmaku'] },
+          { id: 'dropb', label: 'DropB', domains: ['dropb.example'], capabilities: ['stream', 'danmaku'] },
+        ],
+      },
+      `
+export function activate(ctx) {
+  for (const id of ['dropa', 'dropb']) {
+    ctx.platform.register({
+      id,
+      label: id.toUpperCase(),
+      domains: [id + '.example'],
+      capabilities: ['stream', 'danmaku'],
+      danmaku: {
+        async openSession(_req, emit) {
+          emit.state('connected');
+          emit.message({ id: id + '-1', text: 'hi-' + id, username: 'U', color: 0xffffff, level: 1, receivedAt: Date.now(), room: id + ':1', system: false, platform: id });
+        },
+        async closeSession() {},
+      },
+    });
+  }
+}
+`,
+    )
+    // Add a valid frontend asset so dropping backend + platforms remains a valid frontend-only plugin!
+    fs.writeFileSync(path.join(devDir, 'frontend.mjs'), 'export function mount() {}')
+
+    const events: Array<{ platformId: string; pluginId: string | null; state: string; reason: string }> = []
+    const platformHost = new PlatformHostRouter({ builtinPlatformsEnabled: false })
+    platformHost.onPlatformOwnerChanged(ev => {
+      events.push({ platformId: ev.platformId, pluginId: ev.pluginId, state: ev.state, reason: ev.reason })
+    })
+    const manager = new PluginManager({
+      userDataDir,
+      workerEntryPath: builtWorkerPath,
+      platformHost,
+      builtinPlatformsEnabled: false,
+      forkWorker: (e) => forkRealPluginWorker(e),
+    })
+    const relay = new DanmakuRelay({ platformHost })
+
+    try {
+      await manager.start()
+      await manager.loadDevDirectory(devDir)
+      expect(platformHost.getPlatformState('dropa')).toBe('ready')
+      expect(platformHost.getPlatformState('dropb')).toBe('ready')
+
+      const dmMsgsB: string[] = []
+      const unsubB = relay.subscribe('dropb:1', {
+        write: (ev, data) => { if (ev === 'danmaku') dmMsgsB.push((data as ChatMessage).text) },
+        close: () => {},
+      })!
+      await waitFor(() => dmMsgsB.includes('hi-dropb'))
+
+      // Case 1: Reload drops `'dropb'` while keeping `'dropa'` AND removing backend (missing backend -> error/failed branch).
+      events.length = 0
+      fs.writeFileSync(path.join(devDir, 'plugin.json'), JSON.stringify({
+        schemaVersion: 1,
+        apiVersion: 1,
+        id: 'fy1.dev-drop',
+        name: 'Dev Drop',
+        version: '1.0.1',
+        frontend: 'frontend.mjs',
+        platforms: [
+          { id: 'dropa', label: 'DropA', domains: ['dropa.example'], capabilities: ['stream', 'danmaku'] },
+        ],
+      }))
+      await manager.reloadPlugin('fy1.dev-drop')
+
+      expect(events).toContainEqual({ platformId: 'dropb', pluginId: null, state: 'missing', reason: 'released' })
+      expect(events).toContainEqual({ platformId: 'dropa', pluginId: 'fy1.dev-drop', state: 'failed', reason: 'failed' })
+      expect(platformHost.isPluginOwned('dropb')).toBe(false)
+      await waitFor(() => relay.stateOf('dropb:1') === 'closed')
+
+      // Case 2: Reload drops ALL remaining platforms (`platforms: []`, frontend-only non-worker branch) -> emits `'released'` for `'dropa'`!
+      events.length = 0
+      fs.writeFileSync(path.join(devDir, 'plugin.json'), JSON.stringify({
+        schemaVersion: 1,
+        apiVersion: 1,
+        id: 'fy1.dev-drop',
+        name: 'Dev Drop',
+        version: '1.0.2',
+        frontend: 'frontend.mjs',
+      }))
+      await manager.reloadPlugin('fy1.dev-drop')
+      expect(events).toContainEqual({ platformId: 'dropa', pluginId: null, state: 'missing', reason: 'released' })
+      expect(platformHost.isPluginOwned('dropa')).toBe(false)
+
+      // Case 3: Installed `.fy` archive upgrade (`installPackageBuffer`, `startWorker: true`) drops platform while switching to frontend-only!
+      const v1Zip = createZipBuffer({
+        'plugin.json': JSON.stringify({
+          schemaVersion: 1,
+          apiVersion: 1,
+          id: 'fy1.pkg-drop',
+          name: 'Pkg Drop',
+          version: '1.0.0',
+          backend: 'backend.mjs',
+          platforms: [{ id: 'pkgdrop', label: 'PkgDrop', domains: ['pkgdrop.example'], capabilities: ['stream', 'danmaku'] }],
+        }),
+        'backend.mjs': `
+export function activate(ctx) {
+  ctx.platform.register({
+    id: 'pkgdrop',
+    label: 'PkgDrop',
+    domains: ['pkgdrop.example'],
+    capabilities: ['stream', 'danmaku'],
+    danmaku: {
+      async openSession(_req, emit) {
+        emit.state('connected');
+        emit.message({ id: 'pkg-1', text: 'hi-pkgdrop', username: 'U', color: 0xffffff, level: 1, receivedAt: Date.now(), room: 'pkgdrop:1', system: false, platform: 'pkgdrop' });
+      },
+      async closeSession() {},
+    },
+  });
+}
+`,
+      })
+      await manager.installPackageBuffer(v1Zip)
+      expect(platformHost.getPlatformState('pkgdrop')).toBe('ready')
+      const pkgMsgs: string[] = []
+      const unsubPkg = relay.subscribe('pkgdrop:1', {
+        write: (ev, data) => { if (ev === 'danmaku') pkgMsgs.push((data as ChatMessage).text) },
+        close: () => {},
+      })!
+      await waitFor(() => pkgMsgs.includes('hi-pkgdrop'))
+
+      events.length = 0
+      const v2Zip = createZipBuffer({
+        'plugin.json': JSON.stringify({
+          schemaVersion: 1,
+          apiVersion: 1,
+          id: 'fy1.pkg-drop',
+          name: 'Pkg Drop',
+          version: '1.0.1',
+          frontend: 'frontend.mjs',
+        }),
+        'frontend.mjs': 'export function mount() {}',
+      })
+      await manager.installPackageBuffer(v2Zip)
+      expect(events).toContainEqual({ platformId: 'pkgdrop', pluginId: null, state: 'missing', reason: 'released' })
+      expect(platformHost.isPluginOwned('pkgdrop')).toBe(false)
+      await waitFor(() => relay.stateOf('pkgdrop:1') === 'closed')
+
+      // Case 4: Installed `.fy` archive upgrade (`startWorker: true`) drops one platform while keeping another WITH missing backend!
+      const v3Zip = createZipBuffer({
+        'plugin.json': JSON.stringify({
+          schemaVersion: 1,
+          apiVersion: 1,
+          id: 'fy1.pkg-drop',
+          name: 'Pkg Drop',
+          version: '1.0.2',
+          backend: 'backend.mjs',
+          platforms: [
+            { id: 'pkgkeep', label: 'PkgKeep', domains: ['pkgkeep.example'], capabilities: ['stream'] },
+            { id: 'pkgloss', label: 'PkgLoss', domains: ['pkgloss.example'], capabilities: ['stream'] },
+          ],
+        }),
+        'backend.mjs': `
+export function activate(ctx) {
+  for (const id of ['pkgkeep', 'pkgloss']) {
+    ctx.platform.register({ id, label: id, domains: [id + '.example'], capabilities: ['stream'] });
+  }
+}
+`,
+      })
+      await manager.installPackageBuffer(v3Zip)
+      expect(platformHost.getPlatformState('pkgkeep')).toBe('ready')
+      expect(platformHost.getPlatformState('pkgloss')).toBe('ready')
+
+      events.length = 0
+      const v4NoBackendZip = createZipBuffer({
+        'plugin.json': JSON.stringify({
+          schemaVersion: 1,
+          apiVersion: 1,
+          id: 'fy1.pkg-drop',
+          name: 'Pkg Drop',
+          version: '1.0.3',
+          frontend: 'frontend.mjs',
+          platforms: [
+            { id: 'pkgkeep', label: 'PkgKeep', domains: ['pkgkeep.example'], capabilities: ['stream'] },
+          ],
+        }),
+        'frontend.mjs': 'export function mount() {}',
+      })
+      await manager.installPackageBuffer(v4NoBackendZip)
+      expect(events).toContainEqual({ platformId: 'pkgloss', pluginId: null, state: 'missing', reason: 'released' })
+      expect(events).toContainEqual({ platformId: 'pkgkeep', pluginId: 'fy1.pkg-drop', state: 'failed', reason: 'failed' })
+      expect(platformHost.isPluginOwned('pkgloss')).toBe(false)
+
+      // Case 5: `loadDevDirectory` else branch (partial drop + missing backend) emits `released` + `failed`!
+      const devDir2 = writeDevPlugin(
+        {
+          schemaVersion: 1,
+          apiVersion: 1,
+          id: 'fy1.dev-load-drop',
+          name: 'Dev Load Drop',
+          version: '1.0.0',
+          backend: 'backend.mjs',
+          platforms: [
+            { id: 'ldkeep', label: 'LDKeep', domains: ['ldkeep.example'], capabilities: ['stream'] },
+            { id: 'lddrop', label: 'LDDrop', domains: ['lddrop.example'], capabilities: ['stream'] },
+          ],
+        },
+        `
+export function activate(ctx) {
+  for (const id of ['ldkeep', 'lddrop']) {
+    ctx.platform.register({ id, label: id, domains: [id + '.example'], capabilities: ['stream'] });
+  }
+}
+`,
+      )
+      fs.writeFileSync(path.join(devDir2, 'frontend.mjs'), 'export function mount() {}')
+      await manager.loadDevDirectory(devDir2)
+      expect(platformHost.getPlatformState('ldkeep')).toBe('ready')
+      expect(platformHost.getPlatformState('lddrop')).toBe('ready')
+
+      events.length = 0
+      fs.writeFileSync(path.join(devDir2, 'plugin.json'), JSON.stringify({
+        schemaVersion: 1,
+        apiVersion: 1,
+        id: 'fy1.dev-load-drop',
+        name: 'Dev Load Drop',
+        version: '1.0.1',
+        frontend: 'frontend.mjs',
+        platforms: [
+          { id: 'ldkeep', label: 'LDKeep', domains: ['ldkeep.example'], capabilities: ['stream'] },
+        ],
+      }))
+      await manager.loadDevDirectory(devDir2)
+      expect(events).toContainEqual({ platformId: 'lddrop', pluginId: null, state: 'missing', reason: 'released' })
+      expect(events).toContainEqual({ platformId: 'ldkeep', pluginId: 'fy1.dev-load-drop', state: 'failed', reason: 'failed' })
+      expect(platformHost.isPluginOwned('lddrop')).toBe(false)
+
+      // Case 6: `setEnabled` else branch (recovering failed plugin whose manifest dropped a platform & still lacks backend)!
+      const devDir3 = writeDevPlugin(
+        {
+          schemaVersion: 1,
+          apiVersion: 1,
+          id: 'fy1.dev-set-drop',
+          name: 'Dev Set Drop',
+          version: '1.0.0',
+          backend: 'backend.mjs',
+          platforms: [
+            { id: 'sdkeep', label: 'SDKeep', domains: ['sdkeep.example'], capabilities: ['stream'] },
+            { id: 'sddrop', label: 'SDDrop', domains: ['sddrop.example'], capabilities: ['stream'] },
+          ],
+        },
+        `
+export function activate(ctx) {
+  for (const id of ['sdkeep', 'sddrop']) {
+    ctx.platform.register({ id, label: id, domains: [id + '.example'], capabilities: ['stream'] });
+  }
+}
+`,
+      )
+      await manager.loadDevDirectory(devDir3)
+      expect(platformHost.getPlatformState('sdkeep')).toBe('ready')
+      expect(platformHost.getPlatformState('sddrop')).toBe('ready')
+      // Delete backend.mjs and reload -> puts plugin in `status: 'error'` while still owning `['sdkeep', 'sddrop']`!
+      fs.rmSync(path.join(devDir3, 'backend.mjs'))
+      await manager.reloadPlugin('fy1.dev-set-drop')
+      expect(platformHost.getPlatformState('sdkeep')).toBe('failed')
+      expect(platformHost.getPlatformState('sddrop')).toBe('failed')
+
+      events.length = 0
+      fs.writeFileSync(path.join(devDir3, 'plugin.json'), JSON.stringify({
+        schemaVersion: 1,
+        apiVersion: 1,
+        id: 'fy1.dev-set-drop',
+        name: 'Dev Set Drop',
+        version: '1.0.1',
+        backend: 'backend.mjs',
+        platforms: [
+          { id: 'sdkeep', label: 'SDKeep', domains: ['sdkeep.example'], capabilities: ['stream'] },
+        ],
+      }))
+      await manager.setEnabled('fy1.dev-set-drop', true)
+      expect(events).toContainEqual({ platformId: 'sddrop', pluginId: null, state: 'missing', reason: 'released' })
+      expect(events).toContainEqual({ platformId: 'sdkeep', pluginId: 'fy1.dev-set-drop', state: 'failed', reason: 'failed' })
+      expect(platformHost.isPluginOwned('sddrop')).toBe(false)
+
+      unsubB()
+      unsubPkg()
+    } finally {
+      relay.closeAll()
+      await manager.dispose()
+    }
+  }, 25_000)
+
+  it('[Track3-R7] DanmakuRelay preserves catalog-pending across migratePlatform/refreshPlatform and recovers catalog-failed rooms on subscribe once catalog prepares', async () => {
+    const { createHash } = await import('node:crypto')
+    const userDataDir = makeTempDir('fy1-t3-r7-ud-')
+    const bundledDir = makeTempDir('fy1-t3-r7-bundled-')
+    const openCountFile = path.join(userDataDir, 'r7-open.txt')
+    fs.writeFileSync(openCountFile, '0')
+
+    const mockZip = createZipBuffer({
+      'plugin.json': JSON.stringify({
+        schemaVersion: 1,
+        apiVersion: 1,
+        id: 'fy1.platform-r7dm',
+        name: 'R7DM',
+        version: '1.0.0',
+        backend: 'backend.mjs',
+        platforms: [{ id: 'r7dm', label: 'R7DM', domains: ['r7dm.example'], capabilities: ['danmaku'] }],
+      }),
+      'backend.mjs': `
+import fs from 'node:fs';
+export function activate(ctx) {
+  ctx.platform.register({
+    id: 'r7dm',
+    label: 'R7DM',
+    domains: ['r7dm.example'],
+    capabilities: ['danmaku'],
+    danmaku: {
+      async openSession(_req, emit) {
+        const next = Number(fs.readFileSync(${JSON.stringify(openCountFile)}, 'utf8').trim()) + 1;
+        fs.writeFileSync(${JSON.stringify(openCountFile)}, String(next));
+        emit.state('connected');
+        emit.message({ id: 'r7-' + next, text: 'r7-msg-' + next, username: 'U', color: 0xffffff, level: 1, receivedAt: Date.now(), room: 'r7dm:1', system: false, platform: 'r7dm' });
+      },
+      async closeSession() {},
+    },
+  });
+}
+`,
+    })
+    fs.writeFileSync(path.join(bundledDir, 'platform-r7dm.fy'), mockZip)
+    fs.writeFileSync(path.join(bundledDir, 'manifest.json'), JSON.stringify({
+      schemaVersion: 1,
+      plugins: [{
+        slug: 'platform-r7dm',
+        id: 'fy1.platform-r7dm',
+        name: 'R7DM',
+        version: '1.0.0',
+        file: 'platform-r7dm.fy',
+        sha256: createHash('sha256').update(mockZip).digest('hex'),
+        bytes: mockZip.length,
+      }],
+    }))
+
+    // Part A: refreshPlatform + migratePlatform while catalog is pending MUST NOT overwrite `'catalog-pending'`!
+    let forkCountA = 0
+    let builtinCallsA = 0
+    const hostA = new PlatformHostRouter({ builtinPlatformsEnabled: true, deferCatalogReady: true, readyTimeoutMs: 5_000 })
+    const managerA = new PluginManager({
+      userDataDir,
+      workerEntryPath: builtWorkerPath,
+      bundledPluginsDir: bundledDir,
+      platformHost: hostA,
+      builtinPlatformsEnabled: true,
+      forkWorker: (e) => { forkCountA += 1; return forkRealPluginWorker(e) },
+    })
+    const relayA = new DanmakuRelay({
+      platformHost: hostA,
+      createClient: () => {
+        builtinCallsA += 1
+        return { state: 'connected', connect() {}, close() {} }
+      },
+    })
+
+    try {
+      const msgsA: string[] = []
+      const unsubA = relayA.subscribe('r7dm:1', {
+        write: (ev, data) => { if (ev === 'danmaku') msgsA.push((data as ChatMessage).text) },
+        close: () => {},
+      })!
+      expect(relayA.stateOf('r7dm:1')).toBe('connecting')
+
+      // Trigger BOTH refreshPlatform and migratePlatform while catalog is still pending!
+      relayA.refreshPlatform('r7dm')
+      relayA.migratePlatform('r7dm')
+      expect(relayA.stateOf('r7dm:1')).toBe('connecting')
+      expect(builtinCallsA).toBe(0)
+      expect(forkCountA).toBe(0)
+
+      // Now finish catalog seeding -> pending room connects strictly once to real plugin worker!
+      await managerA.prepareStaticCatalog()
+      await waitFor(() => msgsA.includes('r7-msg-1'))
+      expect(forkCountA).toBe(1)
+      expect(Number(fs.readFileSync(openCountFile, 'utf8').trim())).toBe(1)
+      expect(builtinCallsA).toBe(0)
+      unsubA()
+    } finally {
+      relayA.closeAll()
+      await managerA.dispose()
+    }
+
+    // Part B: Room timed out into `'catalog-failed'`, then catalog later becomes ready -> new `subscribe()` rebuilds & connects cleanly!
+    const udB = makeTempDir('fy1-t3-r7-udb-')
+    let forkCountB = 0
+    let builtinCallsB = 0
+    const hostB = new PlatformHostRouter({ builtinPlatformsEnabled: false, deferCatalogReady: true, readyTimeoutMs: 50 })
+    const managerB = new PluginManager({
+      userDataDir: udB,
+      workerEntryPath: builtWorkerPath,
+      bundledPluginsDir: bundledDir,
+      platformHost: hostB,
+      builtinPlatformsEnabled: false,
+      forkWorker: (e) => { forkCountB += 1; return forkRealPluginWorker(e) },
+    })
+    const relayB = new DanmakuRelay({
+      platformHost: hostB,
+      createClient: () => {
+        builtinCallsB += 1
+        return { state: 'connected', connect() {}, close() {} }
+      },
+    })
+
+    try {
+      const states1: string[] = []
+      const msgs1: string[] = []
+      const unsub1 = relayB.subscribe('r7dm:1', {
+        write: (ev, data) => {
+          if (ev === 'state') states1.push((data as { state: string }).state)
+          if (ev === 'danmaku') msgs1.push((data as ChatMessage).text)
+        },
+        close: () => {},
+      })!
+      await waitFor(() => states1.includes('closed'))
+      expect(relayB.stateOf('r7dm:1')).toBe('closed')
+      expect(forkCountB).toBe(0)
+
+      // Now catalog finishes preparing!
+      await managerB.prepareStaticCatalog()
+      expect(hostB.isCatalogPrepared()).toBe(true)
+
+      // A new subscriber joins the existing `'catalog-failed'` room -> rebuilds cleanly and delivers live messages to both!
+      const msgs2: string[] = []
+      const unsub2 = relayB.subscribe('r7dm:1', {
+        write: (ev, data) => { if (ev === 'danmaku') msgs2.push((data as ChatMessage).text) },
+        close: () => {},
+      })!
+      await waitFor(() => msgs1.includes('r7-msg-2') && msgs2.includes('r7-msg-2'))
+      expect(forkCountB).toBe(1)
+      expect(builtinCallsB).toBe(0)
+
+      unsub1()
+      unsub2()
+    } finally {
+      relayB.closeAll()
+      await managerB.dispose()
+    }
+  }, 25_000)
+
+  it('[Track3-R8] commits and emits platform release synchronously BEFORE stopping old worker so concurrent plugin takeover is never cancelled and saveRegistry rollback never conflicts', async () => {
+    const userDataDir = makeTempDir('fy1-t3-r8-ud-')
+    const pkgDir = makeTempDir('fy1-t3-r8-pkg-')
+
+    // Controllable worker-stop gate: pauses `shutdown` delivery for `holdPluginId` until `releaseHold()` is called.
+    let holdPluginId: string | null = null
+    let shutdownHeldCount = 0
+    let onShutdownHeld: (() => void) | null = null
+    let pendingShutdownForward: (() => void) | null = null
+
+    const releaseHold = () => {
+      holdPluginId = null
+      const fn = pendingShutdownForward
+      pendingShutdownForward = null
+      fn?.()
+    }
+
+    const wrapFork = (entry: string, pluginId?: string): PluginWorkerProcessLike => {
+      const real = forkRealPluginWorker(entry)
+      return {
+        postMessage(message: unknown) {
+          if (
+            pluginId
+            && pluginId === holdPluginId
+            && message
+            && typeof message === 'object'
+            && (message as { type?: unknown }).type === 'shutdown'
+          ) {
+            shutdownHeldCount += 1
+            pendingShutdownForward = () => real.postMessage(message)
+            const notify = onShutdownHeld
+            onShutdownHeld = null
+            notify?.()
+            return
+          }
+          real.postMessage(message)
+        },
+        kill: () => real.kill(),
+        on: (ev, listener) => real.on(ev as never, listener as never),
+        once: (ev, listener) => real.once(ev as never, listener as never),
+        get stderr() { return real.stderr },
+      }
+    }
+
+    const makeProviderCode = (platformId: string, tag: string, slowMs = 0) => `
+export function activate(ctx) {
+  ctx.platform.register({
+    id: ${JSON.stringify(platformId)},
+    label: ${JSON.stringify(tag)},
+    domains: [${JSON.stringify(`${platformId}.example`)}],
+    capabilities: ['stream', 'search', 'following'],
+    async resolveStream() {
+      return { ok: true, stream: { platform: ${JSON.stringify(platformId)}, url: 'https://' + ${JSON.stringify(platformId)} + '.example/' + ${JSON.stringify(tag)} + '.m3u8', kind: 'hls', label: ${JSON.stringify(tag)}, channel: '1', requiresProxy: true } };
+    },
+    search: {
+      async search(req, signal) {
+        if (${slowMs} > 0) {
+          await new Promise((resolve, reject) => {
+            const t = setTimeout(resolve, ${slowMs});
+            signal.addEventListener('abort', () => { clearTimeout(t); reject(new Error('aborted')); }, { once: true });
+          });
+        }
+        return [{ roomId: '1', url: 'https://' + ${JSON.stringify(platformId)} + '.example/1', nickname: 'Host-' + ${JSON.stringify(tag)}, title: req.query, status: 'live', viewerCount: 10 }];
+      },
+    },
+    following: {
+      async getSourceStatus() {
+        return { platform: ${JSON.stringify(platformId)}, loggedIn: true, busy: false, feedScope: 'all', supportsLiveStatus: true };
+      },
+      async readFollowing(_req, signal) {
+        if (${slowMs} > 0) {
+          await new Promise((resolve, reject) => {
+            const t = setTimeout(resolve, ${slowMs});
+            signal.addEventListener('abort', () => { clearTimeout(t); reject(new Error('aborted')); }, { once: true });
+          });
+        }
+        return {
+          platform: ${JSON.stringify(platformId)},
+          checkedAt: Date.now(),
+          coverage: 'complete',
+          feedScope: 'all',
+          supportsLiveStatus: true,
+          channels: [{ id: ${JSON.stringify(platformId)} + ':1', platform: ${JSON.stringify(platformId)}, input: 'https://' + ${JSON.stringify(platformId)} + '.example/1', roomId: '1', nickname: 'Follow-' + ${JSON.stringify(tag)}, title: 'Live', status: 'live' }],
+          notice: null,
+        };
+      },
+    },
+  });
+}
+`
+
+    const events: Array<{ platformId: string; pluginId: string | null; state: string; reason: string }> = []
+    const platformHost = new PlatformHostRouter({ builtinPlatformsEnabled: false })
+    platformHost.onPlatformOwnerChanged(ev => {
+      events.push({ platformId: ev.platformId, pluginId: ev.pluginId, state: ev.state, reason: ev.reason })
+    })
+    const manager = new PluginManager({
+      userDataDir,
+      workerEntryPath: builtWorkerPath,
+      platformHost,
+      builtinPlatformsEnabled: false,
+      forkWorker: wrapFork,
+    })
+    const searchService = new LiveSearchService({ platformHost, builtinPlatformsEnabled: false })
+    const followingService = new FollowingService({ platformHost, builtinPlatformsEnabled: false })
+
+    try {
+      await manager.start()
+
+      // ---- Part (a1): Upgrade via installPackageFromFile dropping `'swapx'` while worker stop is held ----
+      const aV1Path = path.join(pkgDir, 'a-v1.fy')
+      const aV2Path = path.join(pkgDir, 'a-v2.fy')
+      fs.writeFileSync(aV1Path, createZipBuffer({
+        'plugin.json': JSON.stringify({
+          schemaVersion: 1,
+          apiVersion: 1,
+          id: 'fy1.swap-a',
+          name: 'Swap A',
+          version: '1.0.0',
+          backend: 'backend.mjs',
+          platforms: [{ id: 'swapx', label: 'SwapX', domains: ['swapx.example'], capabilities: ['stream', 'search', 'following'] }],
+        }),
+        'backend.mjs': makeProviderCode('swapx', 'A-v1'),
+      }))
+      fs.writeFileSync(aV2Path, createZipBuffer({
+        'plugin.json': JSON.stringify({
+          schemaVersion: 1,
+          apiVersion: 1,
+          id: 'fy1.swap-a',
+          name: 'Swap A',
+          version: '1.0.1',
+          frontend: 'frontend.mjs',
+        }),
+        'frontend.mjs': 'export function mount() {}',
+      }))
+      const bZip = createZipBuffer({
+        'plugin.json': JSON.stringify({
+          schemaVersion: 1,
+          apiVersion: 1,
+          id: 'fy1.swap-b',
+          name: 'Swap B',
+          version: '1.0.0',
+          backend: 'backend.mjs',
+          platforms: [{ id: 'swapx', label: 'SwapX', domains: ['swapx.example'], capabilities: ['stream', 'search', 'following'] }],
+        }),
+        'backend.mjs': makeProviderCode('swapx', 'B-v1', 120),
+      })
+
+      await manager.installPackageFromFile(aV1Path)
+      expect(platformHost.getOwnerPluginId('swapx')).toBe('fy1.swap-a')
+      expect(platformHost.getPlatformState('swapx')).toBe('ready')
+
+      events.length = 0
+      let shutdownReached = false
+      const shutdownReachedPromise = new Promise<void>(resolve => {
+        onShutdownHeld = () => { shutdownReached = true; resolve() }
+      })
+      holdPluginId = 'fy1.swap-a'
+      const upgradePromise = manager.installPackageFromFile(aV2Path)
+      await shutdownReachedPromise
+      expect(shutdownReached).toBe(true)
+
+      // BEFORE A finishes stopping its old worker, `'swapx'` MUST ALREADY be released & persisted!
+      expect(platformHost.isPluginOwned('swapx')).toBe(false)
+      expect(events).toContainEqual({ platformId: 'swapx', pluginId: null, state: 'missing', reason: 'released' })
+
+      // Plugin B takes over `'swapx'` and launches slow Search + Following WHILE A is still paused in stopPluginWorker!
+      await manager.installPackageBuffer(bZip)
+      expect(platformHost.getOwnerPluginId('swapx')).toBe('fy1.swap-b')
+      const eventsCountAfterBClaim = events.length
+
+      const bSearchPromise = searchService.search({ query: 'hero', platforms: ['swapx'] })
+      const bFollowPromise = followingService.read({ platform: 'swapx' as FollowingPlatform, refresh: true }, 11)
+      await new Promise(r => setTimeout(r, 30))
+
+      // Now release A's shutdown while B's Search & Following are actively in flight!
+      releaseHold()
+      const [upgradedA, bSearchRes, bFollowRes] = await Promise.all([upgradePromise, bSearchPromise, bFollowPromise])
+      expect(upgradedA.version).toBe('1.0.1')
+      expect(upgradedA.hostState).toBe('idle')
+      expect(bSearchRes.platforms[0]?.ok).toBe(true)
+      expect(bSearchRes.items[0]?.nickname).toBe('Host-B-v1')
+      expect(bFollowRes.channels[0]?.nickname).toBe('Follow-B-v1')
+      // ZERO late `released` events emitted after B claimed `'swapx'`!
+      expect(events.slice(eventsCountAfterBClaim).some(e => e.platformId === 'swapx' && e.reason === 'released')).toBe(false)
+
+      // ---- Part (a2): reloadPlugin (`else` branch) dropping `'swapx2'` while worker stop is held ----
+      const devA2Dir = writeDevPlugin(
+        {
+          schemaVersion: 1,
+          apiVersion: 1,
+          id: 'fy1.dev-swap-a2',
+          name: 'Dev Swap A2',
+          version: '1.0.0',
+          backend: 'backend.mjs',
+          platforms: [{ id: 'swapx2', label: 'SwapX2', domains: ['swapx2.example'], capabilities: ['stream', 'search', 'following'] }],
+        },
+        makeProviderCode('swapx2', 'A2-v1'),
+      )
+      fs.writeFileSync(path.join(devA2Dir, 'frontend.mjs'), 'export function mount() {}')
+      await manager.loadDevDirectory(devA2Dir)
+      expect(platformHost.getOwnerPluginId('swapx2')).toBe('fy1.dev-swap-a2')
+
+      // Switch A2 to frontend-only (hits `reloadPlugin` `else` branch!)
+      fs.writeFileSync(path.join(devA2Dir, 'plugin.json'), JSON.stringify({
+        schemaVersion: 1,
+        apiVersion: 1,
+        id: 'fy1.dev-swap-a2',
+        name: 'Dev Swap A2',
+        version: '1.0.1',
+        frontend: 'frontend.mjs',
+      }))
+      const b2Zip = createZipBuffer({
+        'plugin.json': JSON.stringify({
+          schemaVersion: 1,
+          apiVersion: 1,
+          id: 'fy1.swap-b2',
+          name: 'Swap B2',
+          version: '1.0.0',
+          backend: 'backend.mjs',
+          platforms: [{ id: 'swapx2', label: 'SwapX2', domains: ['swapx2.example'], capabilities: ['stream', 'search', 'following'] }],
+        }),
+        'backend.mjs': makeProviderCode('swapx2', 'B2-v1', 120),
+      })
+
+      events.length = 0
+      const reloadHoldPromise = new Promise<void>(resolve => { onShutdownHeld = resolve })
+      holdPluginId = 'fy1.dev-swap-a2'
+      const reloadPromise = manager.reloadPlugin('fy1.dev-swap-a2')
+      await reloadHoldPromise
+
+      expect(platformHost.isPluginOwned('swapx2')).toBe(false)
+      expect(events).toContainEqual({ platformId: 'swapx2', pluginId: null, state: 'missing', reason: 'released' })
+
+      await manager.installPackageBuffer(b2Zip)
+      const eventsCountAfterB2Claim = events.length
+      const b2SearchPromise = searchService.search({ query: 'hero2', platforms: ['swapx2'] })
+      const b2FollowPromise = followingService.read({ platform: 'swapx2' as FollowingPlatform, refresh: true }, 12)
+      await new Promise(r => setTimeout(r, 30))
+
+      releaseHold()
+      const [reloadedA2, b2SearchRes, b2FollowRes] = await Promise.all([reloadPromise, b2SearchPromise, b2FollowPromise])
+      expect(reloadedA2.version).toBe('1.0.1')
+      expect(b2SearchRes.platforms[0]?.ok).toBe(true)
+      expect(b2SearchRes.items[0]?.nickname).toBe('Host-B2-v1')
+      expect(b2FollowRes.channels[0]?.nickname).toBe('Follow-B2-v1')
+      expect(events.slice(eventsCountAfterB2Claim).some(e => e.platformId === 'swapx2' && e.reason === 'released')).toBe(false)
+
+      // ---- Part (b): saveRegistry() failure during upgrade removing `'swapx3'` rolls back atomically with ZERO worker stop & ZERO conflict ----
+      const a3V1Path = path.join(pkgDir, 'a3-v1.fy')
+      const a3V2Path = path.join(pkgDir, 'a3-v2.fy')
+      fs.writeFileSync(a3V1Path, createZipBuffer({
+        'plugin.json': JSON.stringify({
+          schemaVersion: 1,
+          apiVersion: 1,
+          id: 'fy1.swap-a3',
+          name: 'Swap A3',
+          version: '1.0.0',
+          backend: 'backend.mjs',
+          platforms: [{ id: 'swapx3', label: 'SwapX3', domains: ['swapx3.example'], capabilities: ['stream'] }],
+        }),
+        'backend.mjs': makeProviderCode('swapx3', 'A3-v1'),
+      }))
+      fs.writeFileSync(a3V2Path, createZipBuffer({
+        'plugin.json': JSON.stringify({
+          schemaVersion: 1,
+          apiVersion: 1,
+          id: 'fy1.swap-a3',
+          name: 'Swap A3',
+          version: '1.0.1',
+          frontend: 'frontend.mjs',
+        }),
+        'frontend.mjs': 'export function mount() {}',
+      }))
+      await manager.installPackageFromFile(a3V1Path)
+      const a3GenBefore = platformHost.getPlatformCatalog().find(p => p.id === 'swapx3')!.ownerGeneration!
+
+      const prevShutdownHeld = shutdownHeldCount
+      holdPluginId = 'fy1.swap-a3'
+      const saveSpy = vi.spyOn(manager as unknown as { saveRegistry: () => void }, 'saveRegistry').mockImplementationOnce(() => {
+        throw new Error('simulated-disk-full')
+      })
+      await expect(manager.installPackageFromFile(a3V2Path)).rejects.toThrow('simulated-disk-full')
+      saveSpy.mockRestore()
+      holdPluginId = null
+
+      // Old worker was NEVER stopped, ownership/generation stayed intact, and B3 CANNOT hijack `'swapx3'`!
+      expect(shutdownHeldCount).toBe(prevShutdownHeld)
+      expect(platformHost.getOwnerPluginId('swapx3')).toBe('fy1.swap-a3')
+      expect(platformHost.getPlatformState('swapx3')).toBe('ready')
+      expect(platformHost.getPlatformCatalog().find(p => p.id === 'swapx3')?.ownerGeneration).toBe(a3GenBefore)
+      const a3Stream = await platformHost.resolveStream('swapx3', { input: 'https://swapx3.example/1', platform: 'swapx3' })
+      expect(a3Stream).toMatchObject({ ok: true, stream: { url: 'https://swapx3.example/A3-v1.m3u8' } })
+
+      const b3Zip = createZipBuffer({
+        'plugin.json': JSON.stringify({
+          schemaVersion: 1,
+          apiVersion: 1,
+          id: 'fy1.swap-b3',
+          name: 'Swap B3',
+          version: '1.0.0',
+          backend: 'backend.mjs',
+          platforms: [{ id: 'swapx3', label: 'SwapX3', domains: ['swapx3.example'], capabilities: ['stream'] }],
+        }),
+        'backend.mjs': makeProviderCode('swapx3', 'B3-v1'),
+      })
+      await expect(manager.installPackageBuffer(b3Zip)).rejects.toMatchObject({ code: 'platform-conflict' })
+    } finally {
+      releaseHold()
+      searchService.dispose()
+      followingService.dispose()
+      await manager.dispose()
+    }
+  }, 30_000)
 })

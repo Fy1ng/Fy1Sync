@@ -306,6 +306,31 @@ export class Acquisition implements AcquisitionService {
       return { ok: true, stream: structuredClone(stream) }
     }
     if (!this.deps.proxy.enabled) return refusal('远程媒体读取已关闭')
+    if (this.deps.platformHost?.whenCatalogPrepared) {
+      const catalogWait = new AbortController()
+      const catalogPending: PendingAttempt = {
+        generation,
+        selection: this.activeSlots.get(role)?.selection,
+        cancelWait: () => catalogWait.abort(),
+      }
+      this.pendingAttempts.set(role, catalogPending)
+      const prep = await this.deps.platformHost.whenCatalogPrepared(catalogWait.signal)
+      if (this.pendingAttempts.get(role) === catalogPending) {
+        this.pendingAttempts.delete(role)
+      }
+      if (generation !== this.latestGenerations.get(role) || this.disposed) return cancelled()
+      if (!prep.ok) {
+        return {
+          ok: false,
+          failure: {
+            code: 'upstream-error',
+            stage: 'resolve',
+            reason: prep.reason === 'aborted' ? 'cancelled' : 'catalog-unavailable',
+            message: prep.message,
+          },
+        }
+      }
+    }
     const detected = this.detectInputPlatform(input, platform)
     if (detected !== 'youtube') this.youtubeCache.delete(role)
     const previousSlot = this.activeSlots.get(role)

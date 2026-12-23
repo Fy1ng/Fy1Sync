@@ -777,4 +777,91 @@ describe('source failure explanations', () => {
       },
     })
   })
+
+  it('treats dormant dedicated and fallback platform plugins as healthy (never showing false plugin-required in pure-core mode)', async () => {
+    const dormantSnapshot = {
+      builtinPlatformsEnabled: false,
+      platforms: [
+        {
+          id: 'bilibili',
+          label: '哔哩哔哩',
+          ownerPluginId: 'fy1.platform-bilibili',
+          ownerGeneration: 0,
+          source: 'plugin' as const,
+          state: 'dormant' as const,
+          domains: ['live.bilibili.com'],
+          mediaHosts: ['*.hdslb.com'],
+          capabilities: ['stream' as const],
+        },
+        {
+          id: 'ytdlp-generic',
+          label: '通用取流',
+          ownerPluginId: 'fy1.platform-ytdlp-generic',
+          ownerGeneration: 0,
+          source: 'plugin' as const,
+          state: 'dormant' as const,
+          domains: [],
+          mediaHosts: [],
+          capabilities: ['stream' as const],
+          isFallback: true,
+        },
+      ],
+    }
+
+    const biliResolved = resolveUiSourceInput('https://live.bilibili.com/777', undefined, undefined, dormantSnapshot)
+    expect(biliResolved).toMatchObject({
+      ok: true,
+      missingPlugin: false,
+      parsed: { platform: 'bilibili', url: 'https://live.bilibili.com/777' },
+    })
+
+    const kickResolved = resolveUiSourceInput('https://kick.com/xqc', undefined, undefined, dormantSnapshot)
+    expect(kickResolved).toMatchObject({
+      ok: true,
+      missingPlugin: false,
+      parsed: { platform: 'ytdlp-generic', url: 'https://kick.com/xqc' },
+    })
+
+    const resolveSpy = vi.spyOn(apiClient, 'resolve').mockResolvedValue({
+      ok: true,
+      value: {
+        ok: true,
+        stream: {
+          platform: 'bilibili',
+          url: 'https://cdn.bili.example/live.mp4',
+          kind: 'progressive',
+          label: '哔哩哔哩 / 777',
+          channel: '777',
+          requiresProxy: true,
+        },
+      },
+    })
+    pluginHost.applyRuntimeSnapshot({
+      safeMode: false,
+      hostState: 'idle',
+      crashCount: 0,
+      plugins: [],
+      ...dormantSnapshot,
+    })
+
+    const session = new Session({ createSampler: () => null })
+    sessions.push(session)
+    render(
+      <SessionProvider session={session}>
+        <SourceLoaderProvider onOpenSettings={() => {}}>
+          <Intake onClose={() => {}} onSchedule={() => {}} />
+        </SourceLoaderProvider>
+      </SessionProvider>,
+    )
+
+    fireEvent.click(screen.getByRole('radio', { name: /画面/ }))
+    const field = screen.getByLabelText('直播间链接')
+    fireEvent.change(field, { target: { value: 'https://live.bilibili.com/777' } })
+    fireEvent.submit(field.closest('form')!)
+
+    await waitFor(() => expect(resolveSpy).toHaveBeenCalledTimes(1))
+    expect(resolveSpy.mock.calls[0]?.[0]).toBe('https://live.bilibili.com/777')
+    expect(resolveSpy.mock.calls[0]?.[1]).toBe('bilibili')
+    expect(screen.queryByRole('alert')).toBeNull()
+  })
 })

@@ -1144,10 +1144,18 @@ async function start(): Promise<void> {
     authBridge: pluginAuthBridge,
     network: platform => network.context(platform),
   })
+  const bundledPluginsDir = resolveBundledPluginsDir({
+    env: process.env,
+    isPackaged: app.isPackaged,
+    mainDir: __dirname,
+    e2e,
+    offlineE2e,
+  })
   const platformHost = new PlatformHostRouter({
     builtinPlatformsEnabled,
     networkBridge: pluginNetworkBridge,
     toolsBridge: pluginToolsBridge,
+    deferCatalogReady: !initialPluginSafeMode && Boolean(bundledPluginsDir),
   })
   platformHostRef = platformHost
   const bufferDiagnostics: unknown[] = []
@@ -1897,13 +1905,6 @@ async function start(): Promise<void> {
   })
   pluginNetworkBridge.setDouyuBridge(douyuPluginBridge)
   pluginSocketBridge.setDouyuBridge(douyuPluginBridge)
-  const bundledPluginsDir = resolveBundledPluginsDir({
-    env: process.env,
-    isPackaged: app.isPackaged,
-    mainDir: __dirname,
-    e2e,
-    offlineE2e,
-  })
   pluginManager = new PluginManager({
     userDataDir,
     workerEntryPath: join(__dirname, 'plugin-worker.cjs'),
@@ -2095,7 +2096,19 @@ async function start(): Promise<void> {
     getPlatformCatalog: () => platformHost.getPlatformCatalog(),
     classifyMediaInput: input => platformHost.classifyMediaInput(input),
   }))
-  void pluginManager.start()
+  // Wait for bundled static manifest catalog seeding (0 lazy workers forked) BEFORE releasing
+  // SavedRoomsMonitor, window restore, or IPC callers, then start eager plugins in background.
+  // If seeding fails, keep app startup alive while platformHost stays `'failed'` (fail-closed).
+  try {
+    await pluginManager.prepareStaticCatalog()
+  } catch (error) {
+    crashLogger.error('plugin-static-catalog-prepare-failed', error)
+  }
+  if (platformHost.isCatalogPrepared()) {
+    void pluginManager.start().catch(error => {
+      crashLogger.error('plugin-manager-start-failed', error)
+    })
+  }
   promoteNextQueuedPluginFile()
   const service = createDesktopService({
     dataDir: process.env.STREAM_SYNC_DATA_DIR || userDataDir, proxy, relay, resolveDouyuRoom: roomResolver.resolve, resolveHuyaRoom,
