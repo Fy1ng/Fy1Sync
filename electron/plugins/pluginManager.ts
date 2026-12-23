@@ -1520,18 +1520,12 @@ export class PluginManager {
           this.appendLog('host', 'warn', `更新预装暂存清单失败（不影响已提交的插件状态）: ${msg}`)
         }
       }
-      if (prevEntry && prevEntry.record.source === 'installed') {
-        this.pruneUnreferencedInstallDir(prevEntry.record.path)
-      }
-      if (prevPending?.previousDiskRecord?.source === 'installed') {
-        this.pruneUnreferencedInstallDir(prevPending.previousDiskRecord.path)
-      }
       this.platformHost.finalizeReplacedOwnership(record.id, ownershipSnapshot)
       if (!this.safeMode && record.enabled && manifest.backend) {
         this.platformHost.emitOwnerChanges(deferredEvents)
         await this.ensurePluginWorkerRunning(inspected, true, reservedGeneration)
       } else {
-        await this.stopPluginWorker(record.id, true)
+        inspected.hostState = 'idle'
         if (!record.enabled) {
           this.platformHost.releasePlugin(record.id)
         } else if (!this.safeMode) {
@@ -1542,7 +1536,15 @@ export class PluginManager {
             this.platformHost.emitOwnerChanges(deferredEvents)
           }
         }
+        await this.stopPluginWorker(record.id, true)
         this.publishState()
+      }
+      // Prune old installed directories ONLY after any old worker has exited (prevents Windows file-lock errors).
+      if (prevEntry && prevEntry.record.source === 'installed') {
+        this.pruneUnreferencedInstallDir(prevEntry.record.path)
+      }
+      if (prevPending?.previousDiskRecord?.source === 'installed') {
+        this.pruneUnreferencedInstallDir(prevPending.previousDiskRecord.path)
       }
     })
     return this.requireSummary(record.id)
@@ -1824,9 +1826,6 @@ export class PluginManager {
         }
       }
 
-      const prevPlatforms = existing?.manifest?.platforms
-      const prevWasRunning = Boolean(existing && existing.record.enabled && existing.manifest?.backend && existing.status !== 'error')
-      const prevWorkerWasActive = Boolean(existing && this.workers.has(existing.record.id))
       const prevDismissed = Object.hasOwn(this.dismissedBundled, manifest.id) ? this.dismissedBundled[manifest.id] : undefined
       const prevOverride = Object.hasOwn(this.bundledEnabledOverrides, manifest.id) ? this.bundledEnabledOverrides[manifest.id] : undefined
       const prevPending = this.pendingVerifyingBundled.get(manifest.id)
@@ -1847,7 +1846,6 @@ export class PluginManager {
       const renameDir = this.options.renameDir ?? fs.renameSync
       const ownershipSnapshot = this.platformHost.snapshotPluginOwnership(manifest.id)
       let placedFinalDir = false
-      let stoppedExistingWorker = false
       let reservedGeneration: number | undefined
       let reservedBootZero = false
       let deferredEvents: PlatformOwnerChangeEvent[] = []
@@ -1858,6 +1856,9 @@ export class PluginManager {
         && this.options.coreBootContext?.phase === 'verifying',
       )
 
+      // Strictly synchronous commit turn (ZERO awaits between reserve, plugins.set, saveRegistry,
+      // finalizeReplacedOwnership, and emitOwnerChanges) so no sibling plugin can interleave or
+      // hijack a removed platform during rollback or before release events are observed.
       try {
         // NEVER move or remove any currently-referenced install directory; place into a fresh unique leaf!
         renameDir(stageDir, finalDir)
@@ -1894,12 +1895,6 @@ export class PluginManager {
             }
             reservedBootZero = true
           }
-        }
-
-        const needBackendSwap = Boolean(existing?.manifest?.backend || manifest.backend)
-        if (needBackendSwap && this.workers.has(manifest.id)) {
-          await this.stopPluginWorker(manifest.id, true)
-          stoppedExistingWorker = true
         }
 
         this.plugins.set(commitRecord.id, installedEntry)
@@ -1944,95 +1939,62 @@ export class PluginManager {
           try { fs.rmSync(finalDir, { recursive: true, force: true }) } catch { /* Best-effort rollback cleanup. */ }
         }
 
-        if (stoppedExistingWorker) {
-          if (!existing) {
-            this.platformHost.releasePlugin(manifest.id)
-          } else if (existing.record.enabled && !this.safeMode) {
-            if (prevPlatforms?.length) {
-              if (isLazyPlatformPlugin(existing.manifest) && existing.status !== 'error' && !prevWorkerWasActive) {
-                existing.hostState = 'idle'
-                this.platformHost.reserveDormantPlatforms(manifest.id, prevPlatforms)
-              } else {
-                const rollbackGen = ++this.workerGeneration
-                this.platformHost.beginPluginActivation(manifest.id, rollbackGen, prevPlatforms)
-                if (prevWasRunning) {
-                  await this.ensurePluginWorkerRunning(existing, true, rollbackGen)
-                } else {
-                  this.platformHost.completePluginActivation(
-                    manifest.id,
-                    rollbackGen,
-                    false,
-                    existing.lastError ?? '插件后端不可用',
-                  )
-                }
-              }
-            } else {
-              this.platformHost.releasePlugin(manifest.id)
-              if (prevWasRunning) {
-                await this.ensurePluginWorkerRunning(existing, true)
-              }
-            }
-            this.publishState()
-          } else {
-            this.platformHost.releasePlugin(manifest.id)
-          }
-        } else if (reservedGeneration !== undefined || reservedBootZero) {
+        if (reservedGeneration !== undefined || reservedBootZero) {
           this.platformHost.restorePluginOwnership(manifest.id, ownershipSnapshot, { emit: false })
         }
         throw error
       }
 
-      // Post-commit best-effort cleanup ONLY (never rolls back committed registry.json or deletes finalDir!).
-      if (!deferToVerifying) {
-        if (prevPending) {
-          try {
-            this.trackedStagedDirs.delete(prevPending.stagedDir)
-            if (this.pendingVerifyingBundled.size === 0 && this.trackedStagedDirs.size === 0) {
-              this.clearPendingStagingFile()
-            } else if (this.options.coreBootContext?.phase === 'verifying' && !this.coreBootCommitted) {
-              this.savePendingStagingFile()
-            }
-          } catch (stagingError) {
-            const msg = stagingError instanceof Error ? stagingError.message : String(stagingError)
-            this.appendLog('host', 'warn', `更新预装暂存清单失败（不影响已提交的插件状态）: ${msg}`)
+      // Post-commit best-effort staging manifest cleanup (never rolls back committed registry.json or deletes finalDir!).
+      if (!deferToVerifying && prevPending) {
+        try {
+          this.trackedStagedDirs.delete(prevPending.stagedDir)
+          if (this.pendingVerifyingBundled.size === 0 && this.trackedStagedDirs.size === 0) {
+            this.clearPendingStagingFile()
+          } else if (this.options.coreBootContext?.phase === 'verifying' && !this.coreBootCommitted) {
+            this.savePendingStagingFile()
           }
-        }
-        if (existing && existing.record.source === 'installed') {
-          this.pruneUnreferencedInstallDir(existing.record.path)
-        }
-        if (prevPending?.previousDiskRecord?.source === 'installed') {
-          this.pruneUnreferencedInstallDir(prevPending.previousDiskRecord.path)
+        } catch (stagingError) {
+          const msg = stagingError instanceof Error ? stagingError.message : String(stagingError)
+          this.appendLog('host', 'warn', `更新预装暂存清单失败（不影响已提交的插件状态）: ${msg}`)
         }
       }
 
+      // Finalize ownership & emit owner-change events synchronously BEFORE any worker stop/start `await`.
+      // Keep `hostState = 'idle'` before emitting so any synchronous `ensurePluginActivated` skips
+      // the running fast-path and queues behind this lifecycle turn's `stopPluginWorker`.
       this.platformHost.finalizeReplacedOwnership(commitRecord.id, ownershipSnapshot)
+      installedEntry.hostState = 'idle'
 
-      if (input.startWorker) {
-        if (!this.safeMode && installedEntry.record.enabled && installedEntry.manifest?.backend && installedEntry.status !== 'error') {
-          this.platformHost.emitOwnerChanges(deferredEvents)
-          await this.ensurePluginWorkerRunning(installedEntry, true, reservedGeneration)
-        } else {
-          if (!installedEntry.record.enabled) {
-            this.platformHost.releasePlugin(commitRecord.id)
-          } else if (!this.safeMode) {
-            if (reservedGeneration !== undefined && installedEntry.manifest?.platforms?.length) {
-              this.emitReleasedOnly(deferredEvents)
-              this.platformHost.completePluginActivation(
-                commitRecord.id,
-                reservedGeneration,
-                false,
-                installedEntry.lastError ?? '插件后端入口缺失或不可用',
-              )
-            } else {
-              this.platformHost.emitOwnerChanges(deferredEvents)
-            }
+      const shouldStartNewWorker = Boolean(
+        input.startWorker
+        && !this.safeMode
+        && installedEntry.record.enabled
+        && installedEntry.manifest?.backend
+        && installedEntry.status !== 'error',
+      )
+
+      if (shouldStartNewWorker) {
+        this.platformHost.emitOwnerChanges(deferredEvents)
+      } else if (input.startWorker) {
+        if (!installedEntry.record.enabled) {
+          this.platformHost.releasePlugin(commitRecord.id)
+        } else if (!this.safeMode) {
+          if (reservedGeneration !== undefined && installedEntry.manifest?.platforms?.length) {
+            this.emitReleasedOnly(deferredEvents)
+            this.platformHost.completePluginActivation(
+              commitRecord.id,
+              reservedGeneration,
+              false,
+              installedEntry.lastError ?? '插件后端入口缺失或不可用',
+            )
+          } else {
+            this.platformHost.emitOwnerChanges(deferredEvents)
           }
-          this.publishState()
         }
       } else {
         if (!installedEntry.record.enabled) {
           this.platformHost.releasePlugin(commitRecord.id)
-          installedEntry.hostState = 'idle'
         } else if (
           !this.safeMode
           && installedEntry.manifest?.platforms?.length
@@ -2046,10 +2008,28 @@ export class PluginManager {
             installedEntry.lastError ?? '插件后端入口缺失或不可用',
           )
         } else if (!this.safeMode) {
-          if (isLazyPlatformPlugin(installedEntry.manifest)) {
-            installedEntry.hostState = 'idle'
-          }
           this.platformHost.emitOwnerChanges(deferredEvents)
+        }
+      }
+
+      if (shouldStartNewWorker) {
+        await this.ensurePluginWorkerRunning(installedEntry, true, reservedGeneration)
+      } else {
+        if (this.workers.has(manifest.id)) {
+          await this.stopPluginWorker(manifest.id, true)
+        }
+        if (input.startWorker) {
+          this.publishState()
+        }
+      }
+
+      // Prune unreferenced older install directories ONLY after old worker exit so Windows has no file locks.
+      if (!deferToVerifying) {
+        if (existing && existing.record.source === 'installed') {
+          this.pruneUnreferencedInstallDir(existing.record.path)
+        }
+        if (prevPending?.previousDiskRecord?.source === 'installed') {
+          this.pruneUnreferencedInstallDir(prevPending.previousDiskRecord.path)
         }
       }
     } catch (error) {
@@ -2156,15 +2136,15 @@ export class PluginManager {
         return
       }
       if (!enabled) {
-        await this.stopPluginWorker(pluginId, true)
-        this.platformHost.releasePlugin(pluginId)
         refreshed.hostState = 'idle'
+        this.platformHost.releasePlugin(pluginId)
+        await this.stopPluginWorker(pluginId, true)
         this.publishState()
       } else if (shouldKeepLazyDormant) {
-        await this.stopPluginWorker(pluginId, true)
         this.platformHost.finalizeReplacedOwnership(pluginId, ownershipSnapshot)
         refreshed.hostState = 'idle'
         this.platformHost.emitOwnerChanges(deferredEvents)
+        await this.stopPluginWorker(pluginId, true)
         this.publishState()
       } else if (refreshed.manifest?.backend && refreshed.status !== 'error') {
         this.platformHost.finalizeReplacedOwnership(pluginId, ownershipSnapshot)
@@ -2172,6 +2152,7 @@ export class PluginManager {
         await this.ensurePluginWorkerRunning(refreshed, true, reservedGeneration)
       } else {
         this.platformHost.finalizeReplacedOwnership(pluginId, ownershipSnapshot)
+        refreshed.hostState = 'idle'
         if (reservedGeneration !== undefined && effectivePlatforms?.length) {
           this.emitReleasedOnly(deferredEvents)
           this.platformHost.completePluginActivation(
@@ -2183,6 +2164,7 @@ export class PluginManager {
         } else {
           this.platformHost.emitOwnerChanges(deferredEvents)
         }
+        await this.stopPluginWorker(pluginId, true)
         this.publishState()
       }
     })
@@ -2280,8 +2262,8 @@ export class PluginManager {
         await this.stopPluginWorker(pluginId, true)
         this.publishState()
       } else {
-        await this.stopPluginWorker(pluginId, true)
         this.platformHost.finalizeReplacedOwnership(pluginId, ownershipSnapshot)
+        refreshed.hostState = 'idle'
         if (!refreshed.record.enabled) {
           this.platformHost.releasePlugin(pluginId)
         } else if (!this.safeMode) {
@@ -2297,7 +2279,7 @@ export class PluginManager {
             this.platformHost.emitOwnerChanges(deferredEvents)
           }
         }
-        refreshed.hostState = 'idle'
+        await this.stopPluginWorker(pluginId, true)
         this.publishState()
       }
     })

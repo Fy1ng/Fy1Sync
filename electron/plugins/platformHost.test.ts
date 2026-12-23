@@ -4729,6 +4729,45 @@ export function activate(ctx) {
       failFollowing.dispose()
       await failManager.dispose()
     }
+
+    // Part C: Acquisition cancels an old slot attempt waiting on startup catalog barrier IMMEDIATELY
+    // when replaced by a newer request, without disturbing the replacement attempt!
+    const acqHost = new PlatformHostRouter({ builtinPlatformsEnabled: false, deferCatalogReady: true, readyTimeoutMs: 5_000 })
+    const stubBuffer = {
+      start: vi.fn(async () => ({ url: '/buffer/official/index.m3u8', generation: 'g1' })),
+      stop: vi.fn(async () => {}),
+      subscribe: vi.fn(() => () => {}),
+    }
+    const stubLogins = {
+      login: vi.fn(),
+      loginStatus: vi.fn(() => ({})),
+      logout: vi.fn(),
+      cookieHeader: vi.fn(async () => ''),
+    }
+    const acq = new Acquisition({
+      buffer: stubBuffer as unknown as ConstructorParameters<typeof Acquisition>[0]['buffer'],
+      logins: stubLogins as unknown as ConstructorParameters<typeof Acquisition>[0]['logins'],
+      runYtDlp: vi.fn(async () => { throw new Error('built-in yt-dlp must not run') }),
+      proxy: { ...resolveConfig({}).proxy, hosts: ['*'] },
+      platformHost: acqHost,
+      builtinPlatformsEnabled: false,
+    })
+    try {
+      const t0 = Date.now()
+      const pOld = acq.resolve('https://live.bilibili.com/111', undefined, 'official')
+      const pNew = acq.resolve('/test-sources/local.mp4', 'direct', 'official')
+      const [oldRes, newRes] = await Promise.all([pOld, pNew])
+      expect(Date.now() - t0).toBeLessThan(1_000) // Cancelled immediately, NOT waiting 5s!
+      expect(oldRes.ok).toBe(false)
+      if (!oldRes.ok) {
+        expect(oldRes.failure.message).toContain('替换')
+      }
+      expect(newRes.ok).toBe(true)
+      expect(acqHost.getInvocationStats().totalBuiltinCalls).toBe(0)
+    } finally {
+      acq.dispose()
+      acqHost.dispose()
+    }
   }, 20_000)
 
   it('[Track3-R2] setEnabled(true) and restoreBundledPlugins on a lazy platform plugin automatically recover active Main + PiP Danmaku subscriptions', async () => {
@@ -5432,6 +5471,144 @@ export function activate(ctx) {
       expect(platformHost.isPluginOwned('pkgdrop')).toBe(false)
       await waitFor(() => relay.stateOf('pkgdrop:1') === 'closed')
 
+      // Case 4: Installed `.fy` archive upgrade (`startWorker: true`) drops one platform while keeping another WITH missing backend!
+      const v3Zip = createZipBuffer({
+        'plugin.json': JSON.stringify({
+          schemaVersion: 1,
+          apiVersion: 1,
+          id: 'fy1.pkg-drop',
+          name: 'Pkg Drop',
+          version: '1.0.2',
+          backend: 'backend.mjs',
+          platforms: [
+            { id: 'pkgkeep', label: 'PkgKeep', domains: ['pkgkeep.example'], capabilities: ['stream'] },
+            { id: 'pkgloss', label: 'PkgLoss', domains: ['pkgloss.example'], capabilities: ['stream'] },
+          ],
+        }),
+        'backend.mjs': `
+export function activate(ctx) {
+  for (const id of ['pkgkeep', 'pkgloss']) {
+    ctx.platform.register({ id, label: id, domains: [id + '.example'], capabilities: ['stream'] });
+  }
+}
+`,
+      })
+      await manager.installPackageBuffer(v3Zip)
+      expect(platformHost.getPlatformState('pkgkeep')).toBe('ready')
+      expect(platformHost.getPlatformState('pkgloss')).toBe('ready')
+
+      events.length = 0
+      const v4NoBackendZip = createZipBuffer({
+        'plugin.json': JSON.stringify({
+          schemaVersion: 1,
+          apiVersion: 1,
+          id: 'fy1.pkg-drop',
+          name: 'Pkg Drop',
+          version: '1.0.3',
+          frontend: 'frontend.mjs',
+          platforms: [
+            { id: 'pkgkeep', label: 'PkgKeep', domains: ['pkgkeep.example'], capabilities: ['stream'] },
+          ],
+        }),
+        'frontend.mjs': 'export function mount() {}',
+      })
+      await manager.installPackageBuffer(v4NoBackendZip)
+      expect(events).toContainEqual({ platformId: 'pkgloss', pluginId: null, state: 'missing', reason: 'released' })
+      expect(events).toContainEqual({ platformId: 'pkgkeep', pluginId: 'fy1.pkg-drop', state: 'failed', reason: 'failed' })
+      expect(platformHost.isPluginOwned('pkgloss')).toBe(false)
+
+      // Case 5: `loadDevDirectory` else branch (partial drop + missing backend) emits `released` + `failed`!
+      const devDir2 = writeDevPlugin(
+        {
+          schemaVersion: 1,
+          apiVersion: 1,
+          id: 'fy1.dev-load-drop',
+          name: 'Dev Load Drop',
+          version: '1.0.0',
+          backend: 'backend.mjs',
+          platforms: [
+            { id: 'ldkeep', label: 'LDKeep', domains: ['ldkeep.example'], capabilities: ['stream'] },
+            { id: 'lddrop', label: 'LDDrop', domains: ['lddrop.example'], capabilities: ['stream'] },
+          ],
+        },
+        `
+export function activate(ctx) {
+  for (const id of ['ldkeep', 'lddrop']) {
+    ctx.platform.register({ id, label: id, domains: [id + '.example'], capabilities: ['stream'] });
+  }
+}
+`,
+      )
+      fs.writeFileSync(path.join(devDir2, 'frontend.mjs'), 'export function mount() {}')
+      await manager.loadDevDirectory(devDir2)
+      expect(platformHost.getPlatformState('ldkeep')).toBe('ready')
+      expect(platformHost.getPlatformState('lddrop')).toBe('ready')
+
+      events.length = 0
+      fs.writeFileSync(path.join(devDir2, 'plugin.json'), JSON.stringify({
+        schemaVersion: 1,
+        apiVersion: 1,
+        id: 'fy1.dev-load-drop',
+        name: 'Dev Load Drop',
+        version: '1.0.1',
+        frontend: 'frontend.mjs',
+        platforms: [
+          { id: 'ldkeep', label: 'LDKeep', domains: ['ldkeep.example'], capabilities: ['stream'] },
+        ],
+      }))
+      await manager.loadDevDirectory(devDir2)
+      expect(events).toContainEqual({ platformId: 'lddrop', pluginId: null, state: 'missing', reason: 'released' })
+      expect(events).toContainEqual({ platformId: 'ldkeep', pluginId: 'fy1.dev-load-drop', state: 'failed', reason: 'failed' })
+      expect(platformHost.isPluginOwned('lddrop')).toBe(false)
+
+      // Case 6: `setEnabled` else branch (recovering failed plugin whose manifest dropped a platform & still lacks backend)!
+      const devDir3 = writeDevPlugin(
+        {
+          schemaVersion: 1,
+          apiVersion: 1,
+          id: 'fy1.dev-set-drop',
+          name: 'Dev Set Drop',
+          version: '1.0.0',
+          backend: 'backend.mjs',
+          platforms: [
+            { id: 'sdkeep', label: 'SDKeep', domains: ['sdkeep.example'], capabilities: ['stream'] },
+            { id: 'sddrop', label: 'SDDrop', domains: ['sddrop.example'], capabilities: ['stream'] },
+          ],
+        },
+        `
+export function activate(ctx) {
+  for (const id of ['sdkeep', 'sddrop']) {
+    ctx.platform.register({ id, label: id, domains: [id + '.example'], capabilities: ['stream'] });
+  }
+}
+`,
+      )
+      await manager.loadDevDirectory(devDir3)
+      expect(platformHost.getPlatformState('sdkeep')).toBe('ready')
+      expect(platformHost.getPlatformState('sddrop')).toBe('ready')
+      // Delete backend.mjs and reload -> puts plugin in `status: 'error'` while still owning `['sdkeep', 'sddrop']`!
+      fs.rmSync(path.join(devDir3, 'backend.mjs'))
+      await manager.reloadPlugin('fy1.dev-set-drop')
+      expect(platformHost.getPlatformState('sdkeep')).toBe('failed')
+      expect(platformHost.getPlatformState('sddrop')).toBe('failed')
+
+      events.length = 0
+      fs.writeFileSync(path.join(devDir3, 'plugin.json'), JSON.stringify({
+        schemaVersion: 1,
+        apiVersion: 1,
+        id: 'fy1.dev-set-drop',
+        name: 'Dev Set Drop',
+        version: '1.0.1',
+        backend: 'backend.mjs',
+        platforms: [
+          { id: 'sdkeep', label: 'SDKeep', domains: ['sdkeep.example'], capabilities: ['stream'] },
+        ],
+      }))
+      await manager.setEnabled('fy1.dev-set-drop', true)
+      expect(events).toContainEqual({ platformId: 'sddrop', pluginId: null, state: 'missing', reason: 'released' })
+      expect(events).toContainEqual({ platformId: 'sdkeep', pluginId: 'fy1.dev-set-drop', state: 'failed', reason: 'failed' })
+      expect(platformHost.isPluginOwned('sddrop')).toBe(false)
+
       unsubB()
       unsubPkg()
     } finally {
@@ -5595,4 +5772,319 @@ export function activate(ctx) {
       await managerB.dispose()
     }
   }, 25_000)
+
+  it('[Track3-R8] commits and emits platform release synchronously BEFORE stopping old worker so concurrent plugin takeover is never cancelled and saveRegistry rollback never conflicts', async () => {
+    const userDataDir = makeTempDir('fy1-t3-r8-ud-')
+    const pkgDir = makeTempDir('fy1-t3-r8-pkg-')
+
+    // Controllable worker-stop gate: pauses `shutdown` delivery for `holdPluginId` until `releaseHold()` is called.
+    let holdPluginId: string | null = null
+    let shutdownHeldCount = 0
+    let onShutdownHeld: (() => void) | null = null
+    let pendingShutdownForward: (() => void) | null = null
+
+    const releaseHold = () => {
+      holdPluginId = null
+      const fn = pendingShutdownForward
+      pendingShutdownForward = null
+      fn?.()
+    }
+
+    const wrapFork = (entry: string, pluginId?: string): PluginWorkerProcessLike => {
+      const real = forkRealPluginWorker(entry)
+      return {
+        postMessage(message: unknown) {
+          if (
+            pluginId
+            && pluginId === holdPluginId
+            && message
+            && typeof message === 'object'
+            && (message as { type?: unknown }).type === 'shutdown'
+          ) {
+            shutdownHeldCount += 1
+            pendingShutdownForward = () => real.postMessage(message)
+            const notify = onShutdownHeld
+            onShutdownHeld = null
+            notify?.()
+            return
+          }
+          real.postMessage(message)
+        },
+        kill: () => real.kill(),
+        on: (ev, listener) => real.on(ev as never, listener as never),
+        once: (ev, listener) => real.once(ev as never, listener as never),
+        get stderr() { return real.stderr },
+      }
+    }
+
+    const makeProviderCode = (platformId: string, tag: string, slowMs = 0) => `
+export function activate(ctx) {
+  ctx.platform.register({
+    id: ${JSON.stringify(platformId)},
+    label: ${JSON.stringify(tag)},
+    domains: [${JSON.stringify(`${platformId}.example`)}],
+    capabilities: ['stream', 'search', 'following'],
+    async resolveStream() {
+      return { ok: true, stream: { platform: ${JSON.stringify(platformId)}, url: 'https://' + ${JSON.stringify(platformId)} + '.example/' + ${JSON.stringify(tag)} + '.m3u8', kind: 'hls', label: ${JSON.stringify(tag)}, channel: '1', requiresProxy: true } };
+    },
+    search: {
+      async search(req, signal) {
+        if (${slowMs} > 0) {
+          await new Promise((resolve, reject) => {
+            const t = setTimeout(resolve, ${slowMs});
+            signal.addEventListener('abort', () => { clearTimeout(t); reject(new Error('aborted')); }, { once: true });
+          });
+        }
+        return [{ roomId: '1', url: 'https://' + ${JSON.stringify(platformId)} + '.example/1', nickname: 'Host-' + ${JSON.stringify(tag)}, title: req.query, status: 'live', viewerCount: 10 }];
+      },
+    },
+    following: {
+      async getSourceStatus() {
+        return { platform: ${JSON.stringify(platformId)}, loggedIn: true, busy: false, feedScope: 'all', supportsLiveStatus: true };
+      },
+      async readFollowing(_req, signal) {
+        if (${slowMs} > 0) {
+          await new Promise((resolve, reject) => {
+            const t = setTimeout(resolve, ${slowMs});
+            signal.addEventListener('abort', () => { clearTimeout(t); reject(new Error('aborted')); }, { once: true });
+          });
+        }
+        return {
+          platform: ${JSON.stringify(platformId)},
+          checkedAt: Date.now(),
+          coverage: 'complete',
+          feedScope: 'all',
+          supportsLiveStatus: true,
+          channels: [{ id: ${JSON.stringify(platformId)} + ':1', platform: ${JSON.stringify(platformId)}, input: 'https://' + ${JSON.stringify(platformId)} + '.example/1', roomId: '1', nickname: 'Follow-' + ${JSON.stringify(tag)}, title: 'Live', status: 'live' }],
+          notice: null,
+        };
+      },
+    },
+  });
+}
+`
+
+    const events: Array<{ platformId: string; pluginId: string | null; state: string; reason: string }> = []
+    const platformHost = new PlatformHostRouter({ builtinPlatformsEnabled: false })
+    platformHost.onPlatformOwnerChanged(ev => {
+      events.push({ platformId: ev.platformId, pluginId: ev.pluginId, state: ev.state, reason: ev.reason })
+    })
+    const manager = new PluginManager({
+      userDataDir,
+      workerEntryPath: builtWorkerPath,
+      platformHost,
+      builtinPlatformsEnabled: false,
+      forkWorker: wrapFork,
+    })
+    const searchService = new LiveSearchService({ platformHost, builtinPlatformsEnabled: false })
+    const followingService = new FollowingService({ platformHost, builtinPlatformsEnabled: false })
+
+    try {
+      await manager.start()
+
+      // ---- Part (a1): Upgrade via installPackageFromFile dropping `'swapx'` while worker stop is held ----
+      const aV1Path = path.join(pkgDir, 'a-v1.fy')
+      const aV2Path = path.join(pkgDir, 'a-v2.fy')
+      fs.writeFileSync(aV1Path, createZipBuffer({
+        'plugin.json': JSON.stringify({
+          schemaVersion: 1,
+          apiVersion: 1,
+          id: 'fy1.swap-a',
+          name: 'Swap A',
+          version: '1.0.0',
+          backend: 'backend.mjs',
+          platforms: [{ id: 'swapx', label: 'SwapX', domains: ['swapx.example'], capabilities: ['stream', 'search', 'following'] }],
+        }),
+        'backend.mjs': makeProviderCode('swapx', 'A-v1'),
+      }))
+      fs.writeFileSync(aV2Path, createZipBuffer({
+        'plugin.json': JSON.stringify({
+          schemaVersion: 1,
+          apiVersion: 1,
+          id: 'fy1.swap-a',
+          name: 'Swap A',
+          version: '1.0.1',
+          frontend: 'frontend.mjs',
+        }),
+        'frontend.mjs': 'export function mount() {}',
+      }))
+      const bZip = createZipBuffer({
+        'plugin.json': JSON.stringify({
+          schemaVersion: 1,
+          apiVersion: 1,
+          id: 'fy1.swap-b',
+          name: 'Swap B',
+          version: '1.0.0',
+          backend: 'backend.mjs',
+          platforms: [{ id: 'swapx', label: 'SwapX', domains: ['swapx.example'], capabilities: ['stream', 'search', 'following'] }],
+        }),
+        'backend.mjs': makeProviderCode('swapx', 'B-v1', 120),
+      })
+
+      await manager.installPackageFromFile(aV1Path)
+      expect(platformHost.getOwnerPluginId('swapx')).toBe('fy1.swap-a')
+      expect(platformHost.getPlatformState('swapx')).toBe('ready')
+
+      events.length = 0
+      let shutdownReached = false
+      const shutdownReachedPromise = new Promise<void>(resolve => {
+        onShutdownHeld = () => { shutdownReached = true; resolve() }
+      })
+      holdPluginId = 'fy1.swap-a'
+      const upgradePromise = manager.installPackageFromFile(aV2Path)
+      await shutdownReachedPromise
+      expect(shutdownReached).toBe(true)
+
+      // BEFORE A finishes stopping its old worker, `'swapx'` MUST ALREADY be released & persisted!
+      expect(platformHost.isPluginOwned('swapx')).toBe(false)
+      expect(events).toContainEqual({ platformId: 'swapx', pluginId: null, state: 'missing', reason: 'released' })
+
+      // Plugin B takes over `'swapx'` and launches slow Search + Following WHILE A is still paused in stopPluginWorker!
+      await manager.installPackageBuffer(bZip)
+      expect(platformHost.getOwnerPluginId('swapx')).toBe('fy1.swap-b')
+      const eventsCountAfterBClaim = events.length
+
+      const bSearchPromise = searchService.search({ query: 'hero', platforms: ['swapx'] })
+      const bFollowPromise = followingService.read({ platform: 'swapx' as FollowingPlatform, refresh: true }, 11)
+      await new Promise(r => setTimeout(r, 30))
+
+      // Now release A's shutdown while B's Search & Following are actively in flight!
+      releaseHold()
+      const [upgradedA, bSearchRes, bFollowRes] = await Promise.all([upgradePromise, bSearchPromise, bFollowPromise])
+      expect(upgradedA.version).toBe('1.0.1')
+      expect(upgradedA.hostState).toBe('idle')
+      expect(bSearchRes.platforms[0]?.ok).toBe(true)
+      expect(bSearchRes.items[0]?.nickname).toBe('Host-B-v1')
+      expect(bFollowRes.channels[0]?.nickname).toBe('Follow-B-v1')
+      // ZERO late `released` events emitted after B claimed `'swapx'`!
+      expect(events.slice(eventsCountAfterBClaim).some(e => e.platformId === 'swapx' && e.reason === 'released')).toBe(false)
+
+      // ---- Part (a2): reloadPlugin (`else` branch) dropping `'swapx2'` while worker stop is held ----
+      const devA2Dir = writeDevPlugin(
+        {
+          schemaVersion: 1,
+          apiVersion: 1,
+          id: 'fy1.dev-swap-a2',
+          name: 'Dev Swap A2',
+          version: '1.0.0',
+          backend: 'backend.mjs',
+          platforms: [{ id: 'swapx2', label: 'SwapX2', domains: ['swapx2.example'], capabilities: ['stream', 'search', 'following'] }],
+        },
+        makeProviderCode('swapx2', 'A2-v1'),
+      )
+      fs.writeFileSync(path.join(devA2Dir, 'frontend.mjs'), 'export function mount() {}')
+      await manager.loadDevDirectory(devA2Dir)
+      expect(platformHost.getOwnerPluginId('swapx2')).toBe('fy1.dev-swap-a2')
+
+      // Switch A2 to frontend-only (hits `reloadPlugin` `else` branch!)
+      fs.writeFileSync(path.join(devA2Dir, 'plugin.json'), JSON.stringify({
+        schemaVersion: 1,
+        apiVersion: 1,
+        id: 'fy1.dev-swap-a2',
+        name: 'Dev Swap A2',
+        version: '1.0.1',
+        frontend: 'frontend.mjs',
+      }))
+      const b2Zip = createZipBuffer({
+        'plugin.json': JSON.stringify({
+          schemaVersion: 1,
+          apiVersion: 1,
+          id: 'fy1.swap-b2',
+          name: 'Swap B2',
+          version: '1.0.0',
+          backend: 'backend.mjs',
+          platforms: [{ id: 'swapx2', label: 'SwapX2', domains: ['swapx2.example'], capabilities: ['stream', 'search', 'following'] }],
+        }),
+        'backend.mjs': makeProviderCode('swapx2', 'B2-v1', 120),
+      })
+
+      events.length = 0
+      const reloadHoldPromise = new Promise<void>(resolve => { onShutdownHeld = resolve })
+      holdPluginId = 'fy1.dev-swap-a2'
+      const reloadPromise = manager.reloadPlugin('fy1.dev-swap-a2')
+      await reloadHoldPromise
+
+      expect(platformHost.isPluginOwned('swapx2')).toBe(false)
+      expect(events).toContainEqual({ platformId: 'swapx2', pluginId: null, state: 'missing', reason: 'released' })
+
+      await manager.installPackageBuffer(b2Zip)
+      const eventsCountAfterB2Claim = events.length
+      const b2SearchPromise = searchService.search({ query: 'hero2', platforms: ['swapx2'] })
+      const b2FollowPromise = followingService.read({ platform: 'swapx2' as FollowingPlatform, refresh: true }, 12)
+      await new Promise(r => setTimeout(r, 30))
+
+      releaseHold()
+      const [reloadedA2, b2SearchRes, b2FollowRes] = await Promise.all([reloadPromise, b2SearchPromise, b2FollowPromise])
+      expect(reloadedA2.version).toBe('1.0.1')
+      expect(b2SearchRes.platforms[0]?.ok).toBe(true)
+      expect(b2SearchRes.items[0]?.nickname).toBe('Host-B2-v1')
+      expect(b2FollowRes.channels[0]?.nickname).toBe('Follow-B2-v1')
+      expect(events.slice(eventsCountAfterB2Claim).some(e => e.platformId === 'swapx2' && e.reason === 'released')).toBe(false)
+
+      // ---- Part (b): saveRegistry() failure during upgrade removing `'swapx3'` rolls back atomically with ZERO worker stop & ZERO conflict ----
+      const a3V1Path = path.join(pkgDir, 'a3-v1.fy')
+      const a3V2Path = path.join(pkgDir, 'a3-v2.fy')
+      fs.writeFileSync(a3V1Path, createZipBuffer({
+        'plugin.json': JSON.stringify({
+          schemaVersion: 1,
+          apiVersion: 1,
+          id: 'fy1.swap-a3',
+          name: 'Swap A3',
+          version: '1.0.0',
+          backend: 'backend.mjs',
+          platforms: [{ id: 'swapx3', label: 'SwapX3', domains: ['swapx3.example'], capabilities: ['stream'] }],
+        }),
+        'backend.mjs': makeProviderCode('swapx3', 'A3-v1'),
+      }))
+      fs.writeFileSync(a3V2Path, createZipBuffer({
+        'plugin.json': JSON.stringify({
+          schemaVersion: 1,
+          apiVersion: 1,
+          id: 'fy1.swap-a3',
+          name: 'Swap A3',
+          version: '1.0.1',
+          frontend: 'frontend.mjs',
+        }),
+        'frontend.mjs': 'export function mount() {}',
+      }))
+      await manager.installPackageFromFile(a3V1Path)
+      const a3GenBefore = platformHost.getPlatformCatalog().find(p => p.id === 'swapx3')!.ownerGeneration!
+
+      const prevShutdownHeld = shutdownHeldCount
+      holdPluginId = 'fy1.swap-a3'
+      const saveSpy = vi.spyOn(manager as unknown as { saveRegistry: () => void }, 'saveRegistry').mockImplementationOnce(() => {
+        throw new Error('simulated-disk-full')
+      })
+      await expect(manager.installPackageFromFile(a3V2Path)).rejects.toThrow('simulated-disk-full')
+      saveSpy.mockRestore()
+      holdPluginId = null
+
+      // Old worker was NEVER stopped, ownership/generation stayed intact, and B3 CANNOT hijack `'swapx3'`!
+      expect(shutdownHeldCount).toBe(prevShutdownHeld)
+      expect(platformHost.getOwnerPluginId('swapx3')).toBe('fy1.swap-a3')
+      expect(platformHost.getPlatformState('swapx3')).toBe('ready')
+      expect(platformHost.getPlatformCatalog().find(p => p.id === 'swapx3')?.ownerGeneration).toBe(a3GenBefore)
+      const a3Stream = await platformHost.resolveStream('swapx3', { input: 'https://swapx3.example/1', platform: 'swapx3' })
+      expect(a3Stream).toMatchObject({ ok: true, stream: { url: 'https://swapx3.example/A3-v1.m3u8' } })
+
+      const b3Zip = createZipBuffer({
+        'plugin.json': JSON.stringify({
+          schemaVersion: 1,
+          apiVersion: 1,
+          id: 'fy1.swap-b3',
+          name: 'Swap B3',
+          version: '1.0.0',
+          backend: 'backend.mjs',
+          platforms: [{ id: 'swapx3', label: 'SwapX3', domains: ['swapx3.example'], capabilities: ['stream'] }],
+        }),
+        'backend.mjs': makeProviderCode('swapx3', 'B3-v1'),
+      })
+      await expect(manager.installPackageBuffer(b3Zip)).rejects.toMatchObject({ code: 'platform-conflict' })
+    } finally {
+      releaseHold()
+      searchService.dispose()
+      followingService.dispose()
+      await manager.dispose()
+    }
+  }, 30_000)
 })
