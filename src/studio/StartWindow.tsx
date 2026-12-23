@@ -180,17 +180,21 @@ function RemoteSourceLoaderProvider({ workspace, onOpenSettings, children }: {
     }
     let pluginSnapshot = pluginHost.getSnapshot()
     let resolved = resolveUiSourceInput(input, platform, validatedDirect, pluginSnapshot)
-    if (!resolved.ok) {
+    const canWaitForCatalogOnRejection = !resolved.ok
+      && resolved.reason === 'unsupported-page'
+      && !isExplicitDirectMediaInput(input)
+      && pluginHost.hasPendingInit()
+    if (!resolved.ok && !canWaitForCatalogOnRejection) {
       delete localIntercepted.current[role]
       patchLocal(role, { problem: { message: resolved.message, reason: resolved.reason, ok: false } })
       return false
     }
     const generation = ++generations.current[role]
-    const initialPlatform = resolved.parsed.platform
+    const initialPlatform = resolved.ok ? resolved.parsed.platform : null
     const skipCatalogWait = initialPlatform === 'test'
       || initialPlatform === 'file'
       || (initialPlatform === 'direct' && isExplicitDirectMediaInput(input))
-    const shouldAwaitCatalog = !skipCatalogWait && pluginHost.hasPendingInit()
+    const shouldAwaitCatalog = canWaitForCatalogOnRejection || (!skipCatalogWait && pluginHost.hasPendingInit())
     if (shouldAwaitCatalog) {
       patchLocal(role, { busy: true, problem: null })
       pluginSnapshot = await pluginHost.whenReady()
@@ -202,6 +206,7 @@ function RemoteSourceLoaderProvider({ workspace, onOpenSettings, children }: {
         return false
       }
     }
+    if (!resolved.ok) return false
     const resolvedPlatform = resolved.parsed.platform
     const direct = resolved.direct
     const entry = { input, platform, ...(direct ? { direct } : {}) }

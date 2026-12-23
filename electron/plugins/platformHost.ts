@@ -11,7 +11,7 @@ import type {
 } from '../../server/danmaku/types'
 import { ERROR_TEXT, FeatureApiError } from '../../server/featureApiError'
 import { parseDouyinInput } from '../../src/core/douyinInput'
-import { normalizeHttpLikeUrl } from '../../src/core/mediaSources'
+import { extractFallbackHttpUrl, normalizeHttpLikeUrl } from '../../src/core/mediaSources'
 import { isRtmpScheme, isRtmpUrl } from '../../src/core/rtmpUrl'
 import type {
   PlatformKind,
@@ -272,10 +272,10 @@ export function pluginRequiredFailure(platformId: string): Extract<ResolveResult
 
 function looksLikeDirectMediaUrl(input: string): boolean {
   if (isRtmpUrl(input)) return true
-  const trimmed = input.trim()
-  if (!/^https?:\/\//i.test(trimmed)) return false
+  const normalized = normalizeHttpLikeUrl(input)
+  if (!normalized) return false
   try {
-    const pathname = new URL(trimmed).pathname.toLowerCase()
+    const pathname = new URL(normalized).pathname.toLowerCase()
     return MEDIA_EXTENSIONS.some(ext => pathname.endsWith(ext))
   } catch {
     return false
@@ -1042,10 +1042,14 @@ export class PlatformHostRouter {
     if (isRtmpScheme(trimmed)) return 'direct'
     if (looksLikeDirectMediaUrl(trimmed)) return 'direct'
 
+    const normalizedHttpUrl = extractFallbackHttpUrl(trimmed)
+
     // Match dedicated (non-fallback) plugin-declared domains first (e.g. `https://live.mocktv.example/room99` -> `'mocktv'`).
     let host = ''
     try {
-      host = new URL(/^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`).hostname.toLowerCase()
+      host = normalizedHttpUrl
+        ? new URL(normalizedHttpUrl).hostname.toLowerCase()
+        : new URL(/^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`).hostname.toLowerCase()
     } catch {
       host = ''
     }
@@ -1060,7 +1064,6 @@ export class PlatformHostRouter {
     }
 
     const fallbackId = this.getFallbackPlatformId()
-    const normalizedHttpUrl = normalizeHttpLikeUrl(trimmed)
 
     // Match known built-in platform URLs; in pure-core mode without a dedicated plugin,
     // allow an enabled generic fallback plugin to handle HTTP(S) and bare-domain URLs anonymously.
@@ -1085,10 +1088,14 @@ export class PlatformHostRouter {
       return { matched: false }
     }
 
+    const normalizedHttpUrl = extractFallbackHttpUrl(trimmed)
+
     // Check explicit domain match on dedicated (non-fallback) owned plugins first.
     let host = ''
     try {
-      host = new URL(/^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`).hostname.toLowerCase()
+      host = normalizedHttpUrl
+        ? new URL(normalizedHttpUrl).hostname.toLowerCase()
+        : new URL(/^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`).hostname.toLowerCase()
     } catch {
       host = ''
     }
@@ -1199,7 +1206,6 @@ export class PlatformHostRouter {
     // Check known built-in platform URLs.
     const fallbackId = this.getFallbackPlatformId()
     const fallbackOwner = fallbackId ? this.ownership.get(fallbackId) : undefined
-    const normalizedHttpUrl = normalizeHttpLikeUrl(trimmed)
 
     const builtin = detectBuiltinDomain(trimmed)
     if (builtin) {
@@ -1340,12 +1346,16 @@ export class PlatformHostRouter {
       }
     }
 
+    const normalizedInput = this.isFallbackOwner(owner)
+      ? (extractFallbackHttpUrl(req.input) ?? req.input)
+      : req.input
+    const effectiveReq = normalizedInput === req.input ? req : { ...req, input: normalizedInput }
     const res = await this.transport.callPlatform(
       owner.pluginId,
       owner.generation,
       platformId,
       'resolveStream',
-      req,
+      effectiveReq,
       signal,
     )
     if (!res.ok) {

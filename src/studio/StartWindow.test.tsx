@@ -1091,4 +1091,65 @@ describe('decoupled Start Menu and Player windows', () => {
     fireEvent.click(screen.getByRole('button', { name: '添加' }))
     expect(await screen.findByRole('alert')).toHaveTextContent('Twitch 需要先安装或启用对应的 .fy 平台插件')
   })
+
+  it('waits for cold-start pluginHost catalog before rejecting potential custom plugin subdomains in StartWindow, while explicit direct URLs dispatch immediately', async () => {
+    let resolvePluginsState!: (value: { ok: true; value: unknown }) => void
+    const featureSpy = createStrictFeatureMock({
+      getPluginsState: () => new Promise((resolve) => { resolvePluginsState = resolve as typeof resolvePluginsState }),
+      dispatchPlayerAction: async () => ({ ok: true, value: { ok: true } }),
+    })
+
+    pluginHost.resetForTest()
+    pluginHost.start()
+    expect(pluginHost.hasPendingInit()).toBe(true)
+
+    render(<SessionProvider session={makeSession()}><StartWindow /></SessionProvider>)
+    fireEvent.click(screen.getByRole('radio', { name: /^画面/ }))
+    const field = screen.getByRole('textbox', { name: '直播间链接' })
+
+    // 1. Explicit direct media dispatches immediately without waiting for delayed getPluginsState.
+    fireEvent.change(field, { target: { value: 'https://cdn.example.com/live/stream.m3u8' } })
+    fireEvent.click(screen.getByRole('button', { name: '添加' }))
+    await waitFor(() => expect(featureSpy).toHaveBeenCalledWith('dispatchPlayerAction', {
+      kind: 'load-input',
+      role: 'official',
+      input: 'https://cdn.example.com/live/stream.m3u8',
+    }))
+
+    // 2. Subdomain initially classified as `unsupported-page` waits for catalog and succeeds on first submit.
+    fireEvent.change(field, { target: { value: 'https://player.twitch.tv/?channel=shroud' } })
+    fireEvent.click(screen.getByRole('button', { name: '添加' }))
+    expect(screen.queryByRole('alert')).toBeNull()
+
+    await act(async () => {
+      resolvePluginsState({
+        ok: true,
+        value: {
+          safeMode: false,
+          hostState: 'running',
+          crashCount: 0,
+          plugins: [],
+          platforms: [{
+            id: 'custom-twitch-player',
+            label: 'Twitch Player',
+            ownerPluginId: 'ext.twitch-player',
+            ownerGeneration: 1,
+            source: 'plugin',
+            state: 'ready',
+            domains: ['player.twitch.tv'],
+            mediaHosts: [],
+            capabilities: ['stream'],
+          }],
+          builtinPlatformsEnabled: false,
+        },
+      })
+    })
+
+    await waitFor(() => expect(featureSpy).toHaveBeenCalledWith('dispatchPlayerAction', {
+      kind: 'load-input',
+      role: 'commentary',
+      input: 'https://player.twitch.tv/?channel=shroud',
+    }))
+    expect(screen.queryByRole('alert')).toBeNull()
+  })
 })

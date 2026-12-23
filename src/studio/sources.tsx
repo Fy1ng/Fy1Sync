@@ -13,6 +13,7 @@ import { useSession, useSessionSnapshot } from '../app/SessionContext'
 import { youtubeResolveQuality } from '../app/settings'
 import { hasDirectOptions, hasExplicitDirectHeaders, validateDirectOptions, type DirectStreamOptions } from '../core/directStream'
 import {
+  extractFallbackHttpUrl,
   findActiveFallbackPlatform,
   getPlatformLabel,
   isExplicitDirectMediaInput,
@@ -209,7 +210,7 @@ export function resolveUiSourceInput(
   let missingPlugin = isPlatformMissingPlugin(parsed.platform, pluginSnapshot)
   if (missingPlugin && !explicitDirectHeaders) {
     const fallback = findActiveFallbackPlatform(pluginSnapshot.platforms)
-    const losslessUrl = normalizeHttpLikeUrl(roomInput)
+    const losslessUrl = extractFallbackHttpUrl(roomInput) ?? normalizeHttpLikeUrl(parsed.url)
     if (fallback && losslessUrl) {
       let hostLabel = fallback.label?.trim() || fallback.id
       try {
@@ -615,28 +616,30 @@ export function SourceLoaderProvider({ children, onOpenSettings, onSourceAttachi
     }
     let pluginSnapshot = pluginHost.getSnapshot()
     let resolved = resolveUiSourceInput(input, platform, validatedDirect, pluginSnapshot)
-    if (!resolved.ok) {
+    const canWaitForCatalogOnRejection = !resolved.ok
+      && resolved.reason === 'unsupported-page'
+      && !isExplicitDirectMediaInput(input)
+      && pluginHost.hasPendingInit()
+    if (!resolved.ok && !canWaitForCatalogOnRejection) {
       patch(role, { problem: { message: resolved.message, reason: resolved.reason, ok: false }, login: null })
       return false
     }
-    let parsed: SourceClassification = resolved.parsed
-    let direct = resolved.direct
-    asked.current[role] = { input, platform, ...(direct ? { direct } : {}) }
-    if (!parsed.needsResolve) {
-      const base = toDescriptor(parsed)
-      return loadDescriptor(role, direct?.label ? { ...base, label: direct.label, customLabel: true } : base)
+    if (resolved.ok && !resolved.parsed.needsResolve) {
+      const base = toDescriptor(resolved.parsed)
+      asked.current[role] = { input, platform, ...(resolved.direct ? { direct: resolved.direct } : {}) }
+      return loadDescriptor(role, resolved.direct?.label ? { ...base, label: resolved.direct.label, customLabel: true } : base)
     }
 
     const request = {}
     loads.current[role] = request
     patch(role, { busy: true, staleBuffer: session.snapshot.buffers[role], problem: null, notes: [], login: null, qualityDowngrade: null })
     let generation = session.beginSourceChange(role)
-    let platformOf = parsed.platform
+    let platformOf: PlatformId = resolved.ok ? resolved.parsed.platform : 'direct'
     try {
       // On cold start, wait briefly for the initial plugin/platform catalog before classifying
-      // dynamic platforms or checking pure-core missing-plugin status.
-      const skipCatalogWait = parsed.platform === 'direct' && isExplicitDirectMediaInput(input)
-      if (!skipCatalogWait && pluginHost.hasPendingInit()) {
+      // dynamic platforms, rejecting potential plugin domains, or checking pure-core missing-plugin status.
+      const skipCatalogWait = resolved.ok && resolved.parsed.platform === 'direct' && isExplicitDirectMediaInput(input)
+      if (canWaitForCatalogOnRejection || (!skipCatalogWait && pluginHost.hasPendingInit())) {
         pluginSnapshot = await pluginHost.whenReady()
         if (generation !== session.sourceRevision(role) || loads.current[role] !== request) return false
         resolved = resolveUiSourceInput(input, platform, validatedDirect, pluginSnapshot)
@@ -644,10 +647,15 @@ export function SourceLoaderProvider({ children, onOpenSettings, onSourceAttachi
           patch(role, { problem: { message: resolved.message, reason: resolved.reason, ok: false }, login: null })
           return false
         }
-        parsed = resolved.parsed
-        direct = resolved.direct
-        asked.current[role] = { input, platform, ...(direct ? { direct } : {}) }
-        platformOf = parsed.platform
+      }
+      if (!resolved.ok) return false
+      const parsed: SourceClassification = resolved.parsed
+      const direct = resolved.direct
+      asked.current[role] = { input, platform, ...(direct ? { direct } : {}) }
+      platformOf = parsed.platform
+      if (!parsed.needsResolve) {
+        const base = toDescriptor(parsed)
+        return loadDescriptor(role, direct?.label ? { ...base, label: direct.label, customLabel: true } : base)
       }
       // Pure-core / missing-plugin check must precede YouTube pre-login, tool checks, and resolution.
       if (resolved.missingPlugin) {

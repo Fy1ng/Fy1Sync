@@ -29,7 +29,7 @@ import { apiClient } from '../../app/apiClient'
 import { useOptionalSession } from '../../app/SessionContext'
 import { loadSettings, youtubeResolveQuality, type AppSettings } from '../../app/settings'
 import { EMPTY_DIRECT_DRAFT, hasDirectDraft, hasDirectOptions, hasExplicitDirectHeaders, parseDirectDraft, type DirectStreamDraft, type DirectStreamOptions } from '../../core/directStream'
-import { normalizeHttpLikeUrl, parseSourceInput } from '../../core/mediaSources'
+import { isExplicitDirectMediaInput, normalizeHttpLikeUrl, parseSourceInput } from '../../core/mediaSources'
 import { pluginHost } from '../../plugins/pluginHost'
 import { isRtmpScheme } from '../../core/rtmpUrl'
 import {
@@ -1951,7 +1951,18 @@ function AddStreamForm({
     try {
       if (!skipYoutubeLoginCheck && !parseRoomInput(submittedText)) {
         const trimmed = submittedText.trim()
-        const resolved = resolveUiSourceInput(isRtmpScheme(trimmed) ? submittedText : trimmed, undefined, parsedDirect.options, pluginHost.getSnapshot())
+        const inputForCheck = isRtmpScheme(trimmed) ? submittedText : trimmed
+        const isExplicitDirect = isExplicitDirectMediaInput(trimmed)
+        let pluginSnapshot = pluginHost.getSnapshot()
+        let resolved = resolveUiSourceInput(inputForCheck, undefined, parsedDirect.options, pluginSnapshot)
+        const shouldAwaitCatalog = !isExplicitDirect
+          && pluginHost.hasPendingInit()
+          && (resolved.ok ? resolved.parsed.platform === 'youtube' : resolved.reason === 'unsupported-page')
+        if (shouldAwaitCatalog) {
+          pluginSnapshot = await pluginHost.whenReady()
+          if (!mountedRef.current || inputVersionRef.current !== submittedVersion) return
+          resolved = resolveUiSourceInput(inputForCheck, undefined, parsedDirect.options, pluginSnapshot)
+        }
         if (resolved.ok && !resolved.missingPlugin && resolved.parsed.platform === 'youtube') {
           const status = await apiClient.loginStatus().catch(() => null)
           if (!mountedRef.current || inputVersionRef.current !== submittedVersion) return

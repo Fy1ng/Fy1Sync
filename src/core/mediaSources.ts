@@ -128,6 +128,17 @@ export function normalizeHttpLikeUrl(raw: string): string | null {
   }
 }
 
+export function extractFallbackHttpUrl(raw: string): string | null {
+  const direct = normalizeHttpLikeUrl(raw)
+  if (direct) return direct
+  const trimmed = raw.trim()
+  if (!/^\d+$/.test(trimmed)) {
+    const douyin = parseDouyinInput(raw)
+    if (douyin) return normalizeHttpLikeUrl(douyin.url)
+  }
+  return null
+}
+
 export function findActiveFallbackPlatform<T extends DynamicPlatformMatchEntry>(
   dynamicPlatforms?: readonly T[],
 ): T | null {
@@ -157,11 +168,19 @@ export function parseSourceInput(
   }
 
   const douyin = parseDouyinInput(raw)
-  if (douyin && !/^[0-9]+$/.test(input)) return {
-    ok: true, platform: 'douyin', kind: 'hls', url: douyin.url,
-    ...(douyin.kind === 'room' ? { channel: douyin.room } : {}),
-    needsResolve: true, suggestProxy: true,
-    label: douyin.kind === 'room' ? `抖音 / ${douyin.room}` : '抖音直播',
+  if (douyin && !/^[0-9]+$/.test(input)) {
+    if (dynamicPlatforms && dynamicPlatforms.length > 0) {
+      try {
+        const customDedicated = matchDedicatedDynamicPlatform(new URL(douyin.url), dynamicPlatforms, true)
+        if (customDedicated) return customDedicated
+      } catch { /* Fall through to built-in Douyin classification. */ }
+    }
+    return {
+      ok: true, platform: 'douyin', kind: 'hls', url: douyin.url,
+      ...(douyin.kind === 'room' ? { channel: douyin.room } : {}),
+      needsResolve: true, suggestProxy: true,
+      label: douyin.kind === 'room' ? `抖音 / ${douyin.room}` : '抖音直播',
+    }
   }
 
   // Bare test fixtures and same-origin paths.

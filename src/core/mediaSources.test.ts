@@ -326,5 +326,24 @@ describe('dynamic plugin platform matching', () => {
     expect(parseSourceInput('https://www.twitch.tv/shroud', fallbackFirst)).toMatchObject({ ok: true, platform: 'custom-twitch' })
     expect(parseSourceInput('twitch.tv/shroud', fallbackFirst)).toMatchObject({ ok: true, platform: 'custom-twitch', url: 'https://twitch.tv/shroud' })
     expect(parseSourceInput('kick.com/xqc', fallbackFirst)).toMatchObject({ ok: true, platform: 'ytdlp-generic', url: 'https://kick.com/xqc' })
+
+    // R2-B2: Dedicated non-builtin Douyin plugin beats built-in & fallback on full URL, bare domain, AND share caption,
+    // while invalid Douyin links remain rejected when no dedicated Douyin domain plugin owns them.
+    const customDouyinWithFallback: readonly DynamicPlatformMatchEntry[] = [
+      { id: 'ytdlp-generic', label: '通用取流', isFallback: true, state: 'ready' },
+      { id: 'custom-douyin', label: 'MyDouyin', domains: ['live.douyin.com', 'v.douyin.com'], state: 'ready' },
+    ]
+    expect(parseSourceInput('https://live.douyin.com/123456', customDouyinWithFallback)).toMatchObject({ ok: true, platform: 'custom-douyin' })
+    expect(parseSourceInput('live.douyin.com/123456', customDouyinWithFallback)).toMatchObject({ ok: true, platform: 'custom-douyin' })
+    expect(parseSourceInput('主播正在直播 https://v.douyin.com/abCD123/。', customDouyinWithFallback)).toMatchObject({
+      ok: true,
+      platform: 'custom-douyin',
+      url: 'https://v.douyin.com/abCD123/',
+    })
+    const onlyFallback: readonly DynamicPlatformMatchEntry[] = [
+      { id: 'ytdlp-generic', label: '通用取流', isFallback: true, state: 'ready' },
+    ]
+    expect(parseSourceInput('https://live.douyin.com/not-a-room', onlyFallback)).toMatchObject({ ok: false, reason: 'unsupported-page' })
+    expect(parseSourceInput('https://www.douyin.com/user/123', onlyFallback)).toMatchObject({ ok: false, reason: 'unsupported-page' })
   })
 })

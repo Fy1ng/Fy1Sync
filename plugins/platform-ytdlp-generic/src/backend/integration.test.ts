@@ -267,10 +267,46 @@ describe('fy1.platform-ytdlp-generic real-worker pure-core & priority integratio
         adaptive: false,
       })
 
-      // 2c. Unowned mainstream URLs (both HTTPS and bare domain) + lossless multi-segment VOD URLs fall back cleanly.
+      // 2c. Unowned mainstream URLs (both HTTPS and bare domain) + lossless multi-segment VOD URLs + Douyin share caption fall back cleanly.
       expect(platformHost.detectPlatform('https://www.twitch.tv/shroud')).toBe('ytdlp-generic')
       expect(platformHost.detectPlatform('twitch.tv/shroud')).toBe('ytdlp-generic')
       expect(platformHost.detectPlatform('kick.com/xqc')).toBe('ytdlp-generic')
+      // R2-B1: Explicit direct media URLs stay `'direct'` in both HTTPS and bare-domain forms (0 yt-dlp calls).
+      const ytdlpCountBeforeDirect = ytdlpCalls.length
+      expect(platformHost.detectPlatform('cdn.example.org/live.m3u8')).toBe('direct')
+      expect(platformHost.detectPlatform('https://cdn.example.org/live.m3u8')).toBe('direct')
+      expect(platformHost.detectPlatform('cdn.example.org/clip.mp4')).toBe('direct')
+      expect(await platformHost.classifyMediaInput('cdn.example.org/live.m3u8')).toEqual({ matched: false })
+      expect(await platformHost.classifyMediaInput('cdn.example.org/clip.mp4')).toEqual({ matched: false })
+      const bareDirectRes = await resolveStream('cdn.example.org/live.m3u8', resolverDeps, undefined, {
+        platformHost,
+        builtinPlatformsEnabled: false,
+      })
+      expect(bareDirectRes.ok).toBe(true)
+      if (!bareDirectRes.ok) return
+      expect(bareDirectRes.stream.platform).toBe('direct')
+      expect(bareDirectRes.stream.url).toBe('https://cdn.example.org/live.m3u8')
+      expect(bareDirectRes.stream.kind).toBe('hls')
+      expect(ytdlpCalls.length).toBe(ytdlpCountBeforeDirect)
+
+      // R2-B2: Validated Douyin share caption falls back cleanly to generic plugin with extracted HTTPS URL.
+      const douyinShareText = '主播正在直播 https://v.douyin.com/abCD123/。'
+      expect(platformHost.detectPlatform(douyinShareText)).toBe('ytdlp-generic')
+      expect(await platformHost.classifyMediaInput(douyinShareText)).toMatchObject({
+        matched: true,
+        platform: 'ytdlp-generic',
+        canonicalUrl: 'https://v.douyin.com/abCD123/',
+        source: 'plugin',
+      })
+      const douyinShareRes = await resolveStream(douyinShareText, resolverDeps, undefined, {
+        platformHost,
+        builtinPlatformsEnabled: false,
+      })
+      expect(douyinShareRes.ok).toBe(true)
+      if (!douyinShareRes.ok) return
+      expect(douyinShareRes.stream.platform).toBe('ytdlp-generic')
+      expect(ytdlpCalls.at(-1)?.url).toBe('https://v.douyin.com/abCD123/')
+
       const twitchFallback = await resolveStream('twitch.tv/shroud', resolverDeps, undefined, {
         platformHost,
         builtinPlatformsEnabled: false,

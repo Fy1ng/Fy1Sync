@@ -4,7 +4,7 @@ import { resolveBilibili, parseBilibiliRoom } from './bilibili'
 import { resolveDouyu, parseDouyuRoom } from './douyu'
 import { resolveDouyin } from './douyin'
 import { parseDouyinInput } from '../../src/core/douyinInput'
-import { normalizeHttpLikeUrl } from '../../src/core/mediaSources'
+import { extractFallbackHttpUrl, normalizeHttpLikeUrl } from '../../src/core/mediaSources'
 import { isRtmpScheme, isRtmpUrl, parseRtmpUrl } from '../../src/core/rtmpUrl'
 import { resolveHuya, parseHuyaRoom } from './huya'
 import { resolveTwitch, parseTwitchChannel } from './twitch'
@@ -55,11 +55,11 @@ export function detectPlatform(
 
 export function looksLikeDirectMedia(input: string): boolean {
   if (isRtmpUrl(input)) return true
-  const trimmed = input.trim()
-  if (!/^https?:\/\//i.test(trimmed)) return false
+  const normalized = normalizeHttpLikeUrl(input)
+  if (!normalized) return false
   let path: string
   try {
-    path = new URL(trimmed).pathname.toLowerCase()
+    path = new URL(normalized).pathname.toLowerCase()
   } catch {
     return false
   }
@@ -78,7 +78,7 @@ export async function resolveStream(
 
   if (platform && platform !== 'direct') {
     if (platformHost && (platformHost.isPluginOwned(platform) || !builtinEnabled)) {
-      const normalizedFallbackUrl = normalizeHttpLikeUrl(input)
+      const normalizedFallbackUrl = extractFallbackHttpUrl(input)
       const fallbackPlatform = !platformHost.isPluginOwned(platform) && !builtinEnabled && normalizedFallbackUrl
         ? platformHost.getFallbackPlatformId()
         : null

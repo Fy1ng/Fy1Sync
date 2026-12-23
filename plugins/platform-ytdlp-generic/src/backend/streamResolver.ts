@@ -101,11 +101,13 @@ function asSignedNumber(value: unknown): number {
   return typeof value === 'number' && Number.isFinite(value) ? value : 0
 }
 
-export function normalizePublicHttpUrl(raw: string): URL | null {
+export function normalizePublicHttpUrl(raw: string, allowBareDomain = false): URL | null {
   const trimmed = raw.trim()
   if (!trimmed || trimmed.length > MAX_URL_LENGTH || /[\x00-\x1f\x7f]/.test(trimmed)) return null
   const hasScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed)
-  const candidate = hasScheme ? trimmed : (trimmed.includes('.') && !trimmed.startsWith('/') ? `https://${trimmed}` : trimmed)
+  if (!hasScheme && !allowBareDomain) return null
+  const candidate = hasScheme ? trimmed : (trimmed.includes('.') && !trimmed.startsWith('/') ? `https://${trimmed}` : '')
+  if (!candidate) return null
   let parsed: URL
   try {
     parsed = new URL(candidate)
@@ -115,6 +117,7 @@ export function normalizePublicHttpUrl(raw: string): URL | null {
   if ((parsed.protocol !== 'https:' && parsed.protocol !== 'http:') || parsed.username || parsed.password) {
     return null
   }
+  if (!hasScheme && !parsed.hostname.includes('.')) return null
   return parsed
 }
 
@@ -521,7 +524,7 @@ export async function resolveGenericYtDlpStream(
       },
     }
   }
-  const parsedUrl = normalizePublicHttpUrl(req.input)
+  const parsedUrl = normalizePublicHttpUrl(req.input, true)
   if (!parsedUrl) {
     return {
       ok: false,

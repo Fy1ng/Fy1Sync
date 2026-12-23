@@ -228,10 +228,17 @@ describe('fy1.platform-ytdlp-generic streamResolver', () => {
       'User-Agent': 'SafeUA/1.0',
       Origin: 'https://kick.com',
     })
+    // Extracted stream URLs and playback headers require explicit http(s) schemes (never turn relative paths into hosts).
+    expect(normalizePublicHttpUrl('media/track.mp4')).toBeNull()
+    expect(normalizePublicHttpUrl('media/track.mp4', true)).toBeNull()
+    expect(normalizePublicHttpUrl('kick.com/xqc')).toBeNull()
+    expect(normalizePublicHttpUrl('kick.com/xqc', true)?.href).toBe('https://kick.com/xqc')
+    expect(sanitizePlaybackHeaders({ Referer: 'media/page.html', Origin: 'kick.com/x' })).toBeUndefined()
 
     const unsafeInfo = {
       id: 'bad',
       formats: [
+        { format_id: 'f0', url: 'media/track.mp4', protocol: 'https', ext: 'mp4', height: 1080, vcodec: 'avc1', acodec: 'mp4a' },
         { format_id: 'f1', url: 'file:///C:/Windows/win.ini', protocol: 'https', ext: 'mp4', height: 720 },
         { format_id: 'f2', url: 'rtsp://stream.example.com/live', protocol: 'rtsp', ext: 'mp4', height: 720 },
         { format_id: 'f3', url: 'https://cdn.example.com/video.mp4', protocol: 'https', ext: 'mp4', height: 720, vcodec: 'avc1', acodec: 'mp4a' },
