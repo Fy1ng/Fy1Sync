@@ -1,0 +1,12 @@
+{
+  "schemaVersion": 1,
+  "plugins": [
+    "platform-bilibili",
+    "platform-twitch",
+    "platform-huya",
+    "platform-douyin",
+    "platform-youtube",
+    "platform-douyu",
+    "platform-ytdlp-generic"
+  ]
+}

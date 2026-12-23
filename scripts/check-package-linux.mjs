@@ -7,12 +7,18 @@ import { fingerprintRelease } from './package-archive.mjs'
 import { assertRequiredPackageLicenses, packagingTarget } from './packaging-platform.mjs'
 import { elfArchitecture, verifyLinuxRuntime } from './build-ffmpeg-linux.mjs'
 import { fileIdentity, macRun as nativeRun } from './build-ffmpeg-mac.mjs'
+import {
+  containsForbiddenBundledSlug,
+  expectedAsarBundledPluginPaths,
+  verifyAsarBundledPlugins,
+} from './bundled-plugins.mjs'
 
 const root = fileURLToPath(new URL('../', import.meta.url))
 const require = createRequire(import.meta.url), { extractFile, listPackage, statFile } = require('@electron/asar')
 const assert = (condition, message) => { if (!condition) throw new Error(message) }
-const forbiddenPath = name => !/(?:^|\/)provider\/server\/node_modules\/undici\/lib\/web\/cookies(?:\/|$)/.test(name)
-  && /(?:^|\/)(?:test-sources|cookies|login-cookies|browser-profile|\.runtime-cache|\.tools|\.git|\.env[^/]*)(?:\/|$)/i.test(name)
+const forbiddenPath = name => containsForbiddenBundledSlug(name) !== null
+  || (!/(?:^|\/)provider\/server\/node_modules\/undici\/lib\/web\/cookies(?:\/|$)/.test(name)
+    && /(?:^|\/)(?:test-sources|cookies|login-cookies|browser-profile|\.runtime-cache|\.tools|\.git|\.env[^/]*)(?:\/|$)/i.test(name))
 
 const debProfile = 'resources/apparmor-profile'
 
@@ -36,11 +42,21 @@ async function comparePayload(expected, directory, format) {
 export const LINUX_ASAR_ENTRY = /^(?:package\.json|electron(?:\/(?:main|preload|login-card-preload|network-runtime|plugin-worker)\.cjs)?|electron\/icon\.png|client(?:\/assets)?|client\/index\.html|client\/assets\/(?:[A-Za-z0-9_.-]+\.(?:js|css|wasm|woff2)|live-action-span-[A-Za-z0-9_-]+\.bin))$/
 export const SPAN_WEIGHTS_ASAR_ENTRY = /^client\/assets\/live-action-span-[A-Za-z0-9_-]+\.bin$/
 
-export function assertLinuxAsarEntries(entries, verifySpanPayload) {
-  for (const name of entries) assert(LINUX_ASAR_ENTRY.test(name), 'Unexpected Linux ASAR entry: ' + name)
+export function assertLinuxAsarEntries(entries, verifySpanPayload, options = {}) {
+  const allowedBundledPluginPaths = options.allowedBundledPluginPaths
+    ?? expectedAsarBundledPluginPaths(options.rootDir ?? root, options.configPath)
+  for (const name of entries) {
+    assert(!containsForbiddenBundledSlug(name), 'Forbidden plugin entry in Linux ASAR: ' + name)
+    assert(LINUX_ASAR_ENTRY.test(name) || allowedBundledPluginPaths.has(name), 'Unexpected Linux ASAR entry: ' + name)
+  }
   const spanEntries = entries.filter(name => SPAN_WEIGHTS_ASAR_ENTRY.test(name))
   assert(spanEntries.length === 1, `Expected exactly 1 packaged SPAN weights entry in Linux ASAR, found ${spanEntries.length}`)
   if (verifySpanPayload) verifySpanPayload(spanEntries[0])
+  if (options.requireBundledPlugins) {
+    for (const required of allowedBundledPluginPaths) {
+      assert(entries.includes(required), 'Missing expected bundled plugin entry in Linux ASAR: ' + required)
+    }
+  }
 }
 
 export async function checkLinuxPackage() {
@@ -58,7 +74,10 @@ export async function checkLinuxPackage() {
     const payload = extractFile(asarFile, entry)
     assert(payload.length === spanManifest.bytes && createHash('sha256').update(payload).digest('hex') === spanManifest.sha256,
       'Linux packaged SPAN weights differ from live-action-span.json')
-  })
+  }, { rootDir: root, requireBundledPlugins: true })
+  const bundledPluginsCheck = await verifyAsarBundledPlugins({ asarPath: asarFile, rootDir: root })
+  const unpackedPlugins = await lstat(path.join(resources, 'app.asar.unpacked', 'plugins')).catch(error => error.code === 'ENOENT' ? null : Promise.reject(error))
+  assert(!unpackedPlugins, 'Linux build must not unpack plugins outside app.asar')
   const network = statFile(asarFile, 'electron/network-runtime.cjs')
   const physical = await lstat(path.join(resources, 'app.asar.unpacked', 'electron', 'network-runtime.cjs'))
   assert(network.unpacked && physical.isFile() && !physical.isSymbolicLink() && physical.size === network.size, 'Linux physical network runtime differs')
@@ -114,7 +133,7 @@ export async function checkLinuxPackage() {
     }
     artifacts.push({ ...await fileIdentity(file), contents: 'matches-unpacked-app' })
   }
-  const report = { target: target.target, version, artifacts, toolFiles: inventory.length, validation: 'linux-native', runtimeSmoke: 'passed' }
+  const report = { target: target.target, version, bundledPlugins: bundledPluginsCheck.manifest.plugins.length, bundledPluginsTotalBytes: bundledPluginsCheck.totalBytes, artifacts, toolFiles: inventory.length, validation: 'linux-native', runtimeSmoke: 'passed' }
   const evidence = path.resolve(root, process.env.STREAM_SYNC_PACKAGE_EVIDENCE ?? temporary)
   assert(evidence.startsWith(path.join(root, '.runtime-cache') + path.sep), 'Linux package evidence must stay under .runtime-cache')
   await mkdir(evidence, { recursive: true })
