@@ -29,7 +29,8 @@ import { apiClient } from '../../app/apiClient'
 import { useOptionalSession } from '../../app/SessionContext'
 import { loadSettings, youtubeResolveQuality, type AppSettings } from '../../app/settings'
 import { EMPTY_DIRECT_DRAFT, hasDirectDraft, hasDirectOptions, hasExplicitDirectHeaders, parseDirectDraft, type DirectStreamDraft, type DirectStreamOptions } from '../../core/directStream'
-import { parseSourceInput } from '../../core/mediaSources'
+import { normalizeHttpLikeUrl, parseSourceInput } from '../../core/mediaSources'
+import { pluginHost } from '../../plugins/pluginHost'
 import { isRtmpScheme } from '../../core/rtmpUrl'
 import {
   DEFAULT_BUFFER_RETENTION_SECONDS,
@@ -48,7 +49,7 @@ import { prefersReducedMotion } from '../motion'
 import { BrowserImportButton, type BrowserImportOpenOptions } from '../login/BrowserLoginImport'
 import { refreshLoginStatus } from '../login/status'
 import type { PreviewStatusBadge } from '../PreviewPip'
-import { PLATFORM_LABEL, ROLE_LABEL, parseRoomInput, type RoomPlatform } from '../sources'
+import { PLATFORM_LABEL, ROLE_LABEL, parseRoomInput, resolveUiSourceInput, type RoomPlatform } from '../sources'
 import {
   ComboRestoreCoordinator,
   captureWatchCombo,
@@ -1785,24 +1786,26 @@ export function openInputFor(
   const effectiveDirect = isRtmp
     ? (direct?.label ? { label: direct.label } : undefined)
     : direct
-  const parsed = parseSourceInput(isRtmp ? text : trimmed)
-  if (parsed.ok && parsed.platform === 'direct') {
-    const normalized = /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) ? trimmed : parsed.url
+  const resolvedInput = resolveUiSourceInput(isRtmp ? text : trimmed, undefined, effectiveDirect, pluginHost.getSnapshot())
+  if (resolvedInput.ok && resolvedInput.parsed.platform === 'direct') {
+    const normalized = /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) ? trimmed : resolvedInput.parsed.url
     return {
       input: normalized,
-      ...(normalized !== trimmed || hasDirectOptions(effectiveDirect) ? { platform: 'direct' } : {}),
-      ...(hasDirectOptions(effectiveDirect) ? { direct: effectiveDirect } : {}),
+      ...(hasDirectOptions(effectiveDirect) ? { platform: 'direct', direct: effectiveDirect } : {}),
       ...(perfCapped ? { compactStream: true } : {}),
       ...(retainSeconds !== undefined ? { retainSeconds } : {}),
     }
   }
-  if (parsed.ok && parsed.platform === 'youtube') {
+  const normalizedUrl = /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed)
+    ? trimmed
+    : (normalizeHttpLikeUrl(trimmed) ?? trimmed)
+  if (resolvedInput.ok && resolvedInput.parsed.platform === 'youtube') {
     const excludeVideoCodecs = detectUnsupportedYoutubeCodecs()
     const resolved = perfCapped
       ? { quality: '720p', preferAdaptive: false }
       : (qualitySettings ? youtubeResolveQuality(qualitySettings) : null)
     return {
-      input: trimmed,
+      input: normalizedUrl,
       ...(resolved?.quality ? { quality: resolved.quality } : {}),
       ...(resolved?.preferAdaptive ? { preferAdaptive: true } : {}),
       ...(preferHighestQuality !== undefined ? { preferHighestQuality } : {}),
@@ -1812,7 +1815,7 @@ export function openInputFor(
     }
   }
   return {
-    input: trimmed,
+    input: normalizedUrl,
     ...(preferHighestQuality !== undefined ? { preferHighestQuality } : {}),
     ...(perfCapped ? { compactStream: true } : {}),
     ...(retainSeconds !== undefined ? { retainSeconds } : {}),
@@ -1948,8 +1951,8 @@ function AddStreamForm({
     try {
       if (!skipYoutubeLoginCheck && !parseRoomInput(submittedText)) {
         const trimmed = submittedText.trim()
-        const parsed = parseSourceInput(isRtmpScheme(trimmed) ? submittedText : trimmed)
-        if (parsed.ok && parsed.platform === 'youtube') {
+        const resolved = resolveUiSourceInput(isRtmpScheme(trimmed) ? submittedText : trimmed, undefined, parsedDirect.options, pluginHost.getSnapshot())
+        if (resolved.ok && !resolved.missingPlugin && resolved.parsed.platform === 'youtube') {
           const status = await apiClient.loginStatus().catch(() => null)
           if (!mountedRef.current || inputVersionRef.current !== submittedVersion) return
           if (status?.ok && status.value?.youtube && !status.value.youtube.loggedIn) {

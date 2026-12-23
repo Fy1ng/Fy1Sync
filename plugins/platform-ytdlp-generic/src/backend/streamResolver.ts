@@ -61,6 +61,7 @@ interface ParsedFormat {
   readonly formatId: string
   readonly url: string
   readonly kind: 'hls' | 'progressive'
+  readonly ext: string
   readonly hasVideo: boolean
   readonly hasAudio: boolean
   readonly unknownCodecs: boolean
@@ -103,9 +104,11 @@ function asSignedNumber(value: unknown): number {
 export function normalizePublicHttpUrl(raw: string): URL | null {
   const trimmed = raw.trim()
   if (!trimmed || trimmed.length > MAX_URL_LENGTH || /[\x00-\x1f\x7f]/.test(trimmed)) return null
+  const hasScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed)
+  const candidate = hasScheme ? trimmed : (trimmed.includes('.') && !trimmed.startsWith('/') ? `https://${trimmed}` : trimmed)
   let parsed: URL
   try {
-    parsed = new URL(trimmed)
+    parsed = new URL(candidate)
   } catch {
     return null
   }
@@ -197,6 +200,7 @@ function parseRawFormat(
     formatId,
     url: parsedUrl.href,
     kind,
+    ext,
     hasVideo,
     hasAudio,
     unknownCodecs,
@@ -234,8 +238,11 @@ function compareFormats(a: ParsedFormat, b: ParsedFormat): number {
   return a.formatId.localeCompare(b.formatId)
 }
 
-function pickBestAudio(audios: readonly ParsedFormat[], hlsOnly: boolean): ParsedFormat | undefined {
-  const pool = hlsOnly ? audios.filter(f => f.kind === 'hls') : audios
+function pickBestAudioForKind(
+  audios: readonly ParsedFormat[],
+  kind: 'hls' | 'progressive',
+): ParsedFormat | undefined {
+  const pool = audios.filter(f => f.kind === kind)
   if (pool.length === 0) return undefined
   return [...pool].sort((a, b) => {
     const aAac = /^(?:mp4a|aac)/i.test(a.acodec) ? 1 : 0
@@ -244,6 +251,29 @@ function pickBestAudio(audios: readonly ParsedFormat[], hlsOnly: boolean): Parse
     if (a.tbr !== b.tbr) return b.tbr - a.tbr
     return a.formatId.localeCompare(b.formatId)
   })[0]
+}
+
+function inferInputContainer(fmt: ParsedFormat, audio?: ParsedFormat): 'fmp4' | 'ts' | 'flv' | undefined {
+  const ext = fmt.ext.toLowerCase()
+  const audioExt = audio?.ext.toLowerCase() ?? ''
+  if (ext === 'flv') return 'flv'
+  if (ext === 'ts') return 'ts'
+  if (
+    ext === 'mp4'
+    || ext === 'm4v'
+    || ext === 'm4s'
+    || ext === 'webm'
+    || ext === 'mkv'
+    || ext === 'mov'
+    || audioExt === 'm4a'
+    || audioExt === 'mp4'
+    || audioExt === 'webm'
+    || audioExt === 'opus'
+  ) {
+    // Non-ADTS containers already carry codec extradata (avcC/esds/OpusHead), so FFmpeg must NOT run aac_adtstoasc.
+    return 'fmp4'
+  }
+  return undefined
 }
 
 function buildCandidates(
@@ -273,7 +303,8 @@ function buildCandidates(
   const muxed = filtered.filter(f => f.hasVideo && f.hasAudio).sort(compareFormats)
   const videoOnly = filtered.filter(f => f.hasVideo && !f.hasAudio).sort(compareFormats)
   const audioOnly = filtered.filter(f => !f.hasVideo && f.hasAudio)
-  const bestAudio = pickBestAudio(audioOnly, hlsOnly)
+  const bestHlsAudio = pickBestAudioForKind(audioOnly, 'hls')
+  const bestProgressiveAudio = pickBestAudioForKind(audioOnly, 'progressive')
 
   const byKey = new Map<string, QualityCandidate>()
   const addCandidate = (candidate: QualityCandidate) => {
@@ -282,7 +313,7 @@ function buildCandidates(
       byKey.set(candidate.id, candidate)
       return
     }
-    // Prefer muxed over adaptive at the same quality tier; otherwise prefer higher bitrate.
+    // Prefer muxed over separated dual-input at the same quality tier; otherwise prefer higher bitrate.
     if (existing.adaptive && !candidate.adaptive) {
       byKey.set(candidate.id, candidate)
     } else if (existing.adaptive === candidate.adaptive && candidate.tbr > existing.tbr) {
@@ -303,23 +334,24 @@ function buildCandidates(
     })
   }
 
-  if (bestAudio) {
-    for (const fmt of videoOnly) {
-      // Only pair matching kinds or HLS+HLS / progressive+progressive when separated.
-      if (fmt.kind === 'hls' && bestAudio.kind !== 'hls' && hlsOnly) continue
-      const id = qualityKey(fmt)
-      addCandidate({
-        id,
-        label: qualityLabel(fmt.height, fmt.fps, fmt.formatId),
-        primary: fmt,
-        audio: bestAudio,
-        adaptive: true,
-        height: fmt.height,
-        fps: fmt.fps,
-        tbr: fmt.tbr + bestAudio.tbr,
-      })
-    }
-  } else if (muxed.length === 0 && videoOnly.length > 0) {
+  // Pair separated video-only streams strictly with matching-transport audio (`hls`+`hls` or `progressive`+`progressive`).
+  for (const fmt of videoOnly) {
+    const matchedAudio = fmt.kind === 'hls' ? bestHlsAudio : bestProgressiveAudio
+    if (!matchedAudio) continue
+    const id = qualityKey(fmt)
+    addCandidate({
+      id,
+      label: qualityLabel(fmt.height, fmt.fps, fmt.formatId),
+      primary: fmt,
+      audio: matchedAudio,
+      adaptive: true,
+      height: fmt.height,
+      fps: fmt.fps,
+      tbr: fmt.tbr + matchedAudio.tbr,
+    })
+  }
+
+  if (byKey.size === 0 && videoOnly.length > 0) {
     for (const fmt of videoOnly) {
       const id = qualityKey(fmt)
       addCandidate({
@@ -336,7 +368,7 @@ function buildCandidates(
 
   // Fallback for audio-only streams (e.g. radio / spaces) if no video stream exists.
   if (byKey.size === 0 && audioOnly.length > 0) {
-    const audio = bestAudio ?? audioOnly[0]!
+    const audio = bestHlsAudio ?? bestProgressiveAudio ?? audioOnly[0]!
     byKey.set('audio', {
       id: 'audio',
       label: '仅音频',
@@ -528,6 +560,9 @@ export async function resolveGenericYtDlpStream(
     }
     info = res.info as RawYtDlpInfo
   } catch (error) {
+    if (signal.aborted) {
+      return { ok: false, failure: { code: 'upstream-error', stage: 'resolve', reason: 'cancelled', message: '已取消取流' } }
+    }
     return classifyGenericError(error)
   }
 
@@ -572,23 +607,17 @@ export async function resolveGenericYtDlpStream(
   ]
 
   const mergedHeaders = chosen.primary.headers ?? chosen.audio?.headers
-  const isProgressiveAdaptive = Boolean(chosen.audio && chosen.primary.kind === 'progressive')
-  const videoContainer: 'webm' | 'mp4' = /\.webm(?:$|\?)/i.test(chosen.primary.url) ? 'webm' : 'mp4'
+  const inputContainer = inferInputContainer(chosen.primary, chosen.audio)
+  // NOTE: Never populate YouTube-specific `stream.adaptive` (`*.googlevideo.com`-only pipe puller).
+  // Separated generic video + audio streams use Main's general dual-input `url` + `audioUrl` pipeline
+  // where FFmpeg auto-probes container formats (WebM/MP4/M4A/Opus/HLS) cleanly without `-f mov`.
   const stream: PluginResolvedStream = {
     platform: GENERIC_YTDLP_PLATFORM_ID,
     url: chosen.primary.url,
     ...(chosen.audio ? { audioUrl: chosen.audio.url } : {}),
-    ...(isProgressiveAdaptive && chosen.audio
-      ? {
-          adaptive: {
-            videoUrl: chosen.primary.url,
-            audioUrl: chosen.audio.url,
-            videoContainer,
-            height: chosen.height || 720,
-          },
-        }
-      : {}),
     kind: chosen.primary.kind,
+    ...(chosen.primary.videoCodecTag ? { videoCodec: chosen.primary.videoCodecTag } : {}),
+    ...(inputContainer ? { inputContainer } : {}),
     label,
     ...(uploader ? { streamerName: uploader } : {}),
     channel,

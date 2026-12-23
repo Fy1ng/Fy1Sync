@@ -4,6 +4,7 @@ import { resolveBilibili, parseBilibiliRoom } from './bilibili'
 import { resolveDouyu, parseDouyuRoom } from './douyu'
 import { resolveDouyin } from './douyin'
 import { parseDouyinInput } from '../../src/core/douyinInput'
+import { normalizeHttpLikeUrl } from '../../src/core/mediaSources'
 import { isRtmpScheme, isRtmpUrl, parseRtmpUrl } from '../../src/core/rtmpUrl'
 import { resolveHuya, parseHuyaRoom } from './huya'
 import { resolveTwitch, parseTwitchChannel } from './twitch'
@@ -77,12 +78,14 @@ export async function resolveStream(
 
   if (platform && platform !== 'direct') {
     if (platformHost && (platformHost.isPluginOwned(platform) || !builtinEnabled)) {
-      const fallbackPlatform = !platformHost.isPluginOwned(platform) && !builtinEnabled && /^https?:\/\//i.test(input.trim())
+      const normalizedFallbackUrl = normalizeHttpLikeUrl(input)
+      const fallbackPlatform = !platformHost.isPluginOwned(platform) && !builtinEnabled && normalizedFallbackUrl
         ? platformHost.getFallbackPlatformId()
         : null
       const targetPlatform = fallbackPlatform ?? platform
+      const effectiveInput = fallbackPlatform && normalizedFallbackUrl ? normalizedFallbackUrl : input
       const delegated = await platformHost.resolveStream(targetPlatform, {
-        input,
+        input: effectiveInput,
         platform: targetPlatform,
         ...(deps.quality !== undefined ? { quality: deps.quality } : {}),
         ...(deps.preferAdaptive !== undefined ? { preferAdaptive: deps.preferAdaptive } : {}),

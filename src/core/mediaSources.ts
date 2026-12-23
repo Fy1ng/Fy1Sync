@@ -107,6 +107,43 @@ export function isExplicitDirectMediaInput(raw: string): boolean {
   }
 }
 
+/**
+ * Normalize an HTTP(S) URL or bare hostname/path (`kick.com/xqc`, `twitch.tv/shroud`) into a lossless `http(s)://` href.
+ * Returns null for empty strings, bare numeric IDs, relative paths, RTMP/non-HTTP schemes, or invalid URLs.
+ */
+export function normalizeHttpLikeUrl(raw: string): string | null {
+  const input = raw.trim()
+  if (!input || input.startsWith('/') || /^[1-9][0-9]{0,11}$/.test(input)) return null
+  if (/^(blob|data|file|javascript|rtmp|rtmps):/iu.test(input)) return null
+  const hasScheme = /^[a-z][a-z0-9+.-]*:\/\//iu.test(input)
+  if (!hasScheme && !input.includes('.')) return null
+  const candidate = hasScheme ? input : `https://${input}`
+  try {
+    const parsed = new URL(candidate)
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null
+    if (!normalizeDnsHostname(parsed.hostname)) return null
+    return parsed.href
+  } catch {
+    return null
+  }
+}
+
+export function findActiveFallbackPlatform<T extends DynamicPlatformMatchEntry>(
+  dynamicPlatforms?: readonly T[],
+): T | null {
+  if (!dynamicPlatforms || dynamicPlatforms.length === 0) return null
+  const candidates = dynamicPlatforms
+    .filter(entry => entry.isFallback === true
+      && Boolean(entry.id?.trim())
+      && !RESERVED_DYNAMIC_PLATFORM_IDS.has(entry.id.trim())
+      && entry.state !== 'failed'
+      && entry.state !== 'missing')
+    .sort((a, b) => a.id.localeCompare(b.id))
+  return candidates[0] ?? null
+}
+
+const BUILTIN_PLATFORM_IDS = new Set<string>(['youtube', 'twitch', 'douyu', 'bilibili', 'huya', 'douyin'])
+
 export function parseSourceInput(
   raw: string,
   dynamicPlatforms?: readonly DynamicPlatformMatchEntry[],
@@ -187,6 +224,15 @@ export function parseSourceInput(
   const normalizedHostname = normalizeDnsHostname(url.hostname)
   const rawHost = normalizedHostname ?? url.hostname.toLowerCase()
   const host = rawHost.replace(/^www\./u, '').replace(/^m\./u, '')
+  const path = url.pathname
+  const isExplicitDirectExt = HLS_PATTERN.test(path) || PROGRESSIVE_PATTERN.test(path) || DASH_PATTERN.test(path)
+
+  // Dedicated third-party plugins declaring an explicit domain (non-builtin ID, non-fallback)
+  // take precedence over built-in heuristics so custom domain plugins are never shadowed by pure-core fallback.
+  if (!isExplicitDirectExt && dynamicPlatforms && dynamicPlatforms.length > 0) {
+    const customDedicated = matchDedicatedDynamicPlatform(url, dynamicPlatforms, true)
+    if (customDedicated) return customDedicated
+  }
 
   if (normalizedHostname && (/(^|\.)douyin\.com$/.test(host) || /(^|\.)amemv\.com$/.test(host))) {
     return { ok: false, reason: 'unsupported-page', message: '请输入有效的抖音直播间地址或直播分享链接' }
@@ -249,7 +295,6 @@ export function parseSourceInput(
     }
   }
 
-  const path = url.pathname
   if (HLS_PATTERN.test(path)) {
     return directMedia(url, 'hls')
   }
@@ -265,20 +310,23 @@ export function parseSourceInput(
   }
 
   if (dynamicPlatforms && dynamicPlatforms.length > 0) {
-    const matched = matchDynamicPlatform(url, dynamicPlatforms)
+    const matched = matchDedicatedDynamicPlatform(url, dynamicPlatforms, false) ?? matchFallbackPlatform(url, dynamicPlatforms)
     if (matched) return matched
   }
 
   return directMedia(url, 'progressive')
 }
 
-function matchDynamicPlatform(
+function matchDedicatedDynamicPlatform(
   url: URL,
   dynamicPlatforms: readonly DynamicPlatformMatchEntry[],
+  nonBuiltinOnly: boolean,
 ): SourceClassification | null {
   for (const entry of dynamicPlatforms) {
     const id = entry.id?.trim()
     if (!id || RESERVED_DYNAMIC_PLATFORM_IDS.has(id) || entry.isFallback) continue
+    if (entry.state === 'missing' || entry.state === 'failed') continue
+    if (nonBuiltinOnly && BUILTIN_PLATFORM_IDS.has(id)) continue
     if (!matchesPlatformDomain(url.hostname, entry.domains)) continue
     const channel = firstPathSegment(url) ?? undefined
     const displayLabel = entry.label?.trim() || id
@@ -293,27 +341,26 @@ function matchDynamicPlatform(
       label: channel ? `${displayLabel} / ${channel}` : displayLabel,
     }
   }
-  const fallback = dynamicPlatforms
-    .filter(entry => entry.isFallback === true
-      && entry.id?.trim()
-      && !RESERVED_DYNAMIC_PLATFORM_IDS.has(entry.id.trim())
-      && entry.state !== 'failed'
-      && entry.state !== 'missing')
-    .sort((a, b) => a.id.localeCompare(b.id))[0]
-  if (fallback) {
-    const id = fallback.id.trim()
-    const displayLabel = fallback.label?.trim() || id
-    return {
-      ok: true,
-      platform: id,
-      kind: 'hls',
-      url: url.href,
-      needsResolve: true,
-      suggestProxy: true,
-      label: `${displayLabel} / ${url.hostname}`,
-    }
-  }
   return null
+}
+
+function matchFallbackPlatform(
+  url: URL,
+  dynamicPlatforms: readonly DynamicPlatformMatchEntry[],
+): SourceClassification | null {
+  const fallback = findActiveFallbackPlatform(dynamicPlatforms)
+  if (!fallback) return null
+  const id = fallback.id.trim()
+  const displayLabel = fallback.label?.trim() || id
+  return {
+    ok: true,
+    platform: id,
+    kind: 'hls',
+    url: url.href,
+    needsResolve: true,
+    suggestProxy: true,
+    label: `${displayLabel} / ${url.hostname}`,
+  }
 }
 
 function directMedia(url: URL, kind: MediaKind): SourceClassification {

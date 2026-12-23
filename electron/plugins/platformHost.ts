@@ -11,6 +11,7 @@ import type {
 } from '../../server/danmaku/types'
 import { ERROR_TEXT, FeatureApiError } from '../../server/featureApiError'
 import { parseDouyinInput } from '../../src/core/douyinInput'
+import { normalizeHttpLikeUrl } from '../../src/core/mediaSources'
 import { isRtmpScheme, isRtmpUrl } from '../../src/core/rtmpUrl'
 import type {
   PlatformKind,
@@ -1059,19 +1060,19 @@ export class PlatformHostRouter {
     }
 
     const fallbackId = this.getFallbackPlatformId()
-    const isHttpUrl = /^https?:\/\//i.test(trimmed)
+    const normalizedHttpUrl = normalizeHttpLikeUrl(trimmed)
 
     // Match known built-in platform URLs; in pure-core mode without a dedicated plugin,
-    // allow an enabled generic fallback plugin to handle HTTP(S) URLs anonymously.
+    // allow an enabled generic fallback plugin to handle HTTP(S) and bare-domain URLs anonymously.
     const builtin = detectBuiltinDomain(trimmed)
     if (builtin) {
       if (this.ownership.has(builtin) || this.builtinPlatformsEnabled) return builtin
-      if (fallbackId && isHttpUrl) return fallbackId
+      if (fallbackId && normalizedHttpUrl) return fallbackId
       return builtin
     }
 
-    if (isHttpUrl) {
-      return fallbackId ?? 'direct'
+    if (normalizedHttpUrl) {
+      return fallbackId ?? (/^https?:\/\//i.test(trimmed) ? 'direct' : null)
     }
     return null
   }
@@ -1198,7 +1199,7 @@ export class PlatformHostRouter {
     // Check known built-in platform URLs.
     const fallbackId = this.getFallbackPlatformId()
     const fallbackOwner = fallbackId ? this.ownership.get(fallbackId) : undefined
-    const isHttpUrl = /^https?:\/\//i.test(trimmed)
+    const normalizedHttpUrl = normalizeHttpLikeUrl(trimmed)
 
     const builtin = detectBuiltinDomain(trimmed)
     if (builtin) {
@@ -1211,11 +1212,12 @@ export class PlatformHostRouter {
           source: 'builtin',
         }
       }
-      if (fallbackOwner && isHttpUrl) {
+      if (fallbackOwner && normalizedHttpUrl) {
         return {
           matched: true,
           platform: fallbackOwner.platformId,
           label: fallbackOwner.descriptor?.label ?? fallbackOwner.manifestPlatform?.label ?? fallbackOwner.platformId,
+          canonicalUrl: normalizedHttpUrl,
           source: 'plugin',
         }
       }
@@ -1228,11 +1230,12 @@ export class PlatformHostRouter {
       }
     }
 
-    if (fallbackOwner && isHttpUrl) {
+    if (fallbackOwner && normalizedHttpUrl) {
       return {
         matched: true,
         platform: fallbackOwner.platformId,
         label: fallbackOwner.descriptor?.label ?? fallbackOwner.manifestPlatform?.label ?? fallbackOwner.platformId,
+        canonicalUrl: normalizedHttpUrl,
         source: 'plugin',
       }
     }

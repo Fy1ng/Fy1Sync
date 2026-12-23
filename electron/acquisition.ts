@@ -11,6 +11,7 @@ import type { ResolveFailure, VideoCodec, YouTubeLowBitrateCodec } from '../serv
 import { isYouTubeRefusal, YOUTUBE_REFUSALS, youtubeAdaptiveFormats, youtubeFormats, youtubeSeparatedHlsFormats } from '../server/platforms/youtube'
 import { isHuyaRestrictedQuality, normalizeHuyaEndpoint, orderHuyaFallbackQualities } from '../server/platforms/huya'
 import { hasExplicitDirectHeaders, type DirectStreamOptions } from '../src/core/directStream'
+import { normalizeHttpLikeUrl } from '../src/core/mediaSources'
 import { isRtmpScheme, parseRtmpUrl } from '../src/core/rtmpUrl'
 import { isValidBufferRetentionSeconds } from '../src/core/types'
 import { checkUrlSyntax, ProxyError, type Resolver } from '../server/safeFetch'
@@ -3260,15 +3261,17 @@ export class Acquisition implements AcquisitionService {
 
     let result: ResolveResult
     if (detected && detected !== 'direct' && (platformHost?.isPluginOwned(detected) || !builtinEnabled)) {
-      const fallbackPlatform = !platformHost?.isPluginOwned(detected) && !builtinEnabled && /^https?:\/\//i.test(input.trim())
+      const normalizedFallbackUrl = normalizeHttpLikeUrl(input)
+      const fallbackPlatform = !platformHost?.isPluginOwned(detected) && !builtinEnabled && normalizedFallbackUrl
         ? platformHost?.getFallbackPlatformId() ?? null
         : null
       const targetPlatform = fallbackPlatform ?? detected
+      const effectiveInput = fallbackPlatform && normalizedFallbackUrl ? normalizedFallbackUrl : input
       if (!platformHost) {
         result = pluginRequiredFailure(detected)
       } else {
         const delegated = await platformHost.resolveStream(targetPlatform, {
-          input,
+          input: effectiveInput,
           platform: targetPlatform,
           ...(quality !== undefined ? { quality } : {}),
           ...(preferAdaptive ? { preferAdaptive: true } : {}),

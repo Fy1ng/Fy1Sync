@@ -1,4 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
+import { buildFfmpegArgs } from '../../../../electron/bufferManager'
+import { resolveConfig, mediaRequestPolicy } from '../../../../server/config'
+import { checkUrlSyntax } from '../../../../server/safeFetch'
 import type { PluginToolsContext, PluginYtDlpRunRequest } from '../../../../packages/plugin-sdk'
 import {
   GENERIC_YTDLP_PLATFORM_ID,
@@ -98,7 +101,7 @@ describe('fy1.platform-ytdlp-generic streamResolver', () => {
     expect(excludedRes.ok && excludedRes.stream.url).toBe('https://edge.kick.example/720p.m3u8')
   })
 
-  it('pairs separated video-only and audio-only adaptive streams and supports single-format top-level url', async () => {
+  it('pairs separated video-only and audio-only streams via generic dual-input audioUrl compatible with BufferManager (never YouTube-only adaptive), covering extensionless WebM and single-format URLs', async () => {
     const separated = {
       id: 'v123',
       title: 'Separated Stream',
@@ -119,14 +122,75 @@ describe('fy1.platform-ytdlp-generic streamResolver', () => {
     if (!res.ok) return
     expect(res.stream.url).toBe('https://cdn.vimeo.example/v1080.mp4')
     expect(res.stream.audioUrl).toBe('https://cdn.vimeo.example/a.m4a')
+    expect(res.stream.adaptive).toBeUndefined()
     expect(res.stream.kind).toBe('progressive')
+    expect(res.stream.videoCodec).toBe('vp9')
+    expect(res.stream.inputContainer).toBe('fmp4')
     expect(res.stream.qualities?.[1]?.adaptive).toBe(true)
-    expect(res.stream.adaptive).toMatchObject({
-      videoUrl: 'https://cdn.vimeo.example/v1080.mp4',
-      audioUrl: 'https://cdn.vimeo.example/a.m4a',
-      videoContainer: 'mp4',
-      height: 1080,
-    })
+
+    // Verify compatibility with real Acquisition URL syntax validation + real BufferManager FFmpeg args.
+    const policy = mediaRequestPolicy(resolveConfig({}).proxy)
+    expect(checkUrlSyntax(res.stream.url, policy).ok).toBe(true)
+    expect(checkUrlSyntax(res.stream.audioUrl!, policy).ok).toBe(true)
+    const ffArgs = buildFfmpegArgs({
+      url: res.stream.url,
+      audioUrl: res.stream.audioUrl,
+      videoCodec: res.stream.videoCodec,
+      inputContainer: res.stream.inputContainer,
+    }, '/tmp/buf', 1)
+    expect(ffArgs).toContain(res.stream.url)
+    expect(ffArgs).toContain(res.stream.audioUrl)
+    expect(ffArgs).toContain('0:v:0')
+    expect(ffArgs).toContain('1:a:0')
+    expect(ffArgs).not.toContain('mov')
+    expect(ffArgs).not.toContain('aac_adtstoasc')
+
+    // Extensionless WebM video + Opus audio: must use dual-input auto-probe without forcing `-f mov`.
+    const webmSeparated = {
+      id: 'w456',
+      title: 'Extensionless WebM',
+      extractor_key: 'GenericSite',
+      formats: [
+        { format_id: 'v-webm', url: 'https://cdn.example.org/stream/video?id=1', protocol: 'https', ext: 'webm', height: 720, fps: 60, tbr: 2400, vcodec: 'vp9', acodec: 'none' },
+        { format_id: 'a-opus', url: 'https://cdn.example.org/stream/audio?id=2', protocol: 'https', ext: 'webm', tbr: 128, vcodec: 'none', acodec: 'opus' },
+      ],
+    }
+    const webmRes = await resolveGenericYtDlpStream(
+      { input: 'https://example.org/watch/456', platform: GENERIC_YTDLP_PLATFORM_ID },
+      makeTools(async () => webmSeparated).tools,
+      new AbortController().signal,
+    )
+    expect(webmRes.ok).toBe(true)
+    if (!webmRes.ok) return
+    expect(webmRes.stream.adaptive).toBeUndefined()
+    expect(webmRes.stream.audioUrl).toBe('https://cdn.example.org/stream/audio?id=2')
+    expect(webmRes.stream.inputContainer).toBe('fmp4')
+    const webmArgs = buildFfmpegArgs({
+      url: webmRes.stream.url,
+      audioUrl: webmRes.stream.audioUrl,
+      videoCodec: webmRes.stream.videoCodec,
+      inputContainer: webmRes.stream.inputContainer,
+    }, '/tmp/buf', 2)
+    expect(webmArgs).not.toContain('mov')
+    expect(webmArgs).not.toContain('aac_adtstoasc')
+
+    // NB1: Transport kinds must never cross-pair (HLS video-only must NOT pair with progressive audio-only).
+    const mixedTransport = {
+      id: 'mix-1',
+      formats: [
+        { format_id: 'v-hls', url: 'https://cdn.example.org/video.m3u8', protocol: 'm3u8_native', height: 1080, vcodec: 'avc1', acodec: 'none' },
+        { format_id: 'a-prog', url: 'https://cdn.example.org/audio.m4a', protocol: 'https', ext: 'm4a', vcodec: 'none', acodec: 'mp4a.40.2' },
+      ],
+    }
+    const mixedRes = await resolveGenericYtDlpStream(
+      { input: 'https://example.org/mixed', platform: GENERIC_YTDLP_PLATFORM_ID },
+      makeTools(async () => mixedTransport).tools,
+      new AbortController().signal,
+    )
+    expect(mixedRes.ok).toBe(true)
+    if (mixedRes.ok) {
+      expect(mixedRes.stream.audioUrl).toBeUndefined()
+    }
 
     const single = {
       id: 'single-1',
@@ -215,5 +279,21 @@ describe('fy1.platform-ytdlp-generic streamResolver', () => {
         expect(res.failure.reason).toBe(item.expectedReason)
       }
     }
+
+    // NB3: If AbortSignal fires while runYtDlp rejects with a generic error, classify as cancelled.
+    const abortController = new AbortController()
+    const abortTools: PluginToolsContext = {
+      runYtDlp: vi.fn(async () => {
+        abortController.abort()
+        throw new Error('generic rejection after abort')
+      }),
+    }
+    const abortedRes = await resolveGenericYtDlpStream(
+      { input: 'https://kick.com/xqc', platform: GENERIC_YTDLP_PLATFORM_ID },
+      abortTools,
+      abortController.signal,
+    )
+    expect(abortedRes.ok).toBe(false)
+    if (!abortedRes.ok) expect(abortedRes.failure.reason).toBe('cancelled')
   })
 })

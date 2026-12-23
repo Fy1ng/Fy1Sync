@@ -1303,6 +1303,15 @@ describe('the add form', () => {
     expect(openInputFor('虎牙 kpl', 'douyu')).toEqual({ input: 'kpl', platform: 'huya' })
     expect(openInputFor('https://m.huya.com/lpl', 'douyu')).toEqual({ input: 'https://m.huya.com/lpl' })
     expect(openInputFor(' https://www.youtube.com/watch?v=x ', 'douyu')).toEqual({ input: 'https://www.youtube.com/watch?v=x' })
+    expect(openInputFor('kick.com/xqc', 'douyu')).toEqual(openInputFor('https://kick.com/xqc', 'douyu'))
+    expect(openInputFor('twitch.tv/shroud', 'douyu')).toEqual(openInputFor('https://twitch.tv/shroud', 'douyu'))
+    expect(openInputFor('youtube.com/watch?v=x', 'douyu')).toEqual(openInputFor('https://youtube.com/watch?v=x', 'douyu'))
+    expect(openInputFor('http://cdn.example.com/live', 'douyu', { headers: { Referer: 'https://cdn.example.com/' } }))
+      .toEqual({
+        input: 'http://cdn.example.com/live',
+        platform: 'direct',
+        direct: { headers: { Referer: 'https://cdn.example.com/' } },
+      })
   })
 })
 

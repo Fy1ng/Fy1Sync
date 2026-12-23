@@ -6,7 +6,9 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { build as viteBuild } from 'vite'
+import { buildFfmpegArgs } from '../../../../electron/bufferManager'
 import { resolveConfig } from '../../../../server/config'
+import { StreamFailureError } from '../../../../server/networkFailure'
 import { resolveStream } from '../../../../server/platforms'
 import { PluginAuthBridge } from '../../../../electron/plugins/authBridge'
 import { PluginNetworkBridge } from '../../../../electron/plugins/networkBridge'
@@ -118,7 +120,20 @@ describe('fy1.platform-ytdlp-generic real-worker pure-core & priority integratio
       offlineYtDlpHandler: async (input) => {
         ytdlpCalls.push(input)
         if (!classifyYtDlpGenericTarget(input.url)) {
-          throw Object.assign(new Error('目标地址不允许通过通用匿名模式提取'), { code: 'host-not-allowed' })
+          // Throw real StreamFailureError (no top-level `.code`) to verify PluginManager preserves `failure.code`!
+          throw new StreamFailureError({ stage: 'resolve', code: 'host-not-allowed', message: '目标地址不允许通过通用匿名模式提取' })
+        }
+        if (input.url.includes('vimeo.com')) {
+          return {
+            id: 'vimeo-777',
+            title: 'Separated Vimeo',
+            uploader: 'VimeoHost',
+            extractor_key: 'Vimeo',
+            formats: [
+              { format_id: 'v-1080', url: 'https://cdn.vimeo.example/video.mp4', protocol: 'https', ext: 'mp4', height: 1080, fps: 30, tbr: 4200, vcodec: 'vp9', acodec: 'none' },
+              { format_id: 'a-aac', url: 'https://cdn.vimeo.example/audio.m4a', protocol: 'https', ext: 'm4a', tbr: 128, vcodec: 'none', acodec: 'mp4a.40.2' },
+            ],
+          }
         }
         return {
           id: input.url.includes('twitch.tv') ? 'shroud-live' : 'xqc-kick',
@@ -252,9 +267,11 @@ describe('fy1.platform-ytdlp-generic real-worker pure-core & priority integratio
         adaptive: false,
       })
 
-      // 2c. Unowned mainstream URL (`twitch.tv`) falls back anonymously in pure-core mode.
+      // 2c. Unowned mainstream URLs (both HTTPS and bare domain) + lossless multi-segment VOD URLs fall back cleanly.
       expect(platformHost.detectPlatform('https://www.twitch.tv/shroud')).toBe('ytdlp-generic')
-      const twitchFallback = await resolveStream('https://www.twitch.tv/shroud', resolverDeps, undefined, {
+      expect(platformHost.detectPlatform('twitch.tv/shroud')).toBe('ytdlp-generic')
+      expect(platformHost.detectPlatform('kick.com/xqc')).toBe('ytdlp-generic')
+      const twitchFallback = await resolveStream('twitch.tv/shroud', resolverDeps, undefined, {
         platformHost,
         builtinPlatformsEnabled: false,
       })
@@ -262,8 +279,34 @@ describe('fy1.platform-ytdlp-generic real-worker pure-core & priority integratio
       if (!twitchFallback.ok) return
       expect(twitchFallback.stream.platform).toBe('ytdlp-generic')
       expect(twitchFallback.stream.url).toBe('https://fallback-edge.example/twitch-1080p.m3u8')
+      expect(ytdlpCalls.at(-1)?.url).toBe('https://twitch.tv/shroud')
 
-      // 2d. Private/SSRF address is blocked with `host-not-allowed`.
+      const twitchVodFallback = await resolveStream('https://www.twitch.tv/videos/123456?t=42s', resolverDeps, undefined, {
+        platformHost,
+        builtinPlatformsEnabled: false,
+      })
+      expect(twitchVodFallback.ok).toBe(true)
+      expect(ytdlpCalls.at(-1)?.url).toBe('https://www.twitch.tv/videos/123456?t=42s')
+
+      // 2d. Separated progressive Vimeo stream produces BufferManager-compatible dual-input (`audioUrl`, NO YouTube-only `adaptive`).
+      const vimeoRes = await resolveStream('https://vimeo.com/777', resolverDeps, undefined, {
+        platformHost,
+        builtinPlatformsEnabled: false,
+      })
+      expect(vimeoRes.ok).toBe(true)
+      if (!vimeoRes.ok) return
+      expect(vimeoRes.stream.adaptive).toBeUndefined()
+      expect(vimeoRes.stream.audioUrl).toBe('https://cdn.vimeo.example/audio.m4a')
+      const vimeoFfmpeg = buildFfmpegArgs({
+        url: vimeoRes.stream.url,
+        audioUrl: vimeoRes.stream.audioUrl,
+        videoCodec: vimeoRes.stream.videoCodec,
+        inputContainer: vimeoRes.stream.inputContainer,
+      }, '/tmp/buf', 1)
+      expect(vimeoFfmpeg).toContain('https://cdn.vimeo.example/video.mp4')
+      expect(vimeoFfmpeg).toContain('https://cdn.vimeo.example/audio.m4a')
+
+      // 2e. Private/SSRF address throws real StreamFailureError -> PluginManager preserves `host-not-allowed` across IPC!
       const ssrfRes = await resolveStream('http://127.0.0.1:8080/internal', resolverDeps, undefined, {
         platformHost,
         builtinPlatformsEnabled: false,

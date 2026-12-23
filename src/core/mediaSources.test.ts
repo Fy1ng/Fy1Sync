@@ -315,5 +315,16 @@ describe('dynamic plugin platform matching', () => {
       { id: 'ytdlp-generic', label: '通用取流', isFallback: true, state: 'failed' },
     ]
     expect(parseSourceInput('https://kick.com/xqc', failedFallback)).toMatchObject({ ok: true, platform: 'direct' })
+
+    // B4: Dedicated non-builtin plugin claiming a mainstream domain (e.g. twitch.tv) wins over built-ins & fallback regardless of order.
+    const customTwitchFirst: readonly DynamicPlatformMatchEntry[] = [
+      { id: 'custom-twitch', label: 'MyTwitch', domains: ['twitch.tv', '*.twitch.tv'], state: 'ready' },
+      { id: 'ytdlp-generic', label: '通用取流', isFallback: true, state: 'ready' },
+    ]
+    const fallbackFirst: readonly DynamicPlatformMatchEntry[] = [...customTwitchFirst].reverse()
+    expect(parseSourceInput('https://www.twitch.tv/shroud', customTwitchFirst)).toMatchObject({ ok: true, platform: 'custom-twitch' })
+    expect(parseSourceInput('https://www.twitch.tv/shroud', fallbackFirst)).toMatchObject({ ok: true, platform: 'custom-twitch' })
+    expect(parseSourceInput('twitch.tv/shroud', fallbackFirst)).toMatchObject({ ok: true, platform: 'custom-twitch', url: 'https://twitch.tv/shroud' })
+    expect(parseSourceInput('kick.com/xqc', fallbackFirst)).toMatchObject({ ok: true, platform: 'ytdlp-generic', url: 'https://kick.com/xqc' })
   })
 })

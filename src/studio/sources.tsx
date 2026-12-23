@@ -12,7 +12,16 @@ import { useRemembered } from '../app/remembered'
 import { useSession, useSessionSnapshot } from '../app/SessionContext'
 import { youtubeResolveQuality } from '../app/settings'
 import { hasDirectOptions, hasExplicitDirectHeaders, validateDirectOptions, type DirectStreamOptions } from '../core/directStream'
-import { getPlatformLabel, isExplicitDirectMediaInput, parseSourceInput, PLATFORM_LABEL, toDescriptor, type SourceClassification } from '../core/mediaSources'
+import {
+  findActiveFallbackPlatform,
+  getPlatformLabel,
+  isExplicitDirectMediaInput,
+  normalizeHttpLikeUrl,
+  parseSourceInput,
+  PLATFORM_LABEL,
+  toDescriptor,
+  type SourceClassification,
+} from '../core/mediaSources'
 import { getDynamicPlatformLabels, pluginHost, usePluginHost, type PluginHostViewSnapshot } from '../plugins/pluginHost'
 import { parseDouyinInput } from '../core/douyinInput'
 import { isRtmpScheme } from '../core/rtmpUrl'
@@ -142,15 +151,6 @@ export const SOURCE_KINDS = '未添加'
 
 const CORE_NON_PLUGIN_PLATFORMS = new Set<string>(['direct', 'file', 'test'])
 
-export function findActiveFallbackPlatform(
-  platforms: readonly PluginHostViewSnapshot['platforms'][number][],
-): PluginHostViewSnapshot['platforms'][number] | null {
-  const candidates = platforms
-    .filter(item => item.isFallback === true && (item.state === 'ready' || item.state === 'activating'))
-    .sort((a, b) => a.id.localeCompare(b.id))
-  return candidates[0] ?? null
-}
-
 export function isPlatformMissingPlugin(
   platform: PlatformId,
   pluginSnapshot: Pick<PluginHostViewSnapshot, 'platforms' | 'builtinPlatformsEnabled'>,
@@ -162,6 +162,73 @@ export function isPlatformMissingPlugin(
     if (entry.state === 'ready' || entry.state === 'activating') return false
   }
   return pluginSnapshot.builtinPlatformsEnabled === false
+}
+
+export type ResolvedUiSourceInput =
+  | {
+      readonly ok: false
+      readonly message: string
+      readonly reason: 'empty' | 'not-a-url' | 'unsupported-scheme' | 'unsupported-page'
+    }
+  | {
+      readonly ok: true
+      readonly parsed: SourceClassification
+      readonly direct: DirectStreamOptions | undefined
+      readonly missingPlugin: boolean
+    }
+
+/**
+ * Shared input classification across Player (`sources.tsx`), StartWindow, and ExtraStreams:
+ * 1. Explicit custom direct headers keep non-platform URLs on `'direct'` so headers are never dropped.
+ * 2. Dedicated plugin domains win over built-ins and generic fallback plugins.
+ * 3. In pure-core mode, unowned built-in HTTP(S)/bare-domain URLs fall back cleanly to an active
+ *    fallback plugin using the lossless normalized original URL (e.g. preserving `/videos/123456`).
+ */
+export function resolveUiSourceInput(
+  input: string,
+  platform: RoomPlatform | undefined,
+  validatedDirect: DirectStreamOptions | undefined,
+  pluginSnapshot: Pick<PluginHostViewSnapshot, 'platforms' | 'builtinPlatformsEnabled'>,
+): ResolvedUiSourceInput {
+  const typed = parseRoomInput(input)
+  const roomPlatform = typed?.platform ?? platform
+  const roomInput = typed && roomPlatform === 'douyin' ? `https://live.douyin.com/${typed.room}`
+    : typed && roomPlatform === 'huya' ? `https://www.huya.com/${typed.room}` : typed ? typed.room : input
+  const explicitDirectHeaders = hasExplicitDirectHeaders(validatedDirect)
+  const platformsForParse = explicitDirectHeaders
+    ? pluginSnapshot.platforms.filter(item => !item.isFallback)
+    : pluginSnapshot.platforms
+  const rawParsed = parseSourceInput(roomInput, platformsForParse)
+  if (!rawParsed.ok) {
+    return { ok: false, message: rawParsed.message, reason: rawParsed.reason }
+  }
+  let parsed: SourceClassification = typed && roomPlatform === 'bilibili'
+    ? { ...rawParsed, platform: 'bilibili', label: `${PLATFORM_LABEL.bilibili} ${typed.room}` }
+    : rawParsed
+
+  let missingPlugin = isPlatformMissingPlugin(parsed.platform, pluginSnapshot)
+  if (missingPlugin && !explicitDirectHeaders) {
+    const fallback = findActiveFallbackPlatform(pluginSnapshot.platforms)
+    const losslessUrl = normalizeHttpLikeUrl(roomInput)
+    if (fallback && losslessUrl) {
+      let hostLabel = fallback.label?.trim() || fallback.id
+      try {
+        hostLabel = `${hostLabel} / ${new URL(losslessUrl).hostname}`
+      } catch { /* Keep fallback label. */ }
+      parsed = {
+        ...parsed,
+        platform: fallback.id,
+        url: losslessUrl,
+        needsResolve: true,
+        suggestProxy: true,
+        label: hostLabel,
+      }
+      missingPlugin = false
+    }
+  }
+
+  const direct = parsed.platform === 'direct' && hasDirectOptions(validatedDirect) ? validatedDirect : undefined
+  return { ok: true, parsed, direct, missingPlugin }
 }
 
 export function buildPluginRequiredProblem(
@@ -546,27 +613,14 @@ export function SourceLoaderProvider({ children, onOpenSettings, onSourceAttachi
       patch(role, { problem: { message: '直链名称或请求头格式无效，请检查后重试', code: 'invalid-arguments' }, login: null })
       return false
     }
-    const typed = parseRoomInput(input)
-    const roomPlatform = typed?.platform ?? platform
-    const roomInput = typed && roomPlatform === 'douyin' ? `https://live.douyin.com/${typed.room}`
-      : typed && roomPlatform === 'huya' ? `https://www.huya.com/${typed.room}` : typed ? typed.room : input
     let pluginSnapshot = pluginHost.getSnapshot()
-    const explicitDirectHeaders = hasExplicitDirectHeaders(validatedDirect)
-    const platformsForParse = (snap: PluginHostViewSnapshot) => (
-      explicitDirectHeaders ? snap.platforms.filter(item => !item.isFallback) : snap.platforms
-    )
-    const initialParsed = parseSourceInput(roomInput, platformsForParse(pluginSnapshot))
-    if (!initialParsed.ok) {
-      patch(role, { problem: { message: initialParsed.message, reason: initialParsed.reason, ok: false }, login: null })
+    let resolved = resolveUiSourceInput(input, platform, validatedDirect, pluginSnapshot)
+    if (!resolved.ok) {
+      patch(role, { problem: { message: resolved.message, reason: resolved.reason, ok: false }, login: null })
       return false
     }
-    const applyBilibiliRoomOverride = (candidate: SourceClassification): SourceClassification => (
-      typed && roomPlatform === 'bilibili'
-        ? { ...candidate, platform: 'bilibili', label: `${PLATFORM_LABEL.bilibili} ${typed.room}` }
-        : candidate
-    )
-    let parsed: SourceClassification = applyBilibiliRoomOverride(initialParsed)
-    let direct = parsed.platform === 'direct' ? validatedDirect : undefined
+    let parsed: SourceClassification = resolved.parsed
+    let direct = resolved.direct
     asked.current[role] = { input, platform, ...(direct ? { direct } : {}) }
     if (!parsed.needsResolve) {
       const base = toDescriptor(parsed)
@@ -581,34 +635,28 @@ export function SourceLoaderProvider({ children, onOpenSettings, onSourceAttachi
     try {
       // On cold start, wait briefly for the initial plugin/platform catalog before classifying
       // dynamic platforms or checking pure-core missing-plugin status.
-      const skipCatalogWait = parsed.platform === 'direct' && isExplicitDirectMediaInput(roomInput)
+      const skipCatalogWait = parsed.platform === 'direct' && isExplicitDirectMediaInput(input)
       if (!skipCatalogWait && pluginHost.hasPendingInit()) {
         pluginSnapshot = await pluginHost.whenReady()
         if (generation !== session.sourceRevision(role) || loads.current[role] !== request) return false
-        const reparsed = parseSourceInput(roomInput, platformsForParse(pluginSnapshot))
-        if (!reparsed.ok) {
-          patch(role, { problem: { message: reparsed.message, reason: reparsed.reason, ok: false }, login: null })
+        resolved = resolveUiSourceInput(input, platform, validatedDirect, pluginSnapshot)
+        if (!resolved.ok) {
+          patch(role, { problem: { message: resolved.message, reason: resolved.reason, ok: false }, login: null })
           return false
         }
-        parsed = applyBilibiliRoomOverride(reparsed)
-        direct = parsed.platform === 'direct' ? validatedDirect : undefined
+        parsed = resolved.parsed
+        direct = resolved.direct
         asked.current[role] = { input, platform, ...(direct ? { direct } : {}) }
         platformOf = parsed.platform
       }
       // Pure-core / missing-plugin check must precede YouTube pre-login, tool checks, and resolution.
-      if (isPlatformMissingPlugin(platformOf, pluginSnapshot)) {
-        const fallback = explicitDirectHeaders ? null : findActiveFallbackPlatform(pluginSnapshot.platforms)
-        if (fallback && /^https?:\/\//iu.test(parsed.url)) {
-          parsed = { ...parsed, platform: fallback.id }
-          platformOf = fallback.id
-        } else {
-          patch(role, {
-            problem: buildPluginRequiredProblem(platformOf, pluginSnapshot),
-            login: null,
-            signedIn: false,
-          })
-          return false
-        }
+      if (resolved.missingPlugin) {
+        patch(role, {
+          problem: buildPluginRequiredProblem(platformOf, pluginSnapshot),
+          login: null,
+          signedIn: false,
+        })
+        return false
       }
       // Most YouTube live streams reject anonymous sessions with misleading bot-check / network errors.
       // Check YouTube login status first so signed-out viewers are prompted to sign in immediately.
