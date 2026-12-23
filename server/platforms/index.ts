@@ -73,6 +73,9 @@ export async function resolveStream(
   hostOptions?: ResolveStreamHostOptions,
 ): Promise<ResolveResult> {
   const platformHost = hostOptions?.platformHost
+  if (platformHost) {
+    await platformHost.whenCatalogPrepared?.(hostOptions?.signal)
+  }
   const platform = detectPlatform(input, explicit, platformHost)
   const builtinEnabled = hostOptions?.builtinPlatformsEnabled ?? platformHost?.builtinPlatformsEnabled ?? true
 

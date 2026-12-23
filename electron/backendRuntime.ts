@@ -148,6 +148,7 @@ export function createBackendRuntime(options: BackendRuntimeOptions) {
   const openSavedRoomPanels = new Set<number>()
   const savedRoomsMonitor = new SavedRoomsMonitor({ store: savedRooms,
     collect: options.roomMetadataCollector ?? createRoomMetadataCollector({ ...options, resolveRoom: options.resolveRoom, platformHost: options.platformHost }), enabled: options.roomMetadataEnabled,
+    ...(options.platformHost ? { waitReady: (signal: AbortSignal) => options.platformHost!.whenCatalogPrepared(signal) } : {}),
     live: event => {
       api.publish({ topic: 'saved-room-live', data: event })
       if (savedRoomSystemNotice === true) {
@@ -646,7 +647,7 @@ export function createBackendRuntime(options: BackendRuntimeOptions) {
   }))
   if (options.platformHost) {
     releases.push(options.platformHost.onPlatformOwnerChanged(event => {
-      if (event.state === 'ready') {
+      if (event.state === 'ready' || (event.state === 'dormant' && options.platformHost!.isCatalogPrepared())) {
         savedRoomsMonitor.resumePlatform(event.platformId)
       }
     }))

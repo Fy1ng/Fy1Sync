@@ -17,7 +17,7 @@ export interface PluginHandlersDeps {
   getPendingPluginInstall?: (senderId?: number) => PluginPackagePreview | null
   confirmPendingPluginInstall?: (requestId: string, senderId?: number) => Promise<PluginInstallActionResult>
   dismissPendingPluginInstall?: (requestId: string, senderId?: number) => { cleared: boolean }
-  getPlatformCatalog?: () => readonly PluginPlatformCatalogEntry[]
+  getPlatformCatalog?: () => readonly PluginPlatformCatalogEntry[] | Promise<readonly PluginPlatformCatalogEntry[]>
   classifyMediaInput?: (input: string) => Promise<PluginInputClassification> | PluginInputClassification
 }
 
@@ -45,8 +45,9 @@ function readOptionalObject(raw: unknown): Record<string, unknown> {
 
 export function createPluginHandlers(deps: PluginHandlersDeps): FeatureHandlers {
   return {
-    getPluginsState: (args) => {
+    getPluginsState: async (args) => {
       if (args !== undefined) throw new FeatureApiError('invalid-arguments')
+      await deps.manager.whenStaticCatalogPrepared()
       return deps.manager.snapshot()
     },
     installPluginPackage: async (args, context) => {
@@ -190,9 +191,10 @@ export function createPluginHandlers(deps: PluginHandlersDeps): FeatureHandlers 
       }
       return res.value
     },
-    getPlatformCatalog: (args) => {
+    getPlatformCatalog: async (args) => {
       if (args !== undefined) throw new FeatureApiError('invalid-arguments')
-      return deps.getPlatformCatalog?.() ?? deps.manager.snapshot().platforms ?? []
+      await deps.manager.whenStaticCatalogPrepared()
+      return deps.getPlatformCatalog ? await deps.getPlatformCatalog() : (deps.manager.snapshot().platforms ?? [])
     },
     classifyMediaInput: async (args) => {
       const obj = readOptionalObject(args)

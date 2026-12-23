@@ -92,7 +92,7 @@ export interface PluginSummary {
   readonly updatedAt: number
 }
 
-export type PluginPlatformOwnerState = 'activating' | 'ready' | 'failed' | 'missing'
+export type PluginPlatformOwnerState = 'dormant' | 'activating' | 'ready' | 'failed' | 'missing'
 
 export interface PluginPlatformCatalogEntry {
   readonly id: string

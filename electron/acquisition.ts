@@ -306,6 +306,10 @@ export class Acquisition implements AcquisitionService {
       return { ok: true, stream: structuredClone(stream) }
     }
     if (!this.deps.proxy.enabled) return refusal('远程媒体读取已关闭')
+    if (this.deps.platformHost) {
+      await this.deps.platformHost.whenCatalogPrepared?.()
+      if (generation !== this.latestGenerations.get(role) || this.disposed) return cancelled()
+    }
     const detected = this.detectInputPlatform(input, platform)
     if (detected !== 'youtube') this.youtubeCache.delete(role)
     const previousSlot = this.activeSlots.get(role)

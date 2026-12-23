@@ -175,6 +175,10 @@ export class FollowingService {
       return structuredClone(this.options.offlineFixture.listSources())
     }
     const platformHost = this.options.platformHost
+    if (platformHost) {
+      await platformHost.whenCatalogPrepared?.(this.lifetime.signal)
+      if (this.disposed) throw new FeatureApiError('service-closed')
+    }
     const builtinEnabled = this.options.builtinPlatformsEnabled ?? platformHost?.builtinPlatformsEnabled ?? true
     const targetPlatforms: string[] = platformHost
       ? platformHost.listFollowingPlatforms()
@@ -251,6 +255,10 @@ export class FollowingService {
 
   async read(rawRequest: FollowingReadRequest, senderId = 0): Promise<FollowingListResult> {
     if (this.disposed) throw new FeatureApiError('service-closed')
+    if (this.options.platformHost) {
+      await this.options.platformHost.whenCatalogPrepared?.(this.lifetime.signal)
+      if (this.disposed) throw new FeatureApiError('service-closed')
+    }
     const rawPlatform = (rawRequest as { platform?: unknown } | null)?.platform
     const isPluginFollowing = typeof rawPlatform === 'string' && Boolean(this.options.platformHost?.hasPlatform(rawPlatform))
     if (!rawRequest || typeof rawRequest !== 'object' || (!isFollowingPlatform(rawPlatform) && !isPluginFollowing)) {

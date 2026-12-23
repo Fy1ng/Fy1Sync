@@ -31,6 +31,7 @@ export class SavedRoomsMonitor {
     changed: (rooms: SavedRoom[]) => void
     live?: (event: SavedRoomLiveEvent) => void
     noticesEnabled?: () => boolean
+    waitReady?: (signal: AbortSignal) => Promise<void>
     now?: () => number
     enabled?: boolean
     intervalMs?: number
@@ -43,7 +44,15 @@ export class SavedRoomsMonitor {
     }
   }
 
-  start(): void { this.schedule(1_000) }
+  start(): void {
+    if (this.options.waitReady) {
+      void this.options.waitReady(this.lifetime.signal).then(() => {
+        if (!this.lifetime.signal.aborted) this.schedule(1_000)
+      }, () => {})
+      return
+    }
+    this.schedule(1_000)
+  }
 
   setPanelOpen(open: boolean): void {
     if (this.panelOpen === open) return
@@ -72,6 +81,10 @@ export class SavedRoomsMonitor {
 
   async refresh(args?: { id?: string }, automatic = false): Promise<SavedRoom[]> {
     if (this.lifetime.signal.aborted) return this.options.store.list()
+    if (this.options.waitReady) {
+      await this.options.waitReady(this.lifetime.signal)
+      if (this.lifetime.signal.aborted) return this.options.store.list()
+    }
     const currentRooms = this.options.store.peek()
     const matching = args?.id === undefined ? currentRooms : currentRooms.filter(room => room.id === args.id)
     if (args?.id && !matching.length) throw new SavedRoomsError('invalid-arguments')

@@ -76,11 +76,18 @@ export class DanmakuRelay {
 
   constructor(private readonly deps: DanmakuRelayDeps = {}) {
     if (deps.platformHost) {
-      this.releaseOwnerWatcher = deps.platformHost.onPlatformOwnerChanged(({ platformId }) => {
+      this.releaseOwnerWatcher = deps.platformHost.onPlatformOwnerChanged(({ platformId, pluginId, reason }) => {
         const nextSig = this.ownerSignature(platformId)
         for (const room of [...this.rooms.values()]) {
           if (room.identity.platform !== platformId) continue
           if (room.ownerSignature === nextSig) continue
+          if (reason === 'boot-activating' && pluginId && room.ownerSignature === `plugin:${pluginId}:0`) {
+            // Same plugin transitioning from reserved generation 0 (dormant/boot) -> active generation N:
+            // the existing PluginDanmakuClient is already awaiting `whenPlatformReady`, so adopt the
+            // new generation signature without closing & double-opening the session.
+            room.ownerSignature = nextSig
+            continue
+          }
           this.rebuildRoomClient(room, nextSig)
         }
       })

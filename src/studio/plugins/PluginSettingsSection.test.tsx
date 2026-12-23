@@ -537,4 +537,71 @@ describe('PluginSettingsSection logs', () => {
     })
     expect(screen.getByText('已解除恢复锁定，所有预装插件均已就绪')).toBeInTheDocument()
   })
+
+  it('displays 待命（按需启动） badge for dormant platform plugins and idle host banner without marking platform failed', () => {
+    const session = new Session({ createSampler: () => null })
+    sessions.push(session)
+
+    act(() => {
+      pluginHost.applyRuntimeSnapshot({
+        safeMode: false,
+        hostState: 'idle',
+        crashCount: 0,
+        builtinPlatformsEnabled: false,
+        platforms: [
+          {
+            id: 'bilibili',
+            label: '哔哩哔哩',
+            ownerPluginId: 'fy1.platform-bilibili',
+            ownerGeneration: 0,
+            source: 'plugin',
+            state: 'dormant',
+            domains: ['live.bilibili.com'],
+            mediaHosts: ['*.hdslb.com'],
+            capabilities: ['stream', 'danmaku'],
+          },
+        ],
+        plugins: [
+          {
+            id: 'fy1.platform-bilibili',
+            name: '哔哩哔哩平台插件',
+            version: '1.0.0',
+            source: 'installed',
+            origin: 'bundled',
+            sourcePath: '/plugins/bili',
+            enabled: true,
+            status: 'enabled',
+            generation: 1,
+            hasBackend: true,
+            hasFrontend: false,
+            styles: [],
+            hostState: 'idle',
+            crashCount: 0,
+            platforms: [
+              {
+                id: 'bilibili',
+                label: '哔哩哔哩',
+                domains: ['live.bilibili.com'],
+                capabilities: ['stream', 'danmaku'],
+              },
+            ],
+            installedAt: 1,
+            updatedAt: 1,
+          },
+        ],
+      })
+    })
+
+    render(
+      <SessionProvider session={session}>
+        <PluginSettingsSection />
+      </SessionProvider>,
+    )
+
+    expect(screen.getByText('宿主状态：待命（按需启动）')).toBeInTheDocument()
+    expect(screen.getByText('待命（按需启动）')).toBeInTheDocument()
+    const platformBadge = screen.getByText('平台：哔哩哔哩')
+    expect(platformBadge).not.toHaveClass('is-failed')
+    expect(screen.queryByRole('alert')).toBeNull()
+  })
 })

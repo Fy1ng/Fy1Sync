@@ -1144,10 +1144,18 @@ async function start(): Promise<void> {
     authBridge: pluginAuthBridge,
     network: platform => network.context(platform),
   })
+  const bundledPluginsDir = resolveBundledPluginsDir({
+    env: process.env,
+    isPackaged: app.isPackaged,
+    mainDir: __dirname,
+    e2e,
+    offlineE2e,
+  })
   const platformHost = new PlatformHostRouter({
     builtinPlatformsEnabled,
     networkBridge: pluginNetworkBridge,
     toolsBridge: pluginToolsBridge,
+    deferCatalogReady: !initialPluginSafeMode && Boolean(bundledPluginsDir),
   })
   platformHostRef = platformHost
   const bufferDiagnostics: unknown[] = []
@@ -1897,13 +1905,6 @@ async function start(): Promise<void> {
   })
   pluginNetworkBridge.setDouyuBridge(douyuPluginBridge)
   pluginSocketBridge.setDouyuBridge(douyuPluginBridge)
-  const bundledPluginsDir = resolveBundledPluginsDir({
-    env: process.env,
-    isPackaged: app.isPackaged,
-    mainDir: __dirname,
-    e2e,
-    offlineE2e,
-  })
   pluginManager = new PluginManager({
     userDataDir,
     workerEntryPath: join(__dirname, 'plugin-worker.cjs'),
@@ -2095,6 +2096,9 @@ async function start(): Promise<void> {
     getPlatformCatalog: () => platformHost.getPlatformCatalog(),
     classifyMediaInput: input => platformHost.classifyMediaInput(input),
   }))
+  // Wait for bundled static manifest catalog seeding (0 lazy workers forked) BEFORE releasing
+  // SavedRoomsMonitor, window restore, or IPC callers, then start eager plugins in background.
+  await pluginManager.prepareStaticCatalog()
   void pluginManager.start()
   promoteNextQueuedPluginFile()
   const service = createDesktopService({
