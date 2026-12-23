@@ -45,6 +45,7 @@ function fixture(overrides: Partial<Dependencies> = {}, ready = true, readySecon
     buffer, runYtDlp, mediaInput,
     logins: { cookieHeader: vi.fn(async () => ''), login: vi.fn(), logout: vi.fn(), loginStatus: vi.fn() },
     proxy: { ...resolveConfig({}).proxy, hosts: ['*'] }, dns: async () => ['8.8.8.8'],
+    builtinPlatformsEnabled: true,
     ...overrides,
   })
   instances.push(acquisition)

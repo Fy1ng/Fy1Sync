@@ -45,6 +45,7 @@ function renderStudio(session: Session): ReturnType<typeof render> {
 const flush = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0))
 
 beforeEach(() => {
+  pluginHost.applyRuntimeSnapshot({ safeMode: false, hostState: 'idle', crashCount: 0, plugins: [], platforms: [], builtinPlatformsEnabled: true })
   giftSessionStore.resetForTest()
   embeddedLoginListeners.clear()
   featureListeners.clear()
@@ -75,6 +76,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup()
+  pluginHost.resetForTest()
   giftSessionStore.resetForTest()
   while (sessions.length > 0) sessions.pop()?.dispose()
   vi.unstubAllGlobals()

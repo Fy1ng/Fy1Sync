@@ -211,7 +211,7 @@ export class DouyuPluginBridge {
         { code: 'reentrant-platform-call' },
       )
     }
-    const builtinEnabled = this.deps.builtinPlatformsEnabled ?? platformHost?.builtinPlatformsEnabled ?? true
+    const builtinEnabled = this.deps.builtinPlatformsEnabled ?? platformHost?.builtinPlatformsEnabled ?? false
     if (platformHost && (platformHost.isPluginOwned('douyu') || !builtinEnabled)) {
       const delegated = await platformHost.resolveRoom('douyu', input, undefined, { requireExplicitMethod: true })
       if (delegated.handled) {

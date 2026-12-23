@@ -96,7 +96,7 @@ import { PluginSocketBridge, type PluginOfflineSocketHandler } from './plugins/s
 import { PluginToolsBridge, type PluginOfflineYtDlpHandler } from './plugins/toolsBridge'
 import { OFFLINE_LAYER_PRIORITY, PluginOfflineFixtureRouter } from './plugins/offlineFixtureRouter'
 import { createSavedRoomOfflineNetHandler } from './plugins/savedRoomOfflineAdapter'
-import { PlatformHostRouter } from './plugins/platformHost'
+import { PlatformHostRouter, resolveBuiltinPlatformsEnabled } from './plugins/platformHost'
 import { PluginManager, PluginManagerError, resolveBundledPluginsDir, type PluginInstallTargetExpectation } from './plugins/pluginManager'
 import { createPluginHandlers } from './plugins/pluginHandlers'
 import { createRoomMetadataCollector } from '../server/platforms/roomMetadata'
@@ -845,7 +845,7 @@ async function start(): Promise<void> {
   let publishHuyaAccount: ((event: { accountEpoch: number }) => void) | undefined
   let platformHostRef: PlatformHostRouter | undefined
   let pluginAuthBridgeRef: PluginAuthBridge | undefined
-  const builtinPlatformsEnabled = process.env.STREAM_SYNC_DISABLE_BUILTIN_PLATFORMS !== '1'
+  const builtinPlatformsEnabled = resolveBuiltinPlatformsEnabled(process.env)
   const isHuyaPluginAuthoritative = () => Boolean(platformHostRef?.isPluginOwned('huya') || !builtinPlatformsEnabled)
   const browserImportFixtures = !app.isPackaged && offlineE2e ? new BrowserImportFixtures() : null
   const douyinSendFixture = !app.isPackaged && offlineE2e ? new DouyinMessageFixtures() : null
@@ -1348,7 +1348,7 @@ async function start(): Promise<void> {
   // Offline E2E drives events through the real IPC subscriptions, without a live room.
   const resolveHuyaRoom = huyaWiring.resolveHuyaRoom
   const bilibiliCookieHeader = (url: string) => logins.loginInProgress('bilibili') ? Promise.resolve('') : playbackLogins.cookieHeader('bilibili', url)
-  const relay = new DanmakuRelay({ platformHost, huya: huyaWiring.relayHuyaDeps,
+  const relay = new DanmakuRelay({ platformHost, builtinPlatformsEnabled, huya: huyaWiring.relayHuyaDeps,
     bilibili: {
       cookieHeader: bilibiliCookieHeader,
       createSocket: url => bilibiliSendFixture?.enabled ? bilibiliSendFixture.socket() : createNetworkSocket(url, 'bilibili', { network: network.context('bilibili') }),
@@ -1414,11 +1414,13 @@ async function start(): Promise<void> {
     userDataDir,
     resolveRoom: roomResolver.resolve,
     platformHost,
+    builtinPlatformsEnabled,
   })
   backend = createBackendRuntime({
     userDataDir, bundledLogoDir, proxy, acquisition, relay, danmaku: danmakuFeatures, accounts: douyuAccounts, tasks: douyuTasks,
     sender: douyuMessageSender, resolveRoom: roomResolver.resolve, activityPreferences, ...backendConfig,
     platformHost,
+    builtinPlatformsEnabled,
     maxExtraStreams: preferences.extraStreamLimit,
     gatewayCoordinator: douyuGatewayCoordinator, networkRuntimePath, watchEnabled: !offlineE2e,
     onboardingBootstrap,

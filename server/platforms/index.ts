@@ -75,7 +75,7 @@ export async function resolveStream(
   )
   const detectOptions = ignoreFallback ? { ignoreFallback: true } : undefined
   const platform = detectPlatform(input, explicit, platformHost, detectOptions)
-  const builtinEnabled = hostOptions?.builtinPlatformsEnabled ?? platformHost?.builtinPlatformsEnabled ?? true
+  const builtinEnabled = hostOptions?.builtinPlatformsEnabled ?? platformHost?.builtinPlatformsEnabled ?? false
 
   if (platform && platform !== 'direct') {
     if (platformHost && (platformHost.isPluginOwned(platform) || !builtinEnabled)) {

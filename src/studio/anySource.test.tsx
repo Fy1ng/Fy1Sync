@@ -4,12 +4,14 @@ import type { StreamSyncerBridge } from '../../electron/contracts'
 import { apiClient } from '../app/apiClient'
 import { Session } from '../app/session'
 import { SessionProvider } from '../app/SessionContext'
+import { pluginHost } from '../plugins/pluginHost'
 import { Intake } from './Intake'
 import { SOURCE_HINT, SourceLoaderProvider } from './sources'
 
 const sessions: Session[] = []
 
 beforeEach(() => {
+  pluginHost.applyRuntimeSnapshot({ safeMode: false, hostState: 'idle', crashCount: 0, plugins: [], platforms: [], builtinPlatformsEnabled: true })
   vi.stubGlobal('streamSyncer', {
     invoke: vi.fn(async () => ({ ok: true, value: { presets: [] } })) as StreamSyncerBridge['invoke'],
     subscribeDanmaku: () => () => {},
@@ -18,6 +20,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup()
+  pluginHost.resetForTest()
   while (sessions.length > 0) sessions.pop()?.dispose()
   vi.restoreAllMocks()
   vi.unstubAllGlobals()

@@ -55,7 +55,7 @@ describe('Douyin stream resolution', () => {
     expect(detectPlatform('https://live.douyin.com/100')).toBe('douyin')
     expect(detectPlatform('分享 https://v.douyin.com/Fixture/')).toBe('douyin')
     expect(detectPlatform('100')).toBeNull()
-    const result = await resolveStream('100', deps(), 'douyin')
+    const result = await resolveStream('100', deps(), 'douyin', { builtinPlatformsEnabled: true })
     expect(result).toMatchObject({ ok: true, stream: { platform: 'douyin', channel: '100', quality: 'origin', kind: 'progressive',
       sourceRoom: '9000000000000000001', qualities: [{ id: 'origin', height: 1080, fps: 60 }, { id: 'sd', height: 720, fps: 30 }] } })
     if (result.ok) expect(result.stream.danmakuRoom).toBe('douyin:100')

@@ -183,7 +183,7 @@ export class FollowingService {
         throw new FeatureApiError(prep.reason === 'aborted' ? 'cancelled' : 'plugin-host-unavailable')
       }
     }
-    const builtinEnabled = this.options.builtinPlatformsEnabled ?? platformHost?.builtinPlatformsEnabled ?? true
+    const builtinEnabled = this.options.builtinPlatformsEnabled ?? platformHost?.builtinPlatformsEnabled ?? false
     const targetPlatforms: string[] = platformHost
       ? platformHost.listFollowingPlatforms()
       : (builtinEnabled ? [...FOLLOWING_PLATFORMS] : [])
@@ -318,7 +318,7 @@ export class FollowingService {
         throw new FeatureApiError('invalid-arguments')
       }
       const platform = rawPlatform as FollowingPlatform
-      const builtinEnabled = this.options.builtinPlatformsEnabled ?? platformHost?.builtinPlatformsEnabled ?? true
+      const builtinEnabled = this.options.builtinPlatformsEnabled ?? platformHost?.builtinPlatformsEnabled ?? false
 
       if (platformHost && (platformHost.isPluginOwned(platform) || !builtinEnabled)) {
         const isManagedDouyu = Boolean(platform === 'douyu' && this.options.douyu)

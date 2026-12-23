@@ -5,11 +5,13 @@ import { apiClient } from '../app/apiClient'
 import { Session } from '../app/session'
 import { SessionProvider } from '../app/SessionContext'
 import type { StreamSyncerBridge } from '../../electron/contracts'
+import { pluginHost } from '../plugins/pluginHost'
 import { Studio } from './Studio'
 
 const sessions: Session[] = []
 
 beforeEach(() => {
+  pluginHost.applyRuntimeSnapshot({ safeMode: false, hostState: 'idle', crashCount: 0, plugins: [], platforms: [], builtinPlatformsEnabled: true })
   vi.stubGlobal('streamSyncer', {
     invoke: vi.fn(async (method: string) => {
       if (method === 'getToolsStatus') return { ok: true, value: { tools: [], fixturesAvailable: false } }
@@ -24,6 +26,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup()
+  pluginHost.resetForTest()
   while (sessions.length > 0) sessions.pop()?.dispose()
   vi.restoreAllMocks()
   vi.unstubAllGlobals()

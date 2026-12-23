@@ -9,6 +9,7 @@ import { Session } from '../app/session'
 import { SessionProvider } from '../app/SessionContext'
 import { notifyLoginStateChanged } from '../core/loginEvents'
 import { describeLevels } from '../media/quality'
+import { pluginHost } from '../plugins/pluginHost'
 import { primeMediaElement } from '../test/setup'
 import { QualityMenu, deriveQualityDowngradeNotice, qualityCodecTags } from './QualityMenu'
 import { refreshLoginStatus } from './login/status'
@@ -27,6 +28,7 @@ function makeSession(): Session {
 }
 
 beforeEach(() => {
+  pluginHost.applyRuntimeSnapshot({ safeMode: false, hostState: 'idle', crashCount: 0, plugins: [], platforms: [], builtinPlatformsEnabled: true })
   douyuLoggedIn = false
   bilibiliLoggedIn = false
   youtubeLoggedIn = false
@@ -55,6 +57,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup()
+  pluginHost.resetForTest()
   while (sessions.length > 0) sessions.pop()?.dispose()
   vi.useRealTimers()
   vi.unstubAllGlobals()

@@ -282,7 +282,7 @@ describe('looksLikeDirectMedia', () => {
 
 describe('resolveStream', () => {
   it('dispatches explicit Huya rooms and returns the classified failure', async () => {
-    expect(await resolveStream('12345', deps({ fetchText: async () => '找不到这个主播' }), 'huya'))
+    expect(await resolveStream('12345', deps({ fetchText: async () => '找不到这个主播' }), 'huya', { builtinPlatformsEnabled: true }))
       .toMatchObject({ ok: false, failure: { code: 'room-not-found' } })
   })
   it('returns a direct progressive source unproxied', async () => {

@@ -248,7 +248,6 @@ test.describe('pure-core platform plugins (fy1.platform-bilibili)', () => {
     const running = await launchApplication('platform-plugins-bilibili-pure-core', {
       strictOffline: true,
       extraEnv: {
-        STREAM_SYNC_DISABLE_BUILTIN_PLATFORMS: '1',
         STREAM_SYNC_DISABLE_BUNDLED_PLUGINS: '1',
       },
     })
@@ -514,11 +513,15 @@ test.describe('pure-core platform plugins (fy1.platform-bilibili)', () => {
   test('7 bundled official plugins out-of-box: cold lazy boot (0 workers) -> selective wake -> disable/plugin-required & search omission -> uninstall/restart dismissed & restore -> ytdlp-generic fallback', async () => {
     test.setTimeout(180_000)
 
+    expect(
+      existsSync(path.join(bundledPluginsDir, 'manifest.json')),
+      `缺少预装插件清单 ${path.join(bundledPluginsDir, 'manifest.json')}，需要先运行 npm run build 或 npm run build:plugins`,
+    ).toBe(true)
     for (const plugin of OFFICIAL_BUNDLED_PLUGINS) {
       const dirName = plugin.id.replace(/^fy1\./, '')
       expect(
-        existsSync(path.join(bundledPluginsDir, dirName, 'plugin.json')),
-        `缺少预装插件产物 ${path.join(bundledPluginsDir, dirName)}，需要先运行 npm run build:plugins`,
+        existsSync(path.join(bundledPluginsDir, `${dirName}.fy`)),
+        `缺少预装插件包 ${path.join(bundledPluginsDir, `${dirName}.fy`)}，需要先运行 npm run build 或 npm run build:plugins`,
       ).toBe(true)
     }
     const hlsDir = resolveHlsFixtureDir()
@@ -527,10 +530,6 @@ test.describe('pure-core platform plugins (fy1.platform-bilibili)', () => {
 
     const running = await launchApplication('platform-plugins-7-bundled-oob', {
       strictOffline: true,
-      extraEnv: {
-        STREAM_SYNC_DISABLE_BUILTIN_PLATFORMS: '1',
-        STREAM_SYNC_BUNDLED_PLUGINS_DIR: bundledPluginsDir,
-      },
     })
 
     try {
@@ -655,6 +654,9 @@ test.describe('pure-core platform plugins (fy1.platform-bilibili)', () => {
       await expect(biliCard).toHaveCount(0, { timeout: 15_000 })
       await expect(uninstallSettings.locator('.plugin-card')).toHaveCount(6)
       await uninstallSettings.getByRole('button', { name: '关闭', exact: true }).click()
+
+      // Verify zero built-in calls throughout disable + Live Search + uninstall before restart.
+      expect((await readPlatformStats(running.application)).totalBuiltinCalls).toBe(0)
 
       await running.restart()
       await openPlayer(running.page)

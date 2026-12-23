@@ -37,6 +37,7 @@ function makeWorkspace(overrides: Partial<WorkspaceSnapshot> = {}): WorkspaceSna
 }
 
 beforeEach(() => {
+  pluginHost.applyRuntimeSnapshot({ safeMode: false, hostState: 'idle', crashCount: 0, plugins: [], platforms: [], builtinPlatformsEnabled: true })
   featureListeners.clear()
   vi.stubGlobal('streamSyncer', {
     invoke: vi.fn(async (method: string) => {
@@ -896,6 +897,7 @@ describe('decoupled Start Menu and Player windows', () => {
       dispatchPlayerAction: async () => ({ ok: true, value: { ok: true } }),
     })
 
+    pluginHost.resetForTest()
     pluginHost.start()
     expect(pluginHost.hasPendingInit()).toBe(true)
 

@@ -121,15 +121,14 @@ export function resolveBundledPluginsDir(options: {
   readonly env: NodeJS.ProcessEnv
   readonly isPackaged: boolean
   readonly mainDir: string
-  readonly e2e: boolean
-  readonly offlineE2e: boolean
+  readonly e2e?: boolean
+  readonly offlineE2e?: boolean
 }): string | undefined {
   if (options.env.STREAM_SYNC_DISABLE_BUNDLED_PLUGINS === '1') return undefined
   const explicit = options.env.STREAM_SYNC_BUNDLED_PLUGINS_DIR?.trim()
   if (explicit) return path.resolve(explicit)
   if (options.isPackaged) return path.join(options.mainDir, '..', 'plugins')
-  if (!(options.e2e || options.offlineE2e)) return path.join(path.resolve(options.mainDir, '../..'), 'dist', 'plugins')
-  return undefined
+  return path.join(path.resolve(options.mainDir, '../..'), 'dist', 'plugins')
 }
 
 /**

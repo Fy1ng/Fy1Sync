@@ -114,7 +114,7 @@ const EMPTY_RUNTIME: PluginRuntimeSnapshot = {
   crashCount: 0,
   plugins: [],
   platforms: [],
-  builtinPlatformsEnabled: true,
+  builtinPlatformsEnabled: false,
 }
 
 interface MountedFrontend {
@@ -256,7 +256,7 @@ export class RendererPluginHost {
         initialized: this.initialized,
         runtime: this.runtime,
         platforms: this.runtime.platforms ? [...this.runtime.platforms] : [],
-        builtinPlatformsEnabled: this.runtime.builtinPlatformsEnabled ?? true,
+        builtinPlatformsEnabled: this.runtime.builtinPlatformsEnabled ?? false,
         frontendErrors: Object.fromEntries(this.frontendErrors.entries()),
         reloadingIds: [...this.reloading],
         settingsSections: [...this.settingsSections].sort((a, b) => (a.contribution.order ?? 100) - (b.contribution.order ?? 100)),

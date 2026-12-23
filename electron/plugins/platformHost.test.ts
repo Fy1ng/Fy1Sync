@@ -11,6 +11,7 @@ import { createDesktopService } from '../../server/api'
 import { DanmakuRelay } from '../../server/danmaku/relay'
 import { createNetworkSocket } from '../../server/danmaku/networkSocket'
 import type { ChatMessage, NetworkWebSocketLike, RoomSignal } from '../../server/danmaku/types'
+import { ERROR_TEXT } from '../../server/featureApiError'
 import { FollowingService } from '../../server/following/service'
 import type { FollowingPlatform } from '../../server/following/types'
 import { detectPlatform, resolveStream, type ResolverDeps } from '../../server/platforms'
@@ -25,7 +26,7 @@ import { readWorkspacePlayerReport } from '../workspaceContracts'
 import { PluginAuthBridge } from './authBridge'
 import { DouyuPluginBridge } from './douyuBridge'
 import { compactBilibiliOutboundCookieHeader, PluginNetworkBridge } from './networkBridge'
-import { getPluginStreamExtractionHandle, PlatformHostRouter } from './platformHost'
+import { getPluginStreamExtractionHandle, PlatformHostRouter, resolveBuiltinPlatformsEnabled } from './platformHost'
 import { createPluginHandlers } from './pluginHandlers'
 import { PluginManager, type PluginWorkerProcessLike } from './pluginManager'
 import { PluginSocketBridge } from './socketBridge'
@@ -6610,4 +6611,183 @@ export function activate(ctx) {
       authBridge.dispose()
     }
   }, 30_000)
+
+  it('Track 6 pure-default policy: resolveBuiltinPlatformsEnabled defaults to false and all entry points fail closed to plugin-required without opt-in flags', async () => {
+    // 1. Canonical env policy truth table.
+    expect(resolveBuiltinPlatformsEnabled({})).toBe(false)
+    expect(resolveBuiltinPlatformsEnabled({ STREAM_SYNC_ENABLE_BUILTIN_PLATFORMS: 'true' })).toBe(false)
+    expect(resolveBuiltinPlatformsEnabled({ STREAM_SYNC_ENABLE_BUILTIN_PLATFORMS: '0' })).toBe(false)
+    expect(resolveBuiltinPlatformsEnabled({ STREAM_SYNC_DISABLE_BUILTIN_PLATFORMS: '1' })).toBe(false)
+    expect(resolveBuiltinPlatformsEnabled({ STREAM_SYNC_ENABLE_BUILTIN_PLATFORMS: '1' })).toBe(true)
+    expect(resolveBuiltinPlatformsEnabled({
+      STREAM_SYNC_ENABLE_BUILTIN_PLATFORMS: '1',
+      STREAM_SYNC_DISABLE_BUILTIN_PLATFORMS: '1',
+    })).toBe(false)
+
+    const prevEnable = process.env.STREAM_SYNC_ENABLE_BUILTIN_PLATFORMS
+    const prevDisable = process.env.STREAM_SYNC_DISABLE_BUILTIN_PLATFORMS
+    delete process.env.STREAM_SYNC_ENABLE_BUILTIN_PLATFORMS
+    delete process.env.STREAM_SYNC_DISABLE_BUILTIN_PLATFORMS
+
+    const userDataDir = makeTempDir('fy1-track6-default-')
+    try {
+      expect(resolveBuiltinPlatformsEnabled()).toBe(false)
+
+      // 2. Default PlatformHostRouter has builtinPlatformsEnabled === false, all known entries `'missing'`, and zero built-in calls.
+      const defaultHost = new PlatformHostRouter()
+      expect(defaultHost.builtinPlatformsEnabled).toBe(false)
+      expect(defaultHost.getPlatformCatalog().length).toBeGreaterThan(0)
+      expect(defaultHost.getPlatformCatalog().every(entry => entry.state === 'missing' && entry.capabilities.length === 0)).toBe(true)
+      expect(defaultHost.listSearchPlatforms()).toEqual([])
+      expect(defaultHost.listFollowingPlatforms()).toEqual([])
+      expect(await defaultHost.resolveStream('bilibili', { input: 'https://live.bilibili.com/7777', platform: 'bilibili' })).toMatchObject({
+        ok: false,
+        failure: { code: 'plugin-required', requiredPlatform: 'bilibili' },
+      })
+
+      // 3. Default standalone resolveStream / LiveSearchService / FollowingService / RoomMetadata / DouyuPluginBridge / createDesktopService all default to false.
+      const standaloneResolve = await resolveStream('https://live.bilibili.com/7777', makeStubResolverDeps())
+      expect(standaloneResolve).toMatchObject({
+        ok: false,
+        failure: { code: 'plugin-required', requiredPlatform: 'bilibili' },
+      })
+
+      const standaloneSearch = new LiveSearchService()
+      const searchResult = await standaloneSearch.search({ query: 'cs2' })
+      expect(searchResult.platforms).toEqual([])
+      expect(searchResult.items).toEqual([])
+      const explicitSearchResult = await standaloneSearch.search({ query: 'cs2', platforms: ['bilibili'] })
+      expect(explicitSearchResult.platforms).toEqual([
+        expect.objectContaining({ platform: 'bilibili', ok: false, errorCode: 'plugin-required' }),
+      ])
+      standaloneSearch.dispose()
+
+      const standaloneFollowing = new FollowingService({})
+      expect(await standaloneFollowing.listSources()).toEqual([])
+      await expect(standaloneFollowing.read({ platform: 'bilibili' })).rejects.toMatchObject({ code: 'plugin-required' })
+      standaloneFollowing.dispose()
+
+      const standaloneMeta = createRoomMetadataCollector({
+        proxy: resolveConfig({}).proxy,
+        userDataDir,
+        resolveRoom: async () => { throw new Error('builtin resolveRoom must not be called') },
+      })
+      await expect(
+        standaloneMeta({
+          id: 'bili-7777',
+          role: 'official',
+          platform: 'bilibili',
+          input: 'https://live.bilibili.com/7777',
+          label: 'Bili 7777',
+          savedAt: Date.now(),
+        }, new AbortController().signal),
+      ).rejects.toMatchObject({ code: 'plugin-required' })
+
+      const bridge = new DouyuPluginBridge({
+        userDataDir,
+        proxy: resolveConfig({}).proxy,
+        resolveRoom: async () => { throw new Error('builtin resolveRoom must not be called') },
+        emitHostEvent: () => {},
+      })
+      expect(await bridge.resolveRoom('6657')).toMatchObject({
+        ok: false,
+        failure: { code: 'plugin-required', requiredPlatform: 'douyu' },
+      })
+      bridge.dispose()
+
+      const desktop = createDesktopService({
+        dataDir: userDataDir,
+        proxy: resolveConfig({}).proxy,
+        registerMedia: url => url,
+        resolveDouyuRoom: async () => { throw new Error('builtin resolveDouyuRoom must not be called') },
+      })
+      expect(await desktop.resolveDouyuRoom('6657')).toMatchObject({
+        ok: false,
+        failure: { code: 'plugin-required', requiredPlatform: 'douyu' },
+      })
+      // Default DesktopService without platformHost or relay also creates a pure-core internal DanmakuRelay.
+      const desktopRelayStates: Array<{ state: string; detail?: string }> = []
+      const desktopUnsub = desktop.relay.subscribe('6657', {
+        write: (event, data) => {
+          if (event === 'state') desktopRelayStates.push(data as { state: string; detail?: string })
+        },
+        close: () => {},
+      })
+      expect(desktopRelayStates).toContainEqual(expect.objectContaining({
+        state: 'closed',
+        detail: ERROR_TEXT['plugin-required'],
+      }))
+      desktopUnsub?.()
+      desktop.dispose()
+
+      // 4. DanmakuRelay NEVER falls back to built-in danmaku clients or custom createClient by default
+      // (both with default PlatformHostRouter AND standalone without platformHost).
+      const customFactory = vi.fn(() => {
+        throw new Error('built-in/custom danmaku client must not be created in pure-core mode')
+      })
+      const customSocket = vi.fn(() => {
+        throw new Error('built-in danmaku socket must not be opened in pure-core mode')
+      })
+      const relay = new DanmakuRelay({ platformHost: defaultHost, createClient: customFactory, createSocket: customSocket })
+      const observedStates: Array<{ state: string; detail?: string }> = []
+      const unsub = relay.subscribe('bilibili:7777', {
+        write: (event, data) => {
+          if (event === 'state') observedStates.push(data as { state: string; detail?: string })
+        },
+        close: () => {},
+      })
+      expect(customFactory).not.toHaveBeenCalled()
+      expect(customSocket).not.toHaveBeenCalled()
+      expect(observedStates).toContainEqual(expect.objectContaining({
+        state: 'closed',
+        detail: ERROR_TEXT['plugin-required'],
+      }))
+      unsub?.()
+      relay.closeAll()
+
+      const standaloneRelay = new DanmakuRelay({ createClient: customFactory, createSocket: customSocket })
+      const standaloneStates: Array<{ state: string; detail?: string }> = []
+      const standaloneUnsub = standaloneRelay.subscribe('6657', {
+        write: (event, data) => {
+          if (event === 'state') standaloneStates.push(data as { state: string; detail?: string })
+        },
+        close: () => {},
+      })
+      expect(customFactory).not.toHaveBeenCalled()
+      expect(customSocket).not.toHaveBeenCalled()
+      expect(standaloneStates).toContainEqual(expect.objectContaining({
+        state: 'closed',
+        detail: ERROR_TEXT['plugin-required'],
+      }))
+      standaloneUnsub?.()
+      standaloneRelay.closeAll()
+
+      // Explicit builtinPlatformsEnabled: true preserves legacy built-in DanmakuRelay behavior.
+      const legacyCreated = vi.fn((_platform, _room, events) => ({
+        get state() { return 'connected' as const },
+        connect() { events.onState('connected') },
+        close() {},
+      }))
+      const legacyRelay = new DanmakuRelay({ builtinPlatformsEnabled: true, createClient: legacyCreated })
+      const legacyStates: Array<{ state: string; detail?: string }> = []
+      const legacyUnsub = legacyRelay.subscribe('6657', {
+        write: (event, data) => {
+          if (event === 'state') legacyStates.push(data as { state: string; detail?: string })
+        },
+        close: () => {},
+      })
+      expect(legacyCreated).toHaveBeenCalledTimes(1)
+      expect(legacyStates).toContainEqual(expect.objectContaining({ state: 'connected' }))
+      legacyUnsub?.()
+      legacyRelay.closeAll()
+
+      expect(defaultHost.getInvocationStats().totalBuiltinCalls).toBe(0)
+      defaultHost.dispose()
+    } finally {
+      if (prevEnable !== undefined) process.env.STREAM_SYNC_ENABLE_BUILTIN_PLATFORMS = prevEnable
+      else delete process.env.STREAM_SYNC_ENABLE_BUILTIN_PLATFORMS
+      if (prevDisable !== undefined) process.env.STREAM_SYNC_DISABLE_BUILTIN_PLATFORMS = prevDisable
+      else delete process.env.STREAM_SYNC_DISABLE_BUILTIN_PLATFORMS
+    }
+  })
 })

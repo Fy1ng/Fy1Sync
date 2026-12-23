@@ -55,7 +55,7 @@ it('shares one activity reader between windows and stops it on room disposal', a
     close: vi.fn(), send: vi.fn(), binaryType: '',
     addEventListener(type, listener) { sockEvents.set(type, listener) },
   } satisfies WebSocketLike
-  const relay = new DanmakuRelay({ createClient: (_platform, room, callbacks) => new HuyaRoomClient(room, callbacks, {
+  const relay = new DanmakuRelay({ builtinPlatformsEnabled: true, createClient: (_platform, room, callbacks) => new HuyaRoomClient(room, callbacks, {
     resolveRoom: async () => huyaOnTvIdentity,
     createSocket: () => socket,
     slice: { requestSignal: () => new Promise(() => {}) },

@@ -53,6 +53,7 @@ describe('FollowingService', () => {
       ],
     }
     const service = new FollowingService({
+      builtinPlatformsEnabled: true,
       auth: makeAuthDeps(),
       douyu: {
         listAccounts: async () => douyuSnapshot,
@@ -85,6 +86,7 @@ describe('FollowingService', () => {
     })
 
     const service = new FollowingService({
+      builtinPlatformsEnabled: true,
       auth: makeAuthDeps(),
       images,
       fetchImpl,
@@ -129,6 +131,7 @@ describe('FollowingService', () => {
     })
 
     const service = new FollowingService({
+      builtinPlatformsEnabled: true,
       auth: makeAuthDeps(),
       fetchImpl,
       resolve: publicResolve,
@@ -183,6 +186,7 @@ describe('FollowingService', () => {
       rooms: [{ room: '9999', nickname: '斗鱼主播', roomName: '开黑', live: true, replay: false, startedAt: NOW - 1000, popularity: 888, url: 'https://www.douyu.com/9999' }],
     }))
     const service = new FollowingService({
+      builtinPlatformsEnabled: true,
       auth: makeAuthDeps({ readRevision: () => revision }),
       douyu: {
         listAccounts: async () => ({
@@ -224,6 +228,7 @@ describe('FollowingService', () => {
       })
     })
     const service = new FollowingService({
+      builtinPlatformsEnabled: true,
       auth: makeAuthDeps(),
       fetchImpl,
       resolve: publicResolve,

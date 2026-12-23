@@ -52,7 +52,7 @@ it('runs both production clients through the relay, survives either transport lo
   const sockets: ReturnType<typeof socket>[] = [], bodies: ReadableStreamDefaultController<Uint8Array>[] = []
   const requests = vi.fn(async () => ({ url: 'https://fixture.p2p.huya.com/huyalive/chat-fixture.slice?placeholder',
     host: 'fixture.p2p.huya.com', ttlSeconds: 300, issuedAt: Date.now(), expiresAt: Date.now() + 300_000, wsTime: 'placeholder' }))
-  const relay = new DanmakuRelay({ huya: { resolveRoom: async () => metadata,
+  const relay = new DanmakuRelay({ builtinPlatformsEnabled: true, huya: { resolveRoom: async () => metadata,
     createSocket: () => { const value = socket(); sockets.push(value); return value },
     slice: { requestSignal: requests, stream: (url, policy, options) => safeFetchStream(url, policy, {
       ...options, resolve: async () => ['1.1.1.1'],

@@ -5,7 +5,7 @@ import type { ChatMessage, DanmakuClientEvents, DanmakuPlatform } from './types'
 describe('platform-neutral danmaku relay', () => {
   function fixture() {
     const clients: Array<{ platform: DanmakuPlatform; room: string; events: DanmakuClientEvents; close: ReturnType<typeof vi.fn> }> = []
-    const relay = new DanmakuRelay({ createClient: (platform, room, events) => {
+    const relay = new DanmakuRelay({ builtinPlatformsEnabled: true, createClient: (platform, room, events) => {
       const client = { platform, room, events, state: 'idle' as const, connect: vi.fn(), close: vi.fn() }
       clients.push(client)
       return client

@@ -7,7 +7,7 @@ afterEach(() => vi.useRealTimers())
 function fixture() {
   vi.useFakeTimers()
   const clients = new Map<string, { events: DanmakuClientEvents; connect: ReturnType<typeof vi.fn>; close: ReturnType<typeof vi.fn> }>()
-  const relay = new DanmakuRelay({ createClient: (platform, room, events) => {
+  const relay = new DanmakuRelay({ builtinPlatformsEnabled: true, createClient: (platform, room, events) => {
     const client = { events, state: 'idle' as const, connect: vi.fn(() => events.onState('connecting')), close: vi.fn(() => events.onState('closed')) }
     clients.set(`${platform}:${room}`, client)
     return client

@@ -63,7 +63,7 @@ describe('Huya offline production wiring isolation (M2 / M3 / M5)', () => {
     })
 
     // 2) Pre-enable receive path wires real DanmakuRelay -> real HuyaRoomClient (cdnws + slice + onTv) completely offline.
-    const relay = new DanmakuRelay({ huya: wiring.relayHuyaDeps })
+    const relay = new DanmakuRelay({ builtinPlatformsEnabled: true, huya: wiring.relayHuyaDeps })
     const events: Array<{ event: string; data: unknown }> = []
     const release = relay.subscribe(`huya:${HUYA_FIXTURE_ROOM}`, {
       write: (event, data) => { events.push({ event, data }) },
@@ -610,7 +610,7 @@ describe('Huya offline production wiring isolation (M2 / M3 / M5)', () => {
       now: () => clock,
     })
     wiring.fixture!.enable('accepted')
-    const relay = new DanmakuRelay({ huya: wiring.relayHuyaDeps })
+    const relay = new DanmakuRelay({ builtinPlatformsEnabled: true, huya: wiring.relayHuyaDeps })
     const received: Array<{ event: string; data: unknown; meta?: { deliveryToken: number; accountEpoch: number | null; echoKey?: string } }> = []
     const observed: unknown[] = []
     relay.observe(event => { if (event.type === 'message') observed.push(event.message) })

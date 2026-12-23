@@ -120,6 +120,7 @@ describe('diagnostic service and acquisition integration', () => {
     const buffer = { subscribe: vi.fn(() => () => {}), start: vi.fn(), stop: vi.fn(async () => {}) }
     const runYtDlp = vi.fn<ConstructorParameters<typeof Acquisition>[0]['runYtDlp']>()
     const acquisition = new Acquisition({ buffer, diagnostics, runYtDlp, proxy: resolveConfig({}).proxy,
+      builtinPlatformsEnabled: true,
       logins: { login: vi.fn(), logout: vi.fn(), loginStatus: vi.fn(), cookieHeader: vi.fn() } })
     const service = createDesktopService({ dataDir: '.', proxy: resolveConfig({}).proxy, acquisition, diagnostics, registerMedia: () => '' })
     return { diagnostics, acquisition, service, buffer, runYtDlp }

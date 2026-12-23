@@ -3279,7 +3279,7 @@ export class Acquisition implements AcquisitionService {
     const adaptiveExtraction = extra.youtubeAdaptive ?? !hlsOnly
     const preferLowBitrateCodec = isYouTubePreferLowBitrateEnabled(network.media)
     const platformHost = this.deps.platformHost
-    const builtinEnabled = this.deps.builtinPlatformsEnabled ?? platformHost?.builtinPlatformsEnabled ?? true
+    const builtinEnabled = this.deps.builtinPlatformsEnabled ?? platformHost?.builtinPlatformsEnabled ?? false
 
     let result: ResolveResult
     if (detected && detected !== 'direct' && (platformHost?.isPluginOwned(detected) || !builtinEnabled)) {
@@ -3368,7 +3368,10 @@ export class Acquisition implements AcquisitionService {
         twitchAuthorization: detected === 'twitch' && this.deps.logins.twitchAuthorization
           ? requestUrl => this.deps.logins.twitchAuthorization!(requestUrl)
           : undefined,
-      }, platform)
+      }, platform, {
+        builtinPlatformsEnabled: builtinEnabled,
+        ...(hasExplicitDirectHeaders(direct) ? { ignoreFallback: true } : {}),
+      })
     }
     if (!result.ok) {
       const availableQualities = result.failure.availableQualities

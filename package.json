@@ -12,7 +12,7 @@
     "dev": "node scripts/start-dev.mjs",
     "build": "npm run build:wasm && npm run typecheck && node scripts/build-app.mjs",
     "build:plugins": "node scripts/build-plugins.mjs",
-    "build:artifacts": "npm run build:wasm && node scripts/build-app.mjs",
+    "build:artifacts": "npm run build:wasm && node scripts/build-app.mjs --skip-bundled-plugins",
     "build:debug": "npm run build -- --debug",
     "build:relay": "node scripts/build-relay.mjs",
     "build:sync-relay": "node scripts/build-sync-relay.mjs",

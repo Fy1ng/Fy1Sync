@@ -1359,7 +1359,15 @@ describe('PluginManager bundled plugin lifecycle, immutable dirs, and cross-slot
       mainDir,
       e2e: true,
       offlineE2e: false,
-    })).toBeUndefined()
+    })).toBe(path.join(path.resolve(mainDir, '../..'), 'dist', 'plugins'))
+
+    expect(resolveBundledPluginsDir({
+      env: {},
+      isPackaged: false,
+      mainDir,
+      e2e: true,
+      offlineE2e: true,
+    })).toBe(path.join(path.resolve(mainDir, '../..'), 'dist', 'plugins'))
   })
 
   it('11. never moves or deletes currently-referenced dir during identical-package reinstall on rename or registry.json write failures', async () => {

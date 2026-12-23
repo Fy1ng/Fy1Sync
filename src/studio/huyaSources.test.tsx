@@ -14,6 +14,7 @@ import { DanmakuPanel } from './DanmakuPanel'
 import { DanmakuStage } from './DanmakuStage'
 import { SettingsSheet } from './SettingsSheet'
 import type { MediaDescriptor } from '../core/types'
+import { pluginHost } from '../plugins/pluginHost'
 import { primeMediaElement } from '../test/setup'
 
 const sessions: Session[] = []
@@ -38,6 +39,7 @@ function readyOnLoad(session: Session) {
 }
 
 beforeEach(() => {
+  pluginHost.applyRuntimeSnapshot({ safeMode: false, hostState: 'idle', crashCount: 0, plugins: [], platforms: [], builtinPlatformsEnabled: true })
   relay = null
   vi.stubGlobal('streamSyncer', {
     invoke: vi.fn(async (method: string) => {
@@ -52,6 +54,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup()
+  pluginHost.resetForTest()
   while (sessions.length > 0) sessions.pop()?.dispose()
   vi.restoreAllMocks()
   vi.unstubAllGlobals()

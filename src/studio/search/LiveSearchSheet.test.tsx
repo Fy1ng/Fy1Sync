@@ -85,6 +85,7 @@ const SAMPLE_RESPONSE: LiveSearchResponse = {
 
 describe('LiveSearchSheet', () => {
   beforeEach(() => {
+    pluginHost.applyRuntimeSnapshot({ safeMode: false, hostState: 'idle', crashCount: 0, plugins: [], platforms: [], builtinPlatformsEnabled: true })
     window.localStorage.clear()
   })
 

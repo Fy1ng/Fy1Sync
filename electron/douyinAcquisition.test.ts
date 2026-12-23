@@ -33,6 +33,7 @@ describe('Douyin acquisition and refreshed playback inputs', () => {
       return 'sessionid=LOGGED_IN_FIXTURE'
     })
     const acquisition = new Acquisition({ proxy: resolveConfig({}).proxy, fetchImpl, mediaInput, runYtDlp,
+      builtinPlatformsEnabled: true,
       logins: { cookieHeader, login: vi.fn(), logout: vi.fn(), loginStatus: vi.fn() },
       buffer: {
         subscribe: listener => { listeners.add(listener); return () => { listeners.delete(listener) } },
@@ -109,6 +110,7 @@ describe('Douyin acquisition and refreshed playback inputs', () => {
       fetchImpl,
       mediaInput,
       runYtDlp: vi.fn(),
+      builtinPlatformsEnabled: true,
       logins: { cookieHeader: vi.fn(async () => ''), login: vi.fn(), logout: vi.fn(), loginStatus: vi.fn() },
       buffer: {
         subscribe: listener => { listeners.add(listener); return () => { listeners.delete(listener) } },
