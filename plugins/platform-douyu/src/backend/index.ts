@@ -36,11 +36,13 @@ import {
 } from './roomResolver'
 import { searchDouyuRooms } from './searchProvider'
 import { resolveDouyuStream } from './streamResolver'
+import { createDouyuGiftRuntime } from './giftRuntime'
 
 let activeCleanup: (() => void) | null = null
 
 export function createDouyuPlatformRuntime(ctx: PluginBackendContext): {
   readonly provider: PluginPlatformProvider
+  readonly roomResolver: DouyuRoomResolver
   readonly dispose: () => void
 } {
   let accountEpoch = 0
@@ -273,6 +275,7 @@ export function createDouyuPlatformRuntime(ctx: PluginBackendContext): {
 
   return {
     provider,
+    roomResolver,
     dispose: () => {
       for (const off of disposers.splice(0)) {
         try { off() } catch { /* Teardown is idempotent. */ }
@@ -292,10 +295,21 @@ export async function activate(ctx: PluginBackendContext): Promise<void> {
   }
 
   const runtime = createDouyuPlatformRuntime(ctx)
-  const unregPlatform = ctx.platform.register(runtime.provider)
+  let giftRuntime: Awaited<ReturnType<typeof createDouyuGiftRuntime>> | null = null
+  let unregPlatform: (() => void) | null = null
+  try {
+    giftRuntime = await createDouyuGiftRuntime(ctx, { roomResolver: runtime.roomResolver })
+    unregPlatform = ctx.platform.register(runtime.provider)
+  } catch (error) {
+    try { unregPlatform?.() } catch { /* Ignore partial cleanup errors. */ }
+    try { giftRuntime?.dispose() } catch { /* Ignore partial cleanup errors. */ }
+    runtime.dispose()
+    throw error
+  }
 
   activeCleanup = () => {
-    try { unregPlatform() } catch { /* Teardown is idempotent. */ }
+    try { unregPlatform?.() } catch { /* Teardown is idempotent. */ }
+    try { giftRuntime?.dispose() } catch { /* Teardown is idempotent. */ }
     runtime.dispose()
   }
 

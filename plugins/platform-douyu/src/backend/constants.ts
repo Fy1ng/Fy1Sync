@@ -27,6 +27,7 @@ export const DOUYU_CAPABILITIES: readonly PluginPlatformCapability[] = [
   'search',
   'room-metadata',
   'following',
+  'gift',
 ] as const
 
 export const MANUAL_URL_HINT = '也可粘贴视频直链'

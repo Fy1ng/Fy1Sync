@@ -1887,7 +1887,7 @@ describe('PluginManager bundled plugin lifecycle, immutable dirs, and cross-slot
     }
   })
 
-  it('18. [Track3] seeds and restores backend-only bundled platform plugins as dormant (0 idle workers) while keeping frontend/non-platform plugins eager', async () => {
+  it('18. [Track3] seeds and restores bundled platform plugins (including those with frontend UI slots) as dormant (0 idle workers), wakes lazily on RPC invoke, and keeps non-platform plugins eager', async () => {
     const userDataDir = makeTempDir('fy1-b18-ud-')
     const biliPlatformZip = buildPluginPackageZip({
       id: 'fy1.platform-bilibili',
@@ -1895,6 +1895,14 @@ describe('PluginManager bundled plugin lifecycle, immutable dirs, and cross-slot
       version: '1.0.0',
       backendCode: 'export function activate() {}',
       platforms: [{ id: 'bilibili', label: '哔哩哔哩', domains: ['live.bilibili.com'], capabilities: ['stream'] }],
+    })
+    const douyuPlatformZip = buildPluginPackageZip({
+      id: 'fy1.platform-douyu',
+      name: '斗鱼平台',
+      version: '1.0.0',
+      backendCode: 'export function activate() {}',
+      frontendCode: 'export function activate() {}',
+      platforms: [{ id: 'douyu', label: '斗鱼', domains: ['douyu.com'], capabilities: ['stream', 'gift'] }],
     })
     const uiPluginZip = buildPluginPackageZip({
       id: 'fy1.ui-helper',
@@ -1905,6 +1913,7 @@ describe('PluginManager bundled plugin lifecycle, immutable dirs, and cross-slot
     })
     const bundledDir = createBundledPluginsFixture([
       { slug: 'platform-bilibili', id: 'fy1.platform-bilibili', name: 'B站平台', version: '1.0.0', archive: biliPlatformZip },
+      { slug: 'platform-douyu', id: 'fy1.platform-douyu', name: '斗鱼平台', version: '1.0.0', archive: douyuPlatformZip },
       { slug: 'ui-helper', id: 'fy1.ui-helper', name: '前端助手', version: '1.0.0', archive: uiPluginZip },
     ])
 
@@ -1922,13 +1931,20 @@ describe('PluginManager bundled plugin lifecycle, immutable dirs, and cross-slot
       expect(manager.platformHost.isCatalogPrepared()).toBe(true)
       expect(workers).toHaveLength(0)
       expect(manager.platformHost.getPlatformCatalog().find(p => p.id === 'bilibili')?.state).toBe('dormant')
+      expect(manager.platformHost.getPlatformCatalog().find(p => p.id === 'douyu')?.state).toBe('dormant')
 
-      // start() spawns ONLY eager non-platform/frontend plugin; backend-only platform plugin stays dormant!
+      // start() spawns ONLY eager non-platform plugin; platform plugins (with or without frontend) stay dormant!
       await manager.start()
       expect(workers.map(w => w.pluginId)).toEqual(['fy1.ui-helper'])
       expect(manager.snapshot().plugins.find(p => p.id === 'fy1.platform-bilibili')).toMatchObject({
         enabled: true,
         status: 'enabled',
+        hostState: 'idle',
+      })
+      expect(manager.snapshot().plugins.find(p => p.id === 'fy1.platform-douyu')).toMatchObject({
+        enabled: true,
+        status: 'enabled',
+        hasFrontend: true,
         hostState: 'idle',
       })
       expect(manager.snapshot().plugins.find(p => p.id === 'fy1.ui-helper')).toMatchObject({
@@ -1937,13 +1953,180 @@ describe('PluginManager bundled plugin lifecycle, immutable dirs, and cross-slot
         hostState: 'running',
       })
 
+      // First RPC invoke (e.g. NativeGiftPanel opening on a Douyu room) lazily wakes ONLY fy1.platform-douyu (single-flight)!
+      const [rpcA, rpcB] = await Promise.all([
+        manager.invokePlugin('fy1.platform-douyu', 'getInventory', { accountId: 'acc-1', room: '6657' }),
+        manager.invokePlugin('fy1.platform-douyu', 'getGiftBalance', { accountId: 'acc-1', room: '6657' }),
+      ])
+      expect(rpcA.ok).toBe(true)
+      expect(rpcB.ok).toBe(true)
+      expect(workers.map(w => w.pluginId)).toEqual(['fy1.ui-helper', 'fy1.platform-douyu'])
+      expect(manager.snapshot().plugins.find(p => p.id === 'fy1.platform-douyu')?.hostState).toBe('running')
+
       // Uninstall & restore bundled platform plugin -> stays dormant with 0 extra worker spawn!
       await manager.uninstallPlugin('fy1.platform-bilibili', false)
       expect(manager.platformHost.isPluginOwned('bilibili')).toBe(false)
       const restored = await manager.restoreBundledPlugins('fy1.platform-bilibili')
       expect(restored.restored).toEqual(['fy1.platform-bilibili'])
       expect(manager.platformHost.getPlatformCatalog().find(p => p.id === 'bilibili')?.state).toBe('dormant')
-      expect(workers.map(w => w.pluginId)).toEqual(['fy1.ui-helper'])
+      expect(workers.map(w => w.pluginId)).toEqual(['fy1.ui-helper', 'fy1.platform-douyu'])
+    } finally {
+      await manager.dispose()
+    }
+  })
+
+  it('19. auto-upgrades pre-migration 1.0.0 backend-only fy1.platform-douyu to 1.0.1 with frontend gift slot while keeping cold boot dormant (0 workers)', async () => {
+    const userDataDir = makeTempDir('fy1-b19-ud-')
+    const legacyV100Zip = buildPluginPackageZip({
+      id: 'fy1.platform-douyu',
+      name: '斗鱼平台插件',
+      version: '1.0.0',
+      backendCode: 'export function activate() {}',
+      platforms: [{ id: 'douyu', label: '斗鱼', domains: ['douyu.com'], capabilities: ['stream', 'danmaku'] }],
+    })
+    const bundledV100Dir = createBundledPluginsFixture([
+      { slug: 'platform-douyu', id: 'fy1.platform-douyu', name: '斗鱼平台插件', version: '1.0.0', archive: legacyV100Zip },
+    ])
+
+    // Boot 1: install pre-migration 1.0.0 (no frontend, no gift capability).
+    const workers1: Array<{ pluginId?: string; worker: FakeWorker }> = []
+    const m1 = new PluginManager({
+      userDataDir,
+      workerEntryPath: path.join(userDataDir, 'plugin-worker.cjs'),
+      bundledPluginsDir: bundledV100Dir,
+      forkWorker: createFakeWorkerFactory(workers1),
+    })
+    try {
+      await m1.start()
+      expect(workers1).toHaveLength(0)
+      expect(m1.snapshot().plugins.find(p => p.id === 'fy1.platform-douyu')).toMatchObject({
+        version: '1.0.0',
+        hasFrontend: false,
+        hostState: 'idle',
+      })
+    } finally {
+      await m1.dispose()
+    }
+
+    // Boot 2: upgrade host with bundled 1.0.1 (adds frontend.mjs + gift capability).
+    const upgradedV101Zip = buildPluginPackageZip({
+      id: 'fy1.platform-douyu',
+      name: '斗鱼平台插件',
+      version: '1.0.1',
+      backendCode: 'export function activate() {}',
+      frontendCode: 'export function activate() {}',
+      platforms: [{ id: 'douyu', label: '斗鱼', domains: ['douyu.com'], capabilities: ['stream', 'danmaku', 'gift'] }],
+    })
+    const bundledV101Dir = createBundledPluginsFixture([
+      { slug: 'platform-douyu', id: 'fy1.platform-douyu', name: '斗鱼平台插件', version: '1.0.1', archive: upgradedV101Zip },
+    ])
+    const workers2: Array<{ pluginId?: string; worker: FakeWorker }> = []
+    const m2 = new PluginManager({
+      userDataDir,
+      workerEntryPath: path.join(userDataDir, 'plugin-worker.cjs'),
+      bundledPluginsDir: bundledV101Dir,
+      forkWorker: createFakeWorkerFactory(workers2),
+    })
+    try {
+      await m2.start()
+      // Upgraded automatically to 1.0.1 with frontend + gift capability, yet STILL 0 workers at cold boot!
+      expect(workers2).toHaveLength(0)
+      const upgraded = m2.snapshot().plugins.find(p => p.id === 'fy1.platform-douyu')
+      expect(upgraded).toMatchObject({
+        version: '1.0.1',
+        hasFrontend: true,
+        frontendEntry: 'frontend.mjs',
+        hostState: 'idle',
+      })
+      expect(m2.platformHost.getPlatformCatalog().find(p => p.id === 'douyu')).toMatchObject({
+        state: 'dormant',
+        capabilities: ['stream', 'danmaku', 'gift'],
+      })
+
+      // First gift RPC lazily wakes the upgraded 1.0.1 worker cleanly.
+      const res = await m2.invokePlugin('fy1.platform-douyu', 'getInventory', { accountId: 'acc-1', room: '6979222' })
+      expect(res.ok).toBe(true)
+      expect(workers2.map(w => w.pluginId)).toEqual(['fy1.platform-douyu'])
+      expect(m2.snapshot().plugins.find(p => p.id === 'fy1.platform-douyu')?.hostState).toBe('running')
+    } finally {
+      await m2.dispose()
+    }
+  })
+
+  it('20. delivers emitHostEvent to workers mid-activate (starting) so room/account transitions are never dropped before hostState becomes running', async () => {
+    const userDataDir = makeTempDir('fy1-b20-ud-')
+    const douyuZip = buildPluginPackageZip({
+      id: 'fy1.platform-douyu',
+      name: '斗鱼平台插件',
+      version: '1.0.1',
+      backendCode: 'export function activate() {}',
+      frontendCode: 'export function activate() {}',
+      platforms: [{ id: 'douyu', label: '斗鱼', domains: ['douyu.com'], capabilities: ['stream', 'gift'] }],
+    })
+    const bundledDir = createBundledPluginsFixture([
+      { slug: 'platform-douyu', id: 'fy1.platform-douyu', name: '斗鱼平台插件', version: '1.0.1', archive: douyuZip },
+    ])
+
+    let releaseLoad!: () => void
+    let loadReceived!: () => void
+    const loadArrived = new Promise<void>((resolve) => { loadReceived = resolve })
+    let latestObservedRoom = '6979222'
+
+    const manager = new PluginManager({
+      userDataDir,
+      workerEntryPath: path.join(userDataDir, 'plugin-worker.cjs'),
+      bundledPluginsDir: bundledDir,
+      forkWorker: () => {
+        const w = new FakeWorker((self, msg) => {
+          if (msg.type === 'load' && typeof msg.requestId === 'string') {
+            // Simulate plugin inside activate(): already read initial snapshot room 6979222, waiting to finish activate().
+            const reqId = msg.requestId
+            releaseLoad = () => {
+              self.emitMessage({ type: 'reply', requestId: reqId, ok: true, value: { loaded: true } })
+            }
+            loadReceived()
+            return
+          }
+          if (msg.type === 'host-event' && msg.topic === 'douyu:tasks') {
+            const snap = (msg.data as { snapshot?: { currentRoom?: string } })?.snapshot
+            if (snap?.currentRoom) latestObservedRoom = snap.currentRoom
+            return
+          }
+          if (msg.type === 'invoke' && typeof msg.requestId === 'string') {
+            self.emitMessage({ type: 'reply', requestId: msg.requestId, ok: true, value: { room: latestObservedRoom } })
+            return
+          }
+          if (msg.type === 'shutdown' && typeof msg.requestId === 'string') {
+            self.emitMessage({ type: 'reply', requestId: msg.requestId, ok: true, value: { stopped: true } })
+            queueMicrotask(() => self.emitExit(0))
+          }
+        })
+        queueMicrotask(() => w.emitMessage({ type: 'ready' }))
+        return w
+      },
+    })
+
+    try {
+      await manager.start()
+      // Trigger lazy activation via first gift RPC.
+      const invokePromise = manager.invokePlugin('fy1.platform-douyu', 'getInventory', { accountId: 'acc-1' })
+      await loadArrived
+
+      // Worker is STILL in `starting` state mid-activate()!
+      expect(manager.snapshot().plugins.find(p => p.id === 'fy1.platform-douyu')?.hostState).toBe('starting')
+
+      // Host broadcasts a room switch BEFORE activate() finishes.
+      manager.emitHostEvent('douyu:tasks', {
+        roomEpoch: 2,
+        writeEpoch: 2,
+        snapshot: { activeAccountId: 'acc-1', currentRoom: '288016' },
+      })
+
+      // Finish activate() and verify the VERY FIRST gift RPC immediately sees room 288016!
+      releaseLoad()
+      const res = await invokePromise
+      expect(res.ok).toBe(true)
+      expect(res.ok ? res.value : null).toEqual({ room: '288016' })
     } finally {
       await manager.dispose()
     }

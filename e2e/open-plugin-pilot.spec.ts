@@ -38,7 +38,8 @@ test.describe('open plugin host, unified Plugins tab, dock customization, settin
 
       await openPlayer(running.page)
 
-      // 1. Clean core 账号 -> 斗鱼 is flat (no nested 关注/plugin tabs); player dock has no DouyuEx Pokeball or gift button.
+      // 1. Clean core 账号 -> 斗鱼 is flat (no nested 关注/plugin tabs); player dock has no DouyuEx Pokeball,
+      //    while built-in 礼物 button IS already available out-of-the-box via official bundled fy1.platform-douyu!
       const cleanDesk = await openDouyuDesk(running.page)
       await expect(cleanDesk.getByRole('tablist', { name: '斗鱼' })).toHaveCount(0)
       await expect(cleanDesk.getByRole('tab', { name: '关注', exact: true })).toHaveCount(0)
@@ -56,7 +57,16 @@ test.describe('open plugin host, unified Plugins tab, dock customization, settin
         await connectDanmaku(running.page, '288016')
         await revealOverlay(running.page)
         await expect(running.page.locator('.dock').getByRole('button', { name: 'DouyuEx', exact: true })).toHaveCount(0)
-        await expect(running.page.locator('.dock').getByRole('button', { name: '礼物', exact: true })).toHaveCount(0)
+        // Native 礼物 button is provided out-of-the-box by bundled fy1.platform-douyu (with NO DouyuEx extension yet).
+        const oobGiftBtn = running.page.locator('.dock').getByRole('button', { name: '礼物', exact: true })
+        await expect(oobGiftBtn).toBeVisible()
+        await oobGiftBtn.click()
+        const oobGiftPanel = running.page.getByRole('complementary', { name: '斗鱼礼物' })
+        await expect(oobGiftPanel).toBeVisible()
+        await expect(oobGiftPanel).toContainText('请先登录斗鱼账号')
+        await expect(oobGiftPanel.getByRole('button', { name: '插件扩展', exact: true })).toHaveCount(0)
+        await oobGiftPanel.getByRole('button', { name: '关闭礼物面板', exact: true }).click()
+        await expect(oobGiftPanel).toBeHidden()
       }
 
       // 2. Import `.fy` archive through real 设置 -> 插件 -> 插件管理 UI.

@@ -3,7 +3,8 @@
  * - Registers one unified workbench inside `设置 -> 插件 -> DouyuEx` (no tabs injected into core 账号 -> 斗鱼).
  * - Registers the classic DouyuEx Pokeball button on the player dock opening a DanmakuPanel-style floating popover
  *   (一键签到 / 一键续牌 / 扩展功能: 自动钓鱼、抢红包、开宝箱、定时弹幕).
- * - Registers platform-agnostic Gift Provider & Gift Extension slots powering Fy1Sync's Native Gift Panel.
+ * - Registers optional Gift Extension slots augmenting Fy1Sync's Native Gift Panel
+ *   (powered by `fy1.platform-douyu`).
  */
 
 import type { PluginFrontendContext, PluginDockSlotState } from '../../../../packages/plugin-sdk'
@@ -11,7 +12,7 @@ import { setActivePluginContext } from './hostBridge'
 import { PokeballIcon } from './PokeballIcon'
 import { DouyuExPanel } from './DouyuExPanel'
 import { DouyuExSettingsPage } from './DouyuExSettingsPage'
-import { createDouyuGiftExtension, createDouyuGiftProvider } from './douyuGiftProvider'
+import { createDouyuGiftExtension } from './douyuGiftExtension'
 import './automations.css'
 import './backpack.css'
 import './douyuEx.css'
@@ -124,8 +125,8 @@ export function activate(ctx: PluginFrontendContext): void {
     ),
   }))
 
-  // 2. Register Douyu Gift Provider & Extension for Fy1Sync's Native Gift Panel.
-  disposers.push(ctx.slots.registerGiftProvider(createDouyuGiftProvider(ctx)))
+  // 2. Register optional DouyuEx Gift Extension slots onto Fy1Sync's Native Gift Panel
+  //    (the core Douyu Gift Provider now lives inside official `fy1.platform-douyu`).
   disposers.push(ctx.slots.registerGiftExtension(createDouyuGiftExtension(ctx)))
 }
 

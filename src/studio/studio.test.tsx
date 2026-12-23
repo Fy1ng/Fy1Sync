@@ -25,6 +25,7 @@ import { pluginHost } from '../plugins/pluginHost'
 import { douyuLiveStore } from './douyu/useDouyu'
 import { giftSessionStore } from './gifts/giftSessionStore'
 import * as douyuPilotFrontend from '../../plugins/douyu-ex-pilot/src/frontend/index'
+import * as platformDouyuFrontend from '../../plugins/platform-douyu/src/frontend/index'
 
 const sessions: Session[] = []
 const embeddedLoginListeners = new Set<(state: EmbeddedLoginState | null) => void>()
@@ -1093,7 +1094,7 @@ describe('the studio', () => {
     expect(session.settings.muted.commentary).toBe(false)
   })
 
-  it('keeps the core player dock free of the gift button without the plugin, and restores full dock behavior once douyu-ex-pilot mounts', async () => {
+  it('keeps the core player dock free of the gift button without platform-douyu, and restores full dock behavior once fy1.platform-douyu mounts', async () => {
     const session = makeSession()
     for (const role of ['official', 'commentary'] as const) {
       await session.loadSource(role, { kind: 'progressive', url: `https://example.test/${role}.mp4`,
@@ -1104,25 +1105,26 @@ describe('the studio', () => {
     renderStudio(session)
     await flush()
 
-    // Even when a Douyu room is connected, clean core without the plugin has no dock gift button.
+    // Even when a Douyu room is connected, clean core without platform-douyu has no dock gift button.
     act(() => { session.connectDanmaku('6657'); session.flush() })
     await flush()
     expect(screen.queryByRole('button', { name: '礼物' })).toBeNull()
 
-    // Mount the standalone DouyuEx pilot plugin via RendererPluginHost.
-    pluginHost.setImporter(async () => douyuPilotFrontend)
+    // Mount the official Douyu platform plugin via RendererPluginHost.
+    pluginHost.setImporter(async () => platformDouyuFrontend)
     try {
       await act(async () => {
         pluginHost.applyRuntimeSnapshot({
           safeMode: false,
-          hostState: 'running',
+          hostState: 'idle',
           crashCount: 0,
           plugins: [{
-            id: 'fy1.douyu-ex-pilot',
-            name: 'DouyuEx 增强试点',
-            version: '0.1.0',
-            source: 'dev',
-            sourcePath: '/fixture/douyu-ex-pilot',
+            id: 'fy1.platform-douyu',
+            name: '斗鱼平台插件',
+            version: '1.0.0',
+            source: 'installed',
+            origin: 'bundled',
+            sourcePath: '/fixture/platform-douyu',
             enabled: true,
             status: 'enabled',
             generation: 1,
@@ -1130,12 +1132,18 @@ describe('the studio', () => {
             hasFrontend: true,
             frontendEntry: 'frontend.mjs',
             styles: [],
+            hostState: 'idle',
             installedAt: 1,
             updatedAt: 1,
           }],
         })
         await flush()
       })
+
+      // Dormant lazy platform plugin must not wake its backend via getGiftExecutionState on mount.
+      const mountPluginInvokes = vi.mocked(window.streamSyncer!.invoke).mock.calls
+        .filter(([rawMethod, rawArgs]) => rawMethod === 'pluginInvoke' && (rawArgs as { method?: string })?.method === 'getGiftExecutionState')
+      expect(mountPluginInvokes).toHaveLength(0)
 
       // Non-Douyu room hides the plugin dock gift button.
       act(() => { session.connectDanmaku('huya:660000'); session.flush() })
@@ -1198,6 +1206,252 @@ describe('the studio', () => {
       await act(async () => { fireEvent.keyDown(document.body, { code: 'Digit2' }) })
       await flush()
       expect(session.settings.muted.commentary).toBe(true)
+    } finally {
+      act(() => {
+        pluginHost.applyRuntimeSnapshot({ safeMode: false, hostState: 'idle', crashCount: 0, plugins: [] })
+      })
+    }
+  })
+
+  it('skips getOperationState on dormant or faulted platform gift plugins and reconciles when backend is already running', async () => {
+    const invoke = vi.mocked(window.streamSyncer!.invoke)
+    const original = invoke.getMockImplementation()!
+    const now = Date.now()
+    invoke.mockImplementation((async (rawMethod: string, rawArgs: unknown) => {
+      if (rawMethod === 'pluginInvoke' && (rawArgs as { method?: string })?.method === 'getGiftExecutionState') {
+        return {
+          ok: true,
+          value: {
+            operationId: 'op-rehydrate-1',
+            status: 'running',
+            accountId: 'acc-1',
+            room: '6657',
+            label: '荧光棒 ×1',
+            result: null,
+            updatedAt: now,
+          },
+        }
+      }
+      return original(rawMethod as never, rawArgs as never)
+    }) as StreamSyncerBridge['invoke'])
+
+    pluginHost.setImporter(async () => platformDouyuFrontend)
+    const session = makeSession()
+    renderStudio(session)
+    await flush()
+
+    const countGiftStatePolls = () => invoke.mock.calls.filter(
+      ([rawMethod, rawArgs]) => rawMethod === 'pluginInvoke' && (rawArgs as { method?: string })?.method === 'getGiftExecutionState',
+    ).length
+
+    try {
+      // 1. Dormant (`idle`) backend must NOT be woken by mount-time operation reconciliation.
+      await act(async () => {
+        pluginHost.applyRuntimeSnapshot({
+          safeMode: false,
+          hostState: 'idle',
+          crashCount: 0,
+          plugins: [{
+            id: 'fy1.platform-douyu',
+            name: '斗鱼平台插件',
+            version: '1.0.0',
+            source: 'installed',
+            origin: 'bundled',
+            sourcePath: '/fixture/platform-douyu',
+            enabled: true,
+            status: 'enabled',
+            generation: 1,
+            hasBackend: true,
+            hasFrontend: true,
+            frontendEntry: 'frontend.mjs',
+            styles: [],
+            hostState: 'idle',
+            installedAt: 1,
+            updatedAt: 1,
+          }],
+        })
+        await flush()
+      })
+      expect(countGiftStatePolls()).toBe(0)
+      expect(giftSessionStore.getSnapshot().activeOperation).toBeNull()
+
+      // 2. Faulted backend must also NOT trigger operation polling.
+      await act(async () => {
+        pluginHost.applyRuntimeSnapshot({
+          safeMode: false,
+          hostState: 'faulted',
+          crashCount: 3,
+          plugins: [{
+            id: 'fy1.platform-douyu',
+            name: '斗鱼平台插件',
+            version: '1.0.0',
+            source: 'installed',
+            origin: 'bundled',
+            sourcePath: '/fixture/platform-douyu',
+            enabled: true,
+            status: 'enabled',
+            generation: 2,
+            hasBackend: true,
+            hasFrontend: true,
+            frontendEntry: 'frontend.mjs',
+            styles: [],
+            hostState: 'faulted',
+            installedAt: 1,
+            updatedAt: 1,
+          }],
+        })
+        await flush()
+      })
+      expect(countGiftStatePolls()).toBe(0)
+      expect(giftSessionStore.getSnapshot().activeOperation).toBeNull()
+
+      // 3. Running backend (e.g. renderer reload while a gift send is already in flight) MUST reconcile state.
+      await act(async () => {
+        pluginHost.applyRuntimeSnapshot({
+          safeMode: false,
+          hostState: 'running',
+          crashCount: 0,
+          plugins: [{
+            id: 'fy1.platform-douyu',
+            name: '斗鱼平台插件',
+            version: '1.0.0',
+            source: 'installed',
+            origin: 'bundled',
+            sourcePath: '/fixture/platform-douyu',
+            enabled: true,
+            status: 'enabled',
+            generation: 3,
+            hasBackend: true,
+            hasFrontend: true,
+            frontendEntry: 'frontend.mjs',
+            styles: [],
+            hostState: 'running',
+            installedAt: 1,
+            updatedAt: 1,
+          }],
+        })
+        await flush()
+      })
+      await waitFor(() => expect(countGiftStatePolls()).toBeGreaterThanOrEqual(1))
+      await waitFor(() => {
+        expect(giftSessionStore.getSnapshot().activeOperation).toMatchObject({
+          operationId: 'op-rehydrate-1',
+          status: 'running',
+          roomId: '6657',
+        })
+      })
+    } finally {
+      act(() => {
+        pluginHost.applyRuntimeSnapshot({ safeMode: false, hostState: 'idle', crashCount: 0, plugins: [] })
+      })
+    }
+  })
+
+  it('prefers official fy1.platform-douyu gift provider over a legacy un-upgraded fy1.douyu-ex-pilot duplicate provider in real RendererPluginHost', async () => {
+    const legacyLoadSnapshot = vi.fn(async () => ({
+      checkedAt: Date.now(),
+      balances: { status: 'ready' as const, items: [] },
+      backpack: { status: 'ready' as const, items: [] },
+      store: { status: 'idle' as const, items: [] },
+    }))
+    const legacyDouyuExFrontend = {
+      activate(ctx: Parameters<typeof platformDouyuFrontend.activate>[0]) {
+        ctx.slots.registerGiftProvider({
+          id: 'douyu-native-gift',
+          platform: 'douyu',
+          label: '旧版斗鱼',
+          order: 10,
+          resolveContext: (player) => player.douyuRoom
+            ? {
+                platform: 'douyu',
+                platformLabel: '旧版斗鱼',
+                roomId: player.douyuRoom,
+                roomLabel: `旧版房间 ${player.douyuRoom}`,
+                accountId: 'acc-1',
+                accountLabel: '主号',
+                sessionIdentity: null,
+                loggedIn: true,
+                ready: true,
+                canGift: true,
+                blockReason: null,
+                contextKey: `legacy:${player.douyuRoom}`,
+                loginTarget: { section: 'accounts', target: { account: 'douyu' } },
+              }
+            : null,
+          loadSnapshot: legacyLoadSnapshot,
+          previewGift: async () => { throw new Error('unexpected') },
+          executePlan: async () => { throw new Error('unexpected') },
+          cancelPlan: async () => ({ cancelled: false }),
+        })
+      },
+      deactivate() {},
+    }
+
+    pluginHost.setImporter(async (url) => (
+      url.includes('fy1.platform-douyu') ? platformDouyuFrontend : legacyDouyuExFrontend
+    ))
+    try {
+      await act(async () => {
+        pluginHost.applyRuntimeSnapshot({
+          safeMode: false,
+          hostState: 'running',
+          crashCount: 0,
+          plugins: [
+            {
+              id: 'fy1.douyu-ex-pilot',
+              name: 'DouyuEx 旧版',
+              version: '0.1.0',
+              source: 'installed',
+              sourcePath: '/fixture/douyu-ex-legacy',
+              enabled: true,
+              status: 'enabled',
+              generation: 1,
+              hasBackend: true,
+              hasFrontend: true,
+              frontendEntry: 'frontend.mjs',
+              styles: [],
+              hostState: 'running',
+              installedAt: 1,
+              updatedAt: 1,
+            },
+            {
+              id: 'fy1.platform-douyu',
+              name: '斗鱼平台插件',
+              version: '1.0.1',
+              source: 'installed',
+              origin: 'bundled',
+              sourcePath: '/fixture/platform-douyu',
+              enabled: true,
+              status: 'enabled',
+              generation: 1,
+              hasBackend: true,
+              hasFrontend: true,
+              frontendEntry: 'frontend.mjs',
+              styles: [],
+              hostState: 'idle',
+              installedAt: 2,
+              updatedAt: 2,
+            },
+          ],
+        })
+        await flush()
+      })
+
+      const providers = pluginHost.getSnapshot().giftProviders
+      expect(providers.map(p => p.pluginId)).toEqual(['fy1.platform-douyu', 'fy1.douyu-ex-pilot'])
+
+      const session = makeSession()
+      session.connectDanmaku('6657')
+      session.flush()
+      renderStudio(session)
+      await flush()
+
+      fireEvent.click(screen.getByRole('button', { name: '礼物' }))
+      await flush()
+      // NativeGiftPanel title comes from official platform-douyu (`斗鱼礼物`), NOT legacy (`旧版斗鱼礼物`).
+      expect(screen.getByRole('complementary', { name: '斗鱼礼物' })).toBeInTheDocument()
+      expect(screen.queryByRole('complementary', { name: '旧版斗鱼礼物' })).toBeNull()
+      expect(legacyLoadSnapshot).not.toHaveBeenCalled()
     } finally {
       act(() => {
         pluginHost.applyRuntimeSnapshot({ safeMode: false, hostState: 'idle', crashCount: 0, plugins: [] })
@@ -1275,29 +1529,50 @@ describe('the studio', () => {
       return original(rawMethod as never, rawArgs as never)
     }) as StreamSyncerBridge['invoke'])
 
-    pluginHost.setImporter(async () => douyuPilotFrontend)
+    pluginHost.setImporter(async (url) => (
+      url.includes('fy1.platform-douyu') ? platformDouyuFrontend : douyuPilotFrontend
+    ))
     try {
       await act(async () => {
         pluginHost.applyRuntimeSnapshot({
           safeMode: false,
           hostState: 'running',
           crashCount: 0,
-          plugins: [{
-            id: 'fy1.douyu-ex-pilot',
-            name: 'DouyuEx 增强试点',
-            version: '0.1.0',
-            source: 'dev',
-            sourcePath: '/fixture/douyu-ex-pilot',
-            enabled: true,
-            status: 'enabled',
-            generation: 1,
-            hasBackend: true,
-            hasFrontend: true,
-            frontendEntry: 'frontend.mjs',
-            styles: [],
-            installedAt: 1,
-            updatedAt: 1,
-          }],
+          plugins: [
+            {
+              id: 'fy1.platform-douyu',
+              name: '斗鱼平台插件',
+              version: '1.0.0',
+              source: 'installed',
+              origin: 'bundled',
+              sourcePath: '/fixture/platform-douyu',
+              enabled: true,
+              status: 'enabled',
+              generation: 1,
+              hasBackend: true,
+              hasFrontend: true,
+              frontendEntry: 'frontend.mjs',
+              styles: [],
+              installedAt: 1,
+              updatedAt: 1,
+            },
+            {
+              id: 'fy1.douyu-ex-pilot',
+              name: 'DouyuEx 增强试点',
+              version: '0.1.0',
+              source: 'dev',
+              sourcePath: '/fixture/douyu-ex-pilot',
+              enabled: true,
+              status: 'enabled',
+              generation: 1,
+              hasBackend: true,
+              hasFrontend: true,
+              frontendEntry: 'frontend.mjs',
+              styles: [],
+              installedAt: 1,
+              updatedAt: 1,
+            },
+          ],
         })
         await flush()
       })
