@@ -68,6 +68,8 @@ export interface DouyuPluginBridgeDeps {
   fetchImpl?: typeof fetch
   /** Optional hook allowing offline E2E tests to inject deterministic Douyu responses. */
   offlineNetHandler?: (input: PluginNetRequest, signal: AbortSignal) => Promise<PluginNetResponse | null>
+  /** Strict offline E2E fail-closed guard: unmatched Douyu plugin HTTP requests reject immediately without real network egress. */
+  offlineFailClosed?: boolean
   /** Optional hook allowing offline E2E tests to inject deterministic balance reads. */
   offlineBalanceHandler?: (accountId: string, room: string) => Promise<{
     uid: string
@@ -369,6 +371,9 @@ export class DouyuPluginBridge {
       const parsedUrl = new URL(input.url)
       if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
         throw new Error('插件网络请求仅支持 HTTP/HTTPS 协议')
+      }
+      if (this.deps.offlineFailClosed) {
+        throw new Error(`默认离线测试禁止斗鱼插件网络请求: ${parsedUrl.origin}${parsedUrl.pathname}`)
       }
 
       const headers: Record<string, string> = { ...(input.headers ?? {}) }

@@ -2,12 +2,14 @@
 import { createHash } from 'node:crypto'
 import { deflateSync } from 'node:zlib'
 import { HuyaTarsReader, HuyaTarsWriter } from '../server/platforms/huyaWup'
-import type { WebSocketLike } from '../server/danmaku/types'
+import type { NetworkWebSocketLike, WebSocketLike } from '../server/danmaku/types'
 import type { HuyaDanmakuRoom } from '../server/platforms/huyaDanmaku'
 import type { HuyaSliceClientDeps } from '../server/danmaku/huyaSliceClient'
 import { encodeHuyaHeartbeat } from '../server/danmaku/huyaProtocol'
 import fixtures from '../server/huya/fixtures/huya-send-fixtures.json'
 import { HUYA_WS_CMD, HUYA_WS_UA } from '../server/huya/messageProtocol'
+import type { HuyaSendCredentialSnapshot } from './cookies'
+import type { PluginNetRequest, PluginNetResponse, PluginPlatformAuthStatus } from '../packages/plugin-sdk'
 
 export const HUYA_FIXTURE_ROOM = '660000'
 export const HUYA_FIXTURE_UID = 54321n
@@ -118,6 +120,65 @@ function encodeOfflineSliceEchoPacket(pushBody: Buffer, sequence: number): Uint8
   packet.writeUInt32LE(DATA_URI, 14)
   packet.set(block, 18)
   return new Uint8Array(packet)
+}
+
+function encodeOfflineChatSignalResponse(presenterUid: bigint, nowMs: number): Uint8Array {
+  const wsTime = Math.max(1, Math.floor(nowMs / 1000)).toString(16)
+  const auth = `wsSecret=${'a'.repeat(32)}&wsTime=${wsTime}`
+
+  const tRsp = new HuyaTarsWriter()
+  tRsp.head(0, 10)
+  tRsp.int64(0, presenterUid)
+  tRsp.string(1, `chat-${presenterUid}`)
+  tRsp.int(2, 2)
+  tRsp.string(3, auth)
+  tRsp.int(4, 300)
+  tRsp.string(5, 'slice.offline.huya.com/huyalive')
+  tRsp.string(6, String(HUYA_FIXTURE_TOP_SID))
+  tRsp.string(7, String(HUYA_FIXTURE_SUB_SID))
+  tRsp.head(0, 11)
+
+  const code = new HuyaTarsWriter()
+  code.int(0, 0)
+
+  const map = new HuyaTarsWriter()
+  map.head(0, 8)
+  map.int(0, 2)
+  map.string(0, '')
+  map.bytes(1, code.finish())
+  map.string(0, 'tRsp')
+  map.bytes(1, tRsp.finish())
+
+  const packet = new HuyaTarsWriter()
+  packet.int(1, 3)
+  packet.int(2, 0)
+  packet.int(3, 0)
+  packet.int(4, 1)
+  packet.string(5, 'mediaui')
+  packet.string(6, 'getP2PStreamInfo')
+  packet.bytes(7, map.finish())
+  packet.int(8, 0)
+  for (const tag of [9, 10]) { packet.head(tag, 8); packet.int(0, 0) }
+  const body = packet.finish()
+  const len = Buffer.alloc(4)
+  len.writeUInt32BE(body.length + 4)
+  return new Uint8Array(Buffer.concat([len, body]))
+}
+
+function readOutgoingWupTarget(data: Uint8Array): { servant?: string; func?: string } {
+  if (data.byteLength < 4) return {}
+  const advertised = Buffer.from(data.buffer, data.byteOffset, 4).readUInt32BE()
+  if (advertised !== data.byteLength) return {}
+  const reader = new HuyaTarsReader(data.subarray(4), 262_144)
+  let servant: string | undefined
+  let func: string | undefined
+  while (!reader.done) {
+    const [tag, type] = reader.head()
+    if (tag === 5) servant = reader.string(type)
+    else if (tag === 6) func = reader.string(type)
+    else reader.skip(type)
+  }
+  return { servant, func }
 }
 
 function encodeOfflineOnTvNonePanel(): Uint8Array {
@@ -334,6 +395,7 @@ export class HuyaMessageFixtures {
   private readonly receiveBroadcasts = new Set<(frame: Uint8Array) => void>()
   private readonly sliceBroadcasts = new Set<(chunk: Uint8Array) => void>()
   private echoSeq = 0
+  private credRevision = 1
   private readonly now: () => number
 
   private identityReads = 0
@@ -365,11 +427,13 @@ export class HuyaMessageFixtures {
     if (!SCENARIOS.includes(scenario)) throw new Error('Invalid Huya send fixture')
     this.enabled = true
     this.scenario = scenario
+    this.credRevision += 1
     this.resetSendCounters()
   }
 
   disable(): void {
     this.enabled = false
+    this.credRevision += 1
     this.resetSendCounters()
   }
 
@@ -615,6 +679,365 @@ export class HuyaMessageFixtures {
         let entries = listeners.get(type)
         if (!entries) { entries = new Set(); listeners.set(type, entries) }
         entries.add(listener)
+      },
+    }
+  }
+
+  /** Protocol-boundary auth & network helpers for the real `fy1.platform-huya` plugin worker. */
+
+  pluginCredentialRevision(): number {
+    return this.credRevision
+  }
+
+  pluginAuthRevision(): { readonly revision: string; readonly busy: boolean } {
+    return { revision: String(this.credRevision), busy: false }
+  }
+
+  pluginAuthStatus(): PluginPlatformAuthStatus {
+    const loggedIn = this.enabled && this.scenario !== 'logged-out'
+    const scopeUntrusted = loggedIn && this.scenario === 'unverified-cookie'
+    return {
+      platform: 'huya',
+      loggedIn,
+      busy: false,
+      revision: String(this.credRevision),
+      ...(loggedIn ? { uid: String(HUYA_FIXTURE_UID), nickname: '离线虎牙测试账号' } : {}),
+      expiresAt: null,
+      ...(scopeUntrusted ? { scopeUntrusted: true, missingCredentialFields: ['cookie_scope'] } : {}),
+    }
+  }
+
+  async pluginCredentialSnapshot(scope?: string): Promise<HuyaSendCredentialSnapshot> {
+    if (!this.enabled || this.scenario === 'logged-out') {
+      return {
+        checkLoginHeader: '',
+        sendHeader: '',
+        hasCheckAuth: false,
+        hasSendAuth: false,
+        scopeTrusted: false,
+        cookieUid: null,
+        expiresAtMs: null,
+        credentialRevision: this.credRevision,
+        fileRevision: this.credRevision,
+      }
+    }
+    const checkLoginHeader = await this.header('https://l.huya.com/udb_web/udbport2.php?m=HuyaLogin&do=checkLogin')
+    if (scope === 'check') {
+      return {
+        checkLoginHeader,
+        sendHeader: '',
+        hasCheckAuth: Boolean(checkLoginHeader),
+        hasSendAuth: false,
+        scopeTrusted: false,
+        cookieUid: String(HUYA_FIXTURE_UID),
+        expiresAtMs: null,
+        credentialRevision: this.credRevision,
+        fileRevision: this.credRevision,
+      }
+    }
+    const sendHeader = await this.header('https://cdnws.api.huya.com/')
+    const hasSend = Boolean(sendHeader)
+    return {
+      checkLoginHeader,
+      sendHeader,
+      hasCheckAuth: Boolean(checkLoginHeader),
+      hasSendAuth: hasSend,
+      scopeTrusted: hasSend,
+      cookieUid: String(HUYA_FIXTURE_UID),
+      expiresAtMs: null,
+      credentialRevision: this.credRevision,
+      fileRevision: this.credRevision,
+    }
+  }
+
+  receiveRoomHtml(room: string): string {
+    this.receiveRoom(room)
+    return `<!doctype html><html><body><script>var TT_ROOM_DATA = {"profileRoom":${HUYA_FIXTURE_ROOM},"topSid":${HUYA_FIXTURE_TOP_SID},"subSid":${HUYA_FIXTURE_SUB_SID},"state":"ON"}; var TT_PROFILE_INFO = {"uid":${HUYA_FIXTURE_PRESENTER_UID},"profileRoom":${HUYA_FIXTURE_ROOM}};</script></body></html>`
+  }
+
+  async pluginNetRequest(input: PluginNetRequest, signal: AbortSignal): Promise<PluginNetResponse | null> {
+    if (signal.aborted) throw new DOMException('Aborted', 'AbortError')
+    const url = new URL(input.url)
+    const method = (input.method ?? 'GET').toUpperCase()
+    if (url.href === `https://www.huya.com/${HUYA_FIXTURE_ROOM}` && method === 'GET') {
+      const headers = input.headers ?? {}
+      const hasAcceptLanguage = Object.keys(headers).some(k => k.toLowerCase() === 'accept-language')
+      if (!hasAcceptLanguage) {
+        return {
+          status: 200,
+          ok: true,
+          url: input.url,
+          headers: { 'content-type': 'text/html; charset=utf-8' },
+          bodyText: this.receiveRoomHtml(HUYA_FIXTURE_ROOM),
+          dispatched: true,
+        }
+      }
+      const res = await this.request(input.url, { method, headers })
+      return {
+        status: res.status,
+        ok: res.ok,
+        url: input.url,
+        headers: { 'content-type': res.headers.get('content-type') ?? 'text/html; charset=utf-8' },
+        bodyText: await res.text(),
+        dispatched: true,
+      }
+    }
+    if (url.href === 'https://l.huya.com/udb_web/udbport2.php?m=HuyaLogin&do=checkLogin' && method === 'GET') {
+      const res = await this.request(input.url, { method, headers: input.headers })
+      return {
+        status: res.status,
+        ok: res.ok,
+        url: input.url,
+        headers: { 'content-type': res.headers.get('content-type') ?? 'application/json' },
+        bodyText: await res.text(),
+        dispatched: true,
+      }
+    }
+    if (url.origin === 'https://wup.huya.com' && method === 'POST') {
+      const body = input.body instanceof Uint8Array
+        ? input.body
+        : ArrayBuffer.isView(input.body)
+          ? new Uint8Array(input.body.buffer, input.body.byteOffset, input.body.byteLength)
+          : null
+      if (!body) return null
+      const target = readOutgoingWupTarget(body)
+      if (target.servant === 'mediaui' && target.func === 'getP2PStreamInfo') {
+        this.sliceSignalRequests++
+        return {
+          status: 200,
+          ok: true,
+          url: input.url,
+          headers: { 'content-type': 'application/octet-stream' },
+          bodyText: '',
+          bodyBytes: encodeOfflineChatSignalResponse(HUYA_FIXTURE_PRESENTER_UID, this.now()),
+          dispatched: true,
+        }
+      }
+      if (target.servant === 'revenueui' && target.func === 'getOnTVPanel') {
+        const panelBytes = await this.onTvReadPanel(this.receiveRoom(HUYA_FIXTURE_ROOM), signal)
+        return {
+          status: 200,
+          ok: true,
+          url: input.url,
+          headers: { 'content-type': 'application/octet-stream' },
+          bodyText: '',
+          bodyBytes: panelBytes,
+          dispatched: true,
+        }
+      }
+    }
+    return null
+  }
+
+  openPluginSliceStream(url: string, signal: AbortSignal): AsyncIterable<Uint8Array> | null {
+    const parsed = new URL(url)
+    if (parsed.hostname !== 'slice.offline.huya.com') return null
+    this.sliceStreamOpens++
+    const broadcasts = this.sliceBroadcasts
+    return {
+      [Symbol.asyncIterator]() {
+        const queue: Uint8Array[] = [makeSlicePaddingPacket()]
+        let waiting: ((result: IteratorResult<Uint8Array>) => void) | null = null
+        let closed = false
+        const finish = () => {
+          if (closed) return
+          closed = true
+          broadcasts.delete(pushChunk)
+          signal.removeEventListener('abort', finish)
+          const resolve = waiting
+          waiting = null
+          resolve?.({ value: undefined as unknown as Uint8Array, done: true })
+        }
+        const pushChunk = (chunk: Uint8Array) => {
+          if (closed) return
+          if (waiting) {
+            const resolve = waiting
+            waiting = null
+            resolve({ value: chunk, done: false })
+          } else {
+            queue.push(chunk)
+          }
+        }
+        broadcasts.add(pushChunk)
+        if (signal.aborted) {
+          finish()
+        } else {
+          signal.addEventListener('abort', finish, { once: true })
+        }
+        return {
+          next(): Promise<IteratorResult<Uint8Array>> {
+            if (queue.length > 0) {
+              return Promise.resolve({ value: queue.shift()!, done: false })
+            }
+            if (closed) {
+              return Promise.resolve({ value: undefined as unknown as Uint8Array, done: true })
+            }
+            return new Promise<IteratorResult<Uint8Array>>(resolve => {
+              waiting = resolve
+            })
+          },
+          return(): Promise<IteratorResult<Uint8Array>> {
+            finish()
+            return Promise.resolve({ value: undefined as unknown as Uint8Array, done: true })
+          },
+        }
+      },
+    }
+  }
+
+  /**
+   * Unified `wss://cdnws.api.huya.com` offline socket for the real `fy1.platform-huya` worker.
+   * Classifies receive (cmd 16 / heartbeat) vs send (VERIFY_COOKIE_REQ) on the first outgoing frame
+   * so `receiveSocketOpens` and `sendSocketOpens` counters remain exact.
+   */
+  openPluginSocket(): NetworkWebSocketLike {
+    const listeners = new Map<string, Set<(event: any) => void>>()
+    let closed = false
+    let openScheduled = false
+    let mode: 'undecided' | 'receive' | 'send' = 'undecided'
+    let verifiedCookie = false
+    const emit = (type: string, event: any) => {
+      for (const listener of [...(listeners.get(type) ?? [])]) listener(event)
+    }
+    const pushReceiveFrame = (frame: Uint8Array) => {
+      if (!closed) emit('message', { data: frame })
+    }
+    return {
+      binaryType: 'arraybuffer',
+      send: (data: string | ArrayBuffer | ArrayBufferView) => {
+        if (closed || !(data instanceof Uint8Array)) return
+        if (mode === 'undecided') {
+          const isHeartbeat = Buffer.compare(data, HUYA_HEARTBEAT_FRAME) === 0
+          const parsed = isHeartbeat ? null : parseOutgoingFrame(data)
+          if (parsed?.cmd === HUYA_WS_CMD.VERIFY_COOKIE_REQ) {
+            if (!this.enabled) {
+              closed = true
+              emit('error', { message: 'Offline Huya send fixture is disabled' })
+              emit('close', { code: 1006, reason: '' })
+              return
+            }
+            mode = 'send'
+            this.sendSocketOpens++
+          } else {
+            mode = 'receive'
+            this.receiveSocketOpens++
+            this.receiveBroadcasts.add(pushReceiveFrame)
+          }
+        }
+        if (mode === 'receive') {
+          if (Buffer.compare(data, HUYA_HEARTBEAT_FRAME) === 0) {
+            this.receiveHeartbeats++
+            queueMicrotask(() => { if (!closed) emit('message', { data: encodeHeartbeatResponse() }) })
+            return
+          }
+          const parsed = parseOutgoingFrame(data)
+          if (parsed.cmd === 16) {
+            const rsp = new HuyaTarsWriter()
+            rsp.int(0, 0)
+            rsp.head(1, 9)
+            rsp.int(0, 1)
+            rsp.string(0, `chat:${HUYA_FIXTURE_PRESENTER_UID}`)
+            const cmd = new HuyaTarsWriter()
+            cmd.int(0, 17)
+            cmd.bytes(1, rsp.finish())
+            queueMicrotask(() => { if (!closed) emit('message', { data: new Uint8Array(cmd.finish()) }) })
+            return
+          }
+          if (parsed.cmd === HUYA_WS_CMD.WUP_REQ && parsed.wupPacket?.func === 'OnUserHeartBeat') {
+            this.receiveHeartbeats++
+            queueMicrotask(() => { if (!closed) emit('message', { data: encodeHeartbeatResponse() }) })
+          }
+          return
+        }
+        if (this.sent.length >= 16) return
+        const parsed = parseOutgoingFrame(data)
+        if (parsed.cmd === HUYA_WS_CMD.VERIFY_COOKIE_REQ) {
+          const v = parsed.verify
+          if (!v || v.uid !== HUYA_FIXTURE_UID || v.ua !== HUYA_WS_UA
+            || !v.cookie?.includes('udb_uid=54321') || !v.cookie?.includes('udb_biztoken=synthetic-offline-only')
+            || v.guid !== 'synthetic-offline-guid') {
+            throw new Error('Invalid outgoing VerifyCookieReq frame')
+          }
+          this.verifyRequests++
+          verifiedCookie = true
+          const validate = this.scenario === 'verify-cookie-failed' ? 1 : 0
+          const reply = () => {
+            if (!closed) emit('message', { data: encodeVerifyCookieRsp(validate) })
+          }
+          if (this.scenario === 'hold-after-verify') {
+            this.pendingVerifyReleases.push(reply)
+          } else {
+            queueMicrotask(reply)
+          }
+          return
+        }
+        if (parsed.cmd === HUYA_WS_CMD.WUP_REQ && parsed.wup && parsed.wupPacket) {
+          const expectedMd5 = createHash('md5').update(parsed.wup).digest('hex')
+          const pkt = parsed.wupPacket
+          const req = pkt.tReq
+          if (!verifiedCookie
+            || parsed.md5 !== expectedMd5
+            || pkt.version !== 3n
+            || pkt.servant !== 'liveui'
+            || pkt.func !== 'sendMessage'
+            || !pkt.requestId
+            || !req
+            || req.uid !== HUYA_FIXTURE_UID
+            || req.topSid !== HUYA_FIXTURE_TOP_SID
+            || req.subSid !== HUYA_FIXTURE_SUB_SID
+            || req.presenterUid !== HUYA_FIXTURE_PRESENTER_UID
+            || !req.content) {
+            throw new Error('Invalid outgoing SendMessageReq frame')
+          }
+          this.sent.push({
+            room: HUYA_FIXTURE_ROOM,
+            text: req.content,
+            uid: String(req.uid),
+            topSid: String(req.topSid),
+            subSid: String(req.subSid),
+            presenterUid: String(req.presenterUid),
+            requestId: pkt.requestId,
+            verifiedCookie,
+          })
+          if (this.scenario === 'unknown') {
+            queueMicrotask(() => { if (!closed) emit('close', { code: 1006, reason: '' }) })
+            return
+          }
+          const status = this.scenario === 'bind-phone' ? 905
+            : this.scenario === 'rate-limited' ? 1001
+              : this.scenario === 'platform-rejected' ? 1002
+                : 0
+          const toast = this.scenario === 'rate-limited' ? '发言太频繁，请稍后再试'
+            : this.scenario === 'platform-rejected' ? '发送受限'
+              : ''
+          const seq = ++this.echoSeq
+          const messageId = `huya-offline-msg-${seq}`
+          const sentContent = req.content!
+          queueMicrotask(() => {
+            if (!closed) emit('message', { data: encodeSendMessageRsp(pkt.requestId!, status, toast, sentContent, messageId) })
+            if (status === 0 && !toast) {
+              const pushBody = encodeOfflineEchoPushBody(sentContent, messageId, BigInt(90_000 + seq))
+              const wsFrame = encodeOfflineCdnwsEchoFrame(pushBody)
+              const slicePacket = encodeOfflineSliceEchoPacket(pushBody, 100 + seq)
+              for (const deliver of [...this.receiveBroadcasts]) deliver(wsFrame)
+              for (const deliver of [...this.sliceBroadcasts]) deliver(slicePacket)
+            }
+          })
+        }
+      },
+      close: () => {
+        closed = true
+        this.receiveBroadcasts.delete(pushReceiveFrame)
+        listeners.clear()
+      },
+      addEventListener(type, listener) {
+        let entries = listeners.get(type)
+        if (!entries) { entries = new Set(); listeners.set(type, entries) }
+        entries.add(listener)
+        if (type === 'open' && !openScheduled) {
+          openScheduled = true
+          queueMicrotask(() => { if (!closed) emit('open', {}) })
+        }
       },
     }
   }

@@ -59,6 +59,20 @@ export class PluginAuthBridge {
 
   setOfflineHandler(handler?: PluginAuthOfflineHandler): void {
     this.offlineHandler = handler
+    this.clearOfflineSyncCache(true)
+  }
+
+  /** Clear cached offline auth revision/busy snapshots (e.g. when an offline auth layer is replaced/removed) and notify plugins. */
+  clearOfflineSyncCache(notify = true): string[] {
+    const cachedPlatforms = [...this.offlineSyncCache.keys()]
+    this.offlineSyncCache.clear()
+    this.offlineCredRevCache.clear()
+    if (notify && !this.disposed) {
+      for (const platform of cachedPlatforms) {
+        this.notifyAuthChanged(platform)
+      }
+    }
+    return cachedPlatforms
   }
 
   /** Monotonic Main-owned account epoch (initial 1) preserved across plugin worker reloads. */
@@ -98,12 +112,10 @@ export class PluginAuthBridge {
     if (platform !== 'douyu' && !isLoginPlatform(platform)) {
       this.extraRevisions.set(platform, (this.extraRevisions.get(platform) ?? 0) + 1)
     }
+    this.offlineSyncCache.delete(platform)
     const sync = this.getRevisionSync(platform)
     const revision = typeof detail?.revision === 'string' ? detail.revision : sync.revision
     const busy = typeof detail?.busy === 'boolean' ? detail.busy : sync.busy
-    if (this.offlineHandler) {
-      this.offlineSyncCache.set(platform, { revision, busy })
-    }
     this.deps.emitHostEvent?.('auth:changed', {
       ...(detail ?? {}),
       platform,
@@ -148,6 +160,7 @@ export class PluginAuthBridge {
           ? mocked
           : { ...mocked, accountEpoch: this.getAccountEpochSync(platform) }
       }
+      this.offlineSyncCache.delete(platform)
     }
     if (platform === 'douyu') {
       const accounts = this.deps.douyuAccounts
@@ -275,7 +288,11 @@ export class PluginAuthBridge {
       }
     }
     if (platform === 'huya' && this.deps.logins) {
-      return this.deps.logins.readHuyaSendCredentials()
+      const snap = await this.deps.logins.readHuyaSendCredentials()
+      if (scope === 'check') {
+        return { ...snap, sendHeader: '', hasSendAuth: false, scopeTrusted: false }
+      }
+      return snap
     }
     if (platform === 'douyin' && this.deps.logins) {
       const header = await this.deps.logins.cookieHeader('douyin', 'https://live.douyin.com/')

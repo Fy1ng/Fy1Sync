@@ -474,11 +474,53 @@ export class BilibiliStreamResolver {
         if (signal?.aborted || isAbortError(error)) {
           throw error
         }
+        const errCode = error && typeof error === 'object' && typeof (error as { code?: unknown }).code === 'string'
+          ? (error as { code: string }).code
+          : undefined
+        const upperCode = errCode?.toUpperCase() ?? ''
+        const proxyFailureCodes = new Set([
+          'proxy-resolution-failed',
+          'proxy-unreachable',
+          'proxy-rejected',
+          'proxy-failed',
+          'socks4-unsupported',
+          'proxy-type-unsupported',
+          'network-credentials-unavailable',
+        ])
+        const connectFailureCodes = new Set([
+          'dns-failed',
+          'connection-refused',
+          'connection-timeout',
+          'connection-failed',
+          'tls-certificate',
+          'tls-failed',
+          'upstream-request-failed',
+        ])
+        const errnoToReason: Record<string, string> = {
+          ECONNREFUSED: 'connection-refused',
+          ETIMEDOUT: 'connection-timeout',
+          ESOCKETTIMEDOUT: 'connection-timeout',
+          ENOTFOUND: 'dns-failed',
+          EAI_AGAIN: 'dns-failed',
+          ECONNRESET: 'connection-failed',
+          EHOSTUNREACH: 'connection-failed',
+          ENETUNREACH: 'connection-failed',
+          EPIPE: 'connection-failed',
+        }
+        const isProxy = Boolean(errCode && proxyFailureCodes.has(errCode))
+        const mappedErrnoReason = errnoToReason[upperCode]
+        const isConnect = Boolean(mappedErrnoReason || (errCode && connectFailureCodes.has(errCode)))
+        const stage = isProxy ? 'proxy' : isConnect ? 'connect' : 'resolve'
+        const reason = isProxy ? errCode : (mappedErrnoReason ?? (isConnect ? errCode : undefined))
+        const detail = error instanceof Error
+          ? { ...(errCode ? { code: errCode } : {}), message: error.message }
+          : (errCode ? { code: errCode } : undefined)
         return {
           ok: false,
           result: fail('upstream-error', '加载哔哩哔哩直播间信息失败', MANUAL_URL_HINT, {
-            stage: 'resolve',
-            detail: error instanceof Error ? { message: error.message } : undefined,
+            stage,
+            ...(reason ? { reason } : {}),
+            ...(detail ? { detail } : {}),
           }),
         }
       }

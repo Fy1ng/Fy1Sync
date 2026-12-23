@@ -843,9 +843,9 @@ export class HuyaMessageSender {
     return { wsCookie, wsCookieTooLarge, sendReady }
   }
 
-  private async loadCredentialSnapshot(signal: AbortSignal): Promise<EvaluatedCredentials> {
+  private async loadCredentialSnapshot(signal: AbortSignal, scope: 'check' | 'send' = 'send'): Promise<EvaluatedCredentials> {
     const snap = this.deps.auth?.getPlatformCredentials
-      ? await abortable(this.deps.auth.getPlatformCredentials<HuyaSendCredentialSnapshot>(HUYA_PLATFORM_ID, 'send'), signal)
+      ? await abortable(this.deps.auth.getPlatformCredentials<HuyaSendCredentialSnapshot>(HUYA_PLATFORM_ID, scope), signal)
       : null
     if (!snap) {
       return {
@@ -2064,18 +2064,18 @@ export class HuyaMessageSender {
       if (input.expectedEpoch !== sendEpoch) {
         return makeOutcome('failed', '虎牙登录状态已变化，请确认账号后重新发送。', sendEpoch, this.currentNextAllowedAt(), { code: 'huya-account-changed' })
       }
-      const snapshot = await this.loadCredentialSnapshot(signal)
-      snapshotCredRevision = snapshot.credentialRevision
-      snapshotExpiresAtMs = snapshot.expiresAtMs
+      const checkSnapshot = await this.loadCredentialSnapshot(signal, 'check')
+      snapshotCredRevision = checkSnapshot.credentialRevision
+      snapshotExpiresAtMs = checkSnapshot.expiresAtMs
       check()
-      if (!snapshot.hasCheckAuth || !snapshot.authenticationKey) {
+      if (!checkSnapshot.hasCheckAuth || !checkSnapshot.authenticationKey) {
         return makeOutcome('waiting-user', '请先登录虎牙。', sendEpoch, this.currentNextAllowedAt())
       }
-      const identity = await this.checkLoginIdentity(snapshot.checkLoginHeader, signal)
+      const identity = await this.checkLoginIdentity(checkSnapshot.checkLoginHeader, signal)
       check()
       if (identity.status === 'anonymous') {
         let revokedBySend = false
-        if (revision === this.revision && authGeneration === this.authGeneration && this.isCredentialRevisionCurrent(snapshot.credentialRevision)) {
+        if (revision === this.revision && authGeneration === this.authGeneration && this.isCredentialRevisionCurrent(checkSnapshot.credentialRevision)) {
           this.revokeAuth()
           revokedBySend = true
         }
@@ -2113,6 +2113,20 @@ export class HuyaMessageSender {
         return makeOutcome('failed', '无法确认虎牙房间身份，未发送弹幕', sendEpoch, this.currentNextAllowedAt(), { code: 'huya-room-invalid' })
       }
       const room = parsedRoom.room
+
+      // Only request sensitive cdnws.api.huya.com send credentials AFTER room identity & lock checks pass.
+      const snapshot = await this.loadCredentialSnapshot(signal, 'send')
+      check()
+      if (
+        snapshot.credentialRevision !== checkSnapshot.credentialRevision
+        || !snapshot.hasCheckAuth
+        || snapshot.authenticationKey !== checkSnapshot.authenticationKey
+        || snapshot.cookieUid !== sendUid
+      ) {
+        throw Object.assign(new Error('Account changed'), { code: 'huya-account-changed' })
+      }
+      snapshotExpiresAtMs = snapshot.expiresAtMs
+      check()
 
       if (!snapshot.scopeTrusted || !snapshot.sendHeader) {
         return makeOutcome('waiting-user', '虎牙发送凭据未通过域名作用域校验或不完整，请重新登录后再试。', sendEpoch, this.currentNextAllowedAt(),

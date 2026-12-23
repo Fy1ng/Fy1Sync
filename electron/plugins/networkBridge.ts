@@ -112,6 +112,8 @@ export interface PluginNetworkBridgeDeps {
   resolve?: Resolver
   offlineNetHandler?: PluginOfflineNetHandler
   offlineStreamHandler?: PluginOfflineStreamHandler
+  /** Strict offline E2E fail-closed guard: unmatched HTTP/stream requests reject immediately without real DNS or network egress. */
+  offlineFailClosed?: boolean
   now?: () => number
 }
 
@@ -415,6 +417,10 @@ export class PluginNetworkBridge {
         }
       }
 
+      if (this.deps.offlineFailClosed) {
+        throw new Error(`默认离线测试禁止插件网络请求: ${parsedUrl.origin}${parsedUrl.pathname}`)
+      }
+
       const timeoutMs = typeof input.timeoutMs === 'number' && Number.isFinite(input.timeoutMs) && input.timeoutMs > 0
         ? Math.min(input.timeoutMs, 120_000)
         : this.deps.proxy.requestTimeoutMs
@@ -600,6 +606,10 @@ export class PluginNetworkBridge {
           }
         }
         if (controller.signal.aborted || this.disposed) throwAborted()
+      }
+
+      if (this.deps.offlineFailClosed) {
+        throw new Error(`默认离线测试禁止插件流式请求: ${parsedUrl.origin}${parsedUrl.pathname}`)
       }
 
       const timeoutMs = typeof input.timeoutMs === 'number' && Number.isFinite(input.timeoutMs) && input.timeoutMs > 0

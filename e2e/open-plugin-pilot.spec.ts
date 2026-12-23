@@ -46,7 +46,8 @@ test.describe('open plugin host, unified Plugins tab, dock customization, settin
 
       const cleanPlugins = await openSettingsSection(running.page, '插件')
       await expect(cleanPlugins).toContainText('开放插件模式')
-      await expect(cleanPlugins).toContainText('宿主状态：空闲')
+      await expect(cleanPlugins).toContainText(/宿主状态：(空闲|待命)/)
+      await expect(cleanPlugins.locator('.plugin-card').filter({ hasText: 'DouyuEx' })).toHaveCount(0)
       await cleanPlugins.getByRole('button', { name: '关闭', exact: true }).click()
 
       if (fixturesReady()) {
@@ -60,9 +61,10 @@ test.describe('open plugin host, unified Plugins tab, dock customization, settin
 
       // 2. Import `.fy` archive through real 设置 -> 插件 -> 插件管理 UI.
       const pluginsPane = await installPilotPluginInUi(running.page, running.application, 'package')
-      await expect(pluginsPane.locator('.plugin-card')).toContainText('插件包')
-      await expect(pluginsPane.locator('.plugin-card')).toContainText('MIT')
-      await expect(pluginsPane.locator('.plugin-card')).toContainText('#1')
+      const douyuExCard = pluginsPane.locator('.plugin-card').filter({ hasText: 'DouyuEx' })
+      await expect(douyuExCard).toContainText('插件包')
+      await expect(douyuExCard).toContainText('MIT')
+      await expect(douyuExCard).toContainText('#1')
       await running.page.screenshot({ path: testInfo.outputPath('plugins-installed.png') })
 
       // Login Douyu account so plugin tabs & quick panels are ready.
@@ -300,8 +302,9 @@ test.describe('open plugin host, unified Plugins tab, dock customization, settin
       // 5. Hot reload bumps generation (#1 -> #2) and keeps plugin operational.
       const reloadPane = await openSettingsSection(running.page, '插件')
       await reloadPane.getByRole('tablist', { name: '插件' }).getByRole('tab', { name: '插件管理', exact: true }).click()
-      await reloadPane.locator('.plugin-card').getByRole('button', { name: '热重载', exact: true }).click()
-      await expect(reloadPane.locator('.plugin-card')).toContainText('#2', { timeout: 15_000 })
+      const reloadCard = reloadPane.locator('.plugin-card').filter({ hasText: 'DouyuEx' })
+      await reloadCard.getByRole('button', { name: '热重载', exact: true }).click()
+      await expect(reloadCard).toContainText('#2', { timeout: 15_000 })
       await expect(reloadPane).toContainText('宿主状态：运行中')
 
       // 6. Real Electron restart preserves installed plugin AND saved automation data.
@@ -324,18 +327,21 @@ test.describe('open plugin host, unified Plugins tab, dock customization, settin
       await openPlayer(running.page)
       const managePane = await openSettingsSection(running.page, '插件')
       await managePane.getByRole('tablist', { name: '插件' }).getByRole('tab', { name: '插件管理', exact: true }).click()
-      await expect(managePane.locator('.plugin-card')).toContainText('DouyuEx', { timeout: 15_000 })
+      const manageCard = managePane.locator('.plugin-card').filter({ hasText: 'DouyuEx' })
+      await expect(manageCard).toBeVisible({ timeout: 15_000 })
       const toggle = managePane.getByRole('switch', { name: '启用插件 DouyuEx' })
       await expect(toggle).toBeChecked()
       await toggle.locator('..').click()
       await expect(toggle).not.toBeChecked({ timeout: 10_000 })
-      await expect(managePane).toContainText('宿主状态：空闲')
+      await expect(managePane).toContainText(/宿主状态：(空闲|待命)/)
       await expect(managePane.getByRole('tablist', { name: '插件' }).getByRole('tab', { name: 'DouyuEx', exact: true })).toHaveCount(0)
 
-      await managePane.locator('.plugin-card').getByRole('button', { name: '移除', exact: true }).click()
-      await managePane.locator('.plugin-card').getByRole('button', { name: '确认移除', exact: true }).click()
-      await expect(managePane.locator('.plugin-card')).toHaveCount(0)
-      await expect(managePane).toContainText('尚未安装任何插件')
+      await manageCard.getByRole('button', { name: '移除', exact: true }).click()
+      await manageCard.getByRole('button', { name: '确认移除', exact: true }).click()
+      await expect(manageCard).toHaveCount(0)
+      if (await managePane.locator('.plugin-card').count() === 0) {
+        await expect(managePane).toContainText('尚未安装任何插件')
+      }
     } finally {
       await running.close()
     }
@@ -348,12 +354,13 @@ test.describe('open plugin host, unified Plugins tab, dock customization, settin
     try {
       await openPlayer(running.page)
       const pane = await installPilotPluginInUi(running.page, running.application, 'dev')
-      await expect(pane.locator('.plugin-card')).toContainText('开发目录')
+      const devCard = pane.locator('.plugin-card').filter({ hasText: 'DouyuEx' })
+      await expect(devCard).toContainText('开发目录')
       await expect(pane.getByRole('tablist', { name: '插件' }).getByRole('tab', { name: 'DouyuEx', exact: true })).toBeVisible()
 
-      await pane.locator('.plugin-card').getByRole('button', { name: '移除', exact: true }).click()
-      await pane.locator('.plugin-card').getByRole('button', { name: '确认移除', exact: true }).click()
-      await expect(pane.locator('.plugin-card')).toHaveCount(0)
+      await devCard.getByRole('button', { name: '移除', exact: true }).click()
+      await devCard.getByRole('button', { name: '确认移除', exact: true }).click()
+      await expect(devCard).toHaveCount(0)
 
       expect(existsSync(path.join(dir, 'plugin.json'))).toBe(true)
       expect(existsSync(path.join(dir, 'backend.mjs'))).toBe(true)

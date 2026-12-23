@@ -1078,6 +1078,8 @@ describe('Huya sendRoomParser & HuyaMessageSender', () => {
       let sendFramesWritten = 0
       let releaseVerify: (() => void) | null = null
       let activeSocket: FakeSocketHandle | null = null
+      const sendTrace: string[] = []
+      let trackingSend = false
 
       const sender = new HuyaMessageSender({
         now: () => nowMs,
@@ -1088,16 +1090,19 @@ describe('Huya sendRoomParser & HuyaMessageSender', () => {
           },
           async getCookieHeader() { return credSnapshot.checkLoginHeader },
           async getPlatformCredentials(_p, scope) {
-            expect(scope).toBe('send')
+            expect(scope === 'send' || scope === 'check').toBe(true)
+            if (trackingSend) sendTrace.push(`cred:${scope}`)
             return credSnapshot as never
           },
         },
         net: {
           async request(input): Promise<PluginNetResponse> {
             if (input.url.includes('do=checkLogin')) {
+              if (trackingSend) sendTrace.push('checkLogin')
               return { status: 200, ok: true, url: input.url, headers: {}, bodyText: JSON.stringify({ isLogined: true, uid: '42000', userNick: '虎牙老铁' }), dispatched: true }
             }
             if (input.url === 'https://www.huya.com/660000') {
+              if (trackingSend) sendTrace.push('roomFetch')
               return { status: 200, ok: true, url: input.url, headers: {}, bodyText: buildRoomHtml({ room: 660000, uid: 888001, topSid: 10010, subSid: 20020 }), dispatched: true }
             }
             throw new Error(`Unexpected request: ${input.url}`)
@@ -1122,6 +1127,7 @@ describe('Huya sendRoomParser & HuyaMessageSender', () => {
       const st = await sender.state(undefined, true)
       expect(st).toMatchObject({ loggedIn: true, canSend: true, accountEpoch: 3 })
 
+      trackingSend = true
       const sendPromise = sender.send({
         room: 'huya:660000',
         text: '竞态弹幕',
@@ -1131,6 +1137,8 @@ describe('Huya sendRoomParser & HuyaMessageSender', () => {
 
       // Wait deterministically until WS verify-cookie frame has been transmitted
       await waitUntil(() => releaseVerify !== null)
+      // Least-privilege ordering: check-scope credential -> checkLogin -> roomFetch -> send-scope credential
+      expect(sendTrace.slice(0, 4)).toEqual(['cred:check', 'checkLogin', 'roomFetch', 'cred:send'])
 
       if (mode === 'login-start') {
         busy = true
@@ -1159,6 +1167,84 @@ describe('Huya sendRoomParser & HuyaMessageSender', () => {
     await runScenario('login-start')
     await runScenario('logout')
     await runScenario('cred-revision')
+  })
+
+  it('never requests send-scope credentials when room validation fails or login is busy', async () => {
+    const nowMs = 1_750_000_000_000
+    let busy = false
+    const credSnapshot: HuyaSendCredentialSnapshot = {
+      checkLoginHeader: 'udb_uid=42000; udb_biztoken=BIZ_TOKEN',
+      sendHeader: 'udb_uid=42000; udb_biztoken=BIZ_TOKEN; guid=g1',
+      hasCheckAuth: true,
+      hasSendAuth: true,
+      scopeTrusted: true,
+      cookieUid: '42000',
+      expiresAtMs: nowMs + 3_600_000,
+      credentialRevision: 1,
+      fileRevision: 1,
+    }
+    const scopesDuringSend: Array<string | undefined> = []
+    let trackingSend = false
+
+    const sender = new HuyaMessageSender({
+      now: () => nowMs,
+      disablePublicProfileLookup: true,
+      auth: {
+        async getStatus() {
+          return { platform: 'huya', loggedIn: true, busy, revision: 'r1', accountEpoch: 5 }
+        },
+        async getCookieHeader() { return credSnapshot.checkLoginHeader },
+        async getPlatformCredentials(_p, scope) {
+          if (trackingSend) scopesDuringSend.push(scope)
+          return scope === 'check'
+            ? { ...credSnapshot, sendHeader: '', hasSendAuth: false, scopeTrusted: false } as never
+            : credSnapshot as never
+        },
+      },
+      net: {
+        async request(input): Promise<PluginNetResponse> {
+          if (input.url.includes('do=checkLogin')) {
+            return { status: 200, ok: true, url: input.url, headers: {}, bodyText: JSON.stringify({ isLogined: true, uid: '42000', userNick: '虎牙老铁' }), dispatched: true }
+          }
+          if (input.url === 'https://www.huya.com/660000') {
+            // Invalid room page missing topSid/subSid -> parseHuyaSendRoom fails before send-scope read!
+            return { status: 200, ok: true, url: input.url, headers: {}, bodyText: '<html><body>invalid room</body></html>', dispatched: true }
+          }
+          throw new Error(`Unexpected request: ${input.url}`)
+        },
+        async openSocket() {
+          throw new Error('openSocket must not be called when room validation fails')
+        },
+      },
+    })
+
+    const st = await sender.state(undefined, true)
+    expect(st).toMatchObject({ loggedIn: true, canSend: true, accountEpoch: 5 })
+
+    // 1. Invalid room page -> requests `'check'` once, NEVER requests `'send'`.
+    trackingSend = true
+    const badRoomOutcome = await sender.send({
+      room: 'huya:660000',
+      text: '不会读取发送凭据',
+      expectedUid: '42000',
+      expectedEpoch: 5,
+    })
+    expect(badRoomOutcome.status).toBe('failed')
+    expect(scopesDuringSend).toEqual(['check'])
+
+    // 2. Busy login state -> fails fast with `'waiting-user'` and ZERO credential reads (`0` `'send'` reads).
+    scopesDuringSend.length = 0
+    busy = true
+    const busyOutcome = await sender.send({
+      room: 'huya:660000',
+      text: '忙碌状态不读发送凭据',
+      expectedUid: '42000',
+      expectedEpoch: 5,
+    })
+    expect(busyOutcome.status).toBe('waiting-user')
+    expect(scopesDuringSend).toEqual([])
+
+    sender.dispose()
   })
 
   it('closes late-resolving openSocket handles strictly once with zero frames sent on cancelled color query and send', async () => {

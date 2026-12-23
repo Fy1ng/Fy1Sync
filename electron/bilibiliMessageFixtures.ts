@@ -1,6 +1,7 @@
 /** Disposable offline Bilibili send + danmaku transports. Only the E2E bootstrap constructs this fixture. */
 import { bilibiliPacket, type BilibiliRoom } from '../server/danmaku/bilibiliClient'
-import type { WebSocketLike } from '../server/danmaku/types'
+import type { NetworkWebSocketLike } from '../server/danmaku/types'
+import type { PluginNetRequest, PluginNetResponse, PluginPlatformAuthStatus } from '../packages/plugin-sdk'
 
 export type BilibiliSendFixtureScenario =
   | 'accepted'
@@ -41,12 +42,14 @@ export class BilibiliMessageFixtures {
   private scenario: BilibiliSendFixtureScenario = 'accepted'
   private sent: BilibiliFixtureSentRecord[] = []
   private roomInfoRequests = 0
+  private authRevision = 1
   private activeSockets = new Set<(event: { data?: Uint8Array }) => void>()
 
   enable(scenario: BilibiliSendFixtureScenario): void {
     if (!VALID_SCENARIOS.includes(scenario)) throw new Error('Invalid Bilibili send fixture')
     this.enabled = true
     this.scenario = scenario
+    this.authRevision += 1
     this.sent = []
     this.roomInfoRequests = 0
   }
@@ -73,16 +76,14 @@ export class BilibiliMessageFixtures {
     return 'SESSDATA=synthetic-offline-sess; DedeUserID=42001; bili_jct=synthetic-offline-csrf'
   }
 
-  socket(): WebSocketLike {
+  socket(): NetworkWebSocketLike {
     const listeners = new Map<string, (event: { data?: Uint8Array }) => void>()
     let closed = false
+    let openScheduled = false
     let messageHandler: ((event: { data?: Uint8Array }) => void) | undefined
-    queueMicrotask(() => {
-      if (closed) return
-      listeners.get('open')?.({})
-    })
     return {
-      send: (data: unknown) => {
+      binaryType: 'arraybuffer',
+      send: (data: string | ArrayBuffer | ArrayBufferView) => {
         if (closed) return
         const bytes = data instanceof Uint8Array
           ? data
@@ -103,6 +104,12 @@ export class BilibiliMessageFixtures {
       addEventListener: (type, listener) => {
         const fn = listener as (event: { data?: Uint8Array }) => void
         listeners.set(type, fn)
+        if (type === 'open' && !openScheduled) {
+          openScheduled = true
+          queueMicrotask(() => {
+            if (!closed) listeners.get('open')?.({})
+          })
+        }
         if (type === 'message') {
           if (messageHandler) this.activeSockets.delete(messageHandler)
           messageHandler = fn
@@ -196,6 +203,131 @@ export class BilibiliMessageFixtures {
       })
     }
     throw new Error(`Unexpected offline Bilibili request: ${url.href}`)
+  }
+
+  pluginAuthRevision(): { readonly revision: string; readonly busy: boolean } | null {
+    if (!this.enabled) return null
+    return { revision: String(this.authRevision), busy: false }
+  }
+
+  pluginAuthStatus(): PluginPlatformAuthStatus | null {
+    if (!this.enabled) return null
+    const loggedIn = this.scenario !== 'logged-out'
+    return {
+      platform: 'bilibili',
+      loggedIn,
+      busy: false,
+      revision: String(this.authRevision),
+      ...(loggedIn ? { uid: '42001', nickname: '离线B站测试账号' } : {}),
+      expiresAt: null,
+    }
+  }
+
+  async pluginNetRequest(input: PluginNetRequest, signal: AbortSignal): Promise<PluginNetResponse | null> {
+    if (!this.enabled) return null
+    if (signal.aborted) throw new DOMException('Aborted', 'AbortError')
+    const url = new URL(input.url)
+    const method = (input.method ?? 'GET').toUpperCase()
+    if (url.origin === 'https://api.live.bilibili.com' && url.pathname === '/room/v1/Room/room_init' && method === 'GET') {
+      const id = url.searchParams.get('id') ?? ''
+      if (id !== '6' && id !== '600001') return null
+      return {
+        status: 200,
+        ok: true,
+        url: input.url,
+        headers: { 'content-type': 'application/json' },
+        bodyText: JSON.stringify({
+          code: 0,
+          data: { room_id: 600001, short_id: 6, uid: 99999, live_status: 1, live_time: 1_700_000_000 },
+        }),
+        dispatched: true,
+      }
+    }
+    if (url.origin === 'https://api.bilibili.com' && url.pathname === '/x/frontend/finger/spi' && method === 'GET') {
+      return {
+        status: 200,
+        ok: true,
+        url: input.url,
+        headers: { 'content-type': 'application/json' },
+        bodyText: JSON.stringify({
+          code: 0,
+          data: { b_3: 'synthetic-offline-buvid3', b_4: 'synthetic-offline-buvid4' },
+        }),
+        dispatched: true,
+      }
+    }
+    if (url.origin === 'https://api.live.bilibili.com' && url.pathname === '/xlive/web-room/v1/index/getDanmuInfo' && method === 'GET') {
+      if (url.searchParams.get('id') !== '600001') return null
+      return {
+        status: 200,
+        ok: true,
+        url: input.url,
+        headers: { 'content-type': 'application/json' },
+        bodyText: JSON.stringify({
+          code: 0,
+          data: {
+            token: 'synthetic-offline-token',
+            host_list: [{ host: 'broadcastlv.chat.bilibili.com', wss_port: 2245 }],
+          },
+        }),
+        dispatched: true,
+      }
+    }
+    if (url.origin === 'https://api.bilibili.com' && url.pathname === '/x/web-interface/nav' && method === 'GET') {
+      const cookie = new Headers(input.headers).get('cookie') ?? ''
+      if (!/(?:^|;\s*)SESSDATA=synthetic-offline-sess(?:;|$)/.test(cookie)) {
+        // Include synthetic wbi_img alongside code -101 so anonymous danmaku WBI signing still works while sender sees anonymous!
+        return {
+          status: 200,
+          ok: true,
+          url: input.url,
+          headers: { 'content-type': 'application/json' },
+          bodyText: JSON.stringify({
+            code: -101,
+            message: '账号未登录',
+            data: {
+              isLogin: false,
+              wbi_img: {
+                img_url: 'https://i0.hdslb.com/bfs/wbi/7cd084941338484aae1ad9425b84077c.png',
+                sub_url: 'https://i0.hdslb.com/bfs/wbi/4932caff0ff746eab6f01bf08b70ac45.png',
+              },
+            },
+          }),
+          dispatched: true,
+        }
+      }
+      const res = await this.request(input.url, { method, headers: input.headers, signal })
+      return {
+        status: res.status,
+        ok: res.ok,
+        url: input.url,
+        headers: { 'content-type': res.headers.get('content-type') ?? 'application/json' },
+        bodyText: await res.text(),
+        dispatched: true,
+      }
+    }
+    if (
+      (url.origin === 'https://api.live.bilibili.com' && url.pathname === '/xlive/web-room/v1/index/getInfoByUser' && method === 'GET')
+      || (url.origin === 'https://api.live.bilibili.com' && url.pathname === '/msg/send' && method === 'POST')
+    ) {
+      const res = await this.request(input.url, {
+        method,
+        headers: input.headers,
+        ...(typeof input.body === 'string' ? { body: input.body } : {}),
+        signal,
+      })
+      const headers: Record<string, string> = {}
+      res.headers.forEach((value, key) => { headers[key.toLowerCase()] = value })
+      return {
+        status: res.status,
+        ok: res.ok,
+        url: input.url,
+        headers,
+        bodyText: await res.text(),
+        dispatched: true,
+      }
+    }
+    return null
   }
 
   snapshot() {

@@ -42,7 +42,7 @@ for (const scenario of ['accepted','challenge','unknown','logged-out','token-una
     await expect.poll(async () => (await read()).sent.length).toBe(1)
     const report = await read()
     expect(report.tokenRequests).toBe(1)
-    expect(report.sent).toEqual([{ room:'9000000000000000001',text:'本地发送验证 + & 😀',signed:true,ticketSigned:false,pageGuard:false }])
+    expect(report.sent).toEqual([{ room:'9000000000000000001',text:'本地发送验证 + & 😀',signed:true,ticketSigned:true,pageGuard:true }])
     if (scenario === 'accepted') {
       await expect(input).toHaveValue('')
       await expect(composer.getByText(/[1-5]s/)).toBeVisible()
