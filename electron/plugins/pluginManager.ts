@@ -39,6 +39,8 @@ import type {
   PluginNetStreamRequest,
   PluginOriginKind,
   PluginPackagePreview,
+  PluginRestoreBundledFailure,
+  PluginRestoreBundledResult,
   PluginRuntimeSnapshot,
   PluginRuntimeState,
   PluginSourceKind,
@@ -90,11 +92,11 @@ function isStrictSubPath(parentAbs: string, candidateAbs: string): boolean {
   return candNorm.startsWith(prefix)
 }
 
-function makeVersionedInstallRelPath(pluginId: string, version: string, sha256: string, disambiguator?: string): string {
+function makeVersionedInstallRelPath(pluginId: string, version: string, sha256: string): string {
   const safeVersion = version.replace(/[^0-9A-Za-z._-]/g, '_').replace(/[. ]+$/, '') || '0.0.0'
   const sha8 = sha256.slice(0, 8).toLowerCase()
-  const leaf = disambiguator ? `${safeVersion}-${sha8}-${disambiguator}` : `${safeVersion}-${sha8}`
-  return `${pluginId}/${leaf}`
+  const nonce8 = randomUUID().replace(/-/g, '').slice(0, 8)
+  return `${pluginId}/${safeVersion}-${sha8}-${nonce8}`
 }
 
 function derivePluginOrigin(record: Pick<InstalledPluginRecord, 'source' | 'origin'>): PluginOriginKind {
@@ -179,16 +181,18 @@ export interface DismissedBundledRecord {
   readonly version: string
 }
 
-export interface PendingCoreBundledTxEntry {
+interface PendingVerifyingBundledEntry {
   readonly action: 'installed' | 'upgraded'
-  readonly previous?: InstalledPluginRecord
-  readonly installedDir: string
+  readonly previousDiskRecord?: InstalledPluginRecord
+  readonly stagedDir: string
+  userToggledEnabled?: boolean
 }
 
-export interface PendingCoreBundledTx {
+interface PendingBundledStagingFile {
+  readonly version: 1
   readonly coreVersion: string
   readonly activeSlot: string
-  readonly entries: Record<string, PendingCoreBundledTxEntry>
+  readonly stagedDirs: readonly string[]
 }
 
 export interface CoreBootContext {
@@ -212,7 +216,6 @@ interface PluginRegistryFile {
   plugins: InstalledPluginRecord[]
   bundledInitialized?: boolean
   dismissedBundled?: Record<string, DismissedBundledRecord>
-  pendingCoreBundledTx?: PendingCoreBundledTx
   registryRecovered?: boolean
 }
 
@@ -310,6 +313,8 @@ export class PluginManagerError extends Error {
 export class PluginManager {
   readonly platformHost: PlatformHostRouter
   private readonly registryStore: PrivateJsonStore<PluginRegistryFile>
+  private readonly pendingStagingStore: PrivateJsonStore<PendingBundledStagingFile>
+  private readonly pendingStagingFilePath: string
   private readonly pluginsRoot: string
   private readonly installedRoot: string
   private readonly stagingRoot: string
@@ -326,8 +331,10 @@ export class PluginManager {
   private disposed = false
   private registryWasQuarantined = false
   private bundledInitialized = false
+  private pendingBundledInitialized = false
   private dismissedBundled: Record<string, DismissedBundledRecord> = {}
-  private pendingCoreBundledTx?: PendingCoreBundledTx
+  private readonly pendingVerifyingBundled = new Map<string, PendingVerifyingBundledEntry>()
+  private readonly trackedStagedDirs = new Set<string>()
   private coreBootCommitted: boolean
   private bundledCatalog: BundledManifestEntry[] = []
   private readonly bundledCatalogById = new Map<string, BundledManifestEntry>()
@@ -348,6 +355,11 @@ export class PluginManager {
     })
     this.bindPlatformHostTransport()
     this.registryStore = new PrivateJsonStore<PluginRegistryFile>(options.userDataDir, 'plugins/registry.json')
+    this.pendingStagingStore = new PrivateJsonStore<PendingBundledStagingFile>(
+      options.userDataDir,
+      'plugins/pending-bundled-staging.json',
+    )
+    this.pendingStagingFilePath = path.join(this.pluginsRoot, 'pending-bundled-staging.json')
     this.loadRegistryFromDisk()
     this.loadBundledCatalog(false)
   }
@@ -413,15 +425,80 @@ export class PluginManager {
     for (const entry of this.plugins.values()) {
       if (entry.record.source === 'installed') retained.push(entry.rootDir)
     }
-    if (this.pendingCoreBundledTx) {
-      for (const txEntry of Object.values(this.pendingCoreBundledTx.entries)) {
-        if (txEntry.previous && txEntry.previous.source === 'installed') {
-          const prevAbs = this.resolveInstalledRelativeDir(txEntry.previous.path)
-          if (prevAbs) retained.push(prevAbs)
+    for (const pending of this.pendingVerifyingBundled.values()) {
+      if (pending.previousDiskRecord && pending.previousDiskRecord.source === 'installed') {
+        const prevAbs = this.resolveInstalledRelativeDir(pending.previousDiskRecord.path)
+        if (prevAbs) retained.push(prevAbs)
+      }
+      const stagedAbs = this.resolveInstalledRelativeDir(pending.stagedDir)
+      if (stagedAbs) retained.push(stagedAbs)
+    }
+    return retained
+  }
+
+  private allocateUniqueVersionedInstallDir(pluginId: string, version: string, sha256: string): {
+    relInstallPath: string
+    finalDir: string
+  } {
+    for (let attempt = 0; attempt < 16; attempt++) {
+      const relInstallPath = makeVersionedInstallRelPath(pluginId, version, sha256)
+      const finalDir = path.join(this.installedRoot, ...relInstallPath.split('/'))
+      if (!fs.existsSync(finalDir) && !this.isInstallDirProtected(finalDir)) {
+        return { relInstallPath, finalDir }
+      }
+    }
+    throw new PluginManagerError('invalid-archive', '无法分配唯一的插件安装目录')
+  }
+
+  private savePendingStagingFile(): void {
+    const ctx = this.options.coreBootContext
+    if (!ctx || this.trackedStagedDirs.size === 0) {
+      this.clearPendingStagingFile()
+      return
+    }
+    this.pendingStagingStore.save({
+      version: 1,
+      coreVersion: ctx.version,
+      activeSlot: ctx.activeSlot,
+      stagedDirs: [...this.trackedStagedDirs],
+    })
+  }
+
+  private clearPendingStagingFile(): void {
+    this.trackedStagedDirs.clear()
+    try {
+      if (fs.existsSync(this.pendingStagingFilePath)) {
+        fs.rmSync(this.pendingStagingFilePath, { force: true })
+      }
+    } catch {
+      // Best-effort cleanup of sibling staging file.
+    }
+  }
+
+  private pruneOrphanedPendingStagingOnBoot(): void {
+    let raw: unknown
+    try {
+      raw = this.pendingStagingStore.load()
+    } catch {
+      this.clearPendingStagingFile()
+      return
+    }
+    if (raw === undefined) return
+    const candidates: string[] = []
+    if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+      const parsed = raw as Partial<PendingBundledStagingFile>
+      if (parsed.version === 1 && Array.isArray(parsed.stagedDirs)) {
+        for (const rel of parsed.stagedDirs) {
+          if (typeof rel === 'string' && this.resolveInstalledRelativeDir(rel)) {
+            candidates.push(normalizeRelPosix(rel))
+          }
         }
       }
     }
-    return retained
+    this.clearPendingStagingFile()
+    for (const relPath of candidates) {
+      this.pruneUnreferencedInstallDir(relPath)
+    }
   }
 
   private isInstallDirProtected(candidateAbs: string): boolean {
@@ -474,8 +551,10 @@ export class PluginManager {
     this.registryStore.quarantineCorrupt(this.now())
     this.registryWasQuarantined = true
     this.bundledInitialized = false
+    this.pendingBundledInitialized = false
     this.dismissedBundled = {}
-    this.pendingCoreBundledTx = undefined
+    this.pendingVerifyingBundled.clear()
+    this.clearPendingStagingFile()
     this.appendLog('host', 'warn', message)
     try {
       this.saveRegistry()
@@ -515,36 +594,6 @@ export class PluginManager {
       }
       this.dismissedBundled = nextDismissed
     }
-    if (parsed.pendingCoreBundledTx && typeof parsed.pendingCoreBundledTx === 'object' && !Array.isArray(parsed.pendingCoreBundledTx)) {
-      const rawTx = parsed.pendingCoreBundledTx as Partial<PendingCoreBundledTx>
-      if (
-        typeof rawTx.coreVersion === 'string' && rawTx.coreVersion
-        && typeof rawTx.activeSlot === 'string' && rawTx.activeSlot
-        && rawTx.entries && typeof rawTx.entries === 'object' && !Array.isArray(rawTx.entries)
-      ) {
-        const entries: Record<string, PendingCoreBundledTxEntry> = {}
-        for (const [id, rawEntry] of Object.entries(rawTx.entries)) {
-          if (!rawEntry || typeof rawEntry !== 'object' || Array.isArray(rawEntry)) continue
-          const candidate = rawEntry as Partial<PendingCoreBundledTxEntry>
-          if (candidate.action !== 'installed' && candidate.action !== 'upgraded') continue
-          if (typeof candidate.installedDir !== 'string' || !this.resolveInstalledRelativeDir(candidate.installedDir)) continue
-          const previous = candidate.previous ? this.parseStoredPluginRecord(candidate.previous) : null
-          if (candidate.action === 'upgraded' && !previous) continue
-          entries[id] = {
-            action: candidate.action,
-            installedDir: normalizeRelPosix(candidate.installedDir),
-            ...(previous ? { previous } : {}),
-          }
-        }
-        if (Object.keys(entries).length > 0) {
-          this.pendingCoreBundledTx = {
-            coreVersion: rawTx.coreVersion,
-            activeSlot: rawTx.activeSlot,
-            entries,
-          }
-        }
-      }
-    }
     for (const item of parsed.plugins) {
       const record = this.parseStoredPluginRecord(item)
       if (!record) continue
@@ -581,15 +630,43 @@ export class PluginManager {
     }
   }
 
+  /**
+   * Build the committed on-disk plugin records for `registry.json`.
+   * Any bundled install/upgrade staged only in memory during `coreBootContext.phase === 'verifying'`
+   * is kept OUT of `registry.json` until `commitPendingBundledTx()`, so even a pre-Track-2 Slot A
+   * core rolling back on crash reads 100% intact committed records while preserving user toggles.
+   */
+  private buildDiskRegistryRecords(): InstalledPluginRecord[] {
+    const records: InstalledPluginRecord[] = []
+    for (const entry of this.plugins.values()) {
+      const pending = this.pendingVerifyingBundled.get(entry.record.id)
+      if (!pending) {
+        records.push(entry.record)
+        continue
+      }
+      if (!pending.previousDiskRecord) {
+        // Brand-new bundled plugin staged only during verifying: omit from registry.json until commit!
+        continue
+      }
+      // Upgraded bundled plugin during verifying: keep Slot A's committed path/version on disk,
+      // while persisting any explicit user enabled toggle made during verifying!
+      records.push({
+        ...pending.previousDiskRecord,
+        enabled: pending.userToggledEnabled !== undefined ? pending.userToggledEnabled : pending.previousDiskRecord.enabled,
+        ...(pending.userToggledEnabled !== undefined ? { updatedAt: entry.record.updatedAt } : {}),
+      })
+    }
+    return records
+  }
+
   private saveRegistry(): void {
-    const records = [...this.plugins.values()].map(entry => entry.record)
+    const records = this.buildDiskRegistryRecords()
     const dismissedKeys = Object.keys(this.dismissedBundled)
     const payload: PluginRegistryFile = {
       version: 1,
       plugins: records,
       ...(this.bundledInitialized ? { bundledInitialized: true } : {}),
       ...(dismissedKeys.length > 0 ? { dismissedBundled: this.dismissedBundled } : {}),
-      ...(this.pendingCoreBundledTx ? { pendingCoreBundledTx: this.pendingCoreBundledTx } : {}),
       ...(this.registryWasQuarantined ? { registryRecovered: true } : {}),
     }
     this.registryStore.save(payload)
@@ -701,109 +778,69 @@ export class PluginManager {
     return { archive, sha256: actualSha256, manifest }
   }
 
-  private async reconcilePendingCoreBundledTx(): Promise<boolean> {
-    const tx = this.pendingCoreBundledTx
-    const ctx = this.options.coreBootContext
-    if (!tx || !ctx) return false
+  /**
+   * Commit a verified Windows A/B core boot's deferred bundled plugin changes into `registry.json`
+   * (serialized inside each plugin's per-ID lifecycle queue so concurrent user actions are preserved),
+   * clear `pending-bundled-staging.json`, and prune old unreferenced immutable directories.
+   */
+  async commitPendingBundledTx(): Promise<void> {
+    this.coreBootCommitted = true
+    const pendingIds = [...this.pendingVerifyingBundled.keys()]
+    const hadPendingInitialized = this.pendingBundledInitialized
+    const pruneCandidates: string[] = [...this.trackedStagedDirs]
 
-    const sameCore = ctx.activeSlot === tx.activeSlot && ctx.version === tx.coreVersion
-    if (ctx.phase === 'committed' && sameCore) {
-      // Previous run committed core slot right before crashing ahead of commitPendingBundledTx().
-      this.commitPendingBundledTx()
-      return false
-    }
-    if (sameCore) {
-      // Still verifying the exact same candidate core slot; keep tx intact.
-      return false
-    }
-
-    // Cross-slot rollback detected (or stale mismatched verifying tx): restore untouched bundled entries.
-    const pruneCandidates: string[] = []
-    for (const [pluginId, txEntry] of Object.entries(tx.entries)) {
+    for (const pluginId of pendingIds) {
       await this.enqueuePluginLifecycle(pluginId, async () => {
-        const current = this.plugins.get(pluginId)
-        const currentMatchesTx = Boolean(
-          current
-          && current.record.source === 'installed'
-          && normalizeRelPosix(current.record.path) === normalizeRelPosix(txEntry.installedDir),
+        const pending = this.pendingVerifyingBundled.get(pluginId)
+        if (!pending) return
+        const live = this.plugins.get(pluginId)
+        const liveMatchesStaged = Boolean(
+          live
+          && live.record.source === 'installed'
+          && normalizeRelPosix(live.record.path) === normalizeRelPosix(pending.stagedDir),
         )
-        if (!currentMatchesTx) {
-          // User manually hotfixed, switched to dev, or uninstalled this plugin: never clobber!
-          pruneCandidates.push(txEntry.installedDir)
-          if (txEntry.previous?.source === 'installed') pruneCandidates.push(txEntry.previous.path)
-          return
-        }
-
-        await this.stopPluginWorker(pluginId, true)
-        this.platformHost.releasePlugin(pluginId)
-        pruneCandidates.push(txEntry.installedDir)
-
-        if (txEntry.action === 'installed' || !txEntry.previous) {
-          this.plugins.delete(pluginId)
-          return
-        }
-
-        const prevRecord: InstalledPluginRecord = { ...txEntry.previous }
-        const prevRootDir = prevRecord.source === 'dev'
-          ? path.resolve(prevRecord.path)
-          : this.resolveInstalledRelativeDir(prevRecord.path)
-        if (!prevRootDir) {
-          this.plugins.delete(pluginId)
-          return
-        }
-        const restored = this.inspectPluginEntry(prevRecord, prevRootDir, (current?.generation ?? 0) + 1)
-        this.plugins.set(pluginId, restored)
-        if (!this.safeMode && restored.record.enabled && restored.manifest?.platforms?.length) {
-          try {
-            this.platformHost.beginPluginActivation(restored.record.id, 0, restored.manifest.platforms)
-            if (restored.status === 'error' || !restored.manifest.backend) {
-              this.platformHost.completePluginActivation(
-                restored.record.id,
-                0,
-                false,
-                restored.lastError ?? '插件后端入口缺失或不可用',
-              )
+        this.pendingVerifyingBundled.delete(pluginId)
+        try {
+          if (liveMatchesStaged) {
+            this.saveRegistry()
+            if (pending.previousDiskRecord?.source === 'installed') {
+              pruneCandidates.push(pending.previousDiskRecord.path)
             }
-          } catch (error) {
-            if (error instanceof PlatformConflictError) {
-              restored.record.enabled = false
-              restored.status = 'error'
-              restored.lastError = error.message
-            } else {
-              throw error
+          } else {
+            pruneCandidates.push(pending.stagedDir)
+            if (pending.previousDiskRecord?.source === 'installed') {
+              pruneCandidates.push(pending.previousDiskRecord.path)
             }
           }
+        } catch (error) {
+          this.pendingVerifyingBundled.set(pluginId, pending)
+          throw error
         }
       })
     }
 
-    this.pendingCoreBundledTx = undefined
-    this.saveRegistry()
-    for (const relPath of pruneCandidates) {
-      this.pruneUnreferencedInstallDir(relPath)
-    }
-    this.appendLog('host', 'warn', `检测到核心槽位回退 (${tx.activeSlot}@${tx.coreVersion} -> ${ctx.activeSlot}@${ctx.version})，已回滚未提交的预装插件变更`)
-    return true
-  }
-
-  /** Commit a verified Windows A/B core boot's bundled plugin changes and prune retained older dirs. */
-  commitPendingBundledTx(): void {
-    this.coreBootCommitted = true
-    const tx = this.pendingCoreBundledTx
-    if (!tx) return
-    const pruneCandidates: string[] = []
-    for (const txEntry of Object.values(tx.entries)) {
-      if (txEntry.previous?.source === 'installed') {
-        pruneCandidates.push(txEntry.previous.path)
+    if (hadPendingInitialized && this.pendingVerifyingBundled.size === 0) {
+      this.pendingBundledInitialized = false
+      if (!this.bundledInitialized && !this.registryWasQuarantined) {
+        this.bundledInitialized = true
+        this.saveRegistry()
       }
-      pruneCandidates.push(txEntry.installedDir)
     }
-    this.pendingCoreBundledTx = undefined
-    this.saveRegistry()
-    for (const relPath of pruneCandidates) {
-      this.pruneUnreferencedInstallDir(relPath)
+
+    if (this.pendingVerifyingBundled.size === 0) {
+      this.clearPendingStagingFile()
+      for (const relPath of pruneCandidates) {
+        this.pruneUnreferencedInstallDir(relPath)
+      }
+      if (pendingIds.length > 0 || hadPendingInitialized) {
+        const ctx = this.options.coreBootContext
+        this.appendLog(
+          'host',
+          'info',
+          `核心更新健康提交完成${ctx ? ` (${ctx.activeSlot}@${ctx.version})` : ''}，已持久化预装插件状态并清理旧目录`,
+        )
+      }
     }
-    this.appendLog('host', 'info', `核心更新健康提交完成 (${tx.activeSlot}@${tx.coreVersion})，已清理旧版预装插件目录`)
   }
 
   /** Synchronize bundled `.fy` plugins from `bundledPluginsDir` following the rollback-safe lifecycle state machine. */
@@ -811,15 +848,12 @@ export class PluginManager {
     if (this.disposed || this.safeMode) return
     const startWorkers = options?.startWorkers ?? true
 
-    // Cross-slot rollback MUST run before normal bundled sync, even when bundledPluginsDir is unchanged or empty.
-    const rolledBack = await this.reconcilePendingCoreBundledTx()
+    // Prune any orphaned staged directories left over from an uncommitted/crashed verifying boot.
+    this.pruneOrphanedPendingStagingOnBoot()
     if (this.disposed || this.safeMode) return
 
     const catalog = this.loadBundledCatalog(true)
-    if (!catalog.present) {
-      if (rolledBack) this.publishState()
-      return
-    }
+    if (!catalog.present) return
 
     if (this.registryWasQuarantined) {
       this.appendLog('host', 'warn', '插件注册表曾从损坏备份恢复，已暂停自动恢复预装插件，请前往「设置 > 插件」手动恢复')
@@ -827,7 +861,8 @@ export class PluginManager {
       return
     }
 
-    let anyStateMutated = rolledBack
+    const deferVerifyingPersist = !this.coreBootCommitted && this.options.coreBootContext?.phase === 'verifying'
+    let anyStateMutated = false
     for (const entry of catalog.entries) {
       if (this.disposed || this.safeMode) break
       await this.enqueuePluginLifecycle(entry.id, async () => {
@@ -877,7 +912,9 @@ export class PluginManager {
             bundledVersion: entry.version,
             defaultEnabled: true,
             startWorker: startWorkers,
-            recordCoreBundledTx: true,
+            deferVerifyingPersist: deferVerifyingPersist && !this.coreBootCommitted,
+            clearDismissedOnCommit: false,
+            detachPendingVerifying: false,
             allowPlatformConflictDegrade: true,
           })
           anyStateMutated = true
@@ -889,13 +926,17 @@ export class PluginManager {
     }
 
     if (!this.bundledInitialized) {
-      this.bundledInitialized = true
-      this.saveRegistry()
-      anyStateMutated = true
+      if (deferVerifyingPersist && !this.coreBootCommitted) {
+        this.pendingBundledInitialized = true
+      } else {
+        this.bundledInitialized = true
+        this.saveRegistry()
+        anyStateMutated = true
+      }
     }
 
-    if (this.coreBootCommitted && this.pendingCoreBundledTx) {
-      this.commitPendingBundledTx()
+    if (this.coreBootCommitted && (this.pendingVerifyingBundled.size > 0 || this.pendingBundledInitialized)) {
+      await this.commitPendingBundledTx()
     }
 
     if (anyStateMutated) {
@@ -903,8 +944,12 @@ export class PluginManager {
     }
   }
 
-  /** Explicitly restore one or all dismissed/missing bundled plugins and clear quarantined recovery lock. */
-  async restoreBundledPlugins(pluginId?: string): Promise<PluginRuntimeSnapshot> {
+  /**
+   * Explicitly restore one or all dismissed/missing bundled plugins.
+   * Single-ID restore preserves the global `registryRecovered` lock so other uninstalled plugins
+   * never auto-resurrect on restart; only batch restore (`pluginId === undefined`) clears it.
+   */
+  async restoreBundledPlugins(pluginId?: string): Promise<PluginRestoreBundledResult> {
     this.ensureAlive()
     if (this.options.douyuBridge?.hasActiveWrites()) {
       throw new PluginManagerError('plugin-write-busy', '当前有正在进行的写入操作，请等待完成后再恢复预装插件')
@@ -922,41 +967,36 @@ export class PluginManager {
       targets = [...this.bundledCatalog]
     }
 
-    let registryDirty = false
-    if (this.registryWasQuarantined) {
-      this.registryWasQuarantined = false
-      registryDirty = true
-    }
-    if (pluginId !== undefined) {
-      if (Object.hasOwn(this.dismissedBundled, pluginId)) {
-        delete this.dismissedBundled[pluginId]
-        registryDirty = true
-      }
-    } else if (Object.keys(this.dismissedBundled).length > 0) {
-      for (const entry of targets) {
-        if (Object.hasOwn(this.dismissedBundled, entry.id)) {
-          delete this.dismissedBundled[entry.id]
-          registryDirty = true
-        }
-      }
-    }
-    if (registryDirty) {
-      this.saveRegistry()
-    }
+    const restored: string[] = []
+    const skipped: string[] = []
+    const failed: PluginRestoreBundledFailure[] = []
 
-    let firstError: unknown
-    let restoredCount = 0
     for (const entry of targets) {
       if (this.disposed) break
       await this.enqueuePluginLifecycle(entry.id, async () => {
         if (this.disposed) return
         const existing = this.plugins.get(entry.id)
-        if (existing?.record.source === 'dev') return
+        const clearDismissedIfPresent = () => {
+          if (Object.hasOwn(this.dismissedBundled, entry.id)) {
+            delete this.dismissedBundled[entry.id]
+            this.saveRegistry()
+          }
+        }
+        if (existing?.record.source === 'dev') {
+          clearDismissedIfPresent()
+          skipped.push(entry.id)
+          return
+        }
         if (existing) {
           const existingVersion = existing.manifest?.version ?? existing.record.bundledVersion
           if (existingVersion) {
             const cmp = comparePluginSemver(entry.version, existingVersion)
-            if (cmp < 0) return // Never downgrade a newer user hotfix!
+            if (cmp < 0) {
+              // Never downgrade a newer user hotfix!
+              clearDismissedIfPresent()
+              skipped.push(entry.id)
+              return
+            }
             if (cmp === 0) {
               const manifestFile = resolveInsidePluginRoot(existing.rootDir, 'plugin.json')
               const healthyOnDisk = Boolean(
@@ -965,7 +1005,11 @@ export class PluginManager {
                 && isRegularFile(manifestFile)
                 && existing.status !== 'error',
               )
-              if (healthyOnDisk) return
+              if (healthyOnDisk) {
+                clearDismissedIfPresent()
+                skipped.push(entry.id)
+                return
+              }
             }
           }
         }
@@ -979,28 +1023,45 @@ export class PluginManager {
             bundledVersion: entry.version,
             defaultEnabled: true,
             startWorker: !this.safeMode,
-            recordCoreBundledTx: false,
+            deferVerifyingPersist: false,
+            clearDismissedOnCommit: true,
+            detachPendingVerifying: true,
             allowPlatformConflictDegrade: false,
           })
-          restoredCount += 1
+          restored.push(entry.id)
         } catch (error) {
-          if (pluginId !== undefined) throw error
-          if (!firstError) firstError = error
           const message = error instanceof Error ? error.message : String(error)
+          failed.push({ id: entry.id, message })
           this.appendLog(entry.id, 'error', `恢复预装插件失败: ${message}`)
         }
       })
     }
 
-    if (!this.bundledInitialized && targets.length > 0) {
-      this.bundledInitialized = true
-      this.saveRegistry()
+    // ONLY batch restore ("恢复全部预装插件") clears the global quarantined recovery lock,
+    // and only when the batch was not a total failure.
+    if (pluginId === undefined) {
+      let needSave = false
+      const totalFailure = targets.length > 0 && restored.length === 0 && skipped.length === 0 && failed.length > 0
+      if (this.registryWasQuarantined && !totalFailure) {
+        this.registryWasQuarantined = false
+        needSave = true
+      }
+      if (!this.bundledInitialized && !this.registryWasQuarantined && targets.length > 0 && !totalFailure) {
+        this.bundledInitialized = true
+        needSave = true
+      }
+      if (needSave) {
+        this.saveRegistry()
+      }
     }
+
     this.publishState()
-    if (pluginId === undefined && restoredCount === 0 && firstError) {
-      throw firstError
+    return {
+      snapshot: this.snapshot(),
+      restored,
+      skipped,
+      failed,
     }
-    return this.snapshot()
   }
 
   private inspectPluginEntry(
@@ -1263,8 +1324,32 @@ export class PluginManager {
       }
       inspected.crashTimestamps = []
       inspected.hostError = undefined
+      const prevEntry = this.plugins.get(record.id)
+      const prevPending = this.pendingVerifyingBundled.get(record.id)
+      this.pendingVerifyingBundled.delete(record.id)
       this.plugins.set(record.id, inspected)
-      this.saveRegistry()
+      try {
+        this.saveRegistry()
+      } catch (error) {
+        if (prevEntry) this.plugins.set(record.id, prevEntry)
+        else this.plugins.delete(record.id)
+        if (prevPending) this.pendingVerifyingBundled.set(record.id, prevPending)
+        throw error
+      }
+      if (prevPending) {
+        this.trackedStagedDirs.delete(prevPending.stagedDir)
+        if (this.pendingVerifyingBundled.size === 0 && this.trackedStagedDirs.size === 0) {
+          this.clearPendingStagingFile()
+        } else if (this.options.coreBootContext?.phase === 'verifying' && !this.coreBootCommitted) {
+          this.savePendingStagingFile()
+        }
+      }
+      if (prevEntry && prevEntry.record.source === 'installed') {
+        this.pruneUnreferencedInstallDir(prevEntry.record.path)
+      }
+      if (prevPending?.previousDiskRecord?.source === 'installed') {
+        this.pruneUnreferencedInstallDir(prevPending.previousDiskRecord.path)
+      }
       if (!this.safeMode && record.enabled && manifest.backend) {
         await this.ensurePluginWorkerRunning(inspected, true, reservedGeneration)
       } else {
@@ -1438,7 +1523,9 @@ export class PluginManager {
         origin: 'user',
         defaultEnabled: true,
         startWorker: true,
-        recordCoreBundledTx: false,
+        deferVerifyingPersist: false,
+        clearDismissedOnCommit: true,
+        detachPendingVerifying: true,
         allowPlatformConflictDegrade: false,
       })
     })
@@ -1446,8 +1533,10 @@ export class PluginManager {
   }
 
   /**
-   * Extract a `.fy` archive into a new immutable versioned directory (`<id>/<safeVersion>-<sha8>/`),
-   * persist `registry.json` atomically FIRST, and prune unreferenced older directories AFTER commit.
+   * Extract a `.fy` archive into a brand-new unique immutable leaf directory (`<id>/<safeVersion>-<sha8>-<nonce8>/`),
+   * NEVER moving or deleting any currently-referenced directory beforehand.
+   * Persist `registry.json` (or sibling `pending-bundled-staging.json` during verifying) atomically FIRST,
+   * and prune unreferenced older directories AFTER commit.
    * Caller MUST hold `enqueuePluginLifecycle(manifest.id)`.
    */
   private async installVerifiedPackageWithinLifecycle(input: {
@@ -1458,7 +1547,9 @@ export class PluginManager {
     readonly bundledVersion?: string
     readonly defaultEnabled?: boolean
     readonly startWorker: boolean
-    readonly recordCoreBundledTx: boolean
+    readonly deferVerifyingPersist: boolean
+    readonly clearDismissedOnCommit: boolean
+    readonly detachPendingVerifying: boolean
     readonly allowPlatformConflictDegrade: boolean
   }): Promise<void> {
     this.ensureAlive()
@@ -1483,11 +1574,15 @@ export class PluginManager {
       const now = this.now()
       const existing = this.plugins.get(manifest.id)
       const desiredEnabled = existing ? existing.record.enabled : (input.defaultEnabled ?? true)
+      const pluginParentDir = path.join(this.installedRoot, manifest.id)
+      fs.mkdirSync(pluginParentDir, { recursive: true })
+      const { relInstallPath, finalDir } = this.allocateUniqueVersionedInstallDir(manifest.id, manifest.version, input.sha256)
+
       const previewRecord: InstalledPluginRecord = {
         id: manifest.id,
         source: 'installed',
         origin: input.origin,
-        path: makeVersionedInstallRelPath(manifest.id, manifest.version, input.sha256),
+        path: relInstallPath,
         enabled: desiredEnabled,
         installedAt: existing?.record.installedAt ?? now,
         updatedAt: now,
@@ -1515,31 +1610,11 @@ export class PluginManager {
         }
       }
 
-      let relInstallPath = makeVersionedInstallRelPath(manifest.id, manifest.version, input.sha256)
-      let finalDir = path.join(this.installedRoot, ...relInstallPath.split('/'))
-      const pluginParentDir = path.join(this.installedRoot, manifest.id)
-      fs.mkdirSync(pluginParentDir, { recursive: true })
-
-      const replacingSameDir = Boolean(
-        existing
-        && existing.record.source === 'installed'
-        && normalizeComparableFsPath(existing.rootDir) === normalizeComparableFsPath(finalDir),
-      )
-      if (!replacingSameDir && this.isInstallDirProtected(finalDir)) {
-        relInstallPath = makeVersionedInstallRelPath(manifest.id, manifest.version, input.sha256, randomUUID().slice(0, 6))
-        finalDir = path.join(this.installedRoot, ...relInstallPath.split('/'))
-      }
-
       const prevPlatforms = existing?.manifest?.platforms
       const prevWasRunning = Boolean(existing && existing.record.enabled && existing.manifest?.backend && existing.status !== 'error')
       const prevDismissed = Object.hasOwn(this.dismissedBundled, manifest.id) ? this.dismissedBundled[manifest.id] : undefined
-      const prevPendingTx = this.pendingCoreBundledTx
-        ? {
-            coreVersion: this.pendingCoreBundledTx.coreVersion,
-            activeSlot: this.pendingCoreBundledTx.activeSlot,
-            entries: { ...this.pendingCoreBundledTx.entries },
-          }
-        : undefined
+      const prevPending = this.pendingVerifyingBundled.get(manifest.id)
+      const prevTrackedStaged = new Set(this.trackedStagedDirs)
 
       const commitRecord: InstalledPluginRecord = {
         id: manifest.id,
@@ -1554,29 +1629,19 @@ export class PluginManager {
       }
 
       const renameDir = this.options.renameDir ?? fs.renameSync
-      const backupDir = path.join(this.stagingRoot, `backup-${manifest.id}-${randomUUID()}`)
-      let hadBackup = false
       let placedFinalDir = false
       let stoppedExistingWorker = false
       let reservedGeneration: number | undefined
       let reservedBootZero = false
       let installedEntry!: ManagedPlugin
+      const deferToVerifying = Boolean(
+        input.deferVerifyingPersist
+        && !this.coreBootCommitted
+        && this.options.coreBootContext?.phase === 'verifying',
+      )
 
       try {
-        if (replacingSameDir) {
-          const needBackendSwap = Boolean(existing?.manifest?.backend || manifest.backend)
-          if (needBackendSwap && this.workers.has(manifest.id)) {
-            await this.stopPluginWorker(manifest.id, true)
-            stoppedExistingWorker = true
-          }
-          if (fs.existsSync(finalDir)) {
-            renameDir(finalDir, backupDir)
-            hadBackup = true
-          }
-        } else if (fs.existsSync(finalDir)) {
-          fs.rmSync(finalDir, { recursive: true, force: true })
-        }
-
+        // NEVER move or remove any currently-referenced install directory; place into a fresh unique leaf!
         renameDir(stageDir, finalDir)
         placedFinalDir = true
 
@@ -1598,69 +1663,55 @@ export class PluginManager {
         }
 
         const needBackendSwap = Boolean(existing?.manifest?.backend || manifest.backend)
-        if (!stoppedExistingWorker && needBackendSwap && this.workers.has(manifest.id)) {
+        if (needBackendSwap && this.workers.has(manifest.id)) {
           await this.stopPluginWorker(manifest.id, true)
           stoppedExistingWorker = true
         }
 
         this.plugins.set(commitRecord.id, installedEntry)
-        if (input.origin === 'user') {
+        if (input.clearDismissedOnCommit) {
           delete this.dismissedBundled[commitRecord.id]
         }
-        if (
-          input.recordCoreBundledTx
-          && !this.coreBootCommitted
-          && this.options.coreBootContext?.phase === 'verifying'
-        ) {
-          const ctx = this.options.coreBootContext
-          const txEntries = this.pendingCoreBundledTx
-            && this.pendingCoreBundledTx.coreVersion === ctx.version
-            && this.pendingCoreBundledTx.activeSlot === ctx.activeSlot
-            ? { ...this.pendingCoreBundledTx.entries }
-            : {}
-          const existingTxEntry = txEntries[manifest.id]
-          if (existingTxEntry) {
-            txEntries[manifest.id] = {
-              ...existingTxEntry,
-              installedDir: relInstallPath,
-            }
-          } else if (existing) {
-            txEntries[manifest.id] = {
-              action: 'upgraded',
-              previous: { ...existing.record },
-              installedDir: relInstallPath,
-            }
-          } else {
-            txEntries[manifest.id] = {
-              action: 'installed',
-              installedDir: relInstallPath,
-            }
+
+        if (deferToVerifying) {
+          const previousDiskRecord = prevPending
+            ? prevPending.previousDiskRecord
+            : (existing ? { ...existing.record } : undefined)
+          this.pendingVerifyingBundled.set(manifest.id, {
+            action: previousDiskRecord ? 'upgraded' : 'installed',
+            ...(previousDiskRecord ? { previousDiskRecord } : {}),
+            stagedDir: relInstallPath,
+            ...(prevPending?.userToggledEnabled !== undefined ? { userToggledEnabled: prevPending.userToggledEnabled } : {}),
+          })
+          this.trackedStagedDirs.add(relInstallPath)
+          // Persist ONLY the sibling staging metadata; keep registry.json pointing intact to Slot A!
+          this.savePendingStagingFile()
+        } else {
+          if (input.detachPendingVerifying) {
+            this.pendingVerifyingBundled.delete(manifest.id)
           }
-          this.pendingCoreBundledTx = {
-            coreVersion: ctx.version,
-            activeSlot: ctx.activeSlot,
-            entries: txEntries,
+          this.saveRegistry()
+          if (prevPending) {
+            this.trackedStagedDirs.delete(prevPending.stagedDir)
+            if (this.pendingVerifyingBundled.size === 0 && this.trackedStagedDirs.size === 0) {
+              this.clearPendingStagingFile()
+            } else if (this.options.coreBootContext?.phase === 'verifying' && !this.coreBootCommitted) {
+              this.savePendingStagingFile()
+            }
           }
         }
-
-        this.saveRegistry()
       } catch (error) {
         if (existing) this.plugins.set(manifest.id, existing)
         else this.plugins.delete(manifest.id)
         if (prevDismissed) this.dismissedBundled[manifest.id] = prevDismissed
         else delete this.dismissedBundled[manifest.id]
-        this.pendingCoreBundledTx = prevPendingTx
+        if (prevPending) this.pendingVerifyingBundled.set(manifest.id, prevPending)
+        else this.pendingVerifyingBundled.delete(manifest.id)
+        this.trackedStagedDirs.clear()
+        for (const item of prevTrackedStaged) this.trackedStagedDirs.add(item)
 
-        let backupRestored = true
-        if (placedFinalDir && !replacingSameDir && fs.existsSync(finalDir)) {
+        if (placedFinalDir && fs.existsSync(finalDir)) {
           try { fs.rmSync(finalDir, { recursive: true, force: true }) } catch { /* Best-effort rollback cleanup. */ }
-        }
-        if (hadBackup && !fs.existsSync(finalDir) && fs.existsSync(backupDir)) {
-          try {
-            renameDir(backupDir, finalDir)
-          } catch {
-            backupRestored = false
-          }
         }
 
         if (stoppedExistingWorker || reservedGeneration !== undefined || reservedBootZero) {
@@ -1670,19 +1721,19 @@ export class PluginManager {
             if (prevPlatforms?.length) {
               const rollbackGen = ++this.workerGeneration
               this.platformHost.beginPluginActivation(manifest.id, rollbackGen, prevPlatforms)
-              if (backupRestored && prevWasRunning) {
+              if (prevWasRunning) {
                 await this.ensurePluginWorkerRunning(existing, true, rollbackGen)
               } else {
                 this.platformHost.completePluginActivation(
                   manifest.id,
                   rollbackGen,
                   false,
-                  backupRestored ? (existing.lastError ?? '插件后端不可用') : '插件更新回滚失败',
+                  existing.lastError ?? '插件后端不可用',
                 )
               }
             } else {
               this.platformHost.releasePlugin(manifest.id)
-              if (backupRestored && prevWasRunning) {
+              if (prevWasRunning) {
                 await this.ensurePluginWorkerRunning(existing, true)
               }
             }
@@ -1694,11 +1745,14 @@ export class PluginManager {
         throw error
       }
 
-      if (hadBackup) {
-        try { fs.rmSync(backupDir, { recursive: true, force: true }) } catch { /* Best-effort cleanup. */ }
-      }
-      if (existing && existing.record.source === 'installed' && !replacingSameDir) {
-        this.pruneUnreferencedInstallDir(existing.record.path)
+      // Prune unreferenced older dirs ONLY AFTER atomic commit; during verifying, previousDiskRecord stays retained!
+      if (!deferToVerifying) {
+        if (existing && existing.record.source === 'installed') {
+          this.pruneUnreferencedInstallDir(existing.record.path)
+        }
+        if (prevPending?.previousDiskRecord?.source === 'installed') {
+          this.pruneUnreferencedInstallDir(prevPending.previousDiskRecord.path)
+        }
       }
 
       if (input.startWorker) {
@@ -1775,8 +1829,19 @@ export class PluginManager {
       }
       refreshed.crashTimestamps = []
       refreshed.hostError = undefined
+      const pending = this.pendingVerifyingBundled.get(pluginId)
+      const prevUserToggle = pending?.userToggledEnabled
+      if (pending) {
+        pending.userToggledEnabled = enabled
+      }
       this.plugins.set(pluginId, refreshed)
-      this.saveRegistry()
+      try {
+        this.saveRegistry()
+      } catch (error) {
+        this.plugins.set(pluginId, current)
+        if (pending) pending.userToggledEnabled = prevUserToggle
+        throw error
+      }
 
       if (this.safeMode) {
         this.publishState()
@@ -1868,6 +1933,8 @@ export class PluginManager {
       }
       await this.stopPluginWorker(pluginId, true)
       this.platformHost.releasePlugin(pluginId)
+      const prevDismissed = Object.hasOwn(this.dismissedBundled, pluginId) ? this.dismissedBundled[pluginId] : undefined
+      const prevPending = this.pendingVerifyingBundled.get(pluginId)
       const bundledMeta = this.bundledCatalogById.get(pluginId)
       if (current.record.origin === 'bundled' || bundledMeta) {
         this.dismissedBundled[pluginId] = {
@@ -1875,11 +1942,31 @@ export class PluginManager {
           version: current.record.bundledVersion ?? bundledMeta?.version ?? current.manifest?.version ?? '0.0.0',
         }
       }
+      this.pendingVerifyingBundled.delete(pluginId)
       this.plugins.delete(pluginId)
-      this.saveRegistry()
+      try {
+        this.saveRegistry()
+      } catch (error) {
+        this.plugins.set(pluginId, current)
+        if (prevDismissed) this.dismissedBundled[pluginId] = prevDismissed
+        else delete this.dismissedBundled[pluginId]
+        if (prevPending) this.pendingVerifyingBundled.set(pluginId, prevPending)
+        throw error
+      }
+      if (prevPending) {
+        this.trackedStagedDirs.delete(prevPending.stagedDir)
+        if (this.pendingVerifyingBundled.size === 0 && this.trackedStagedDirs.size === 0) {
+          this.clearPendingStagingFile()
+        } else if (this.options.coreBootContext?.phase === 'verifying' && !this.coreBootCommitted) {
+          this.savePendingStagingFile()
+        }
+      }
       // NEVER delete a developer's source directory on uninstall.
       if (current.record.source === 'installed') {
         this.pruneUnreferencedInstallDir(current.record.path)
+      }
+      if (prevPending?.previousDiskRecord?.source === 'installed') {
+        this.pruneUnreferencedInstallDir(prevPending.previousDiskRecord.path)
       }
       if (removeData) {
         const pluginDataDir = path.join(this.dataRoot, pluginId)

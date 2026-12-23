@@ -378,7 +378,24 @@ function PluginManagerPane({
     async () => {
       const res = await apiClient.feature('restoreBundledPlugins', pluginId ? { id: pluginId } : undefined)
       if (!res.ok) { setError(res); return }
-      setNotice(pluginName ? `已恢复预装插件「${pluginName}」` : '已恢复全部预装插件')
+      const { restored, skipped, failed } = res.value
+      if (failed.length > 0) {
+        const detail = failed.map(item => `${item.id}（${item.message}）`).join('；')
+        if (restored.length > 0) {
+          setNotice(`已恢复 ${restored.length} 个预装插件`)
+          setError(`部分预装插件恢复失败：${detail}`)
+        } else {
+          setError(`恢复预装插件失败：${detail}`)
+        }
+        return
+      }
+      if (restored.length > 0) {
+        setNotice(pluginName ? `已恢复预装插件「${pluginName}」` : `已恢复 ${restored.length} 个预装插件`)
+      } else if (skipped.length > 0) {
+        setNotice(pluginName ? `「${pluginName}」已有更新版本或开发目录，未覆盖` : '所有预装插件均已是最新或由更高版本/开发目录接管')
+      } else {
+        setNotice('没有需要恢复的预装插件')
+      }
     },
   )
 

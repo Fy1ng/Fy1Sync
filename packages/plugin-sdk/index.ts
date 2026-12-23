@@ -162,6 +162,18 @@ export interface BundledPluginSummary {
   readonly dismissed: boolean
 }
 
+export interface PluginRestoreBundledFailure {
+  readonly id: string
+  readonly message: string
+}
+
+export interface PluginRestoreBundledResult {
+  readonly snapshot: PluginRuntimeSnapshot
+  readonly restored: readonly string[]
+  readonly skipped: readonly string[]
+  readonly failed: readonly PluginRestoreBundledFailure[]
+}
+
 export interface PluginRuntimeSnapshot {
   readonly safeMode: boolean
   readonly safeModeReason?: string

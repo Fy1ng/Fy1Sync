@@ -3,6 +3,7 @@ import type {
   PluginLogEntry,
   PluginPackagePreview,
   PluginPlatformCatalogEntry,
+  PluginRestoreBundledResult,
   PluginRuntimeSnapshot,
   PluginSummary,
 } from '../packages/plugin-sdk'
@@ -27,7 +28,7 @@ export interface PluginMethods {
   setPluginEnabled: { args: { id: string; enabled: boolean }; result: PluginSummary }
   reloadPlugin: { args: { id: string }; result: PluginSummary }
   uninstallPlugin: { args: { id: string; removeData?: boolean }; result: PluginRuntimeSnapshot }
-  restoreBundledPlugins: { args: { id?: string } | undefined; result: PluginRuntimeSnapshot }
+  restoreBundledPlugins: { args: { id?: string } | undefined; result: PluginRestoreBundledResult }
   restartPluginHost: { args: undefined; result: PluginRuntimeSnapshot }
   exitPluginSafeMode: { args: undefined; result: { restarting: boolean } }
   getPluginLogs: { args: { id?: string } | undefined; result: PluginLogEntry[] }

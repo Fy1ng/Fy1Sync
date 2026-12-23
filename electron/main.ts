@@ -2961,7 +2961,12 @@ async function start(): Promise<void> {
       if (coreBoot?.phase === 'verifying') {
         const commitResult = coreBoot.commitHealthy()
         if (commitResult.committed) {
-          pluginManager?.commitPendingBundledTx()
+          void pluginManager?.commitPendingBundledTx().catch((error) => {
+            crashLogger.warn('plugin-bundled-tx-commit-failed', error, {
+              version: coreBoot.version,
+              activeSlot: coreBoot.activeSlot,
+            })
+          })
           crashLogger.info('core-update-committed', {
             version: coreBoot.version,
             activeSlot: coreBoot.activeSlot,
