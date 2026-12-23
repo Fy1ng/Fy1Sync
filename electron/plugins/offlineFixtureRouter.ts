@@ -52,18 +52,33 @@ export const OFFLINE_LAYER_PRIORITY = {
 export class PluginOfflineFixtureRouter {
   private readonly layers = new Map<string, RegisteredLayer>()
   private sequence = 0
+  private onAuthLayersChanged?: () => void
+
+  constructor(options?: { readonly onAuthLayersChanged?: () => void }) {
+    this.onAuthLayersChanged = options?.onAuthLayersChanged
+  }
+
+  setAuthLayersChangedListener(listener?: () => void): void {
+    this.onAuthLayersChanged = listener
+  }
 
   registerLayer(name: string, layer: PluginOfflineFixtureLayer, priority = 0): void {
+    const previous = this.layers.get(name)
+    const authChanged = Boolean(previous?.layer.auth || layer.auth)
     this.layers.set(name, {
       name,
       priority,
       order: ++this.sequence,
       layer,
     })
+    if (authChanged) this.onAuthLayersChanged?.()
   }
 
   unregisterLayer(name: string): boolean {
-    return this.layers.delete(name)
+    const previous = this.layers.get(name)
+    const removed = this.layers.delete(name)
+    if (removed && previous?.layer.auth) this.onAuthLayersChanged?.()
+    return removed
   }
 
   hasLayer(name: string): boolean {
@@ -83,7 +98,9 @@ export class PluginOfflineFixtureRouter {
   }
 
   clear(): void {
+    const hadAuth = [...this.layers.values()].some(entry => Boolean(entry.layer.auth))
     this.layers.clear()
+    if (hadAuth) this.onAuthLayersChanged?.()
   }
 
   private orderedLayers(): RegisteredLayer[] {

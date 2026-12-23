@@ -59,6 +59,20 @@ export class PluginAuthBridge {
 
   setOfflineHandler(handler?: PluginAuthOfflineHandler): void {
     this.offlineHandler = handler
+    this.clearOfflineSyncCache(true)
+  }
+
+  /** Clear cached offline auth revision/busy snapshots (e.g. when an offline auth layer is replaced/removed) and notify plugins. */
+  clearOfflineSyncCache(notify = true): string[] {
+    const cachedPlatforms = [...this.offlineSyncCache.keys()]
+    this.offlineSyncCache.clear()
+    this.offlineCredRevCache.clear()
+    if (notify && !this.disposed) {
+      for (const platform of cachedPlatforms) {
+        this.notifyAuthChanged(platform)
+      }
+    }
+    return cachedPlatforms
   }
 
   /** Monotonic Main-owned account epoch (initial 1) preserved across plugin worker reloads. */
@@ -146,6 +160,7 @@ export class PluginAuthBridge {
           ? mocked
           : { ...mocked, accountEpoch: this.getAccountEpochSync(platform) }
       }
+      this.offlineSyncCache.delete(platform)
     }
     if (platform === 'douyu') {
       const accounts = this.deps.douyuAccounts

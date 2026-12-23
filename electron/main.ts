@@ -534,6 +534,14 @@ async function start(): Promise<void> {
   const offlineFixtureRouter = !app.isPackaged && process.env.STREAM_SYNC_OFFLINE_E2E === '1'
     ? new PluginOfflineFixtureRouter()
     : null
+  const isOfflineLoopbackUrl = (rawUrl: string): boolean => {
+    try {
+      const host = new URL(rawUrl).hostname.toLowerCase()
+      return host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]'
+    } catch {
+      return false
+    }
+  }
   const gateway = new MediaGateway(
     proxy,
     offlineFixtureRouter
@@ -546,7 +554,8 @@ async function start(): Promise<void> {
             const url = input instanceof Request ? input.url : String(input)
             const intercepted = await offlineFixtureRouter.mediaHandler(url, init)
             if (intercepted) return intercepted
-            return globalThis.fetch(input, init)
+            if (isOfflineLoopbackUrl(url)) return globalThis.fetch(input, init)
+            throw new Error(`默认离线测试禁止真实媒体请求: ${url}`)
           },
         }
       : {},
@@ -1003,6 +1012,11 @@ async function start(): Promise<void> {
     ...(offlineFixtureRouter ? { offlineAuthHandler: offlineFixtureRouter.authHandler } : {}),
   })
   pluginAuthBridgeRef = pluginAuthBridge
+  offlineFixtureRouter?.setAuthLayersChangedListener(() => {
+    for (const platform of pluginAuthBridge.clearOfflineSyncCache(true)) {
+      pluginToolsBridge?.invalidateAuth(platform)
+    }
+  })
   const notifyPluginAuthChanged = (platform: string, detail?: Record<string, unknown>) => {
     pluginToolsBridge?.invalidateAuth(platform)
     const accountEpoch = pluginAuthBridge.notifyAuthChanged(platform, detail)

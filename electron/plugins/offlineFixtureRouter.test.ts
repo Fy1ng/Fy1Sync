@@ -263,4 +263,138 @@ describe('PluginOfflineFixtureRouter & fail-closed offline bridges', () => {
 
     authBridge.dispose()
   })
+
+  it('clears stale PluginAuthBridge offlineSyncCache when replacing or removing an overriding getStatus-only auth layer', async () => {
+    const authEvents: Array<{ topic: string; data: unknown }> = []
+    const fetchSpy = vi.fn(async () => new Response('must-not-run', { status: 200 }))
+    let lowerNetHits = 0
+    const emptyLogin = { loggedIn: false, cookieCount: 0, authKeysPresent: [] as string[], expiresAt: null, hasSessionCookies: false }
+
+    const router = new PluginOfflineFixtureRouter()
+    const authBridge = new PluginAuthBridge({
+      offlineAuthHandler: router.authHandler,
+      emitHostEvent: (topic, data) => authEvents.push({ topic, data }),
+      logins: {
+        localLoginStatus: async () => ({
+          youtube: { ...emptyLogin },
+          twitch: { ...emptyLogin },
+          douyu: { ...emptyLogin },
+          bilibili: { ...emptyLogin, loggedIn: true, cookieCount: 1, authKeysPresent: ['SESSDATA'] },
+          huya: { ...emptyLogin },
+          douyin: { ...emptyLogin },
+        }),
+        loginInProgress: () => false,
+        readRevision: () => 'lower-1',
+        cookieHeader: async () => 'SESSDATA=fallback; bili_jct=fallback',
+        twitchAuthorization: async () => '',
+        readHuyaSendCredentials: async () => { throw new Error('unused') },
+        douyinSigningMaterial: async () => null,
+        withYoutubeReadOnlyCookies: async () => { throw new Error('unused') },
+      },
+    })
+    router.setAuthLayersChangedListener(() => {
+      authBridge.clearOfflineSyncCache(true)
+    })
+
+    const networkBridge = new PluginNetworkBridge({
+      proxy: resolveConfig({}).proxy,
+      authBridge,
+      fetchImpl: fetchSpy as unknown as typeof fetch,
+      offlineNetHandler: router.netHandler,
+      offlineFailClosed: true,
+    })
+
+    // Lower layer (`platformSend`) provides normal Bilibili auth (without getRevisionSync) + net handler.
+    router.registerLayer('bilibili', {
+      auth: {
+        getStatus: (platform) => platform === 'bilibili'
+          ? { platform: 'bilibili', loggedIn: true, busy: false, revision: 'lower-1', uid: '1001' }
+          : null,
+        getCookieHeader: async (platform) => (platform === 'bilibili' ? 'SESSDATA=ok; bili_jct=csrf' : undefined),
+      },
+      net: async (input) => {
+        if (input.url === 'https://api.live.bilibili.com/msg/send') {
+          lowerNetHits += 1
+          return { status: 200, ok: true, url: input.url, headers: {}, bodyText: '{"code":0}', dispatched: true }
+        }
+        return null
+      },
+    }, OFFLINE_LAYER_PRIORITY.platformSend)
+
+    // Higher `'transport'` layer overrides ONLY `auth.getStatus` with `busy: true, revision: 'temp-1'`.
+    router.registerLayer('transport', {
+      auth: {
+        getStatus: (platform) => platform === 'bilibili'
+          ? { platform: 'bilibili', loggedIn: true, busy: true, revision: 'temp-1', uid: '1001' }
+          : null,
+      },
+    }, OFFLINE_LAYER_PRIORITY.transport)
+
+    const tempStatus1 = await authBridge.getStatus('bilibili')
+    expect(tempStatus1).toMatchObject({ platform: 'bilibili', busy: true, revision: 'temp-1' })
+    expect(authBridge.getRevisionSync('bilibili')).toEqual({ revision: 'temp-1', busy: true })
+
+    // Replace `'transport'` with another `getStatus`-only override -> stale `temp-1` cache invalidates immediately.
+    const eventsBeforeReplace = authEvents.length
+    router.registerLayer('transport', {
+      auth: {
+        getStatus: (platform) => platform === 'bilibili'
+          ? { platform: 'bilibili', loggedIn: true, busy: false, revision: 'temp-2', uid: '1001' }
+          : null,
+      },
+    }, OFFLINE_LAYER_PRIORITY.transport)
+    expect(authEvents.length).toBeGreaterThan(eventsBeforeReplace)
+    expect(authEvents.at(-1)).toMatchObject({ topic: 'auth:changed', data: expect.objectContaining({ platform: 'bilibili' }) })
+    expect(authBridge.getRevisionSync('bilibili')).not.toEqual({ revision: 'temp-1', busy: true })
+
+    const tempStatus2 = await authBridge.getStatus('bilibili')
+    expect(tempStatus2).toMatchObject({ platform: 'bilibili', busy: false, revision: 'temp-2' })
+    expect(authBridge.getRevisionSync('bilibili')).toEqual({ revision: 'temp-2', busy: false })
+
+    // Unregister `'transport'` (`setPlatformTransportFixture(null)` equivalent) -> restores lower layer immediately!
+    const eventsBeforeRemove = authEvents.length
+    router.unregisterLayer('transport')
+
+    // Authenticated PluginNetworkBridge.request with restored lower authEpoch MUST succeed immediately (BEFORE any new getStatus call!) and NOT fail with auth-changed.
+    const res = await networkBridge.request('test:1', 1, {
+      url: 'https://api.live.bilibili.com/msg/send',
+      method: 'POST',
+      authPlatform: 'bilibili',
+      authEpoch: 'lower-1',
+    })
+    expect(res).toMatchObject({ status: 200, ok: true, bodyText: '{"code":0}' })
+    expect(lowerNetHits).toBe(1)
+
+    expect(authEvents.length).toBeGreaterThan(eventsBeforeRemove)
+    expect(authEvents.at(-1)).toMatchObject({ topic: 'auth:changed', data: expect.objectContaining({ platform: 'bilibili' }) })
+    expect(authBridge.getRevisionSync('bilibili')).toEqual({ revision: 'lower-1', busy: false })
+    const restoredStatus = await authBridge.getStatus('bilibili')
+    expect(restoredStatus).toMatchObject({ platform: 'bilibili', loggedIn: true, busy: false, revision: 'lower-1' })
+
+    // Unmatched URLs remain strictly fail-closed.
+    await expect(
+      networkBridge.request('test:1', 1, { url: 'https://api.live.bilibili.com/unmocked-after-restore', method: 'GET' }),
+    ).rejects.toThrow('默认离线测试禁止插件网络请求')
+    expect(fetchSpy).not.toHaveBeenCalled()
+
+    // Also verify getStatus() clears stale offlineSyncCache if an offline layer switches from returning status to returning null.
+    let dynamicTemp: boolean = true
+    router.registerLayer('transport', {
+      auth: {
+        getStatus: (platform) => (platform === 'bilibili' && dynamicTemp)
+          ? { platform: 'bilibili', loggedIn: true, busy: true, revision: 'temp-dynamic', uid: '1001' }
+          : null,
+      },
+    }, OFFLINE_LAYER_PRIORITY.transport)
+    router.unregisterLayer('bilibili')
+    expect(await authBridge.getStatus('bilibili')).toMatchObject({ busy: true, revision: 'temp-dynamic' })
+    expect(authBridge.getRevisionSync('bilibili')).toEqual({ revision: 'temp-dynamic', busy: true })
+    dynamicTemp = false
+    const fellThrough = await authBridge.getStatus('bilibili')
+    expect(fellThrough).toMatchObject({ platform: 'bilibili', loggedIn: true, busy: false, revision: 'lower-1' })
+    expect(authBridge.getRevisionSync('bilibili')).toEqual({ revision: 'lower-1', busy: false })
+
+    networkBridge.dispose()
+    authBridge.dispose()
+  })
 })
