@@ -1,6 +1,9 @@
 import { createHash } from 'node:crypto'
+import { lookup as dnsLookup } from 'node:dns/promises'
 import { lstat, readdir, rm } from 'node:fs/promises'
+import { isIP } from 'node:net'
 import { cleanProxyEnvironment, networkContext, routeCandidates, withDirectRouteIpv4, withoutDirectRouteIpv4, type NetworkContext, type NetworkRoute } from '../server/networkPolicy'
+import { localMediaAddress, localMediaHost } from '../server/mediaAccess'
 import { DEFAULT_DIRECT_IPV4_PROBE_HOST, isDirectIpv4RetryableError, type DirectIpv4Controller } from '../server/directIpv4Probe'
 import type { CaBundleLease, SystemCaController } from '../server/systemCa'
 import { credentialedHttpsProxy, isYouTubePreferLowBitrateEnabled, mediaTlsPolicy, proxyUrlHasCredentials, type MediaNetworkOptions } from '../server/mediaNetworkOptions'
@@ -18,6 +21,7 @@ import { isProxyConnectFailure, markProxyConnectFailure } from '../server/proxyD
 // Keep the fields consumed by the selectors, without huge fragment/subtitle histories.
 // yt-dlp's dictionary projection runs before the data reaches the bounded parent pipe.
 export const YOUTUBE_METADATA_TEMPLATE = '{"metadata":%(.{id,is_live,live_status})j,"formats":%(formats.:.{format_id,url,protocol,height,fps,tbr,vcodec,acodec,ext,source_preference,language_preference})j}'
+export const GENERIC_METADATA_TEMPLATE = '{"metadata":%(.{id,title,uploader,channel,extractor,extractor_key,webpage_url,is_live,live_status,url,manifest_url,ext,protocol,height,fps,tbr,vcodec,acodec,http_headers})j,"formats":%(formats.:.{format_id,format_note,url,manifest_url,protocol,height,width,fps,tbr,vcodec,acodec,ext,source_preference,language_preference,http_headers})j}'
 const MAX_METADATA_BYTES = 16 * 1_048_576
 
 /** Best-effort cleanup of legacy `fy1sync-ytdlp-*.conf` files left by earlier versions. */
@@ -122,13 +126,13 @@ type DiagnosticContext = {
   sourceUrl?: string
   tlsVerified?: { active: boolean }
 }
-type ChildStage = 'hls' | 'hls-fallback' | 'adaptive' | 'huya'
-type YtDlpPlatform = 'youtube' | 'huya'
+type ChildStage = 'hls' | 'hls-fallback' | 'adaptive' | 'huya' | 'generic'
+type YtDlpPlatform = 'youtube' | 'huya' | 'generic'
 const YOUTUBE_HOSTS = new Set(['youtube.com', 'www.youtube.com', 'm.youtube.com', 'youtu.be', 'www.youtu.be'])
 const fixedCodes = new Set<string>(DIAGNOSTIC_CODES)
 
 /** Strict URL/domain allowlist so non-YouTube URLs can never enter the credentialed YouTube branch. */
-export function classifyYtDlpTarget(rawUrl: string): YtDlpPlatform | null {
+export function classifyYtDlpTarget(rawUrl: string): 'youtube' | 'huya' | null {
   if (typeof rawUrl !== 'string' || /[\x00-\x1f\x7f]/.test(rawUrl)) return null
   let parsed: URL
   try { parsed = new URL(rawUrl) } catch { return null }
@@ -137,6 +141,17 @@ export function classifyYtDlpTarget(rawUrl: string): YtDlpPlatform | null {
   if (host === 'www.huya.com' && !parsed.search && !parsed.hash && /^\/[1-9]\d{0,15}$/.test(parsed.pathname)) return 'huya'
   if (YOUTUBE_HOSTS.has(host) && parseYouTubeUrl(rawUrl) !== null) return 'youtube'
   return null
+}
+
+/** Public HTTP(S) allowlist for strictly anonymous generic yt-dlp fallback (blocks credentials and local/private hosts). */
+export function classifyYtDlpGenericTarget(rawUrl: string): 'generic' | null {
+  if (typeof rawUrl !== 'string' || !rawUrl || rawUrl.length > 8192 || /[\x00-\x1f\x7f]/.test(rawUrl)) return null
+  let parsed: URL
+  try { parsed = new URL(rawUrl) } catch { return null }
+  if ((parsed.protocol !== 'https:' && parsed.protocol !== 'http:') || parsed.username || parsed.password) return null
+  const host = parsed.hostname.toLowerCase()
+  if (!host || localMediaHost(host)) return null
+  return 'generic'
 }
 
 function destroyChildStdio(child: ChildProcess): void {
@@ -317,26 +332,40 @@ export class YtDlpRunner {
     diagnostic?: (event: YtDlpDiagnostic) => void
     directIpv4?: DirectIpv4Controller
     systemCa?: SystemCaController
+    resolveDns?: (hostname: string) => Promise<string[]>
   }) {}
 
-  async resolve(url: string, adaptive = true, network?: NetworkContext, diagnostic?: (event: YtDlpDiagnostic) => void): Promise<unknown> {
+  async resolve(
+    url: string,
+    adaptive = true,
+    network?: NetworkContext,
+    diagnostic?: (event: YtDlpDiagnostic) => void,
+    options?: { readonly allowGenericAnonymous?: boolean },
+  ): Promise<unknown> {
     const extractionId = ++this.extractionSequence
     const observers = new Set([this.options.diagnostic, diagnostic])
-    const target = classifyYtDlpTarget(url)
-    const resolvedNetwork = network ?? (target ? networkContext(target) : undefined)
+    const allowGeneric = options?.allowGenericAnonymous === true
+    const target: YtDlpPlatform | null = allowGeneric
+      ? classifyYtDlpGenericTarget(url)
+      : classifyYtDlpTarget(url)
+    const resolvedNetwork = network ?? (target ? networkContext(target === 'generic' ? null : target) : undefined)
     const context: DiagnosticContext = { media: resolvedNetwork?.media, signal: resolvedNetwork?.signal, sourceUrl: url, emit: event => {
       // Observers are isolated from both the acquisition and each other's mutable copies.
       for (const observer of observers) {
         try { observer?.(structuredClone({ ...event, extractionId })) } catch { /* Diagnostics must not affect extraction. */ }
       }
     } }
-    context.emit({ stage: 'resolve', status: 'started', adaptive })
+    context.emit({ stage: 'resolve', status: 'started', adaptive: allowGeneric ? false : adaptive })
     if (!target || !resolvedNetwork) {
-      const error = new StreamFailureError({ stage: 'resolve', code: 'host-not-allowed', message: '媒体域名未获允许' })
+      const error = new StreamFailureError({
+        stage: 'resolve',
+        code: 'host-not-allowed',
+        message: allowGeneric ? '该链接地址不允许通过通用匿名模式提取' : '媒体域名未获允许',
+      })
       context.emit({ stage: 'resolve', status: 'failed', code: errorCode(error, 'extractor-failed') })
       throw error
     }
-    const operation = this.run(url, target, adaptive, resolvedNetwork, context)
+    const operation = this.run(url, target, allowGeneric ? false : adaptive, resolvedNetwork, context)
     this.pending.add(operation)
     try {
       const result = await operation
@@ -496,6 +525,34 @@ export class YtDlpRunner {
         '--no-plugin-dirs', '--no-js-runtimes', '--no-remote-components',
         '--skip-download', '--print', YOUTUBE_METADATA_TEMPLATE, '--', url,
       ], 'huya', proxyUrl, context, false, useSystemCa)
+    }
+    if (target === 'generic') {
+      // Generic anonymous extractor: zero cookies, zero PO providers, zero JS runtimes,
+      // and on direct routes refuses hostnames that resolve to loopback/LAN/private IPs.
+      if (!proxyUrl) {
+        const hostname = new URL(url).hostname.replace(/^\[|\]$/g, '')
+        if (!isIP(hostname)) {
+          const resolveFn = this.options.resolveDns
+            ?? (async (host: string) => (await dnsLookup(host, { all: true })).map(entry => entry.address))
+          const addresses = await raceAbort(resolveFn(hostname), context.signal).catch((error) => {
+            if (this.disposed || context.signal?.aborted) throw error
+            throw new StreamFailureError({ stage: 'connect', code: 'dns-failed', message: '域名解析失败，请检查网络连接' })
+          })
+          if (!addresses.length || addresses.some(localMediaAddress)) {
+            throw new StreamFailureError({
+              stage: 'resolve',
+              code: 'host-not-allowed',
+              message: '目标地址解析到了本机或局域网地址，已拒绝通过通用匿名模式提取',
+            })
+          }
+        }
+      }
+      return this.runChild(executable, [
+        '--ignore-config', '--no-cookies', '--no-cache-dir', '--no-playlist', '--no-progress',
+        '--socket-timeout', '20', '--retries', '1', '--extractor-retries', '1',
+        '--no-plugin-dirs', '--no-js-runtimes', '--no-remote-components',
+        '--skip-download', '--print', GENERIC_METADATA_TEMPLATE, '--', url,
+      ], 'generic', proxyUrl, context, false, useSystemCa)
     }
     const provider = adaptive ? await locateYouTubePotProvider(this.options.env, this.options.toolContext) : undefined
     context.emit({ stage: 'provider', status: !adaptive ? 'skipped' : provider ? 'available' : 'unavailable',
@@ -728,10 +785,18 @@ export class YtDlpRunner {
     if (applySystemCa) {
       args = ['--compat-options', 'no-certifi', ...args]
     }
-    if (forceIpv4 && !proxyUrl && stage !== 'huya') {
+    if (forceIpv4 && !proxyUrl && stage !== 'huya' && stage !== 'generic') {
       args = ['--force-ipv4', ...args]
     }
-    const client = stage === 'adaptive' ? 'web' : stage === 'hls-fallback' ? 'web_safari' : stage === 'huya' ? 'huya' : 'default'
+    const client = stage === 'adaptive'
+      ? 'web'
+      : stage === 'hls-fallback'
+        ? 'web_safari'
+        : stage === 'huya'
+          ? 'huya'
+          : stage === 'generic'
+            ? 'generic'
+            : 'default'
     const providerConfigured = args.includes('--plugin-dirs')
     const event = (value: Omit<YtDlpDiagnostic, 'stage' | 'client' | 'extractionId'>) => context.emit({ ...value, stage, client, providerConfigured })
     let caBundleLease: CaBundleLease | undefined
@@ -882,7 +947,8 @@ export class YtDlpRunner {
             reject(ytDlpProxyConnectionError({ exitCode: code, stderr })); return
           }
           const classified = classifyFfmpegStderr(fatal)
-          const ytCode = stage === 'huya' ? 'extractor-failed' : youtubeFailureCode(fatal)
+          const isYouTubeStage = stage !== 'huya' && stage !== 'generic'
+          const ytCode = isYouTubeStage ? youtubeFailureCode(fatal) : 'extractor-failed'
           if (classified?.stage === 'proxy') {
             const failure = proxyUrl ? classifyNetworkFailure(new Error(fatal), 'proxy') : classified
             event({ ...completed, status: 'failed', code: fixedCode(failure.code, 'extractor-failed'), stopped: false })
@@ -890,14 +956,14 @@ export class YtDlpRunner {
           }
           // Single-stream non-auth failures (offline, geo-restricted, private) take precedence over cookie rotation
           // warnings so an unrelated stream error never strips persisted YouTube LOGIN_INFO credentials.
-          if (stage !== 'huya' && NON_AUTH_YOUTUBE_CODES.has(ytCode)) {
+          if (isYouTubeStage && NON_AUTH_YOUTUBE_CODES.has(ytCode)) {
             event({ ...completed, status: 'failed', code: ytCode, stopped: false })
             reject(Object.assign(new Error(youtubeFailureLabel(fatal)), { code: ytCode, detail: diagnosticDetails({ exitCode: code, stderr }) }))
             return
           }
           // Non-auth transport, rate-limit (429), and upstream 5xx failures take precedence over
           // non-fatal cookie rotation warnings when YouTube did not return a specific auth refusal.
-          if (stage !== 'huya' && ytCode === 'extractor-failed' && classified
+          if (isYouTubeStage && ytCode === 'extractor-failed' && classified
             && (classified.stage === 'connect' || classified.code === 'http-429' || /^http-5\d{2}$/.test(classified.code))) {
             const failure = proxyUrl ? classifyNetworkFailure(new Error(fatal), 'proxy') : classified
             event({ ...completed, status: 'failed', code: fixedCode(failure.code, 'extractor-failed'), stopped: false })
@@ -911,7 +977,7 @@ export class YtDlpRunner {
             || classified?.code === 'http-401'
             || classified?.code === 'http-403'
             || youtubeCookiesInvalidated(fatal)
-          if (stage !== 'huya' && context.credentialed && authFailureCorroborated && (youtubeCookiesInvalidated(stderr) || context.cookiesInvalidated?.())) {
+          if (isYouTubeStage && context.credentialed && authFailureCorroborated && (youtubeCookiesInvalidated(stderr) || context.cookiesInvalidated?.())) {
             context.onCookiesInvalidated?.(true)
             event({ ...completed, status: 'failed', code: 'cookies-invalidated', stopped: false })
             reject(Object.assign(new Error('YouTube cookies invalidated'), {
@@ -922,7 +988,7 @@ export class YtDlpRunner {
           }
           // An explicit YouTube refusal (such as bot-check) takes precedence over earlier
           // non-fatal webpage warnings like HTTP 429 so the UI can offer sign-in or node switching.
-          if (stage !== 'huya' && ytCode !== 'extractor-failed') {
+          if (isYouTubeStage && ytCode !== 'extractor-failed') {
             event({ ...completed, status: 'failed', code: ytCode, stopped: false })
             reject(Object.assign(new Error(youtubeFailureLabel(fatal)), { code: ytCode, detail: diagnosticDetails({ exitCode: code, stderr }) }))
             return
@@ -939,24 +1005,43 @@ export class YtDlpRunner {
                 ? '虎牙房间当前未开播' : '虎牙取流失败，请检查直播状态和网络'), { detail: diagnosticDetails({ exitCode: code, stderr }) }))
             return
           }
+          if (stage === 'generic') {
+            const genericErr = /unsupported url/i.test(fatal)
+              ? { code: 'unsupported-url', message: '该网址暂不支持通用匿名取流，未找到可播放媒体' }
+              : /not (?:currently )?live|offline|is offline|will begin|has ended|未开播/i.test(fatal)
+                ? { code: 'not-live', message: '目标频道当前未开播或直播已结束' }
+                : /geo.?restrict|not available in your country|location/i.test(fatal)
+                  ? { code: 'geo-restricted', message: '目标内容受地区限制，无法匿名访问' }
+                  : /sign.?in|log.?in|authentication required|not a bot|cookies|members.?only|age.?restrict|private video|subscriber.?only|403|forbidden/i.test(fatal)
+                    ? { code: 'sign-in', message: '目标网站需要登录或触发风控，匿名通用模式暂不支持' }
+                    : { code: 'extractor-failed', message: '通用匿名取流失败，请检查链接状态与网络环境' }
+            reject(Object.assign(new Error(genericErr.message), {
+              code: genericErr.code,
+              detail: diagnosticDetails({ exitCode: code, stderr }),
+            }))
+            return
+          }
           reject(Object.assign(new Error(youtubeFailureLabel(fatal)), { code: 'extractor-failed', detail: diagnosticDetails({ exitCode: code, stderr }) }))
           return
         }
-        if (stage !== 'huya' && context.credentialed && youtubeCookiesInvalidated(stderr)) {
+        if (stage !== 'huya' && stage !== 'generic' && context.credentialed && youtubeCookiesInvalidated(stderr)) {
           context.onCookiesInvalidated?.(false)
         }
         try {
           const result: unknown = JSON.parse(stdout)
+          const hasValidFormats = result !== null && typeof result === 'object' && 'formats' in result
+            && (Array.isArray(result.formats) || (stage === 'generic' && (result.formats === null || result.formats === undefined)))
           if (!result || typeof result !== 'object' || !('metadata' in result) || !result.metadata
             || typeof result.metadata !== 'object' || Array.isArray(result.metadata)
-            || !('formats' in result) || !Array.isArray(result.formats)) throw new Error('invalid metadata envelope')
-          const formats = result.formats
+            || !hasValidFormats) throw new Error('invalid metadata envelope')
+          const formats = Array.isArray((result as { formats?: unknown }).formats) ? (result as { formats: unknown[] }).formats : []
           const info = { ...result.metadata, formats }
-          const adaptiveFormats = stage === 'huya' ? [] : youtubeAdaptiveFormats(info, 0)
+          const nonYouTube = stage === 'huya' || stage === 'generic'
+          const adaptiveFormats = nonYouTube ? [] : youtubeAdaptiveFormats(info, 0)
           event({ ...completed, status: 'resolved', stopped: false,
-            heights: heights(formats.map(format => format && typeof format === 'object' ? format.height : undefined)),
+            heights: heights(formats.map(format => (format && typeof format === 'object' && 'height' in format ? (format as { height?: unknown }).height : undefined))),
             adaptiveHeights: heights(adaptiveFormats.map(format => format.height)),
-            formats: formatSummary(info, stage === 'huya'),
+            formats: formatSummary(info, nonYouTube),
             providerOutcome: observedToken(formats) ? 'token-observed' : completed.providerOutcome })
           resolve(info)
         } catch (error) {

@@ -155,6 +155,9 @@ function parseManifestPlatforms(raw: unknown): PluginManifestPlatform[] | undefi
     if (rec.supportsRoomId !== undefined && typeof rec.supportsRoomId !== 'boolean') {
       throw new PluginManifestError('invalid-manifest', `平台 ${rec.id} 的 supportsRoomId 必须是布尔值`)
     }
+    if (rec.isFallback !== undefined && typeof rec.isFallback !== 'boolean') {
+      throw new PluginManifestError('invalid-manifest', `平台 ${rec.id} 的 isFallback 必须是布尔值`)
+    }
     out.push({
       id: rec.id,
       label,
@@ -164,6 +167,7 @@ function parseManifestPlatforms(raw: unknown): PluginManifestPlatform[] | undefi
       ...(referer ? { referer } : {}),
       ...(capabilities && capabilities.length > 0 ? { capabilities } : {}),
       ...(rec.supportsRoomId !== undefined ? { supportsRoomId: rec.supportsRoomId } : {}),
+      ...(rec.isFallback ? { isFallback: true } : {}),
     })
   }
   return out

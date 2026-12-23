@@ -11,6 +11,7 @@ import type { ResolveFailure, VideoCodec, YouTubeLowBitrateCodec } from '../serv
 import { isYouTubeRefusal, YOUTUBE_REFUSALS, youtubeAdaptiveFormats, youtubeFormats, youtubeSeparatedHlsFormats } from '../server/platforms/youtube'
 import { isHuyaRestrictedQuality, normalizeHuyaEndpoint, orderHuyaFallbackQualities } from '../server/platforms/huya'
 import { hasExplicitDirectHeaders, type DirectStreamOptions } from '../src/core/directStream'
+import { extractFallbackHttpUrl } from '../src/core/mediaSources'
 import { isRtmpScheme, parseRtmpUrl } from '../src/core/rtmpUrl'
 import { isValidBufferRetentionSeconds } from '../src/core/types'
 import { checkUrlSyntax, ProxyError, type Resolver } from '../server/safeFetch'
@@ -3250,7 +3251,9 @@ export class Acquisition implements AcquisitionService {
       return { ok: false, failure: { code: 'unsupported-url', message: 'RTMP 直播流不支持自定义 HTTP 请求头' } }
     }
     const resolver = createResolverDeps(this.deps.proxy, (url) => url, this.deps.fetchImpl, network)
-    const detected = this.detectInputPlatform(input, platform)
+    const detected = hasExplicitDirectHeaders(direct)
+      ? 'direct'
+      : this.detectInputPlatform(input, platform)
     const adaptiveExtraction = extra.youtubeAdaptive ?? !hlsOnly
     const preferLowBitrateCodec = isYouTubePreferLowBitrateEnabled(network.media)
     const platformHost = this.deps.platformHost
@@ -3258,12 +3261,18 @@ export class Acquisition implements AcquisitionService {
 
     let result: ResolveResult
     if (detected && detected !== 'direct' && (platformHost?.isPluginOwned(detected) || !builtinEnabled)) {
+      const normalizedFallbackUrl = extractFallbackHttpUrl(input)
+      const fallbackPlatform = !platformHost?.isPluginOwned(detected) && !builtinEnabled && normalizedFallbackUrl
+        ? platformHost?.getFallbackPlatformId() ?? null
+        : null
+      const targetPlatform = fallbackPlatform ?? detected
+      const effectiveInput = fallbackPlatform && normalizedFallbackUrl ? normalizedFallbackUrl : input
       if (!platformHost) {
         result = pluginRequiredFailure(detected)
       } else {
-        const delegated = await platformHost.resolveStream(detected, {
-          input,
-          platform: detected,
+        const delegated = await platformHost.resolveStream(targetPlatform, {
+          input: effectiveInput,
+          platform: targetPlatform,
           ...(quality !== undefined ? { quality } : {}),
           ...(preferAdaptive ? { preferAdaptive: true } : {}),
           ...(extra.preferHighestQuality !== undefined ? { preferHighestQuality: extra.preferHighestQuality } : {}),

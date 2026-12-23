@@ -13,6 +13,7 @@ import type { FeatureEvent } from '../../../electron/featureContracts'
 import type { StreamSessionView, StreamSessionsSnapshot } from '../../../electron/streamSessions'
 import { BrowserLoginImportProvider } from '../login/BrowserLoginImport'
 import { ExtraStreams, openInputFor, reconcileIncomingSnapshot } from './ExtraStreams'
+import { pluginHost } from '../../plugins/pluginHost'
 import * as loginStatusModule from '../login/status'
 import { notifyLoginStateChanged } from '../../core/loginEvents'
 import { MediaRegistry } from './mediaRegistry'
@@ -131,6 +132,7 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+  pluginHost.resetForTest()
   vi.unstubAllGlobals()
 })
 
@@ -1303,6 +1305,15 @@ describe('the add form', () => {
     expect(openInputFor('虎牙 kpl', 'douyu')).toEqual({ input: 'kpl', platform: 'huya' })
     expect(openInputFor('https://m.huya.com/lpl', 'douyu')).toEqual({ input: 'https://m.huya.com/lpl' })
     expect(openInputFor(' https://www.youtube.com/watch?v=x ', 'douyu')).toEqual({ input: 'https://www.youtube.com/watch?v=x' })
+    expect(openInputFor('kick.com/xqc', 'douyu')).toEqual(openInputFor('https://kick.com/xqc', 'douyu'))
+    expect(openInputFor('twitch.tv/shroud', 'douyu')).toEqual(openInputFor('https://twitch.tv/shroud', 'douyu'))
+    expect(openInputFor('youtube.com/watch?v=x', 'douyu')).toEqual(openInputFor('https://youtube.com/watch?v=x', 'douyu'))
+    expect(openInputFor('http://cdn.example.com/live', 'douyu', { headers: { Referer: 'https://cdn.example.com/' } }))
+      .toEqual({
+        input: 'http://cdn.example.com/live',
+        platform: 'direct',
+        direct: { headers: { Referer: 'https://cdn.example.com/' } },
+      })
   })
 })
 
@@ -2220,6 +2231,102 @@ describe('split layout', () => {
     })
     await flush()
     expect(invoke).not.toHaveBeenCalledWith('openStreamSession', expect.anything())
+  })
+
+  it('waits for cold-start plugin catalog before YouTube login precheck so pure-core generic fallback skips loginStatus while real YouTube still checks it', async () => {
+    let resolvePluginsState!: (value: unknown) => void
+    let loginStatusCalls = 0
+    const prevImpl = invoke.getMockImplementation() as ((method: string, args: unknown) => Promise<unknown>) | undefined
+    invoke.mockImplementation(async (method: string, args: unknown) => {
+      if (method === 'getPluginsState') {
+        return await new Promise((resolve) => { resolvePluginsState = resolve })
+      }
+      if (method === 'loginStatus') {
+        loginStatusCalls++
+        return {
+          ok: true,
+          value: {
+            youtube: { loggedIn: false, cookieCount: 0, authKeysPresent: [], expiresAt: null, hasSessionCookies: false },
+          },
+        }
+      }
+      return prevImpl ? prevImpl(method, args) : { ok: false, code: 'unexpected', message: method }
+    })
+
+    pluginHost.resetForTest()
+    pluginHost.start()
+    expect(pluginHost.hasPendingInit()).toBe(true)
+
+    renderStreams(true)
+    await flush()
+    const input = await screen.findByRole('textbox', { name: '直播间房间号或链接' })
+    fireEvent.change(input, { target: { value: 'youtube.com/watch?v=abcdefghijk' } })
+    fireEvent.submit(input.closest('form')!)
+
+    expect(loginStatusCalls).toBe(0)
+    await act(async () => {
+      resolvePluginsState({
+        ok: true,
+        value: {
+          safeMode: false,
+          hostState: 'running',
+          crashCount: 0,
+          plugins: [],
+          platforms: [{
+            id: 'ytdlp-generic',
+            label: '通用取流',
+            ownerPluginId: 'fy1.platform-ytdlp-generic',
+            ownerGeneration: 1,
+            source: 'plugin',
+            state: 'ready',
+            domains: [],
+            mediaHosts: [],
+            capabilities: ['stream'],
+            isFallback: true,
+          }],
+          builtinPlatformsEnabled: false,
+        },
+      })
+    })
+
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith(
+      'openStreamSession',
+      expect.objectContaining({ input: 'https://youtube.com/watch?v=abcdefghijk' }),
+    ))
+    expect(loginStatusCalls).toBe(0)
+
+    // When delayed catalog returns a real dedicated YouTube platform, loginStatus IS still enforced.
+    pluginHost.resetForTest()
+    pluginHost.start()
+    expect(pluginHost.hasPendingInit()).toBe(true)
+    fireEvent.change(input, { target: { value: 'youtube.com/watch?v=zyxwvutsrqp' } })
+    fireEvent.submit(input.closest('form')!)
+    expect(loginStatusCalls).toBe(0)
+    await act(async () => {
+      resolvePluginsState({
+        ok: true,
+        value: {
+          safeMode: false,
+          hostState: 'running',
+          crashCount: 0,
+          plugins: [],
+          platforms: [{
+            id: 'youtube',
+            label: 'YouTube',
+            ownerPluginId: 'fy1.platform-youtube',
+            ownerGeneration: 1,
+            source: 'plugin',
+            state: 'ready',
+            domains: ['youtube.com', 'www.youtube.com', 'youtu.be'],
+            mediaHosts: [],
+            capabilities: ['stream'],
+          }],
+          builtinPlatformsEnabled: false,
+        },
+      })
+    })
+    await screen.findByRole('button', { name: '登录 YouTube 并重试' })
+    expect(loginStatusCalls).toBe(1)
   })
 
   it.each([600, 30])('sends explicit retainSeconds=180 on manual retry after a failed %d s extra stream when reset to default', async initialRetain => {

@@ -182,6 +182,7 @@ function toSerializableDescriptor(provider: PluginPlatformProvider): PluginPlatf
     socketHosts: provider.socketHosts ? [...provider.socketHosts] : [],
     ...(provider.referer ? { referer: provider.referer } : {}),
     ...(provider.supportsRoomId !== undefined ? { supportsRoomId: provider.supportsRoomId } : {}),
+    ...(provider.isFallback ? { isFallback: true } : {}),
     capabilities: [...provider.capabilities],
     methods: {
       matchInput: typeof provider.matchInput === 'function',

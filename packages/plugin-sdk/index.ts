@@ -41,6 +41,8 @@ export interface PluginManifestPlatform {
   readonly referer?: string
   readonly capabilities?: readonly PluginPlatformCapability[]
   readonly supportsRoomId?: boolean
+  /** When true, acts as a low-priority generic fallback for HTTP(S) URLs unclaimed by dedicated platforms. */
+  readonly isFallback?: boolean
 }
 
 export interface PluginManifest {
@@ -101,6 +103,7 @@ export interface PluginPlatformCatalogEntry {
   readonly referer?: string
   readonly capabilities: readonly PluginPlatformCapability[]
   readonly supportsRoomId?: boolean
+  readonly isFallback?: boolean
   readonly error?: string
 }
 
@@ -310,6 +313,8 @@ export interface PluginYtDlpRunRequest {
   readonly platform?: string
   readonly adaptive?: boolean
   readonly anonymous?: boolean
+  /** When true alongside `anonymous: true`, enables strictly anonymous, zero-cookie, public-IP generic yt-dlp extraction. */
+  readonly allowGeneric?: boolean
   readonly reuseHandleId?: string
 }
 
@@ -514,6 +519,7 @@ export interface PluginPlatformProvider {
   readonly socketHosts?: readonly string[]
   readonly referer?: string
   readonly supportsRoomId?: boolean
+  readonly isFallback?: boolean
   readonly capabilities: readonly PluginPlatformCapability[]
   matchInput?(input: string): Promise<{ readonly matched: boolean; readonly roomId?: string; readonly canonicalUrl?: string; readonly label?: string } | null> | { readonly matched: boolean; readonly roomId?: string; readonly canonicalUrl?: string; readonly label?: string } | null
   resolveRoom?(input: string, signal: AbortSignal): Promise<PluginRoomResolution | null>

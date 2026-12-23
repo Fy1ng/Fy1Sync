@@ -6,7 +6,7 @@ import { Session } from '../app/session'
 import { SessionProvider } from '../app/SessionContext'
 import { pluginHost } from '../plugins/pluginHost'
 import { Intake } from './Intake'
-import { deriveProblemActions, SourceIssue, SourceLoaderProvider, useSourceLoader } from './sources'
+import { deriveProblemActions, resolveUiSourceInput, SourceIssue, SourceLoaderProvider, useSourceLoader } from './sources'
 import { ToolUpdateProgressCollapse } from './ToolUpdateProgress'
 import { FeedbackEntryProvider } from '../ui/feedbackEntry'
 import { translateHlsError } from '../media/hlsController'
@@ -684,5 +684,97 @@ describe('source failure explanations', () => {
     await waitFor(() => expect(resolveSpy).toHaveBeenCalledTimes(1))
     expect(resolveSpy.mock.calls[0]?.[0]).toBe('https://cdn.example.com/live/stream.m3u8')
     expect(resolveSpy.mock.calls[0]?.[1]).toBe('direct')
+  })
+
+  it('defers cold-start unsupported-page rejections until pluginHost catalog resolves so custom subdomain plugins match on first submit', async () => {
+    let resolvePluginsState!: (value: { ok: true; value: unknown }) => void
+    vi.spyOn(apiClient, 'feature').mockImplementation((method) => {
+      if (method === 'getPluginsState') {
+        return new Promise((resolve) => { resolvePluginsState = resolve as typeof resolvePluginsState })
+      }
+      return Promise.resolve({ ok: true, value: null })
+    })
+    const resolveSpy = vi.spyOn(apiClient, 'resolve').mockResolvedValue({
+      ok: true,
+      value: { ok: false, failure: { code: 'upstream-error', message: 'stubbed stop after match' } },
+    })
+
+    pluginHost.start()
+    expect(pluginHost.hasPendingInit()).toBe(true)
+
+    const session = new Session({ createSampler: () => null })
+    sessions.push(session)
+    render(
+      <SessionProvider session={session}>
+        <SourceLoaderProvider onOpenSettings={vi.fn()}>
+          <Intake onClose={() => {}} onSchedule={() => {}} />
+        </SourceLoaderProvider>
+      </SessionProvider>,
+    )
+
+    fireEvent.click(screen.getByRole('radio', { name: /画面/ }))
+    const field = screen.getByLabelText('直播间链接')
+    fireEvent.change(field, { target: { value: 'https://player.twitch.tv/?channel=shroud' } })
+    fireEvent.submit(field.closest('form')!)
+
+    // Must NOT fail early with `Twitch 链接里没有频道名` while catalog is still initializing.
+    expect(screen.queryByRole('alert')).toBeNull()
+    expect(resolveSpy).not.toHaveBeenCalled()
+
+    resolvePluginsState({
+      ok: true,
+      value: {
+        safeMode: false,
+        hostState: 'running',
+        crashCount: 0,
+        plugins: [],
+        platforms: [{
+          id: 'custom-twitch-player',
+          label: 'Twitch Player',
+          ownerPluginId: 'ext.twitch-player',
+          ownerGeneration: 1,
+          source: 'plugin',
+          state: 'ready',
+          domains: ['player.twitch.tv'],
+          mediaHosts: [],
+          capabilities: ['stream'],
+        }],
+        builtinPlatformsEnabled: false,
+      },
+    })
+
+    await waitFor(() => expect(resolveSpy).toHaveBeenCalledTimes(1))
+    expect(resolveSpy.mock.calls[0]?.[0]).toBe('https://player.twitch.tv/?channel=shroud')
+    expect(resolveSpy.mock.calls[0]?.[1]).toBe('custom-twitch-player')
+
+    // R2-B2: resolveUiSourceInput routes Douyin share caption to active generic fallback in pure-core mode.
+    const shareFallback = resolveUiSourceInput(
+      '主播正在直播 https://v.douyin.com/abCD123/。',
+      undefined,
+      undefined,
+      {
+        builtinPlatformsEnabled: false,
+        platforms: [{
+          id: 'ytdlp-generic',
+          label: '通用取流',
+          ownerPluginId: 'fy1.platform-ytdlp-generic',
+          ownerGeneration: 1,
+          source: 'plugin',
+          state: 'ready',
+          domains: [],
+          mediaHosts: [],
+          capabilities: ['stream'],
+          isFallback: true,
+        }],
+      },
+    )
+    expect(shareFallback).toMatchObject({
+      ok: true,
+      missingPlugin: false,
+      parsed: {
+        platform: 'ytdlp-generic',
+        url: 'https://v.douyin.com/abCD123/',
+      },
+    })
   })
 })

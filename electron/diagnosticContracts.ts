@@ -1,6 +1,6 @@
 /** Public diagnostics contain only bounded counters, fixed classifications and public versions. */
 export const DIAGNOSTIC_LIMITS = { maxAttempts: 20, maxEventsPerAttempt: 64 } as const
-export const DIAGNOSTIC_STAGES = ['resolve', 'route', 'provider', 'hls', 'adaptive', 'hls-fallback', 'huya', 'buffer', 'complete'] as const
+export const DIAGNOSTIC_STAGES = ['resolve', 'route', 'provider', 'hls', 'adaptive', 'hls-fallback', 'huya', 'generic', 'buffer', 'complete'] as const
 export const DIAGNOSTIC_STATUSES = ['started', 'available', 'unavailable', 'prepared', 'resolved', 'failed', 'skipped', 'cancelled'] as const
 export const DIAGNOSTIC_WARNINGS = ['authentication', 'token-provider', 'javascript-runtime', 'network', 'formats-unavailable', 'runtime-dependency'] as const
 export const DIAGNOSTIC_CODES = [
@@ -34,7 +34,7 @@ export interface DiagnosticEvent {
   stage: typeof DIAGNOSTIC_STAGES[number]
   status: typeof DIAGNOSTIC_STATUSES[number]
   extractionId?: number
-  client?: 'default' | 'web' | 'web_safari' | 'huya'
+  client?: 'default' | 'web' | 'web_safari' | 'huya' | 'generic'
   route?: 'direct' | 'http' | 'socks5' | 'unsupported' | 'unknown'
   routeReason?: 'socks4-unsupported' | 'proxy-type-unsupported' | 'proxy-resolution-failed'
   code?: DiagnosticCode

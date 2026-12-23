@@ -2010,10 +2010,13 @@ export class PluginManager {
           reply({ ok: false, code: 'unknown-host-method', message: `未知宿主接口: ${method}` })
       }
     } catch (error) {
-      const err = error as Error & { code?: string; dispatched?: boolean }
+      const err = error as Error & { code?: string; dispatched?: boolean; failure?: { code?: string } }
+      const errorCode = typeof err?.code === 'string'
+        ? err.code
+        : (typeof err?.failure?.code === 'string' ? err.failure.code : 'host-error')
       reply({
         ok: false,
-        code: typeof err?.code === 'string' ? err.code : 'host-error',
+        code: errorCode,
         message: error instanceof Error ? error.message : String(error),
         ...(err?.dispatched !== undefined ? { dispatched: err.dispatched } : {}),
       })

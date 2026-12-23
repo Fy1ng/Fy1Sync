@@ -8,11 +8,11 @@ import { apiClient } from '../app/apiClient'
 import { LAST_SOURCES_STORAGE_KEY, loadLastSources } from '../app/lastSources'
 import { remembered } from '../app/remembered'
 import { useSession, useSessionSnapshot } from '../app/SessionContext'
-import { hasDirectOptions, hasExplicitDirectHeaders, validateDirectOptions, type DirectStreamOptions } from '../core/directStream'
+import { hasExplicitDirectHeaders, validateDirectOptions, type DirectStreamOptions } from '../core/directStream'
 import { displayError } from '../core/errorDetails'
-import { isExplicitDirectMediaInput, parseSourceInput } from '../core/mediaSources'
+import { isExplicitDirectMediaInput } from '../core/mediaSources'
 import { isRtmpScheme } from '../core/rtmpUrl'
-import { parseRoomInput, type RoomPlatform } from '../core/sourceDanmaku'
+import { type RoomPlatform } from '../core/sourceDanmaku'
 import { type MediaDescriptor, type SourceRole } from '../core/types'
 import { pluginHost, usePluginHost } from '../plugins/pluginHost'
 import {
@@ -34,8 +34,8 @@ import { SettingsSheet, type SettingsSection, type SettingsTarget } from './Sett
 import {
   buildPluginRequiredProblem,
   isLoginRetryableProblem,
-  isPlatformMissingPlugin,
   LoaderContext,
+  resolveUiSourceInput,
   useSourceLoader,
   type ImportReloadTarget,
   type Loader,
@@ -178,39 +178,40 @@ function RemoteSourceLoaderProvider({ workspace, onOpenSettings, children }: {
       patchLocal(role, { problem: { message: '直链名称或请求头格式无效，请检查后重试', code: 'invalid-arguments' } })
       return false
     }
-    const typed = parseRoomInput(input)
-    const roomPlatform = typed?.platform ?? platform
-    const roomInput = typed && roomPlatform === 'douyin' ? `https://live.douyin.com/${typed.room}`
-      : typed && roomPlatform === 'huya' ? `https://www.huya.com/${typed.room}` : typed ? typed.room : input
     let pluginSnapshot = pluginHost.getSnapshot()
-    let parsed = parseSourceInput(roomInput, pluginSnapshot.platforms)
-    if (!parsed.ok) {
+    let resolved = resolveUiSourceInput(input, platform, validatedDirect, pluginSnapshot)
+    const canWaitForCatalogOnRejection = !resolved.ok
+      && resolved.reason === 'unsupported-page'
+      && !isExplicitDirectMediaInput(input)
+      && pluginHost.hasPendingInit()
+    if (!resolved.ok && !canWaitForCatalogOnRejection) {
       delete localIntercepted.current[role]
-      patchLocal(role, { problem: { message: parsed.message, reason: parsed.reason, ok: false } })
+      patchLocal(role, { problem: { message: resolved.message, reason: resolved.reason, ok: false } })
       return false
     }
     const generation = ++generations.current[role]
-    const initialPlatform = typed && roomPlatform === 'bilibili' ? 'bilibili' : parsed.platform
+    const initialPlatform = resolved.ok ? resolved.parsed.platform : null
     const skipCatalogWait = initialPlatform === 'test'
       || initialPlatform === 'file'
-      || (initialPlatform === 'direct' && isExplicitDirectMediaInput(roomInput))
-    const shouldAwaitCatalog = !skipCatalogWait && pluginHost.hasPendingInit()
+      || (initialPlatform === 'direct' && isExplicitDirectMediaInput(input))
+    const shouldAwaitCatalog = canWaitForCatalogOnRejection || (!skipCatalogWait && pluginHost.hasPendingInit())
     if (shouldAwaitCatalog) {
       patchLocal(role, { busy: true, problem: null })
       pluginSnapshot = await pluginHost.whenReady()
       if (generation !== generations.current[role]) return false
-      parsed = parseSourceInput(roomInput, pluginSnapshot.platforms)
-      if (!parsed.ok) {
+      resolved = resolveUiSourceInput(input, platform, validatedDirect, pluginSnapshot)
+      if (!resolved.ok) {
         delete localIntercepted.current[role]
-        patchLocal(role, { busy: false, problem: { message: parsed.message, reason: parsed.reason, ok: false } })
+        patchLocal(role, { busy: false, problem: { message: resolved.message, reason: resolved.reason, ok: false } })
         return false
       }
     }
-    const resolvedPlatform = typed && roomPlatform === 'bilibili' ? 'bilibili' : parsed.platform
-    const direct = resolvedPlatform === 'direct' && hasDirectOptions(validatedDirect) ? validatedDirect : undefined
+    if (!resolved.ok) return false
+    const resolvedPlatform = resolved.parsed.platform
+    const direct = resolved.direct
     const entry = { input, platform, ...(direct ? { direct } : {}) }
     asked.current[role] = entry
-    if (isPlatformMissingPlugin(resolvedPlatform, pluginSnapshot)) {
+    if (resolved.missingPlugin) {
       localIntercepted.current[role] = entry
       patchLocal(role, { busy: false, problem: buildPluginRequiredProblem(resolvedPlatform, pluginSnapshot) })
       return false

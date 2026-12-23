@@ -1,0 +1,25 @@
+{
+  "schemaVersion": 1,
+  "apiVersion": 1,
+  "id": "fy1.platform-ytdlp-generic",
+  "name": "通用网站取流 (yt-dlp)",
+  "version": "1.0.0",
+  "description": "基于 yt-dlp 的匿名通用网站取流兜底插件：在专用平台插件优先的前提下，支持上千个直播与视频站点的匿名取流与多画质选档",
+  "author": "Fy1Sync",
+  "license": "GPL-3.0-or-later",
+  "backend": "backend.mjs",
+  "hostCapabilities": [
+    "platform.v1",
+    "tools.ytdlp"
+  ],
+  "platforms": [
+    {
+      "id": "ytdlp-generic",
+      "label": "通用取流",
+      "capabilities": [
+        "stream"
+      ],
+      "isFallback": true
+    }
+  ]
+}

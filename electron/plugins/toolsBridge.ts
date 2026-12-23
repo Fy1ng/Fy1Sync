@@ -29,7 +29,12 @@ export type PluginOfflineYtDlpHandler = (
 ) => Promise<unknown | undefined>
 
 export interface PluginToolsBridgeDeps {
-  runYtDlp?: (url: string, adaptive?: boolean, network?: NetworkContext) => Promise<unknown>
+  runYtDlp?: (
+    url: string,
+    adaptive?: boolean,
+    network?: NetworkContext,
+    options?: { readonly allowGenericAnonymous?: boolean },
+  ) => Promise<unknown>
   network?: (platform: PlatformKind | null) => NetworkContext
   authBridge?: PluginAuthBridge
   offlineYtDlpHandler?: PluginOfflineYtDlpHandler
@@ -75,12 +80,13 @@ export class PluginToolsBridge {
     if (!input || typeof input.url !== 'string' || !input.url.trim()) {
       throw new Error('yt-dlp 请求地址无效')
     }
-    const platform = input.platform ?? (input.anonymous ? 'huya' : 'youtube')
     const anonymous = input.anonymous === true
+    const allowGeneric = anonymous && input.allowGeneric === true
+    const platform = input.platform ?? (allowGeneric ? 'ytdlp-generic' : anonymous ? 'huya' : 'youtube')
     const adaptive = anonymous ? false : input.adaptive !== false
     const currentAuthRev = anonymous ? null : (this.deps.authBridge?.getRevisionSync(platform).revision ?? null)
 
-    if (input.reuseHandleId) {
+    if (input.reuseHandleId && !allowGeneric) {
       const existing = this.resolveHandle(input.reuseHandleId, {
         pluginId,
         generation,
@@ -100,7 +106,7 @@ export class PluginToolsBridge {
     try {
       let info: unknown
       if (this.offlineHandler) {
-        const mocked = await this.offlineHandler({ ...input, platform, adaptive, anonymous }, controller.signal)
+        const mocked = await this.offlineHandler({ ...input, platform, adaptive, anonymous, ...(allowGeneric ? { allowGeneric: true } : {}) }, controller.signal)
         if (mocked !== undefined) {
           info = mocked
         }
@@ -109,12 +115,18 @@ export class PluginToolsBridge {
         if (!this.deps.runYtDlp) {
           throw new Error('yt-dlp 工具服务不可用')
         }
-        const baseNet = this.deps.network?.(platform as PlatformKind) ?? networkContext(platform as PlatformKind)
+        const netPlatform = allowGeneric ? null : (platform as PlatformKind)
+        const baseNet = this.deps.network?.(netPlatform) ?? networkContext(netPlatform)
         const net: NetworkContext = {
           ...baseNet,
           signal: baseNet.signal ? AbortSignal.any([baseNet.signal, controller.signal]) : controller.signal,
         }
-        info = await this.deps.runYtDlp(input.url, adaptive, net)
+        info = await this.deps.runYtDlp(
+          input.url,
+          adaptive,
+          net,
+          allowGeneric ? { allowGenericAnonymous: true } : undefined,
+        )
       }
 
       if (controller.signal.aborted || this.disposed) {
@@ -137,7 +149,7 @@ export class PluginToolsBridge {
         adaptive,
         anonymous,
         info,
-        binding: getYouTubeExtractionBinding(info),
+        binding: anonymous ? undefined : getYouTubeExtractionBinding(info),
         authRevision: afterAuthRev,
         createdAt: now,
         expiresAt: now + EXTRACTION_HANDLE_TTL_MS,
