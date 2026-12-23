@@ -267,17 +267,59 @@ describe('fy1.platform-ytdlp-generic real-worker pure-core & priority integratio
         adaptive: false,
       })
 
-      // 2c. Unowned mainstream URLs (both HTTPS and bare domain) + lossless multi-segment VOD URLs + Douyin share caption fall back cleanly.
-      expect(platformHost.detectPlatform('https://www.twitch.tv/shroud')).toBe('ytdlp-generic')
-      expect(platformHost.detectPlatform('twitch.tv/shroud')).toBe('ytdlp-generic')
+      // 2c. Disabled/uninstalled mainstream URLs (Twitch, Bilibili, Douyin + share caption, YouTube, Huya, Douyu)
+      //     MUST NEVER be silently hijacked to `ytdlp-generic` — they return explicit `plugin-required` with 0 yt-dlp calls!
+      const ytdlpCountBeforeMainstream = ytdlpCalls.length
+      expect(platformHost.detectPlatform('https://www.twitch.tv/shroud')).toBe('twitch')
+      expect(platformHost.detectPlatform('twitch.tv/shroud')).toBe('twitch')
+      expect(platformHost.detectPlatform('https://live.bilibili.com/777')).toBe('bilibili')
+      expect(platformHost.detectPlatform('https://www.youtube.com/watch?v=abcdefghijk')).toBe('youtube')
+      expect(platformHost.detectPlatform('https://www.huya.com/kpl')).toBe('huya')
+      expect(platformHost.detectPlatform('https://www.douyu.com/6657')).toBe('douyu')
       expect(platformHost.detectPlatform('kick.com/xqc')).toBe('ytdlp-generic')
+
+      const douyinShareText = '主播正在直播 https://v.douyin.com/abCD123/。'
+      expect(platformHost.detectPlatform(douyinShareText)).toBe('douyin')
+      expect(await platformHost.classifyMediaInput(douyinShareText)).toMatchObject({
+        matched: true,
+        platform: 'douyin',
+        pluginRequired: true,
+      })
+      for (const mainstreamUrl of [
+        'https://www.twitch.tv/shroud',
+        'twitch.tv/shroud',
+        'https://www.twitch.tv/videos/123456?t=42s',
+        'https://live.bilibili.com/777',
+        douyinShareText,
+      ]) {
+        const res = await resolveStream(mainstreamUrl, resolverDeps, undefined, {
+          platformHost,
+          builtinPlatformsEnabled: false,
+        })
+        expect(res.ok).toBe(false)
+        if (!res.ok) expect(res.failure.code).toBe('plugin-required')
+      }
+      expect(ytdlpCalls.length).toBe(ytdlpCountBeforeMainstream)
+
+      // Bare-domain unknown website routes cleanly to `ytdlp-generic` with lossless normalized URL.
+      const bareKick = await resolveStream('kick.com/xqc', resolverDeps, undefined, {
+        platformHost,
+        builtinPlatformsEnabled: false,
+      })
+      expect(bareKick.ok).toBe(true)
+      if (!bareKick.ok) return
+      expect(bareKick.stream.platform).toBe('ytdlp-generic')
+      expect(ytdlpCalls.at(-1)?.url).toBe('https://kick.com/xqc')
+
       // R2-B1: Explicit direct media URLs stay `'direct'` in both HTTPS and bare-domain forms (0 yt-dlp calls).
       const ytdlpCountBeforeDirect = ytdlpCalls.length
       expect(platformHost.detectPlatform('cdn.example.org/live.m3u8')).toBe('direct')
       expect(platformHost.detectPlatform('https://cdn.example.org/live.m3u8')).toBe('direct')
       expect(platformHost.detectPlatform('cdn.example.org/clip.mp4')).toBe('direct')
+      expect(platformHost.detectPlatform('https://live-hls.twitch.tv/stream.m3u8')).toBe('direct')
       expect(await platformHost.classifyMediaInput('cdn.example.org/live.m3u8')).toEqual({ matched: false })
       expect(await platformHost.classifyMediaInput('cdn.example.org/clip.mp4')).toEqual({ matched: false })
+      expect(await platformHost.classifyMediaInput('https://live-hls.twitch.tv/stream.m3u8')).toEqual({ matched: false })
       const bareDirectRes = await resolveStream('cdn.example.org/live.m3u8', resolverDeps, undefined, {
         platformHost,
         builtinPlatformsEnabled: false,
@@ -288,41 +330,6 @@ describe('fy1.platform-ytdlp-generic real-worker pure-core & priority integratio
       expect(bareDirectRes.stream.url).toBe('https://cdn.example.org/live.m3u8')
       expect(bareDirectRes.stream.kind).toBe('hls')
       expect(ytdlpCalls.length).toBe(ytdlpCountBeforeDirect)
-
-      // R2-B2: Validated Douyin share caption falls back cleanly to generic plugin with extracted HTTPS URL.
-      const douyinShareText = '主播正在直播 https://v.douyin.com/abCD123/。'
-      expect(platformHost.detectPlatform(douyinShareText)).toBe('ytdlp-generic')
-      expect(await platformHost.classifyMediaInput(douyinShareText)).toMatchObject({
-        matched: true,
-        platform: 'ytdlp-generic',
-        canonicalUrl: 'https://v.douyin.com/abCD123/',
-        source: 'plugin',
-      })
-      const douyinShareRes = await resolveStream(douyinShareText, resolverDeps, undefined, {
-        platformHost,
-        builtinPlatformsEnabled: false,
-      })
-      expect(douyinShareRes.ok).toBe(true)
-      if (!douyinShareRes.ok) return
-      expect(douyinShareRes.stream.platform).toBe('ytdlp-generic')
-      expect(ytdlpCalls.at(-1)?.url).toBe('https://v.douyin.com/abCD123/')
-
-      const twitchFallback = await resolveStream('twitch.tv/shroud', resolverDeps, undefined, {
-        platformHost,
-        builtinPlatformsEnabled: false,
-      })
-      expect(twitchFallback.ok).toBe(true)
-      if (!twitchFallback.ok) return
-      expect(twitchFallback.stream.platform).toBe('ytdlp-generic')
-      expect(twitchFallback.stream.url).toBe('https://fallback-edge.example/twitch-1080p.m3u8')
-      expect(ytdlpCalls.at(-1)?.url).toBe('https://twitch.tv/shroud')
-
-      const twitchVodFallback = await resolveStream('https://www.twitch.tv/videos/123456?t=42s', resolverDeps, undefined, {
-        platformHost,
-        builtinPlatformsEnabled: false,
-      })
-      expect(twitchVodFallback.ok).toBe(true)
-      expect(ytdlpCalls.at(-1)?.url).toBe('https://www.twitch.tv/videos/123456?t=42s')
 
       // 2d. Separated progressive Vimeo stream produces BufferManager-compatible dual-input (`audioUrl`, NO YouTube-only `adaptive`).
       const vimeoRes = await resolveStream('https://vimeo.com/777', resolverDeps, undefined, {

@@ -400,7 +400,15 @@ export function readOpenStream(
   const direct = validateDirectOptions(value.direct)
   if (direct === null) throw new StreamSessionError('invalid-arguments')
   const platform = value.platform as PlatformKind | undefined
-  if (direct && detectPlatform(trimmed, platform, options?.platformHost) !== 'direct') throw new StreamSessionError('invalid-arguments')
+  if (
+    direct
+    && detectPlatform(
+      trimmed,
+      platform,
+      options?.platformHost,
+      hasExplicitDirectHeaders(direct) ? { ignoreFallback: true } : undefined,
+    ) !== 'direct'
+  ) throw new StreamSessionError('invalid-arguments')
   return { input: trimmed, ...(platform ? { platform } : {}),
     ...(value.quality ? { quality: value.quality as string } : {}),
     ...(value.preferAdaptive !== undefined ? { preferAdaptive: value.preferAdaptive as boolean } : {}),

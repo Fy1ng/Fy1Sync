@@ -1,5 +1,4 @@
 import { randomUUID } from 'node:crypto'
-import { hostAllowed } from '../../server/config'
 import type {
   ChatMessage,
   DanmakuClient,
@@ -10,9 +9,11 @@ import type {
   RoomSignal,
 } from '../../server/danmaku/types'
 import { ERROR_TEXT, FeatureApiError } from '../../server/featureApiError'
-import { parseDouyinInput } from '../../src/core/douyinInput'
-import { extractFallbackHttpUrl, normalizeHttpLikeUrl } from '../../src/core/mediaSources'
-import { isRtmpScheme, isRtmpUrl } from '../../src/core/rtmpUrl'
+import {
+  extractFallbackHttpUrl,
+  parseSourceInput,
+  type DynamicPlatformMatchEntry,
+} from '../../src/core/mediaSources'
 import type {
   PlatformKind,
   QualityOption,
@@ -172,7 +173,7 @@ const BUILTIN_PLATFORMS: readonly BuiltinPlatformMeta[] = [
   {
     id: 'bilibili',
     label: '哔哩哔哩',
-    domains: ['bilibili.com', '*.bilibili.com'],
+    domains: ['live.bilibili.com'],
     mediaHosts: ['*.hdslb.com'],
     referer: 'https://live.bilibili.com/',
     capabilities: ['stream', 'danmaku', 'danmaku-send', 'search', 'room-metadata', 'following', 'room-features'],
@@ -215,9 +216,14 @@ const BUILTIN_PLATFORMS: readonly BuiltinPlatformMeta[] = [
 ]
 
 const BUILTIN_MAP = new Map<string, BuiltinPlatformMeta>(BUILTIN_PLATFORMS.map(item => [item.id, item]))
-const MEDIA_EXTENSIONS = ['.m3u8', '.m3u', '.mp4', '.m4v', '.m4s', '.flv', '.xs', '.webm', '.mov', '.mkv', '.ts', '.m2ts', '.aac']
+const CANONICAL_SEARCH_PLATFORMS = ['douyu', 'huya', 'bilibili', 'twitch', 'youtube'] as const
 const DEFAULT_READY_TIMEOUT_MS = 10_000
 const DEFAULT_MATCH_INPUT_TIMEOUT_MS = 3_000
+
+export interface DetectPlatformOptions {
+  /** Exclude generic `isFallback` plugins (used when explicit custom direct HTTP headers are set). */
+  readonly ignoreFallback?: boolean
+}
 
 interface ReadyWaiter {
   resolve: () => void
@@ -261,43 +267,16 @@ export class PlatformConflictError extends Error {
 }
 
 export function pluginRequiredFailure(platformId: string): Extract<ResolveResult, { ok: false }> {
+  const label = BUILTIN_MAP.get(platformId)?.label
   return {
     ok: false,
     failure: {
       code: 'plugin-required',
       requiredPlatform: platformId,
-      message: ERROR_TEXT['plugin-required'],
-      hint: '请在「设置 > 插件」导入或启用对应平台的 .fy 插件包，也可粘贴视频直链',
+      message: label ? `${label} 需要先安装或启用对应的 .fy 平台插件` : ERROR_TEXT['plugin-required'],
+      hint: '请在「设置 > 插件」启用、恢复预装插件或导入对应平台的 .fy 插件包，也可粘贴视频直链',
     },
   }
-}
-
-function looksLikeDirectMediaUrl(input: string): boolean {
-  if (isRtmpUrl(input)) return true
-  const normalized = normalizeHttpLikeUrl(input)
-  if (!normalized) return false
-  try {
-    const pathname = new URL(normalized).pathname.toLowerCase()
-    return MEDIA_EXTENSIONS.some(ext => pathname.endsWith(ext))
-  } catch {
-    return false
-  }
-}
-
-function detectBuiltinDomain(trimmed: string): string | null {
-  if (!/^\d+$/.test(trimmed) && parseDouyinInput(trimmed)) return 'douyin'
-  let host = ''
-  try {
-    host = new URL(trimmed.startsWith('http') ? trimmed : `https://${trimmed}`).hostname.toLowerCase()
-  } catch {
-    return null
-  }
-  if (/(^|\.)twitch\.tv$/.test(host)) return 'twitch'
-  if (/(^|\.)douyu\.com$/.test(host)) return 'douyu'
-  if (/(^|\.)bilibili\.com$/.test(host)) return 'bilibili'
-  if (['huya.com', 'www.huya.com', 'm.huya.com'].includes(host)) return 'huya'
-  if (['youtube.com', 'www.youtube.com', 'm.youtube.com', 'youtu.be', 'www.youtu.be'].includes(host)) return 'youtube'
-  return null
 }
 
 const pluginStreamExtractionHandles = new WeakMap<ResolvedStream, string>()
@@ -1256,21 +1235,24 @@ export class PlatformHostRouter {
   listSearchPlatforms(): string[] {
     const result: string[] = []
     const seen = new Set<string>()
-    if (this.builtinPlatformsEnabled) {
-      for (const id of ['douyu', 'huya', 'bilibili', 'twitch', 'youtube']) {
-        const owner = this.ownership.get(id)
-        if (!owner || this.hasCapability(id, 'search')) {
+    for (const id of CANONICAL_SEARCH_PLATFORMS) {
+      const owner = this.ownership.get(id)
+      if (owner) {
+        if (this.hasCapability(id, 'search')) {
           result.push(id)
           seen.add(id)
         }
+      } else if (this.builtinPlatformsEnabled) {
+        result.push(id)
+        seen.add(id)
       }
     }
-    for (const owner of this.ownership.values()) {
-      if (seen.has(owner.platformId)) continue
-      if (this.hasCapability(owner.platformId, 'search')) {
-        result.push(owner.platformId)
-        seen.add(owner.platformId)
-      }
+    const extra = [...this.ownership.values()]
+      .filter(owner => !seen.has(owner.platformId) && this.hasCapability(owner.platformId, 'search'))
+      .sort((a, b) => a.platformId.localeCompare(b.platformId))
+    for (const owner of extra) {
+      result.push(owner.platformId)
+      seen.add(owner.platformId)
     }
     return result
   }
@@ -1391,56 +1373,41 @@ export class PlatformHostRouter {
     return candidates[0]?.platformId ?? null
   }
 
-  /**
-   * Synchronous input -> platform detection prioritizing enabled platform plugins' domains
-   * BEFORE generic fallback or direct-URL fallback, preserving bare numeric Douyu IDs and direct media URLs.
-   */
-  detectPlatform(input: string, explicit?: PlatformKind): PlatformKind | null {
-    if (explicit) return explicit
-    const trimmed = input.trim()
-    if (!trimmed) return null
-    if (isRtmpScheme(trimmed)) return 'direct'
-    if (looksLikeDirectMediaUrl(trimmed)) return 'direct'
-
-    const normalizedHttpUrl = extractFallbackHttpUrl(trimmed)
-
-    // Match dedicated (non-fallback) plugin-declared domains first (e.g. `https://live.mocktv.example/room99` -> `'mocktv'`).
-    let host = ''
-    try {
-      host = normalizedHttpUrl
-        ? new URL(normalizedHttpUrl).hostname.toLowerCase()
-        : new URL(/^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`).hostname.toLowerCase()
-    } catch {
-      host = ''
+  /** Build canonical dynamic platform entries from currently owned (enabled) plugins. */
+  getDynamicMatchEntries(options?: DetectPlatformOptions): DynamicPlatformMatchEntry[] {
+    const entries: DynamicPlatformMatchEntry[] = []
+    for (const owner of this.ownership.values()) {
+      const isFallback = this.isFallbackOwner(owner)
+      if (options?.ignoreFallback && isFallback) continue
+      const desc = owner.descriptor
+      const mp = owner.manifestPlatform
+      entries.push({
+        id: owner.platformId,
+        label: desc?.label ?? mp?.label ?? owner.platformId,
+        domains: desc?.domains ?? mp?.domains ?? [],
+        supportsRoomId: desc?.supportsRoomId ?? mp?.supportsRoomId,
+        ...(isFallback ? { isFallback: true } : {}),
+        state: owner.state,
+      })
     }
-    if (host) {
-      for (const owner of this.ownership.values()) {
-        if (this.isFallbackOwner(owner)) continue
-        const domains = owner.descriptor?.domains ?? owner.manifestPlatform?.domains ?? []
-        if (domains.length > 0 && hostAllowed(host, domains)) {
-          return owner.platformId
-        }
-      }
-    }
-
-    const fallbackId = this.getFallbackPlatformId()
-
-    // Match known built-in platform URLs; in pure-core mode without a dedicated plugin,
-    // allow an enabled generic fallback plugin to handle HTTP(S) and bare-domain URLs anonymously.
-    const builtin = detectBuiltinDomain(trimmed)
-    if (builtin) {
-      if (this.ownership.has(builtin) || this.builtinPlatformsEnabled) return builtin
-      if (fallbackId && normalizedHttpUrl) return fallbackId
-      return builtin
-    }
-
-    if (normalizedHttpUrl) {
-      return fallbackId ?? (/^https?:\/\//i.test(trimmed) ? 'direct' : null)
-    }
-    return null
+    return entries
   }
 
-  /** Async input classification checking enabled plugin domains + `matchInput` hooks before built-ins. */
+  /**
+   * Synchronous input -> platform detection sharing the canonical `parseSourceInput` rules with
+   * Renderer: dedicated plugins & mainstream platforms NEVER silently fall back to `ytdlp-generic`,
+   * explicit direct media stays `'direct'`, and DASH `.mpd` / invalid mainstream pages return `null`.
+   */
+  detectPlatform(input: string, explicit?: PlatformKind, options?: DetectPlatformOptions): PlatformKind | null {
+    if (explicit) return explicit
+    const trimmed = input.trim()
+    if (!trimmed || trimmed.startsWith('/') || /^[1-9][0-9]{0,11}$/.test(trimmed)) return null
+    const parsed = parseSourceInput(input, this.getDynamicMatchEntries(options))
+    if (!parsed.ok || parsed.platform === 'test' || parsed.platform === 'file') return null
+    return parsed.platform
+  }
+
+  /** Async input classification sharing canonical URL rules + ready plugin `matchInput` hooks. */
   async classifyMediaInput(input: string, signal?: AbortSignal): Promise<PluginInputClassification> {
     if (this.catalogState !== 'ready') {
       const prep = await this.whenCatalogPrepared(signal, Math.min(this.readyTimeoutMs, DEFAULT_MATCH_INPUT_TIMEOUT_MS))
@@ -1449,78 +1416,73 @@ export class PlatformHostRouter {
       }
     }
     const trimmed = input.trim()
-    if (!trimmed) return { matched: false }
-    if (isRtmpScheme(trimmed) || looksLikeDirectMediaUrl(trimmed)) {
-      return { matched: false }
-    }
+    if (!trimmed || trimmed.startsWith('/')) return { matched: false }
 
-    const normalizedHttpUrl = extractFallbackHttpUrl(trimmed)
-
-    // Check explicit domain match on dedicated (non-fallback) owned plugins first.
-    let host = ''
-    try {
-      host = normalizedHttpUrl
-        ? new URL(normalizedHttpUrl).hostname.toLowerCase()
-        : new URL(/^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`).hostname.toLowerCase()
-    } catch {
-      host = ''
-    }
-
-    if (host) {
-      for (const owner of this.ownership.values()) {
-        if (this.isFallbackOwner(owner)) continue
-        const domains = owner.descriptor?.domains ?? owner.manifestPlatform?.domains ?? []
-        if (domains.length > 0 && hostAllowed(host, domains)) {
-          // NEVER wake a `'dormant'` plugin just to classify a URL!
-          // Only await/invoke dynamic `matchInput` RPC when the worker is already `'ready'` or currently `'activating'`.
-          let settled: PlatformOwnership | null = owner
-          if (owner.state === 'activating') {
-            settled = await this.whenPlatformReady(owner.platformId, undefined, DEFAULT_MATCH_INPUT_TIMEOUT_MS)
-          }
-          if (settled && settled.state === 'ready' && settled.descriptor?.methods.matchInput && this.transport) {
-            const res = await this.transport.callPlatform(
-              settled.pluginId,
-              settled.generation,
-              settled.platformId,
-              'matchInput',
-              { input: trimmed },
-              undefined,
-              DEFAULT_MATCH_INPUT_TIMEOUT_MS,
-            )
-            if (res.ok && res.value && typeof res.value === 'object') {
-              const matched = res.value as { matched?: boolean; roomId?: string; canonicalUrl?: string; label?: string }
-              if (matched.matched) {
-                return {
-                  matched: true,
-                  platform: settled.platformId,
-                  label: matched.label ?? settled.descriptor.label,
-                  ...(matched.roomId ? { roomId: matched.roomId } : {}),
-                  ...(matched.canonicalUrl ? { canonicalUrl: matched.canonicalUrl } : {}),
-                  source: 'plugin',
-                }
+    const parsed = parseSourceInput(input, this.getDynamicMatchEntries())
+    if (!parsed.ok) {
+      // Allow already-ready dedicated plugins with `matchInput` to claim custom non-URL prefixes / formats.
+      if (parsed.reason === 'not-a-url' && !/^[1-9]\d{0,11}$/.test(trimmed) && this.transport) {
+        for (const owner of this.ownership.values()) {
+          if (this.isFallbackOwner(owner)) continue
+          if (owner.state !== 'ready' || !owner.descriptor?.methods.matchInput) continue
+          const res = await this.transport.callPlatform(
+            owner.pluginId,
+            owner.generation,
+            owner.platformId,
+            'matchInput',
+            { input: trimmed },
+            undefined,
+            DEFAULT_MATCH_INPUT_TIMEOUT_MS,
+          )
+          if (res.ok && res.value && typeof res.value === 'object') {
+            const matched = res.value as { matched?: boolean; roomId?: string; canonicalUrl?: string; label?: string }
+            if (matched.matched) {
+              return {
+                matched: true,
+                platform: owner.platformId,
+                label: matched.label ?? owner.descriptor.label,
+                ...(matched.roomId ? { roomId: matched.roomId } : {}),
+                ...(matched.canonicalUrl ? { canonicalUrl: matched.canonicalUrl } : {}),
+                source: 'plugin',
               }
             }
           }
-          return {
-            matched: true,
-            platform: owner.platformId,
-            label: owner.descriptor?.label ?? owner.manifestPlatform?.label ?? owner.platformId,
-            source: 'plugin',
-            ...(owner.state === 'failed' && owner.error ? { error: owner.error } : {}),
-          }
         }
       }
+      return parsed.reason === 'unsupported-page'
+        ? { matched: false, error: parsed.message }
+        : { matched: false }
     }
 
-    // Allow ready dedicated plugins with `matchInput` to claim custom prefixes / room-id formats (excluding bare numeric IDs).
-    if (!/^[1-9]\d{0,11}$/.test(trimmed) && this.transport) {
-      for (const owner of this.ownership.values()) {
-        if (this.isFallbackOwner(owner)) continue
-        if (owner.state !== 'ready' || !owner.descriptor?.methods.matchInput) continue
+    if (parsed.platform === 'direct' || parsed.platform === 'test' || parsed.platform === 'file') {
+      return { matched: false }
+    }
+
+    const owner = this.ownership.get(parsed.platform)
+    if (owner) {
+      if (this.isFallbackOwner(owner)) {
+        return {
+          matched: true,
+          platform: owner.platformId,
+          label: owner.descriptor?.label ?? owner.manifestPlatform?.label ?? owner.platformId,
+          canonicalUrl: parsed.url,
+          source: 'plugin',
+          ...(owner.state === 'failed'
+            ? { error: owner.error ?? '平台插件当前未就绪，请检查「设置 > 插件」状态后重试' }
+            : {}),
+        }
+      }
+      // NEVER wake a `'dormant'` plugin just to classify a URL!
+      // Only await/invoke dynamic `matchInput` RPC when the worker is already `'ready'` or currently `'activating'`.
+      let settled: PlatformOwnership | null = owner
+      if (owner.state === 'activating') {
+        settled = await this.whenPlatformReady(owner.platformId, undefined, DEFAULT_MATCH_INPUT_TIMEOUT_MS)
+      }
+      if (settled && settled.state === 'ready' && settled.descriptor?.methods.matchInput && this.transport) {
         const res = await this.transport.callPlatform(
-          owner.pluginId,
-          owner.generation,
-          owner.platformId,
+          settled.pluginId,
+          settled.generation,
+          settled.platformId,
           'matchInput',
           { input: trimmed },
           undefined,
@@ -1531,8 +1493,8 @@ export class PlatformHostRouter {
           if (matched.matched) {
             return {
               matched: true,
-              platform: owner.platformId,
-              label: matched.label ?? owner.descriptor.label,
+              platform: settled.platformId,
+              label: matched.label ?? settled.descriptor.label,
               ...(matched.roomId ? { roomId: matched.roomId } : {}),
               ...(matched.canonicalUrl ? { canonicalUrl: matched.canonicalUrl } : {}),
               source: 'plugin',
@@ -1540,84 +1502,37 @@ export class PlatformHostRouter {
           }
         }
       }
-    }
-
-    // Preserve bare numeric Douyu room IDs (e.g. `9999`) before generic fallback.
-    if (/^[1-9]\d{0,11}$/.test(trimmed)) {
-      const douyuOwner = this.ownership.get('douyu')
-      if (douyuOwner) {
-        return {
-          matched: true,
-          platform: 'douyu',
-          roomId: trimmed,
-          label: douyuOwner.descriptor?.label ?? douyuOwner.manifestPlatform?.label ?? '斗鱼',
-          source: 'plugin',
-          ...(douyuOwner.state === 'failed' && douyuOwner.error ? { error: douyuOwner.error } : {}),
-        }
-      }
-      if (this.builtinPlatformsEnabled) {
-        return {
-          matched: true,
-          platform: 'douyu',
-          roomId: trimmed,
-          label: '斗鱼',
-          source: 'builtin',
-        }
-      }
       return {
         matched: true,
-        platform: 'douyu',
-        roomId: trimmed,
-        label: '斗鱼',
-        pluginRequired: true,
-        error: ERROR_TEXT['plugin-required'],
-      }
-    }
-
-    // Check known built-in platform URLs.
-    const fallbackId = this.getFallbackPlatformId()
-    const fallbackOwner = fallbackId ? this.ownership.get(fallbackId) : undefined
-
-    const builtin = detectBuiltinDomain(trimmed)
-    if (builtin) {
-      const meta = BUILTIN_MAP.get(builtin)
-      if (this.builtinPlatformsEnabled) {
-        return {
-          matched: true,
-          platform: builtin,
-          label: meta?.label ?? builtin,
-          source: 'builtin',
-        }
-      }
-      if (fallbackOwner && normalizedHttpUrl) {
-        return {
-          matched: true,
-          platform: fallbackOwner.platformId,
-          label: fallbackOwner.descriptor?.label ?? fallbackOwner.manifestPlatform?.label ?? fallbackOwner.platformId,
-          canonicalUrl: normalizedHttpUrl,
-          source: 'plugin',
-        }
-      }
-      return {
-        matched: true,
-        platform: builtin,
-        label: meta?.label ?? builtin,
-        pluginRequired: true,
-        error: ERROR_TEXT['plugin-required'],
-      }
-    }
-
-    if (fallbackOwner && normalizedHttpUrl) {
-      return {
-        matched: true,
-        platform: fallbackOwner.platformId,
-        label: fallbackOwner.descriptor?.label ?? fallbackOwner.manifestPlatform?.label ?? fallbackOwner.platformId,
-        canonicalUrl: normalizedHttpUrl,
+        platform: owner.platformId,
+        label: owner.descriptor?.label ?? owner.manifestPlatform?.label ?? owner.platformId,
+        ...(parsed.channel ? { roomId: parsed.channel } : {}),
+        ...(parsed.url && parsed.url !== trimmed ? { canonicalUrl: parsed.url } : {}),
         source: 'plugin',
+        ...(owner.state === 'failed'
+          ? { error: owner.error ?? '平台插件当前未就绪，请检查「设置 > 插件」状态后重试' }
+          : {}),
       }
     }
 
-    return { matched: false }
+    const meta = BUILTIN_MAP.get(parsed.platform)
+    if (this.builtinPlatformsEnabled) {
+      return {
+        matched: true,
+        platform: parsed.platform,
+        ...(parsed.channel ? { roomId: parsed.channel } : {}),
+        label: meta?.label ?? parsed.platform,
+        source: 'builtin',
+      }
+    }
+    return {
+      matched: true,
+      platform: parsed.platform,
+      ...(parsed.channel ? { roomId: parsed.channel } : {}),
+      label: meta?.label ?? parsed.platform,
+      pluginRequired: true,
+      error: pluginRequiredFailure(parsed.platform).failure.message,
+    }
   }
 
   /** Diagnostic invocation counters for falsifiable pure-core verification. */

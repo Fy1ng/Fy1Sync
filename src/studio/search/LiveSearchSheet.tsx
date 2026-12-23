@@ -2,8 +2,14 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { apiClient } from '../../app/apiClient'
 import { useSession } from '../../app/SessionContext'
 import { displayError } from '../../core/errorDetails'
+import { getPlatformLabel } from '../../core/mediaSources'
 import { savedRoomCanonicalKey, savedRoomKey } from '../../core/savedRoomIdentity'
 import type { SourceRole } from '../../core/types'
+import {
+  getDynamicPlatformLabels,
+  usePluginHost,
+  type PluginHostViewSnapshot,
+} from '../../plugins/pluginHost'
 import {
   SEARCH_PLATFORMS,
   type LiveSearchItem,
@@ -13,7 +19,7 @@ import {
 } from '../../../electron/featureContracts'
 import { Icon, Segmented, Sheet } from '../kit'
 import { addSavedRoom, removeSavedRoom, useSavedRooms, type SavedRoom } from '../savedRooms'
-import { PLATFORM_LABEL, ROLE_LABEL, useSourceLoader } from '../sources'
+import { ROLE_LABEL, useSourceLoader } from '../sources'
 import './liveSearch.css'
 
 export type LiveSearchTarget = SourceRole | 'extra' | null
@@ -99,7 +105,71 @@ function findSavedMatch(rooms: readonly SavedRoom[] | null, item: LiveSearchItem
     && (savedRoomKey(room.platform, room.input) === key || savedRoomCanonicalKey(room) === key)) ?? null
 }
 
-function SearchThumb({ item }: { item: LiveSearchItem }): React.ReactNode {
+const OVERSEAS_SEARCH_PLATFORMS = new Set<string>(['twitch', 'youtube'])
+
+/**
+ * Derive live search-capable platforms from the current plugin catalog snapshot, matching Main's
+ * `PlatformHostRouter.listSearchPlatforms()` ordering and pure-core filtering rules.
+ */
+export function deriveSearchablePlatforms(
+  pluginSnapshot: Pick<PluginHostViewSnapshot, 'platforms' | 'builtinPlatformsEnabled'>,
+): LiveSearchPlatform[] {
+  const byId = new Map(pluginSnapshot.platforms.map(entry => [entry.id, entry]))
+  const result: LiveSearchPlatform[] = []
+  const seen = new Set<string>()
+
+  for (const id of SEARCH_PLATFORMS) {
+    const entry = byId.get(id)
+    if (entry) {
+      if (entry.state !== 'missing' && entry.capabilities.includes('search')) {
+        result.push(id)
+        seen.add(id)
+      }
+    } else if (pluginSnapshot.builtinPlatformsEnabled) {
+      result.push(id)
+      seen.add(id)
+    }
+  }
+
+  const extra = pluginSnapshot.platforms
+    .filter(entry => !seen.has(entry.id) && entry.state !== 'missing' && entry.capabilities.includes('search'))
+    .sort((a, b) => a.id.localeCompare(b.id))
+  for (const entry of extra) {
+    result.push(entry.id)
+    seen.add(entry.id)
+  }
+
+  return result
+}
+
+function joinPlatformLabels(labels: readonly string[]): string {
+  if (labels.length === 0) return ''
+  if (labels.length === 1) return labels[0]!
+  const head = labels.slice(0, -1).join('、')
+  const tail = labels[labels.length - 1]!
+  const headEndsAscii = /[A-Za-z0-9]$/.test(head)
+  const tailStartsAscii = /^[A-Za-z0-9]/.test(tail)
+  const connector = `${headEndsAscii ? ' ' : ''}与${tailStartsAscii ? ' ' : ''}`
+  return `${head}${connector}${tail}`
+}
+
+export function buildSearchIdleHint(
+  platforms: readonly LiveSearchPlatform[],
+  labelOf: (platform: LiveSearchPlatform) => string,
+): string {
+  if (platforms.length === 0) {
+    return '当前未启用任何支持直播搜索的平台插件，请在「设置 > 插件」启用、恢复预装插件或导入对应 .fy 平台插件后重试。'
+  }
+  const labels = platforms.map(labelOf)
+  const joined = joinPlatformLabels(labels)
+  const needsSpaceAfterJoined = /[A-Za-z0-9]$/.test(joined)
+  const prefix = platforms.length === 1 ? '支持搜索' : '支持同时搜索'
+  const base = `${prefix}${/^[A-Za-z0-9]/.test(joined) ? ' ' : ''}${joined}${needsSpaceAfterJoined ? ' ' : ''}直播间`
+  const hasOverseas = platforms.some(platform => OVERSEAS_SEARCH_PLATFORMS.has(platform))
+  return hasOverseas ? `${base}；海外平台需在设置中开启系统代理。` : `${base}。`
+}
+
+function SearchThumb({ item, platformLabel }: { item: LiveSearchItem; platformLabel: string }): React.ReactNode {
   const [coverFailed, setCoverFailed] = useState(false)
   const [avatarFailed, setAvatarFailed] = useState(false)
   const showCover = Boolean(item.coverUrl && !coverFailed)
@@ -135,7 +205,7 @@ function SearchThumb({ item }: { item: LiveSearchItem }): React.ReactNode {
         {item.status === 'live' && <span className="search-live-dot" aria-hidden="true" />}
         {STATUS_LABEL[item.status]}
       </span>
-      <span className="search-platform-badge">{PLATFORM_LABEL[item.platform]}</span>
+      <span className="search-platform-badge">{platformLabel}</span>
       {viewers && <span className="search-viewer-badge">{viewers}</span>}
     </div>
   )
@@ -155,6 +225,20 @@ export function LiveSearchSheet({
   const session = useSession()
   const loader = useSourceLoader()
   const savedRooms = useSavedRooms()
+  const pluginSnapshot = usePluginHost()
+
+  const searchablePlatforms = useMemo(
+    () => deriveSearchablePlatforms(pluginSnapshot),
+    [pluginSnapshot],
+  )
+  const dynamicLabels = useMemo(
+    () => getDynamicPlatformLabels(pluginSnapshot),
+    [pluginSnapshot],
+  )
+  const platformLabel = useCallback(
+    (platform: LiveSearchPlatform): string => getPlatformLabel(platform, dynamicLabels),
+    [dynamicLabels],
+  )
 
   const [lockedTarget, setLockedTarget] = useState<LiveSearchTarget>(targetRole)
   const [input, setInput] = useState('')
@@ -189,6 +273,17 @@ export function LiveSearchSheet({
   useEffect(() => {
     inputRef.current?.focus()
   }, [])
+
+  useEffect(() => {
+    if (platformFilter !== 'all' && !searchablePlatforms.includes(platformFilter)) {
+      setPlatformFilter('all')
+    }
+  }, [platformFilter, searchablePlatforms])
+
+  const effectivePlatformFilter: PlatformFilter = platformFilter === 'all' || searchablePlatforms.includes(platformFilter)
+    ? platformFilter
+    : 'all'
+  const noSearchPlatforms = searchablePlatforms.length === 0
 
   const recordRecent = useCallback((query: string) => {
     setRecentQueries(previous => {
@@ -288,42 +383,43 @@ export function LiveSearchSheet({
 
   const submitSearch = (overrideQuery?: string, refresh = false): void => {
     const query = (overrideQuery ?? input).trim()
-    if (!query) return
+    if (!query || searchablePlatforms.length === 0) return
     if (overrideQuery !== undefined) setInput(query)
-    const platforms = platformFilter === 'all' ? SEARCH_PLATFORMS : [platformFilter]
+    const platforms = effectivePlatformFilter === 'all' ? searchablePlatforms : [effectivePlatformFilter]
     void runSearch(query, platforms, { replace: true, refresh })
   }
 
   const selectPlatformFilter = (next: PlatformFilter): void => {
     setPlatformFilter(next)
-    if (!searchedQuery) return
+    if (!searchedQuery || searchablePlatforms.length === 0) return
     if (next === 'all') {
-      const missing = SEARCH_PLATFORMS.filter(platform => !platformStates[platform] && !loadingPlatforms.has(platform))
+      const missing = searchablePlatforms.filter(platform => !platformStates[platform] && !loadingPlatforms.has(platform))
       if (missing.length > 0) {
         void runSearch(searchedQuery, missing, { replace: false })
       }
-    } else if (!platformStates[next] && !loadingPlatforms.has(next)) {
+    } else if (searchablePlatforms.includes(next) && !platformStates[next] && !loadingPlatforms.has(next)) {
       void runSearch(searchedQuery, [next], { replace: false })
     }
   }
 
   const retryPlatforms = (platforms: readonly LiveSearchPlatform[]): void => {
-    if (!searchedQuery || platforms.length === 0) return
-    void runSearch(searchedQuery, platforms, { replace: false, refresh: true })
+    const allowed = platforms.filter(platform => searchablePlatforms.includes(platform))
+    if (!searchedQuery || allowed.length === 0) return
+    void runSearch(searchedQuery, allowed, { replace: false, refresh: true })
   }
 
   const allItems = useMemo(() => {
     const merged: LiveSearchItem[] = []
-    for (const platform of SEARCH_PLATFORMS) {
+    for (const platform of searchablePlatforms) {
       const list = resultsByPlatform[platform]
       if (list) merged.push(...list)
     }
     return searchedQuery ? sortMergedItems(merged, searchedQuery) : []
-  }, [resultsByPlatform, searchedQuery])
+  }, [resultsByPlatform, searchablePlatforms, searchedQuery])
 
   const platformScopedItems = useMemo(() => (
-    platformFilter === 'all' ? allItems : allItems.filter(item => item.platform === platformFilter)
-  ), [allItems, platformFilter])
+    effectivePlatformFilter === 'all' ? allItems : allItems.filter(item => item.platform === effectivePlatformFilter)
+  ), [allItems, effectivePlatformFilter])
 
   const visibleItems = useMemo(() => {
     if (statusFilter === 'live') return platformScopedItems.filter(item => item.status === 'live')
@@ -338,11 +434,16 @@ export function LiveSearchSheet({
   const notLiveCount = platformScopedItems.length - liveCount
 
   const visibleFailures = useMemo(() => {
-    const candidates = platformFilter === 'all' ? SEARCH_PLATFORMS : [platformFilter]
+    const candidates = effectivePlatformFilter === 'all' ? searchablePlatforms : [effectivePlatformFilter]
     return candidates
       .map(platform => platformStates[platform])
       .filter((state): state is LiveSearchPlatformState => Boolean(state && !state.ok))
-  }, [platformFilter, platformStates])
+  }, [effectivePlatformFilter, platformStates, searchablePlatforms])
+
+  const idleHint = useMemo(
+    () => buildSearchIdleHint(searchablePlatforms, platformLabel),
+    [searchablePlatforms, platformLabel],
+  )
 
   const isBusy = loadingPlatforms.size > 0
 
@@ -478,10 +579,10 @@ export function LiveSearchSheet({
               </button>
             )}
           </div>
-          <button type="submit" className="btn-solid" disabled={!input.trim() || isBusy}>
+          <button type="submit" className="btn-solid" disabled={!input.trim() || isBusy || noSearchPlatforms}>
             {isBusy ? '搜索中…' : '搜索'}
           </button>
-          {searchedQuery && (
+          {searchedQuery && !noSearchPlatforms && (
             <button
               type="button"
               className="btn-glass"
@@ -495,66 +596,68 @@ export function LiveSearchSheet({
           )}
         </form>
 
-        <div className="search-filters">
-          <div className="search-platforms" role="tablist" aria-label="按平台筛选">
-            <button
-              type="button"
-              role="tab"
-              aria-selected={platformFilter === 'all'}
-              className={`search-pill${platformFilter === 'all' ? ' is-active' : ''}`}
-              onClick={() => selectPlatformFilter('all')}
-            >
-              <span>全部</span>
-              {searchedQuery && <span className="search-pill-count">{allItems.length}</span>}
-            </button>
-            {SEARCH_PLATFORMS.map(platform => {
-              const state = platformStates[platform]
-              const loading = loadingPlatforms.has(platform)
-              const failed = Boolean(state && !state.ok)
-              return (
-                <button
-                  key={platform}
-                  type="button"
-                  role="tab"
-                  aria-selected={platformFilter === platform}
-                  className={`search-pill${platformFilter === platform ? ' is-active' : ''}${failed ? ' is-warn' : ''}`}
-                  title={failed ? state?.error : undefined}
-                  onClick={() => selectPlatformFilter(platform)}
-                >
-                  <span>{PLATFORM_LABEL[platform]}</span>
-                  {loading ? (
-                    <span className="search-pill-count">…</span>
-                  ) : failed ? (
-                    <span className="search-pill-warn" aria-label="搜索受限">!</span>
-                  ) : state ? (
-                    <span className="search-pill-count">{state.count}</span>
-                  ) : null}
-                </button>
-              )
-            })}
-          </div>
+        {!noSearchPlatforms && (
+          <div className="search-filters">
+            <div className="search-platforms" role="tablist" aria-label="按平台筛选">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={effectivePlatformFilter === 'all'}
+                className={`search-pill${effectivePlatformFilter === 'all' ? ' is-active' : ''}`}
+                onClick={() => selectPlatformFilter('all')}
+              >
+                <span>全部</span>
+                {searchedQuery && <span className="search-pill-count">{allItems.length}</span>}
+              </button>
+              {searchablePlatforms.map(platform => {
+                const state = platformStates[platform]
+                const loading = loadingPlatforms.has(platform)
+                const failed = Boolean(state && !state.ok)
+                return (
+                  <button
+                    key={platform}
+                    type="button"
+                    role="tab"
+                    aria-selected={effectivePlatformFilter === platform}
+                    className={`search-pill${effectivePlatformFilter === platform ? ' is-active' : ''}${failed ? ' is-warn' : ''}`}
+                    title={failed ? state?.error : undefined}
+                    onClick={() => selectPlatformFilter(platform)}
+                  >
+                    <span>{platformLabel(platform)}</span>
+                    {loading ? (
+                      <span className="search-pill-count">…</span>
+                    ) : failed ? (
+                      <span className="search-pill-warn" aria-label="搜索受限">!</span>
+                    ) : state ? (
+                      <span className="search-pill-count">{state.count}</span>
+                    ) : null}
+                  </button>
+                )
+              })}
+            </div>
 
-          <Segmented<StatusFilter>
-            label="按开播状态筛选"
-            value={statusFilter}
-            onChange={setStatusFilter}
-            options={[
-              { value: 'all', label: searchedQuery ? `全部 (${platformScopedItems.length})` : '全部状态' },
-              { value: 'live', label: searchedQuery ? `直播中 (${liveCount})` : '仅看直播中' },
-              { value: 'not-live', label: searchedQuery ? `未开播 (${notLiveCount})` : '未开播' },
-            ]}
-          />
-        </div>
+            <Segmented<StatusFilter>
+              label="按开播状态筛选"
+              value={statusFilter}
+              onChange={setStatusFilter}
+              options={[
+                { value: 'all', label: searchedQuery ? `全部 (${platformScopedItems.length})` : '全部状态' },
+                { value: 'live', label: searchedQuery ? `直播中 (${liveCount})` : '仅看直播中' },
+                { value: 'not-live', label: searchedQuery ? `未开播 (${notLiveCount})` : '未开播' },
+              ]}
+            />
+          </div>
+        )}
 
         {globalError && <p className="form-error" role="alert">{globalError}</p>}
         {actionError && <p className="form-error" role="alert">{actionError}</p>}
 
-        {visibleFailures.length > 0 && (
+        {!noSearchPlatforms && visibleFailures.length > 0 && (
           <div className="search-warnings" role="status">
             <div className="search-warnings-text">
               {visibleFailures.map(failure => (
                 <span key={failure.platform}>
-                  <strong>{PLATFORM_LABEL[failure.platform]}</strong>：{failure.error ?? '暂不可用'}
+                  <strong>{platformLabel(failure.platform)}</strong>：{failure.error ?? '暂不可用'}
                 </span>
               ))}
             </div>
@@ -569,10 +672,28 @@ export function LiveSearchSheet({
           </div>
         )}
 
-        {!searchedQuery ? (
+        {noSearchPlatforms ? (
+          <div className="search-empty" role="status">
+            <p>{idleHint}</p>
+            {loader.openSettings && (
+              <div style={{ marginTop: 12 }}>
+                <button
+                  type="button"
+                  className="btn-solid small"
+                  onClick={() => {
+                    onClose()
+                    loader.openSettings?.({ section: 'plugins', pluginId: '__manage__' })
+                  }}
+                >
+                  {'前往「设置 > 插件」'}
+                </button>
+              </div>
+            )}
+          </div>
+        ) : !searchedQuery ? (
           <div className="search-idle">
             <p className="search-idle-hint">
-              支持同时搜索斗鱼、虎牙、哔哩哔哩、Twitch 与 YouTube 直播间；海外平台需在设置中开启系统代理。
+              {idleHint}
             </p>
             {recentQueries.length > 0 && (
               <div className="search-recent">
@@ -629,7 +750,7 @@ export function LiveSearchSheet({
                 : item.platform === 'youtube' ? '' : `房号 ${item.roomId}`
               return (
                 <li key={item.id} className={`search-card is-${item.status}`}>
-                  <SearchThumb item={item} />
+                  <SearchThumb item={item} platformLabel={platformLabel(item.platform)} />
                   <div className="search-card-body">
                     <div className="search-card-meta">
                       <span className="search-card-nick" title={item.nickname}>{item.nickname}</span>

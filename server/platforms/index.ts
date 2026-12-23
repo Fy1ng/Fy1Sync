@@ -3,15 +3,20 @@
 import { resolveBilibili, parseBilibiliRoom } from './bilibili'
 import { resolveDouyu, parseDouyuRoom } from './douyu'
 import { resolveDouyin } from './douyin'
-import { parseDouyinInput } from '../../src/core/douyinInput'
-import { extractFallbackHttpUrl, normalizeHttpLikeUrl } from '../../src/core/mediaSources'
-import { isRtmpScheme, isRtmpUrl, parseRtmpUrl } from '../../src/core/rtmpUrl'
+import {
+  DASH_PATTERN,
+  DASH_UNSUPPORTED_MESSAGE,
+  isPlayableDirectMediaUrl,
+  normalizeHttpLikeUrl,
+  parseSourceInput,
+} from '../../src/core/mediaSources'
+import { isRtmpScheme, parseRtmpUrl } from '../../src/core/rtmpUrl'
 import { resolveHuya, parseHuyaRoom } from './huya'
 import { resolveTwitch, parseTwitchChannel } from './twitch'
 import { resolveYouTube, parseYouTubeUrl } from './youtube'
 import { failure, type PlatformKind, type ResolveResult, type ResolverDeps } from './types'
 import { mediaUrlCredentials } from '../mediaCredentials'
-import { pluginRequiredFailure, type PlatformHostRouter } from '../../electron/plugins/platformHost'
+import { pluginRequiredFailure, type DetectPlatformOptions, type PlatformHostRouter } from '../../electron/plugins/platformHost'
 
 export interface ResolveStreamHostOptions {
   readonly platformHost?: PlatformHostRouter
@@ -22,48 +27,24 @@ export interface ResolveStreamHostOptions {
 export type { PlatformKind, QualityOption, ResolveResult, ResolvedStream, ResolverDeps, VideoCodec, YouTubeLowBitrateCodec } from './types'
 export { parseBilibiliRoom, parseDouyuRoom, parseHuyaRoom, parseTwitchChannel, parseYouTubeUrl }
 
-const MEDIA_EXTENSIONS = ['.m3u8', '.m3u', '.mp4', '.m4v', '.m4s', '.flv', '.xs', '.webm', '.mov', '.mkv', '.ts', '.m2ts', '.aac']
-
 /** Which resolver an input belongs to. `explicit` lets the UI override the guess. */
 export function detectPlatform(
   input: string,
   explicit?: PlatformKind,
   platformHost?: PlatformHostRouter,
+  options?: DetectPlatformOptions,
 ): PlatformKind | null {
-  if (platformHost) return platformHost.detectPlatform(input, explicit)
+  if (platformHost) return platformHost.detectPlatform(input, explicit, options)
   if (explicit) return explicit
   const trimmed = input.trim()
-  if (trimmed.length === 0) return null
-
-  if (isRtmpScheme(trimmed)) return 'direct'
-  if (looksLikeDirectMedia(trimmed)) return 'direct'
-  if (!/^\d+$/.test(trimmed) && parseDouyinInput(trimmed)) return 'douyin'
-
-  let host = ''
-  try {
-    host = new URL(trimmed.startsWith('http') ? trimmed : `https://${trimmed}`).hostname.toLowerCase()
-  } catch {
-    return null
-  }
-  if (/(^|\.)twitch\.tv$/.test(host)) return 'twitch'
-  if (/(^|\.)douyu\.com$/.test(host)) return 'douyu'
-  if (/(^|\.)bilibili\.com$/.test(host)) return 'bilibili'
-  if (['huya.com', 'www.huya.com', 'm.huya.com'].includes(host)) return 'huya'
-  if (['youtube.com', 'www.youtube.com', 'm.youtube.com', 'youtu.be', 'www.youtu.be'].includes(host)) return 'youtube'
-  return /^https?:\/\//i.test(trimmed) ? 'direct' : null
+  if (trimmed.length === 0 || trimmed.startsWith('/') || /^[1-9][0-9]{0,11}$/.test(trimmed)) return null
+  const parsed = parseSourceInput(input)
+  if (!parsed.ok || parsed.platform === 'test' || parsed.platform === 'file') return null
+  return parsed.platform
 }
 
 export function looksLikeDirectMedia(input: string): boolean {
-  if (isRtmpUrl(input)) return true
-  const normalized = normalizeHttpLikeUrl(input)
-  if (!normalized) return false
-  let path: string
-  try {
-    path = new URL(normalized).pathname.toLowerCase()
-  } catch {
-    return false
-  }
-  return MEDIA_EXTENSIONS.some((extension) => path.endsWith(extension))
+  return isPlayableDirectMediaUrl(input)
 }
 
 export async function resolveStream(
@@ -92,15 +73,9 @@ export async function resolveStream(
 
   if (platform && platform !== 'direct') {
     if (platformHost && (platformHost.isPluginOwned(platform) || !builtinEnabled)) {
-      const normalizedFallbackUrl = extractFallbackHttpUrl(input)
-      const fallbackPlatform = !platformHost.isPluginOwned(platform) && !builtinEnabled && normalizedFallbackUrl
-        ? platformHost.getFallbackPlatformId()
-        : null
-      const targetPlatform = fallbackPlatform ?? platform
-      const effectiveInput = fallbackPlatform && normalizedFallbackUrl ? normalizedFallbackUrl : input
-      const delegated = await platformHost.resolveStream(targetPlatform, {
-        input: effectiveInput,
-        platform: targetPlatform,
+      const delegated = await platformHost.resolveStream(platform, {
+        input,
+        platform,
         ...(deps.quality !== undefined ? { quality: deps.quality } : {}),
         ...(deps.preferAdaptive !== undefined ? { preferAdaptive: deps.preferAdaptive } : {}),
         ...(deps.preferHighestQuality !== undefined ? { preferHighestQuality: deps.preferHighestQuality } : {}),
@@ -143,12 +118,19 @@ export async function resolveStream(
       return resolveDouyin(input, deps)
     case 'direct':
       return resolveDirect(input, deps)
-    default:
+    default: {
+      if (!explicit) {
+        const parsed = parseSourceInput(input, platformHost?.getDynamicMatchEntries())
+        if (!parsed.ok && (parsed.reason === 'unsupported-page' || parsed.reason === 'unsupported-scheme' || isRtmpScheme(input.trim()))) {
+          return failure('unsupported-url', parsed.message)
+        }
+      }
       return failure(
         'unsupported-url',
         '无法识别该输入属于哪个平台',
         '支持 YouTube、Twitch、斗鱼、虎牙、哔哩哔哩、抖音链接或视频直链',
       )
+    }
   }
 }
 
@@ -180,7 +162,7 @@ function resolveDirect(input: string, deps?: Partial<Pick<ResolverDeps, 'directH
       },
     }
   }
-  const withScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(raw) ? raw : (!raw.startsWith('/') && raw.includes('/') ? `https://${raw}` : raw)
+  const withScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(raw) ? raw : (normalizeHttpLikeUrl(raw) ?? raw)
   let url: URL
   let headers: Record<string, string>
   try {
@@ -192,6 +174,9 @@ function resolveDirect(input: string, deps?: Partial<Pick<ResolverDeps, 'directH
     return failure('unsupported-url', `仅支持 http/https/rtmp/rtmps 地址，收到 ${url.protocol}`)
   }
   const path = url.pathname.toLowerCase()
+  if (DASH_PATTERN.test(path)) {
+    return failure('unsupported-url', DASH_UNSUPPORTED_MESSAGE)
+  }
   const isHls = path.endsWith('.m3u8') || path.endsWith('.m3u')
   const label = deps?.directLabel?.trim() || url.hostname
   return {

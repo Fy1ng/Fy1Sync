@@ -13,11 +13,8 @@ import { useSession, useSessionSnapshot } from '../app/SessionContext'
 import { youtubeResolveQuality } from '../app/settings'
 import { hasDirectOptions, hasExplicitDirectHeaders, validateDirectOptions, type DirectStreamOptions } from '../core/directStream'
 import {
-  extractFallbackHttpUrl,
-  findActiveFallbackPlatform,
   getPlatformLabel,
   isExplicitDirectMediaInput,
-  normalizeHttpLikeUrl,
   parseSourceInput,
   PLATFORM_LABEL,
   toDescriptor,
@@ -159,8 +156,9 @@ export function isPlatformMissingPlugin(
   if (!platform || CORE_NON_PLUGIN_PLATFORMS.has(platform)) return false
   const entry = pluginSnapshot.platforms.find(item => item.id === platform)
   if (entry) {
-    if (entry.state === 'missing') return true
-    if (entry.state === 'ready' || entry.state === 'activating' || entry.state === 'dormant') return false
+    // Installed owners in `'ready' | 'activating' | 'dormant' | 'failed'` are NOT missing;
+    // `'failed'` must surface its real plugin error instead of missing-plugin guidance or fallback hijack.
+    return entry.state === 'missing'
   }
   return pluginSnapshot.builtinPlatformsEnabled === false
 }
@@ -180,10 +178,10 @@ export type ResolvedUiSourceInput =
 
 /**
  * Shared input classification across Player (`sources.tsx`), StartWindow, and ExtraStreams:
- * 1. Explicit custom direct headers keep non-platform URLs on `'direct'` so headers are never dropped.
- * 2. Dedicated plugin domains win over built-ins and generic fallback plugins.
- * 3. In pure-core mode, unowned built-in HTTP(S)/bare-domain URLs fall back cleanly to an active
- *    fallback plugin using the lossless normalized original URL (e.g. preserving `/videos/123456`).
+ * 1. Explicit custom direct headers exclude generic fallback plugins so non-platform URLs stay on `'direct'`.
+ * 2. Dedicated plugin domains and known mainstream platforms NEVER silently fall back to `ytdlp-generic`
+ *    when disabled, uninstalled (`missingPlugin: true`), or `'failed'` (`missingPlugin: false`).
+ * 3. Unknown HTTP(S) websites route cleanly to an enabled fallback plugin via `parseSourceInput`.
  */
 export function resolveUiSourceInput(
   input: string,
@@ -203,31 +201,11 @@ export function resolveUiSourceInput(
   if (!rawParsed.ok) {
     return { ok: false, message: rawParsed.message, reason: rawParsed.reason }
   }
-  let parsed: SourceClassification = typed && roomPlatform === 'bilibili'
+  const parsed: SourceClassification = typed && roomPlatform === 'bilibili'
     ? { ...rawParsed, platform: 'bilibili', label: `${PLATFORM_LABEL.bilibili} ${typed.room}` }
     : rawParsed
 
-  let missingPlugin = isPlatformMissingPlugin(parsed.platform, pluginSnapshot)
-  if (missingPlugin && !explicitDirectHeaders) {
-    const fallback = findActiveFallbackPlatform(pluginSnapshot.platforms)
-    const losslessUrl = extractFallbackHttpUrl(roomInput) ?? normalizeHttpLikeUrl(parsed.url)
-    if (fallback && losslessUrl) {
-      let hostLabel = fallback.label?.trim() || fallback.id
-      try {
-        hostLabel = `${hostLabel} / ${new URL(losslessUrl).hostname}`
-      } catch { /* Keep fallback label. */ }
-      parsed = {
-        ...parsed,
-        platform: fallback.id,
-        url: losslessUrl,
-        needsResolve: true,
-        suggestProxy: true,
-        label: hostLabel,
-      }
-      missingPlugin = false
-    }
-  }
-
+  const missingPlugin = isPlatformMissingPlugin(parsed.platform, pluginSnapshot)
   const direct = parsed.platform === 'direct' && hasDirectOptions(validatedDirect) ? validatedDirect : undefined
   return { ok: true, parsed, direct, missingPlugin }
 }
@@ -240,8 +218,8 @@ export function buildPluginRequiredProblem(
 ): RoleProblem {
   const label = getPlatformLabel(platform, getDynamicPlatformLabels(pluginSnapshot))
   const message = overrideMessage?.trim() || `${label} 需要先安装或启用对应的 .fy 平台插件`
-  const hasSettingsGuidance = message.includes('设置 > 插件')
-  const hint = overrideHint?.trim() || (hasSettingsGuidance ? undefined : '请在「设置 > 插件」导入或启用对应插件后重试')
+  const hasSettingsGuidance = message.includes('设置 > 插件') || message.includes('设置 → 插件')
+  const hint = overrideHint?.trim() || (hasSettingsGuidance ? undefined : '请在「设置 > 插件」启用、恢复预装插件或导入 .fy 插件包后重试')
   return {
     message,
     ...(hint ? { hint } : {}),
@@ -667,8 +645,12 @@ export function SourceLoaderProvider({ children, onOpenSettings, onSourceAttachi
         return false
       }
       // Most YouTube live streams reject anonymous sessions with misleading bot-check / network errors.
-      // Check YouTube login status first so signed-out viewers are prompted to sign in immediately.
-      if (parsed.platform === 'youtube') {
+      // Check YouTube login status first so signed-out viewers are prompted to sign in immediately,
+      // unless the YouTube platform plugin is currently in `'failed'` state (let its real failure surface).
+      const youtubeEntry = parsed.platform === 'youtube'
+        ? pluginSnapshot.platforms.find(item => item.id === 'youtube')
+        : undefined
+      if (parsed.platform === 'youtube' && youtubeEntry?.state !== 'failed') {
         const loginCheck = await apiClient.loginStatus().catch(() => null)
         if (generation !== session.sourceRevision(role) || loads.current[role] !== request) return false
         if (loginCheck?.ok && loginCheck.value?.youtube && !loginCheck.value.youtube.loggedIn) {
@@ -1489,7 +1471,7 @@ export function deriveProblemActions(problem: RoleProblem | null, mediaError: Pi
   const platform = problem?.platform
   const hasMediaError = Boolean(mediaError)
 
-  if (code === 'plugin-required') {
+  if (code === 'plugin-required' || (code === 'upstream-error' && reason === 'plugin-unavailable')) {
     return {
       canOpenPlugins: true,
       canLoginRetry: false,
@@ -1708,7 +1690,7 @@ export function SourceIssue({ role, className }: { role: SourceRole; className?:
   const actions = deriveProblemActions(problem, mediaError, load)
   const busy = load.busy || load.loggingIn || load.updatingTool
   const loginName = load.login ? spaced(LOGIN_LABEL[load.login]) : ''
-  const canReport = Boolean(!actions.canOpenPlugins && openFeedback && shouldShowErrorDetails(rawError, undefined, text))
+  const canReport = Boolean(problem?.code !== 'plugin-required' && openFeedback && shouldShowErrorDetails(rawError, undefined, text))
 
   return (
     <div className={className ? `source-issue ${className}` : 'source-issue'} role="alert">

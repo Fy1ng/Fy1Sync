@@ -1024,7 +1024,7 @@ describe('decoupled Start Menu and Player windows', () => {
     expect(screen.queryByRole('button', { name: /登录哔哩哔哩/ })).toBeNull()
   })
 
-  it('routes pure-core unowned platform URLs to fallback plugin from StartWindow, preserves custom direct headers, and restores plugin-required on uninstall', async () => {
+  it('blocks unowned mainstream URLs with plugin-required even when ytdlp-generic is enabled, routes unknown websites to fallback, and preserves custom direct headers', async () => {
     const fallbackPlatform = {
       id: 'ytdlp-generic',
       label: '通用取流',
@@ -1053,17 +1053,26 @@ describe('decoupled Start Menu and Player windows', () => {
     fireEvent.click(screen.getByRole('radio', { name: /^画面/ }))
     const field = screen.getByRole('textbox', { name: '直播间链接' })
 
-    // 1. Pure-core + ONLY fallback plugin: Twitch URL (HTTPS and bare domain) dispatches load-input without plugin-required block.
+    // 1. Pure-core + ONLY fallback plugin: disabled/uninstalled mainstream Twitch URL MUST show explicit `plugin-required` (NEVER hijacked to ytdlp-generic).
     fireEvent.change(field, { target: { value: 'https://twitch.tv/shroud' } })
+    fireEvent.click(screen.getByRole('button', { name: '添加' }))
+    const twitchAlert = await screen.findByRole('alert')
+    expect(twitchAlert).toHaveTextContent('Twitch 需要先安装或启用对应的 .fy 平台插件')
+    expect(twitchAlert).toHaveTextContent('恢复预装插件')
+    expect(featureSpy).not.toHaveBeenCalledWith('dispatchPlayerAction', expect.objectContaining({ input: 'https://twitch.tv/shroud' }))
+
+    // 2. Unknown website URL (`kick.com`) routes cleanly to `ytdlp-generic` without plugin-required block.
+    fireEvent.click(screen.getByRole('radio', { name: /^画面/ }))
+    fireEvent.change(field, { target: { value: 'https://kick.com/xqc' } })
     fireEvent.click(screen.getByRole('button', { name: '添加' }))
     await waitFor(() => expect(featureSpy).toHaveBeenCalledWith('dispatchPlayerAction', {
       kind: 'load-input',
       role: 'official',
-      input: 'https://twitch.tv/shroud',
+      input: 'https://kick.com/xqc',
     }))
     expect(screen.queryByRole('alert')).toBeNull()
 
-    // 2. Extensionless HTTP direct URL with custom Referer header stays `'direct'` and preserves headers on dispatch!
+    // 3. Extensionless HTTP direct URL with custom Referer header stays `'direct'` and preserves headers on dispatch!
     fireEvent.change(field, { target: { value: 'http://cdn.example.com/live' } })
     fireEvent.click(screen.getByRole('button', { name: '纯流选项' }))
     const refererInput = screen.getByRole('textbox', { name: '直链 Referer' })
@@ -1076,7 +1085,7 @@ describe('decoupled Start Menu and Player windows', () => {
       direct: { headers: { Referer: 'https://origin.example/page' } },
     }))
 
-    // 3. After removing the fallback plugin, Twitch URL restores pure-core `plugin-required` alert.
+    // 4. After removing the fallback plugin, Twitch URL still shows pure-core `plugin-required` alert.
     act(() => {
       pluginHost.applyRuntimeSnapshot({
         safeMode: false,

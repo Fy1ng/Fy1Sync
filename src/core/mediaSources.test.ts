@@ -310,11 +310,29 @@ describe('dynamic plugin platform matching', () => {
       needsResolve: true,
       label: '通用取流 / kick.com',
     })
-    // Failed or missing fallback platform does NOT hijack unknown URLs.
+    // Track 4: Enabled `'failed'` fallback still owns unknown URLs so real failure surfaces instead of silent `'direct'` misclassification;
+    // `'missing'` fallback falls back cleanly to `'direct'`.
     const failedFallback: readonly DynamicPlatformMatchEntry[] = [
       { id: 'ytdlp-generic', label: '通用取流', isFallback: true, state: 'failed' },
     ]
-    expect(parseSourceInput('https://kick.com/xqc', failedFallback)).toMatchObject({ ok: true, platform: 'direct' })
+    expect(parseSourceInput('https://kick.com/xqc', failedFallback)).toMatchObject({ ok: true, platform: 'ytdlp-generic' })
+    const missingFallback: readonly DynamicPlatformMatchEntry[] = [
+      { id: 'ytdlp-generic', label: '通用取流', isFallback: true, state: 'missing' },
+    ]
+    expect(parseSourceInput('https://kick.com/xqc', missingFallback)).toMatchObject({ ok: true, platform: 'direct' })
+
+    // Failed dedicated plugin still owns its declared domain (never hijacked to active fallback).
+    const failedDedicatedWithFallback: readonly DynamicPlatformMatchEntry[] = [
+      { id: 'ytdlp-generic', label: '通用取流', isFallback: true, state: 'ready' },
+      { id: 'mocktv', label: 'MockTV', domains: ['live.mocktv.example'], state: 'failed' },
+    ]
+    expect(parseSourceInput('https://live.mocktv.example/room99', failedDedicatedWithFallback)).toMatchObject({ ok: true, platform: 'mocktv' })
+
+    // Explicit direct HLS under platform subdomain stays `'direct'`, while YouTube handles ending in `.ts` stay `'youtube'`,
+    // and invalid platform pages (missing Douyu room) remain rejected.
+    expect(parseSourceInput('https://live-hls.twitch.tv/stream.m3u8', withFallback)).toMatchObject({ ok: true, platform: 'direct', kind: 'hls' })
+    expect(parseSourceInput('https://www.youtube.com/@example.ts', withFallback)).toMatchObject({ ok: true, platform: 'youtube' })
+    expect(parseSourceInput('https://www.douyu.com/', withFallback)).toMatchObject({ ok: false, reason: 'unsupported-page' })
 
     // B4: Dedicated non-builtin plugin claiming a mainstream domain (e.g. twitch.tv) wins over built-ins & fallback regardless of order.
     const customTwitchFirst: readonly DynamicPlatformMatchEntry[] = [

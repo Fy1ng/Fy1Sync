@@ -1,9 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { LiveSearchSheet } from './LiveSearchSheet'
 import { apiClient } from '../../app/apiClient'
 import { SessionProvider } from '../../app/SessionContext'
 import type { Session } from '../../app/session'
+import { pluginHost } from '../../plugins/pluginHost'
 import { LoaderContext, type Loader } from '../sources'
 import type { LiveSearchResponse } from '../../../electron/featureContracts'
 
@@ -89,6 +90,7 @@ describe('LiveSearchSheet', () => {
 
   afterEach(() => {
     cleanup()
+    pluginHost.resetForTest()
     vi.restoreAllMocks()
   })
 
@@ -390,5 +392,172 @@ describe('LiveSearchSheet', () => {
 
     resolvers.forEach(resolve => resolve(false))
     await waitFor(() => expect(btnA).not.toBeDisabled())
+  })
+
+  it('[Track4] derives searchable platforms dynamically from pluginHost: hides disabled Twitch, resets active filter, updates hint, supports 7th search plugin, and handles 0 search plugins cleanly', async () => {
+    const makeEntry = (id: string, label: string, caps: readonly ('stream' | 'search')[], state: 'dormant' | 'ready' | 'missing' = 'dormant') => ({
+      id,
+      label,
+      ownerPluginId: state === 'missing' ? null : `fy1.platform-${id}`,
+      ownerGeneration: state === 'missing' ? null : 0,
+      source: state === 'missing' ? 'builtin' as const : 'plugin' as const,
+      state,
+      domains: [],
+      mediaHosts: [],
+      capabilities: state === 'missing' ? [] : [...caps],
+    })
+
+    // 1. Start in pure-core with all 5 search plugins enabled + douyin (non-search) + ytdlp-generic (non-search).
+    pluginHost.applyRuntimeSnapshot({
+      safeMode: false,
+      hostState: 'idle',
+      crashCount: 0,
+      plugins: [],
+      builtinPlatformsEnabled: false,
+      platforms: [
+        makeEntry('douyu', '斗鱼', ['stream', 'search']),
+        makeEntry('huya', '虎牙', ['stream', 'search']),
+        makeEntry('bilibili', '哔哩哔哩', ['stream', 'search']),
+        makeEntry('douyin', '抖音', ['stream']),
+        makeEntry('twitch', 'Twitch', ['stream', 'search']),
+        makeEntry('youtube', 'YouTube', ['stream', 'search']),
+        { ...makeEntry('ytdlp-generic', '通用取流', ['stream']), isFallback: true },
+      ],
+    })
+
+    const searchPayloads: Array<{ query: string; platforms?: string[] }> = []
+    vi.spyOn(apiClient, 'feature').mockImplementation(async (method, args) => {
+      if (method === 'listSavedRooms') return { ok: true, value: [] } as never
+      if (method === 'searchLiveRooms') {
+        const req = args as { query: string; platforms?: string[] }
+        searchPayloads.push(req)
+        const platforms = req.platforms ?? []
+        const items = platforms.includes('mocktv')
+          ? [{
+              id: 'mocktv:room99',
+              platform: 'mocktv',
+              roomId: 'room99',
+              url: 'https://mocktv.example/room99',
+              nickname: 'MockCaster',
+              title: 'MockTV 赛事直播',
+              status: 'live' as const,
+              viewerCount: 8800,
+              coverUrl: null,
+              avatarUrl: null,
+              relevanceRank: 0,
+            }]
+          : []
+        return {
+          ok: true,
+          value: {
+            query: req.query,
+            searchedAt: 1_700_000_000_000,
+            items,
+            platforms: platforms.map(p => ({ platform: p, ok: true, count: p === 'mocktv' ? 1 : 0 })),
+          },
+        } as never
+      }
+      return { ok: true, value: undefined } as never
+    })
+
+    const openSettings = vi.fn()
+    const onClose = vi.fn()
+    const { loader } = makeLoader(true)
+    loader.openSettings = openSettings
+
+    render(
+      <SessionProvider session={makeSession()}>
+        <LoaderContext.Provider value={loader}>
+          <LiveSearchSheet onClose={onClose} />
+        </LoaderContext.Provider>
+      </SessionProvider>,
+    )
+
+    // Select Twitch tab before disabling Twitch.
+    const twitchTab = screen.getByRole('tab', { name: 'Twitch' })
+    fireEvent.click(twitchTab)
+    expect(twitchTab).toHaveAttribute('aria-selected', 'true')
+    expect(screen.queryByRole('tab', { name: '抖音' })).toBeNull()
+    expect(screen.queryByRole('tab', { name: '通用取流' })).toBeNull()
+
+    // 2. Disable Twitch live -> tab disappears, filter auto-resets to 'all', hint drops Twitch, "全部" query omits Twitch!
+    act(() => {
+      pluginHost.applyRuntimeSnapshot({
+        safeMode: false,
+        hostState: 'idle',
+        crashCount: 0,
+        plugins: [],
+        builtinPlatformsEnabled: false,
+        platforms: [
+          makeEntry('douyu', '斗鱼', ['stream', 'search']),
+          makeEntry('huya', '虎牙', ['stream', 'search']),
+          makeEntry('bilibili', '哔哩哔哩', ['stream', 'search']),
+          makeEntry('twitch', 'Twitch', [], 'missing'),
+          makeEntry('youtube', 'YouTube', ['stream', 'search']),
+        ],
+      })
+    })
+    expect(screen.queryByRole('tab', { name: 'Twitch' })).toBeNull()
+    expect(screen.getByRole('tab', { name: /^全部/ })).toHaveAttribute('aria-selected', 'true')
+    const idleHint = document.querySelector('.search-idle-hint')?.textContent ?? ''
+    expect(idleHint).not.toContain('Twitch')
+    expect(idleHint).toContain('斗鱼')
+    expect(idleHint).toContain('YouTube')
+
+    const input = screen.getByRole('searchbox', { name: '搜索直播间关键词' })
+    fireEvent.change(input, { target: { value: 'CS2' } })
+    fireEvent.click(screen.getByRole('button', { name: '搜索' }))
+    await waitFor(() => expect(searchPayloads).toHaveLength(1))
+    expect(searchPayloads[0]?.platforms).toEqual(['douyu', 'huya', 'bilibili', 'youtube'])
+    expect(screen.queryByText(/尚未安装或启用/)).toBeNull()
+
+    // 3. Add a 7th search-capable plugin (`mocktv`, label `MockTV`) -> tab appears dynamically, search queries it, and result card renders its label!
+    act(() => {
+      pluginHost.applyRuntimeSnapshot({
+        safeMode: false,
+        hostState: 'running',
+        crashCount: 0,
+        plugins: [],
+        builtinPlatformsEnabled: false,
+        platforms: [
+          makeEntry('douyu', '斗鱼', ['stream', 'search']),
+          makeEntry('huya', '虎牙', ['stream', 'search']),
+          makeEntry('bilibili', '哔哩哔哩', ['stream', 'search']),
+          makeEntry('youtube', 'YouTube', ['stream', 'search']),
+          makeEntry('mocktv', 'MockTV', ['stream', 'search'], 'ready'),
+        ],
+      })
+    })
+    expect(screen.getByRole('tab', { name: 'MockTV' })).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('tab', { name: 'MockTV' }))
+    await waitFor(() => expect(screen.getByText('MockCaster')).toBeInTheDocument())
+    expect(screen.getAllByText('MockTV').length).toBeGreaterThanOrEqual(2) // tab + card badge
+
+    // 4. Disable ALL search plugins (e.g. safeMode / pure-core with 0 search plugins) -> clean empty guidance + disabled submit + Settings navigation!
+    act(() => {
+      pluginHost.applyRuntimeSnapshot({
+        safeMode: true,
+        hostState: 'idle',
+        crashCount: 0,
+        plugins: [],
+        builtinPlatformsEnabled: false,
+        platforms: [
+          makeEntry('douyu', '斗鱼', [], 'missing'),
+          makeEntry('huya', '虎牙', [], 'missing'),
+          makeEntry('bilibili', '哔哩哔哩', [], 'missing'),
+          makeEntry('twitch', 'Twitch', [], 'missing'),
+          makeEntry('youtube', 'YouTube', [], 'missing'),
+        ],
+      })
+    })
+    const callsBeforeBlockedSubmit = searchPayloads.length
+    expect(screen.getByText(/当前未启用任何支持直播搜索的平台插件/)).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '搜索' })).toBeDisabled()
+    fireEvent.submit(input.closest('form')!)
+    expect(searchPayloads).toHaveLength(callsBeforeBlockedSubmit)
+
+    fireEvent.click(screen.getByRole('button', { name: '前往「设置 > 插件」' }))
+    expect(onClose).toHaveBeenCalledTimes(1)
+    expect(openSettings).toHaveBeenCalledWith({ section: 'plugins', pluginId: '__manage__' })
   })
 })

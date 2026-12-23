@@ -820,7 +820,15 @@ export function createDesktopService(deps: DesktopServiceDeps): DesktopService {
             if (directOptions === null) {
               return fail('invalid-arguments', '直链参数或请求头格式无效')
             }
-            if (directOptions && detectPlatform(input, args.platform as PlatformKind | undefined, deps.platformHost) !== 'direct') {
+            if (
+              directOptions
+              && detectPlatform(
+                input,
+                args.platform as PlatformKind | undefined,
+                deps.platformHost,
+                hasExplicitDirectHeaders(directOptions) ? { ignoreFallback: true } : undefined,
+              ) !== 'direct'
+            ) {
               return fail('invalid-arguments', '仅纯直播流直链支持自定义请求头与名称')
             }
             const preferHighestQuality = args.preferHighestQuality as boolean | undefined
