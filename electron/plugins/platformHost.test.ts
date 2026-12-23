@@ -11,6 +11,7 @@ import { createDesktopService } from '../../server/api'
 import { DanmakuRelay } from '../../server/danmaku/relay'
 import { createNetworkSocket } from '../../server/danmaku/networkSocket'
 import type { ChatMessage, NetworkWebSocketLike, RoomSignal } from '../../server/danmaku/types'
+import { ERROR_TEXT } from '../../server/featureApiError'
 import { FollowingService } from '../../server/following/service'
 import type { FollowingPlatform } from '../../server/following/types'
 import { detectPlatform, resolveStream, type ResolverDeps } from '../../server/platforms'
@@ -6704,13 +6705,30 @@ export function activate(ctx) {
         ok: false,
         failure: { code: 'plugin-required', requiredPlatform: 'douyu' },
       })
+      // Default DesktopService without platformHost or relay also creates a pure-core internal DanmakuRelay.
+      const desktopRelayStates: Array<{ state: string; detail?: string }> = []
+      const desktopUnsub = desktop.relay.subscribe('6657', {
+        write: (event, data) => {
+          if (event === 'state') desktopRelayStates.push(data as { state: string; detail?: string })
+        },
+        close: () => {},
+      })
+      expect(desktopRelayStates).toContainEqual(expect.objectContaining({
+        state: 'closed',
+        detail: ERROR_TEXT['plugin-required'],
+      }))
+      desktopUnsub?.()
       desktop.dispose()
 
-      // 4. DanmakuRelay with default PlatformHostRouter NEVER falls back to built-in danmaku clients or custom createClient.
+      // 4. DanmakuRelay NEVER falls back to built-in danmaku clients or custom createClient by default
+      // (both with default PlatformHostRouter AND standalone without platformHost).
       const customFactory = vi.fn(() => {
         throw new Error('built-in/custom danmaku client must not be created in pure-core mode')
       })
-      const relay = new DanmakuRelay({ platformHost: defaultHost, createClient: customFactory })
+      const customSocket = vi.fn(() => {
+        throw new Error('built-in danmaku socket must not be opened in pure-core mode')
+      })
+      const relay = new DanmakuRelay({ platformHost: defaultHost, createClient: customFactory, createSocket: customSocket })
       const observedStates: Array<{ state: string; detail?: string }> = []
       const unsub = relay.subscribe('bilibili:7777', {
         write: (event, data) => {
@@ -6719,9 +6737,49 @@ export function activate(ctx) {
         close: () => {},
       })
       expect(customFactory).not.toHaveBeenCalled()
-      expect(observedStates.some(s => s.state === 'closed')).toBe(true)
+      expect(customSocket).not.toHaveBeenCalled()
+      expect(observedStates).toContainEqual(expect.objectContaining({
+        state: 'closed',
+        detail: ERROR_TEXT['plugin-required'],
+      }))
       unsub?.()
       relay.closeAll()
+
+      const standaloneRelay = new DanmakuRelay({ createClient: customFactory, createSocket: customSocket })
+      const standaloneStates: Array<{ state: string; detail?: string }> = []
+      const standaloneUnsub = standaloneRelay.subscribe('6657', {
+        write: (event, data) => {
+          if (event === 'state') standaloneStates.push(data as { state: string; detail?: string })
+        },
+        close: () => {},
+      })
+      expect(customFactory).not.toHaveBeenCalled()
+      expect(customSocket).not.toHaveBeenCalled()
+      expect(standaloneStates).toContainEqual(expect.objectContaining({
+        state: 'closed',
+        detail: ERROR_TEXT['plugin-required'],
+      }))
+      standaloneUnsub?.()
+      standaloneRelay.closeAll()
+
+      // Explicit builtinPlatformsEnabled: true preserves legacy built-in DanmakuRelay behavior.
+      const legacyCreated = vi.fn((_platform, _room, events) => ({
+        get state() { return 'connected' as const },
+        connect() { events.onState('connected') },
+        close() {},
+      }))
+      const legacyRelay = new DanmakuRelay({ builtinPlatformsEnabled: true, createClient: legacyCreated })
+      const legacyStates: Array<{ state: string; detail?: string }> = []
+      const legacyUnsub = legacyRelay.subscribe('6657', {
+        write: (event, data) => {
+          if (event === 'state') legacyStates.push(data as { state: string; detail?: string })
+        },
+        close: () => {},
+      })
+      expect(legacyCreated).toHaveBeenCalledTimes(1)
+      expect(legacyStates).toContainEqual(expect.objectContaining({ state: 'connected' }))
+      legacyUnsub?.()
+      legacyRelay.closeAll()
 
       expect(defaultHost.getInvocationStats().totalBuiltinCalls).toBe(0)
       defaultHost.dispose()

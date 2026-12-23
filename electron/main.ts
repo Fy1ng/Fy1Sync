@@ -1348,7 +1348,7 @@ async function start(): Promise<void> {
   // Offline E2E drives events through the real IPC subscriptions, without a live room.
   const resolveHuyaRoom = huyaWiring.resolveHuyaRoom
   const bilibiliCookieHeader = (url: string) => logins.loginInProgress('bilibili') ? Promise.resolve('') : playbackLogins.cookieHeader('bilibili', url)
-  const relay = new DanmakuRelay({ platformHost, huya: huyaWiring.relayHuyaDeps,
+  const relay = new DanmakuRelay({ platformHost, builtinPlatformsEnabled, huya: huyaWiring.relayHuyaDeps,
     bilibili: {
       cookieHeader: bilibiliCookieHeader,
       createSocket: url => bilibiliSendFixture?.enabled ? bilibiliSendFixture.socket() : createNetworkSocket(url, 'bilibili', { network: network.context('bilibili') }),

@@ -66,6 +66,10 @@ export function sourceDanmakuRoom(source: MediaDescriptor | null): { key: string
   if (platform === 'douyu' && danmakuRoom && /^[1-9]\d{0,11}$/.test(danmakuRoom)) {
     return { key: danmakuRoom, name: displayName ?? danmakuRoom, platform }
   }
+  if (platform === 'youtube') {
+    const match = /^youtube:([A-Za-z0-9_-]{11})$/.exec(danmakuRoom ?? '')
+    return match ? { key: `youtube:${match[1]!}`, name: displayName ?? match[1]!, platform } : null
+  }
   if (platform && /^[a-z][a-z0-9_-]{1,31}$/.test(platform) && !['direct', 'file', 'test', 'douyu', 'huya', 'bilibili', 'douyin', 'youtube', 'twitch', 'ytdlp-generic'].includes(platform)) {
     const rawKey = danmakuRoom ?? sourceRoom
     if (!rawKey) return null

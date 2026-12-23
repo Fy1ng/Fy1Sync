@@ -681,6 +681,7 @@ describe('DanmakuRelay', () => {
     const sockets: Array<ReturnType<typeof fakeSocket>> = []
     const timers = fakeTimers()
     const relay = new DanmakuRelay({
+      builtinPlatformsEnabled: true,
       createSocket: () => {
         const socket = fakeSocket()
         sockets.push(socket)

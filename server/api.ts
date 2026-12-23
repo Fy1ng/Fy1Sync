@@ -275,8 +275,10 @@ function resolvedFailure(failure: StreamFailure): ResolveResult {
 /** The Electron IPC boundary checks the sender before calling any service method. */
 export function createDesktopService(deps: DesktopServiceDeps): DesktopService {
   const resolveHuyaRoom = deps.resolveHuyaRoom ?? (input => resolveHuyaDanmakuRoom(input, createResolverDeps(deps.proxy, deps.registerMedia, deps.fetchImpl).fetchText))
+  const builtinPlatformsEnabled = deps.builtinPlatformsEnabled ?? deps.platformHost?.builtinPlatformsEnabled ?? false
   const relay = deps.relay ?? new DanmakuRelay({
     ...(deps.platformHost ? { platformHost: deps.platformHost } : {}),
+    builtinPlatformsEnabled,
     huya: { resolveRoom: resolveHuyaRoom },
     douyin: {
       resolveRoom: webRoom => resolveDouyinDanmakuRoom(webRoom, createResolverDeps(deps.proxy, deps.registerMedia, deps.fetchImpl)),

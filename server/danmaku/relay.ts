@@ -35,6 +35,7 @@ export type DanmakuRelayDeps = DanmakuClientDeps & {
   douyin?: DouyinDanmakuClientDeps
   bilibili?: BilibiliDeps
   platformHost?: PlatformHostRouter
+  builtinPlatformsEnabled?: boolean
   createClient?: (platform: DanmakuPlatform, room: string, events: DanmakuClientEvents) => DanmakuClient
 }
 
@@ -288,14 +289,18 @@ export class DanmakuRelay {
     return true
   }
 
+  private isBuiltinEnabled(): boolean {
+    return this.deps.builtinPlatformsEnabled ?? this.deps.platformHost?.builtinPlatformsEnabled ?? false
+  }
+
   private ownerSignature(platform: DanmakuPlatform): string {
     const host = this.deps.platformHost
-    if (!host) return 'builtin'
+    if (!host) return this.isBuiltinEnabled() ? 'builtin' : 'pure-core-missing'
     const entry = host.getPlatformCatalog().find(p => p.id === platform)
     if (entry && entry.source === 'plugin') {
       return `plugin:${entry.ownerPluginId ?? ''}:${entry.ownerGeneration ?? ''}`
     }
-    return host.builtinPlatformsEnabled ? 'builtin' : 'pure-core-missing'
+    return this.isBuiltinEnabled() ? 'builtin' : 'pure-core-missing'
   }
 
   private rebuildRoomClient(room: Room, nextSig: string): void {
@@ -439,7 +444,7 @@ export class DanmakuRelay {
     }
     const pluginClient = this.deps.platformHost?.createDanmakuClient(identity.platform, identity.room, events) ?? null
     if (pluginClient) return pluginClient
-    if (this.deps.platformHost && !this.deps.platformHost.builtinPlatformsEnabled) {
+    if (!this.isBuiltinEnabled()) {
       return {
         get state(): DanmakuState { return 'closed' },
         connect() { events.onState('closed', ERROR_TEXT['plugin-required']) },

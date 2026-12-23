@@ -655,6 +655,9 @@ test.describe('pure-core platform plugins (fy1.platform-bilibili)', () => {
       await expect(uninstallSettings.locator('.plugin-card')).toHaveCount(6)
       await uninstallSettings.getByRole('button', { name: '关闭', exact: true }).click()
 
+      // Verify zero built-in calls throughout disable + Live Search + uninstall before restart.
+      expect((await readPlatformStats(running.application)).totalBuiltinCalls).toBe(0)
+
       await running.restart()
       await openPlayer(running.page)
       expect(await readActiveWorkerIds(running.application)).toEqual([])

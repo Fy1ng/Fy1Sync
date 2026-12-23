@@ -1080,6 +1080,7 @@ describe('Huya dynamic Player IPC authorization and H2 navigation lock', () => {
     const decodedMeta = new WeakMap<import('../server/danmaku/types').ChatMessage, { echoKey: string; accountEpoch: number }>()
     const observedRaw: Array<import('../server/danmaku/types').ChatMessage> = []
     const relay = new DanmakuRelay({
+      builtinPlatformsEnabled: true,
       huya: {
         decodedMeta,
         currentAccountEpoch: () => 1,

@@ -393,6 +393,36 @@ describe('Session danmaku transport', () => {
     expect(StubDanmakuSubscription.instances).toHaveLength(0)
   })
 
+  it('automatically connects explicit youtube:<videoId> danmakuRoom and switches when a YouTube channel starts a new video', async () => {
+    const { session } = await makeSession({ load: false })
+    // Never guess YouTube live chat from channel sourceRoom alone.
+    await readySource(session, 'official', { platform: 'youtube', sourceRoom: 'UCxxxxxxxxxxxxxxxxxxxxxx' })
+    expect(session.flush().danmaku.room).toBeNull()
+    expect(StubDanmakuSubscription.instances).toHaveLength(0)
+
+    // Explicit youtube:<videoId> from platform-youtube auto-subscribes.
+    await readySource(session, 'official', {
+      platform: 'youtube',
+      sourceRoom: 'UCxxxxxxxxxxxxxxxxxxxxxx',
+      danmakuRoom: 'youtube:dQw4w9WgXcQ',
+    })
+    expect(session.flush().danmaku.room).toBe('youtube:dQw4w9WgXcQ')
+    expect(StubDanmakuSubscription.instances.map(item => item.room)).toEqual(['youtube:dQw4w9WgXcQ'])
+    expect(session.hasManualDanmakuRoom()).toBe(false)
+    const firstSub = StubDanmakuSubscription.instances[0]!
+
+    // Switching to a new video on the same YouTube channel drops the old room and re-subscribes.
+    await readySource(session, 'official', {
+      platform: 'youtube',
+      sourceRoom: 'UCxxxxxxxxxxxxxxxxxxxxxx',
+      danmakuRoom: 'youtube:abcdefghijk',
+    })
+    expect(firstSub.closed).toBe(true)
+    expect(session.flush().danmaku.room).toBe('youtube:abcdefghijk')
+    expect(StubDanmakuSubscription.instances.map(item => item.room)).toEqual(['youtube:dQw4w9WgXcQ', 'youtube:abcdefghijk'])
+    expect(StubDanmakuSubscription.instances[1]!.closed).toBe(false)
+  })
+
   it.each(['douyu', 'huya', 'douyin', 'bilibili'] as const)('does not connect a %s source without a room key', async platform => {
     const { session } = await makeSession({ load: false })
     await readySource(session, 'commentary', { platform, input: 'https://example.test/live' })
