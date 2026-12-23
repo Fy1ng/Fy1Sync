@@ -296,6 +296,46 @@
   gap: 8px;
 }
 
+.plugin-logs-box.is-host {
+  margin-top: 2px;
+  padding: 10px 12px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--line);
+  background: var(--panel-2);
+}
+
+.plugin-logs-box.is-card {
+  margin-top: 6px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+}
+
+.plugin-logs-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.plugin-logs-head h4 {
+  margin: 0;
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--chalk);
+}
+
+.plugin-logs-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.plugin-logs-empty {
+  margin: 0;
+  font-size: 12px;
+}
+
 .plugin-log-list {
   list-style: none;
   margin: 0;

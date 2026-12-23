@@ -48,6 +48,7 @@ test.describe('open plugin host, unified Plugins tab, dock customization, settin
       const cleanPlugins = await openSettingsSection(running.page, '插件')
       await expect(cleanPlugins).toContainText('开放插件模式')
       await expect(cleanPlugins).not.toContainText('宿主状态')
+      await expect(cleanPlugins.getByRole('button', { name: '加载本地开发目录', exact: true })).toHaveCount(0)
       await expect(cleanPlugins.locator('.plugin-card').filter({ hasText: 'DouyuEx' })).toHaveCount(0)
       const pluginListSearch = cleanPlugins.getByRole('searchbox', { name: '搜索已安装插件' })
       await expect(pluginListSearch).toBeVisible()
@@ -82,8 +83,25 @@ test.describe('open plugin host, unified Plugins tab, dock customization, settin
       const douyuExCard = pluginsPane.locator('.plugin-card').filter({ hasText: 'DouyuEx' })
       await expect(douyuExCard).toContainText('插件包')
       await expect(douyuExCard).toContainText('MIT')
-      await expect(douyuExCard).toContainText('#1')
+      await expect(douyuExCard).toHaveAttribute('data-generation', '1')
+      await expect(douyuExCard).not.toContainText('#1')
       await running.page.screenshot({ path: testInfo.outputPath('plugins-installed.png') })
+
+      // Verify Option A logs placement: host logs directly under toolbar, card logs inline inside card.
+      const hostSection = pluginsPane.getByRole('region', { name: '插件宿主与导入' })
+      await hostSection.getByRole('button', { name: '查看宿主日志', exact: true }).click()
+      const hostLogs = hostSection.getByRole('region', { name: '插件运行日志' })
+      await expect(hostLogs).toBeVisible()
+      await running.page.screenshot({ path: testInfo.outputPath('plugins-host-logs.png') })
+
+      await douyuExCard.scrollIntoViewIfNeeded()
+      await douyuExCard.getByRole('button', { name: '日志', exact: true }).click()
+      await expect(hostSection.getByRole('region', { name: '插件运行日志' })).toHaveCount(0)
+      const cardLogs = douyuExCard.getByRole('region', { name: '插件运行日志' })
+      await expect(cardLogs).toBeVisible()
+      await running.page.screenshot({ path: testInfo.outputPath('plugins-card-logs.png') })
+      await cardLogs.getByRole('button', { name: '收起', exact: true }).click()
+      await expect(cardLogs).toHaveCount(0)
 
       // Login Douyu account so plugin tabs & quick panels are ready.
       const accountsDesk = await openDouyuTab(running.page, '账号')
@@ -317,12 +335,14 @@ test.describe('open plugin host, unified Plugins tab, dock customization, settin
         await running.page.getByRole('dialog', { name: '设置' }).getByRole('button', { name: '关闭', exact: true }).click()
       }
 
-      // 5. Hot reload bumps generation (#1 -> #2) and keeps plugin operational.
+      // 5. Hot reload bumps generation (1 -> 2) without exposing `#2` badge and keeps plugin operational.
       const reloadPane = await openSettingsSection(running.page, '插件')
       await reloadPane.getByRole('tablist', { name: '插件' }).getByRole('tab', { name: '插件管理', exact: true }).click()
       const reloadCard = reloadPane.locator('.plugin-card').filter({ hasText: 'DouyuEx' })
       await reloadCard.getByRole('button', { name: '热重载', exact: true }).click()
-      await expect(reloadCard).toContainText('#2', { timeout: 15_000 })
+      await expect(reloadCard).toHaveAttribute('data-generation', '2', { timeout: 15_000 })
+      await expect(reloadCard).not.toContainText('#2')
+      await expect(reloadPane).toContainText('已热重载「DouyuEx」')
       await expect(reloadCard).toHaveAttribute('data-host-state', 'running', { timeout: 15_000 })
 
       // 6. Real Electron restart preserves installed plugin AND saved automation data.

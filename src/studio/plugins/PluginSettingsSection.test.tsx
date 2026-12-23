@@ -85,14 +85,162 @@ describe('PluginSettingsSection logs', () => {
       </SessionProvider>,
     )
 
-    fireEvent.click(screen.getByRole('button', { name: '查看宿主日志' }))
+    expect(screen.queryByRole('button', { name: '加载本地开发目录' })).toBeNull()
+    const hostSection = screen.getByRole('region', { name: '插件宿主与导入' })
+    fireEvent.click(within(hostSection).getByRole('button', { name: '查看宿主日志' }))
 
-    const logRegion = await screen.findByRole('region', { name: '插件运行日志' })
+    const logRegion = await within(hostSection).findByRole('region', { name: '插件运行日志' })
     expect(logRegion).toHaveTextContent('斗鱼签到跳过 (client-sign)')
     expect(logRegion).toHaveTextContent('"errorCode":6305')
     expect(logRegion).toHaveTextContent('"category":"already-signed"')
     expect(logRegion).toHaveTextContent('"count":"1"')
     expect(logRegion).toHaveTextContent('[无法序列化详情]')
+
+    fireEvent.click(within(logRegion).getByRole('button', { name: '收起' }))
+    expect(within(hostSection).queryByRole('region', { name: '插件运行日志' })).toBeNull()
+  })
+
+  it('renders per-plugin logs inline inside the clicked card, drops stale out-of-order log responses, and hides generation numbers and dev-dir button', async () => {
+    let resolveSlowDouyu: ((res: { ok: true; value: PluginLogEntry[] }) => void) | null = null
+    const invoke = vi.fn((method: string, args?: unknown) => {
+      if (method === 'getPluginLogs') {
+        const req = (args ?? {}) as { id?: string }
+        if (req.id === 'fy1.platform-douyu') {
+          return new Promise<{ ok: true; value: PluginLogEntry[] }>((resolve) => {
+            resolveSlowDouyu = resolve
+          })
+        }
+        if (req.id === 'fy1.platform-twitch') {
+          return Promise.resolve({
+            ok: true,
+            value: [{
+              timestamp: Date.UTC(2026, 11, 21, 5, 0, 0),
+              pluginId: 'fy1.platform-twitch',
+              level: 'info' as const,
+              message: 'Twitch 日志已加载',
+            }],
+          })
+        }
+        return Promise.resolve({
+          ok: true,
+          value: [{
+            timestamp: Date.UTC(2026, 11, 21, 5, 1, 0),
+            pluginId: 'host',
+            level: 'info' as const,
+            message: '宿主总日志已加载',
+          }],
+        })
+      }
+      return Promise.resolve({ ok: true, value: {} })
+    })
+    vi.stubGlobal('streamSyncer', {
+      invoke: invoke as unknown as StreamSyncerBridge['invoke'],
+      subscribeDanmaku: () => () => {},
+      subscribeDouyuAccounts: () => () => {},
+      subscribeDouyuTasks: () => () => {},
+      subscribeFeatures: () => () => {},
+    } satisfies StreamSyncerBridge)
+
+    const session = new Session({ createSampler: () => null })
+    sessions.push(session)
+
+    act(() => {
+      pluginHost.applyRuntimeSnapshot({
+        safeMode: false,
+        hostState: 'running',
+        crashCount: 0,
+        builtinPlatformsEnabled: false,
+        platforms: [],
+        plugins: [
+          {
+            id: 'fy1.platform-douyu',
+            name: '斗鱼平台插件',
+            version: '1.0.1',
+            source: 'installed',
+            origin: 'bundled',
+            sourcePath: '/plugins/douyu',
+            enabled: true,
+            status: 'enabled',
+            generation: 3,
+            hasBackend: true,
+            hasFrontend: true,
+            styles: [],
+            hostState: 'running',
+            installedAt: 1,
+            updatedAt: 1,
+          },
+          {
+            id: 'fy1.platform-twitch',
+            name: 'Twitch 平台插件',
+            version: '1.0.0',
+            source: 'installed',
+            origin: 'bundled',
+            sourcePath: '/plugins/twitch',
+            enabled: true,
+            status: 'enabled',
+            generation: 1,
+            hasBackend: true,
+            hasFrontend: false,
+            styles: [],
+            hostState: 'idle',
+            installedAt: 2,
+            updatedAt: 2,
+          },
+        ],
+      })
+    })
+
+    render(
+      <SessionProvider session={session}>
+        <PluginSettingsSection />
+      </SessionProvider>,
+    )
+
+    const hostSection = screen.getByRole('region', { name: '插件宿主与导入' })
+    expect(screen.queryByRole('button', { name: '加载本地开发目录' })).toBeNull()
+
+    const douyuCard = screen.getByText('斗鱼平台插件').closest('li')!
+    const twitchCard = screen.getByText('Twitch 平台插件').closest('li')!
+    expect(douyuCard).toHaveAttribute('data-generation', '3')
+    expect(douyuCard).not.toHaveTextContent('#3')
+    expect(twitchCard).toHaveAttribute('data-generation', '1')
+    expect(twitchCard).not.toHaveTextContent('#1')
+
+    // Click Douyu logs (slow request in flight), then immediately switch to Twitch logs (fast response).
+    fireEvent.click(within(douyuCard).getByRole('button', { name: '日志' }))
+    expect(within(douyuCard).getByRole('region', { name: '插件运行日志' })).toBeInTheDocument()
+
+    fireEvent.click(within(twitchCard).getByRole('button', { name: '日志' }))
+    expect(within(douyuCard).queryByRole('region', { name: '插件运行日志' })).toBeNull()
+    expect(within(hostSection).queryByRole('region', { name: '插件运行日志' })).toBeNull()
+    const twitchLogs = await within(twitchCard).findByRole('region', { name: '插件运行日志' })
+    await waitFor(() => {
+      expect(twitchLogs).toHaveTextContent('Twitch 日志已加载')
+    })
+
+    // Resolve stale slow Douyu log response AFTER switching to Twitch -> must be ignored!
+    await act(async () => {
+      resolveSlowDouyu?.({
+        ok: true,
+        value: [{
+          timestamp: Date.UTC(2026, 11, 21, 4, 59, 0),
+          pluginId: 'fy1.platform-douyu',
+          level: 'warn',
+          message: '过期斗鱼日志不应覆盖',
+        }],
+      })
+      await Promise.resolve()
+    })
+    expect(twitchLogs).toHaveTextContent('Twitch 日志已加载')
+    expect(twitchLogs).not.toHaveTextContent('过期斗鱼日志不应覆盖')
+
+    // Switching to host logs moves log panel directly beneath toolbar and closes card inline logs.
+    fireEvent.click(within(hostSection).getByRole('button', { name: '查看宿主日志' }))
+    expect(within(twitchCard).queryByRole('region', { name: '插件运行日志' })).toBeNull()
+    const hostLogs = await within(hostSection).findByRole('region', { name: '插件运行日志' })
+    await waitFor(() => {
+      expect(hostLogs).toHaveTextContent('宿主总日志已加载')
+    })
   })
 
   it('renders declared platform badges, capability chips, and per-plugin faulted host status on plugin cards', () => {

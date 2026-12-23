@@ -213,10 +213,10 @@ const STATIC_ENTRIES: readonly SettingsSearchEntry[] = [
   // 插件
   {
     id: 'plugins:manage',
-    title: '插件管理（导入插件包 / 开发目录 / 安全模式 / 日志）',
+    title: '插件管理（导入插件包 / 安全模式 / 日志）',
     path: '插件 › 插件管理',
-    description: '导入 .fy 插件包、加载本地开发目录、启用停用、热重载与查看宿主日志',
-    keywords: ['插件', '插件管理', '导入', '安装', '开发目录', '热重载', '安全模式', '日志', 'fy', '.fy', 'plugin'],
+    description: '导入 .fy 插件包、搜索已安装插件、启用停用、热重载与查看宿主日志',
+    keywords: ['插件', '插件管理', '导入', '安装', '搜索插件', '热重载', '安全模式', '日志', 'fy', '.fy', 'plugin'],
     target: { section: 'plugins', pluginId: '__manage__' },
   },
 

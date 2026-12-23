@@ -253,14 +253,19 @@ export async function installPilotPluginInUi(
   mode: 'package' | 'dev' = 'package',
 ): Promise<Locator> {
   const { dir, archive } = builtPilotPluginPaths()
-  const chosenPath = mode === 'package' ? archive : dir
-  await application.evaluate(({ dialog }, targetPath) => {
-    dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [targetPath] })
-  }, chosenPath)
   const settings = await openSettingsSection(page, '插件')
   await settings.getByRole('tablist', { name: '插件' }).getByRole('tab', { name: '插件管理', exact: true }).click()
-  const buttonName = mode === 'package' ? '导入插件包 (.fy)' : '加载本地开发目录'
-  await settings.getByRole('button', { name: buttonName, exact: true }).click()
+  if (mode === 'package') {
+    await application.evaluate(({ dialog }, targetPath) => {
+      dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [targetPath] })
+    }, archive)
+    await settings.getByRole('button', { name: '导入插件包 (.fy)', exact: true }).click()
+  } else {
+    // Dev directory button is intentionally hidden from end-user UI; mount dev fixture via retained IPC.
+    await expect(settings.getByRole('button', { name: '加载本地开发目录', exact: true })).toHaveCount(0)
+    const result = await invoke(page, 'loadDevPluginDirectory', { dirPath: dir })
+    expect(result.ok).toBe(true)
+  }
   const douyuExCard = settings.locator('.plugin-card').filter({ hasText: 'DouyuEx' })
   await expect(douyuExCard).toHaveCount(1, { timeout: 15_000 })
   await expect(douyuExCard).toHaveAttribute('data-host-state', 'running', { timeout: 15_000 })
