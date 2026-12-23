@@ -42,6 +42,8 @@ export interface PluginSocketBridgeDeps {
   network?: (platform: PlatformKind | null) => NetworkContext
   resolve?: Resolver
   offlineSocketHandler?: PluginOfflineSocketHandler
+  /** Strict offline E2E fail-closed guard: unmatched sockets reject immediately without opening real connections. */
+  offlineFailClosed?: boolean
 }
 
 interface ManagedSocket {
@@ -134,6 +136,9 @@ export class PluginSocketBridge {
     let socket: NetworkWebSocketLike | null = null
     if (this.offlineHandler) {
       socket = await this.offlineHandler({ ...input, headers }, { pluginId, generation, allowedHosts })
+    }
+    if (!socket && this.deps.offlineFailClosed) {
+      throw new Error(`默认离线测试禁止插件 WebSocket 连接: ${parsedUrl.origin}${parsedUrl.pathname}`)
     }
     if (!socket) {
       const platform = (input.platform ?? 'direct') as PlatformKind

@@ -70,6 +70,7 @@ export interface FollowingServiceOptions {
   now?: () => number
   /** Offline E2E seam (strictly non-packaged offline mode only). */
   offlineFixture?: {
+    isActive?(): boolean
     listSources(): FollowingSourceSummary[]
     read(request: FollowingReadRequest): Promise<FollowingListResult>
   }
@@ -171,7 +172,7 @@ export class FollowingService {
 
   async listSources(): Promise<FollowingSourceSummary[]> {
     if (this.disposed) throw new FeatureApiError('service-closed')
-    if (this.options.offlineFixture) {
+    if (this.options.offlineFixture && (this.options.offlineFixture.isActive?.() ?? true)) {
       return structuredClone(this.options.offlineFixture.listSources())
     }
     const platformHost = this.options.platformHost
@@ -274,7 +275,7 @@ export class FollowingService {
       throw new FeatureApiError('invalid-arguments')
     }
 
-    if (this.options.offlineFixture) {
+    if (this.options.offlineFixture && (this.options.offlineFixture.isActive?.() ?? true)) {
       if (!isFollowingPlatform(rawPlatform)) {
         throw new FeatureApiError('invalid-arguments')
       }

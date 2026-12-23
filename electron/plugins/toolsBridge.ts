@@ -38,6 +38,8 @@ export interface PluginToolsBridgeDeps {
   network?: (platform: PlatformKind | null) => NetworkContext
   authBridge?: PluginAuthBridge
   offlineYtDlpHandler?: PluginOfflineYtDlpHandler
+  /** Strict offline E2E fail-closed guard: unmatched yt-dlp invocations reject immediately without spawning external tools. */
+  offlineFailClosed?: boolean
   now?: () => number
 }
 
@@ -112,6 +114,9 @@ export class PluginToolsBridge {
         }
       }
       if (info === undefined) {
+        if (this.deps.offlineFailClosed) {
+          throw new Error(`默认离线测试禁止插件调用外部 yt-dlp: ${input.url}`)
+        }
         if (!this.deps.runYtDlp) {
           throw new Error('yt-dlp 工具服务不可用')
         }

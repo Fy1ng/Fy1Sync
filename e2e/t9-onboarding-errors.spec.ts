@@ -21,7 +21,14 @@ test('添加直播间显示简洁的赛程入口, 基础错误隐藏原始错误
   // A3: Bilibili explicit login-required (-101) shows login button without raw error toggle
   await electronApp.evaluate(() => {
     if (process.env.STREAM_SYNC_OFFLINE_E2E !== '1') throw new Error('Offline E2E required')
-    const state = globalThis as typeof globalThis & { __origFetch?: typeof fetch }
+    const state = globalThis as typeof globalThis & {
+      __origFetch?: typeof fetch
+      __streamSyncerTest?: {
+        setPlatformTransportFixture(fixture: {
+          net?: (input: { url: string }) => Promise<{ status: number; ok: boolean; url: string; headers: Record<string, string>; bodyText: string; dispatched: boolean } | null>
+        } | null): void
+      }
+    }
     state.__origFetch ??= globalThis.fetch
     globalThis.fetch = async (input, init) => {
       const url = new URL(input instanceof Request ? input.url : String(input))
@@ -30,6 +37,22 @@ test('添加直播间显示简洁的赛程入口, 基础错误隐藏原始错误
       }
       return state.__origFetch!(input, init)
     }
+    state.__streamSyncerTest?.setPlatformTransportFixture({
+      net: async input => {
+        const url = new URL(input.url)
+        if (url.hostname === 'api.live.bilibili.com') {
+          return {
+            status: 200,
+            ok: true,
+            url: input.url,
+            headers: { 'content-type': 'application/json' },
+            bodyText: JSON.stringify({ code: -101, message: '账号未登录' }),
+            dispatched: true,
+          }
+        }
+        return null
+      },
+    })
   })
 
   await field.fill('https://live.bilibili.com/21452505')
@@ -39,7 +62,14 @@ test('添加直播间显示简洁的赛程入口, 基础错误隐藏原始错误
 
   // B3/B4: technical network failure aligns quick-fix buttons and raw-error toggle on one horizontal row
   await electronApp.evaluate(() => {
-    const state = globalThis as typeof globalThis & { __origFetch?: typeof fetch }
+    const state = globalThis as typeof globalThis & {
+      __origFetch?: typeof fetch
+      __streamSyncerTest?: {
+        setPlatformTransportFixture(fixture: {
+          net?: (input: { url: string }) => Promise<{ status: number; ok: boolean; url: string; headers: Record<string, string>; bodyText: string; dispatched: boolean } | null>
+        } | null): void
+      }
+    }
     globalThis.fetch = async (input, init) => {
       const url = new URL(input instanceof Request ? input.url : String(input))
       if (url.hostname === 'api.live.bilibili.com') {
@@ -48,6 +78,15 @@ test('添加直播间显示简洁的赛程入口, 基础错误隐藏原始错误
       }
       return state.__origFetch!(input, init)
     }
+    state.__streamSyncerTest?.setPlatformTransportFixture({
+      net: async input => {
+        const url = new URL(input.url)
+        if (url.hostname === 'api.live.bilibili.com') {
+          throw Object.assign(new Error('connect ECONNREFUSED'), { code: 'ECONNREFUSED' })
+        }
+        return null
+      },
+    })
   })
 
   await field.fill('https://live.bilibili.com/21452505')
@@ -92,7 +131,14 @@ test('添加直播间显示简洁的赛程入口, 基础错误隐藏原始错误
 
   // B6: upstream 503 failure shows 重试 and 查看原始错误 on one horizontal row
   await electronApp.evaluate(() => {
-    const state = globalThis as typeof globalThis & { __origFetch?: typeof fetch }
+    const state = globalThis as typeof globalThis & {
+      __origFetch?: typeof fetch
+      __streamSyncerTest?: {
+        setPlatformTransportFixture(fixture: {
+          net?: (input: { url: string }) => Promise<{ status: number; ok: boolean; url: string; headers: Record<string, string>; bodyText: string; dispatched: boolean } | null>
+        } | null): void
+      }
+    }
     globalThis.fetch = async (input, init) => {
       const url = new URL(input instanceof Request ? input.url : String(input))
       if (url.hostname === 'gql.twitch.tv') {
@@ -100,6 +146,22 @@ test('添加直播间显示简洁的赛程入口, 基础错误隐藏原始错误
       }
       return state.__origFetch!(input, init)
     }
+    state.__streamSyncerTest?.setPlatformTransportFixture({
+      net: async input => {
+        const url = new URL(input.url)
+        if (url.hostname === 'gql.twitch.tv') {
+          return {
+            status: 503,
+            ok: false,
+            url: input.url,
+            headers: { 'content-type': 'text/plain' },
+            bodyText: 'Service Unavailable',
+            dispatched: true,
+          }
+        }
+        return null
+      },
+    })
   })
 
   await field.fill('https://www.twitch.tv/pgl')

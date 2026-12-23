@@ -51,7 +51,7 @@ import { browserCookieReader } from './browserCookieReader'
 import { browserIdentityVerifier } from './browserImportIdentity'
 import { installBrowserImportIpc } from './browserImportIpc'
 import { BrowserImportFixtures } from './browserImportFixtures'
-import { dnsResolver, safeFetch } from '../server/safeFetch'
+import { safeFetch } from '../server/safeFetch'
 import type { EmbeddedLoginPlatform } from './embeddedLoginContracts'
 import { Acquisition } from './acquisition'
 import { cleanupStaleYtDlpConfigs, YtDlpRunner, type YtDlpDiagnostic } from './ytdlp'
@@ -94,6 +94,8 @@ import { PluginAuthBridge, type PluginAuthOfflineHandler } from './plugins/authB
 import { PluginNetworkBridge, type PluginOfflineNetHandler, type PluginOfflineStreamHandler } from './plugins/networkBridge'
 import { PluginSocketBridge, type PluginOfflineSocketHandler } from './plugins/socketBridge'
 import { PluginToolsBridge, type PluginOfflineYtDlpHandler } from './plugins/toolsBridge'
+import { OFFLINE_LAYER_PRIORITY, PluginOfflineFixtureRouter } from './plugins/offlineFixtureRouter'
+import { createSavedRoomOfflineNetHandler } from './plugins/savedRoomOfflineAdapter'
 import { PlatformHostRouter } from './plugins/platformHost'
 import { PluginManager, PluginManagerError, resolveBundledPluginsDir, type PluginInstallTargetExpectation } from './plugins/pluginManager'
 import { createPluginHandlers } from './plugins/pluginHandlers'
@@ -529,18 +531,21 @@ async function start(): Promise<void> {
   preferences.attach(network)
   installNetworkPolicy(network)
   const media = new MediaRegistry({ config: proxy })
-  let offlinePlatformMediaFixture: ((url: string, init?: RequestInit) => Promise<Response | null>) | undefined
+  const offlineFixtureRouter = !app.isPackaged && process.env.STREAM_SYNC_OFFLINE_E2E === '1'
+    ? new PluginOfflineFixtureRouter()
+    : null
   const gateway = new MediaGateway(
     proxy,
-    !app.isPackaged && process.env.STREAM_SYNC_OFFLINE_E2E === '1'
+    offlineFixtureRouter
       ? {
-          resolve: async hostname => (offlinePlatformMediaFixture ? ['93.184.216.34'] : dnsResolver(hostname)),
+          resolve: async hostname => {
+            if (offlineFixtureRouter.hasMediaHandler()) return ['93.184.216.34']
+            throw new Error(`默认离线测试禁止真实媒体域名解析: ${hostname}`)
+          },
           fetchImpl: async (input, init) => {
             const url = input instanceof Request ? input.url : String(input)
-            if (offlinePlatformMediaFixture) {
-              const intercepted = await offlinePlatformMediaFixture(url, init)
-              if (intercepted) return intercepted
-            }
+            const intercepted = await offlineFixtureRouter.mediaHandler(url, init)
+            if (intercepted) return intercepted
             return globalThis.fetch(input, init)
           },
         }
@@ -839,9 +844,14 @@ async function start(): Promise<void> {
   const douyinMessages = new DouyinMessageSender({ proxy, cookieHeader:url => douyinSendFixture?.enabled && !douyinSendFixture.usesStoredLogin ? douyinSendFixture.header(url) : logins.cookieHeader('douyin',url),
     userAgent:douyinBrowserUserAgent(app.userAgentFallback),
     isLoginBusy:() => logins.loginInProgress('douyin'),
-    signingMaterial:(header,signal,accountUid) => logins.douyinSigningMaterial(header,signal,accountUid),
+    signingMaterial:async (header,signal,accountUid) => {
+      if (douyinSendFixture?.enabled && !douyinSendFixture.usesStoredLogin) {
+        return douyinSendFixture.signingMaterial()
+      }
+      return logins.douyinSigningMaterial(header,signal,accountUid)
+    },
     network:() => network.context('douyin'),
-    ...(douyinSendFixture ? { syntheticProtocol:true,fetchImpl:douyinSendFixture.request, resolve:async () => ['93.184.216.34'] } : {}),
+    ...(douyinSendFixture ? { fetchImpl:douyinSendFixture.request, resolve:async () => ['93.184.216.34'] } : {}),
   })
   const bilibiliMessages = new BilibiliMessageSender({
     proxy,
@@ -986,11 +996,11 @@ async function start(): Promise<void> {
   let platformRooms: ReturnType<typeof registerPlatformRoomFeatures> | undefined
   let pluginManager: PluginManager | undefined
   let pluginToolsBridge: PluginToolsBridge | undefined
-  let pluginTransportFixtureInstalled = false
   const pluginAuthBridge = new PluginAuthBridge({
     logins,
     douyuAccounts,
     emitHostEvent: (topic, data) => pluginManager?.emitHostEvent(topic, data),
+    ...(offlineFixtureRouter ? { offlineAuthHandler: offlineFixtureRouter.authHandler } : {}),
   })
   pluginAuthBridgeRef = pluginAuthBridge
   const notifyPluginAuthChanged = (platform: string, detail?: Record<string, unknown>) => {
@@ -1133,17 +1143,91 @@ async function start(): Promise<void> {
     runYtDlp: (url, adaptive, context, options) => ytdlp.resolve(url, adaptive, context, undefined, options),
     network: platform => network.mediaContext(platform),
     authBridge: pluginAuthBridge,
+    ...(offlineFixtureRouter ? { offlineYtDlpHandler: offlineFixtureRouter.ytdlpHandler } : {}),
+    offlineFailClosed: offlineE2e,
   })
   const pluginNetworkBridge = new PluginNetworkBridge({
     proxy,
     authBridge: pluginAuthBridge,
     network: platform => network.context(platform),
     mediaNetwork: platform => network.mediaContext(platform),
+    ...(offlineFixtureRouter ? {
+      offlineNetHandler: offlineFixtureRouter.netHandler,
+      offlineStreamHandler: offlineFixtureRouter.streamHandler,
+    } : {}),
+    offlineFailClosed: offlineE2e,
   })
   const pluginSocketBridge = new PluginSocketBridge({
     authBridge: pluginAuthBridge,
     network: platform => network.context(platform),
+    ...(offlineFixtureRouter ? { offlineSocketHandler: offlineFixtureRouter.socketHandler } : {}),
+    offlineFailClosed: offlineE2e,
   })
+  if (offlineFixtureRouter) {
+    if (huyaSendFixture) {
+      offlineFixtureRouter.registerLayer('huya', {
+        net: (input, signal) => huyaSendFixture.pluginNetRequest(input, signal),
+        stream: async (input, signal) => {
+          const chunks = huyaSendFixture.openPluginSliceStream(input.url, signal)
+          if (!chunks) return null
+          return {
+            status: 200,
+            ok: true,
+            url: input.url,
+            headers: { 'content-type': 'application/octet-stream' },
+            chunks,
+          }
+        },
+        socket: input => (new URL(input.url).hostname === 'cdnws.api.huya.com' ? huyaSendFixture.openPluginSocket() : null),
+        auth: {
+          getStatus: platform => (platform === 'huya' ? huyaSendFixture.pluginAuthStatus() : null),
+          getRevisionSync: platform => (platform === 'huya' ? huyaSendFixture.pluginAuthRevision() : null),
+          getCredentialRevisionSync: platform => (platform === 'huya' ? huyaSendFixture.pluginCredentialRevision() : null),
+          getCookieHeader: async (platform, url) => (platform === 'huya' ? huyaSendFixture.header(url) : undefined),
+          getPlatformCredentials: async (platform, scope) => (platform === 'huya' ? huyaSendFixture.pluginCredentialSnapshot(scope) : undefined),
+        },
+      }, OFFLINE_LAYER_PRIORITY.platformSend)
+    }
+    if (bilibiliSendFixture) {
+      offlineFixtureRouter.registerLayer('bilibili', {
+        net: (input, signal) => bilibiliSendFixture.pluginNetRequest(input, signal),
+        socket: input => (bilibiliSendFixture.enabled && new URL(input.url).hostname.endsWith('.chat.bilibili.com')
+          ? bilibiliSendFixture.socket()
+          : null),
+        auth: {
+          getStatus: platform => (platform === 'bilibili' ? bilibiliSendFixture.pluginAuthStatus() : null),
+          getRevisionSync: platform => (platform === 'bilibili' ? bilibiliSendFixture.pluginAuthRevision() : null),
+          getCookieHeader: async (platform, url) => (platform === 'bilibili' && bilibiliSendFixture.enabled
+            ? bilibiliSendFixture.header(url)
+            : undefined),
+        },
+      }, OFFLINE_LAYER_PRIORITY.platformSend)
+    }
+    if (douyinSendFixture) {
+      offlineFixtureRouter.registerLayer('douyin', {
+        net: (input, signal) => douyinSendFixture.pluginNetRequest(input, signal),
+        socket: input => (douyinSendFixture.enabled && new URL(input.url).hostname.endsWith('.douyin.com')
+          ? douyinSendFixture.socket()
+          : null),
+        auth: {
+          getStatus: platform => (platform === 'douyin' ? douyinSendFixture.pluginAuthStatus() : null),
+          getRevisionSync: platform => (platform === 'douyin' ? douyinSendFixture.pluginAuthRevision() : null),
+          getCookieHeader: async (platform, url) => (platform === 'douyin' && douyinSendFixture.enabled && !douyinSendFixture.usesStoredLogin
+            ? douyinSendFixture.header(url)
+            : undefined),
+          getPlatformCredentials: async (platform, scope) => {
+            if (platform !== 'douyin' || !douyinSendFixture.enabled || douyinSendFixture.usesStoredLogin) return undefined
+            const signing = douyinSendFixture.signingMaterial()
+            if (scope === 'signing') return signing
+            return signing ? { cookieHeader: await douyinSendFixture.header('https://live.douyin.com/'), signing } : null
+          },
+        },
+      }, OFFLINE_LAYER_PRIORITY.platformSend)
+    }
+    offlineFixtureRouter.registerLayer('saved-rooms', {
+      net: createSavedRoomOfflineNetHandler(savedRoomFixtures),
+    }, OFFLINE_LAYER_PRIORITY.savedRooms)
+  }
   const bundledPluginsDir = resolveBundledPluginsDir({
     env: process.env,
     isPackaged: app.isPackaged,
@@ -1239,12 +1323,12 @@ async function start(): Promise<void> {
         && effectiveDecoderPreferenceState(decoderPreferences.get(), startupDisabled).effectiveMode !== 'software'
     },
     ensureTools: async (platform) => {
-      if (offlineE2e && !(pluginTransportFixtureInstalled && platform && platformHost.isPluginOwned(platform))) {
+      if (offlineE2e && !(offlineFixtureRouter?.hasTransportLayer() && platform && platformHost.isPluginOwned(platform))) {
         throw new Error('默认离线测试禁止真实平台取流')
       }
       await locateTool('ffmpeg', toolSettings, process.env, toolContext)
       await locateTool('ffprobe', toolSettings, process.env, toolContext)
-      if (platform === 'youtube') await locateTool('yt-dlp', toolSettings, process.env, toolContext)
+      if (platform === 'youtube' && !offlineFixtureRouter?.hasTransportLayer()) await locateTool('yt-dlp', toolSettings, process.env, toolContext)
     },
   })
   // Offline E2E drives events through the real IPC subscriptions, without a live room.
@@ -1299,9 +1383,11 @@ async function start(): Promise<void> {
     create: options => new Notification(options),
     onActivate: showMainWindow,
   })
+  let followingFixturesInstalled = false
   const offlineFollowingSources: FollowingSourceSummary[] = []
   const offlineFollowingLists = new Map<FollowingPlatform, FollowingListResult>()
   const followingOfflineFixture = !app.isPackaged && offlineE2e ? {
+    isActive: () => followingFixturesInstalled,
     listSources: () => structuredClone(offlineFollowingSources),
     read: async (request: { platform: FollowingPlatform }) => {
       const fixture = offlineFollowingLists.get(request.platform)
@@ -1700,6 +1786,7 @@ async function start(): Promise<void> {
     platformHost,
     builtinPlatformsEnabled,
     emitHostEvent: (topic, data) => pluginManager?.emitHostEvent(topic, data),
+    offlineFailClosed: offlineE2e,
     ...(offlineE2e ? {
       offlineNetHandler: async (input, signal) => {
         if (signal.aborted) throw new DOMException('Fixture request cancelled', 'AbortError')
@@ -2143,7 +2230,7 @@ async function start(): Promise<void> {
       else if (url.pathname.startsWith('/plugins/')) response = pluginManager?.handleAssetRequest(request) ?? new Response(null, { status: 404 })
       else if (url.pathname.startsWith('/team-logo/')) response = teamLogoResponse(request, userDataDir, bundledLogoDir)
       else if (url.pathname.startsWith('/room-image/')) response = backend?.roomImages.response(request) ?? new Response(null, { status: 404 })
-      else if (url.pathname.startsWith('/search-image/')) response = (offlineE2e && !pluginTransportFixtureInstalled) ? new Response(null, { status: 404 }) : await (backend?.searchImages.response(request) ?? new Response(null, { status: 404 }))
+      else if (url.pathname.startsWith('/search-image/')) response = (offlineE2e && !offlineFixtureRouter?.hasTransportLayer()) ? new Response(null, { status: 404 }) : await (backend?.searchImages.response(request) ?? new Response(null, { status: 404 }))
       else if (url.pathname === '/bilibili-emote') response = offlineE2e ? new Response(null, { status: 404 }) : await bilibiliEmoteResponse(request)
       else if (url.pathname === '/gift-icon') response = await giftIcons.response(request)
       else if (['/pip', '/pip/', '/start', '/start/', '/player', '/player/', SECONDARY_POPOUT_PATH, `${SECONDARY_POPOUT_PATH}/`, CHAT_POPOUT_PATH, `${CHAT_POPOUT_PATH}/`].includes(url.pathname)
@@ -2685,7 +2772,7 @@ async function start(): Promise<void> {
     } } : {}),
     setDouyinSendFixture(scenario: DouyinSendFixtureScenario = 'accepted') {
       if (!douyinSendFixture) throw new Error('Douyin send fixture is offline-only')
-      douyinMessages.invalidate(); douyinSendFixture.enable(scenario)
+      douyinMessages.invalidate(); douyinSendFixture.enable(scenario); notifyPluginAuthChanged('douyin')
     },
     getDouyinSendFixture() {
       if (!douyinSendFixture) throw new Error('Douyin send fixture is offline-only')
@@ -2693,7 +2780,7 @@ async function start(): Promise<void> {
     },
     setBilibiliSendFixture(scenario: BilibiliSendFixtureScenario = 'accepted') {
       if (!bilibiliSendFixture) throw new Error('Bilibili send fixture is offline-only')
-      bilibiliMessages.invalidate(); bilibiliSendFixture.enable(scenario)
+      bilibiliMessages.invalidate(); bilibiliSendFixture.enable(scenario); notifyPluginAuthChanged('bilibili')
     },
     getBilibiliSendFixture() {
       if (!bilibiliSendFixture) throw new Error('Bilibili send fixture is offline-only')
@@ -2723,6 +2810,7 @@ async function start(): Promise<void> {
     },
     setFollowingFixtures(sources: FollowingSourceSummary[], lists: Partial<Record<FollowingPlatform, FollowingListResult>>) {
       if (!offlineE2e || app.isPackaged || !Array.isArray(sources)) throw new Error('Following fixture is offline-only')
+      followingFixturesInstalled = true
       offlineFollowingSources.splice(0, offlineFollowingSources.length, ...structuredClone(sources))
       offlineFollowingLists.clear()
       for (const [platform, list] of Object.entries(lists)) {
@@ -2738,7 +2826,7 @@ async function start(): Promise<void> {
       if (!douyinEmbeddedLoginFixtures || !douyinHttpLoginFixtures) throw new Error('Douyin login fixture is offline-only')
       douyinEmbeddedLoginFixtures.enable(scenario)
       douyinHttpLoginFixtures.enable(scenario)
-      if (douyinSendFixture && !douyinSendFixture.enabled) douyinSendFixture.enable('saved-login')
+      if (douyinSendFixture && !douyinSendFixture.enabled) { douyinSendFixture.enable('saved-login'); notifyPluginAuthChanged('douyin') }
     }, async completeDouyinEmbeddedLoginFixture(authenticated = true) {
       if (!douyinHttpLoginFixtures || embeddedLogin.state()?.platform !== 'douyin') throw new Error('No active Douyin login fixture')
       await douyinHttpLoginFixtures.complete(authenticated)
@@ -2799,10 +2887,34 @@ async function start(): Promise<void> {
       douyuSendFixtureOutcome = outcome
     }, setDouyuRoomFixture(mapping: Record<string, string | null>) {
       if (!offlineE2e || Object.keys(mapping).length > 128 || Object.entries(mapping).some(([key, value]) => !/^[1-9][0-9]{0,11}$/.test(key) || (value !== null && !/^[1-9][0-9]{0,11}$/.test(value)))) throw new Error('Invalid room fixture')
+      const cloned = { ...mapping }
       roomFixture = room => {
-        if (!Object.hasOwn(mapping, room)) throw new Error('Missing identity fixture')
-        return '<script id="vike_pageContext" type="application/json">' + JSON.stringify({ pageProps: { room: { roomInfo: { roomInfo: mapping[room] ? { rid: Number(mapping[room]) } : {} } } } }) + '</script>'
+        if (!Object.hasOwn(cloned, room)) throw new Error('Missing identity fixture')
+        return '<script id="vike_pageContext" type="application/json">' + JSON.stringify({ pageProps: { room: { roomInfo: { roomInfo: cloned[room] ? { rid: Number(cloned[room]) } : {} } } } }) + '</script>'
       }
+      offlineFixtureRouter?.registerLayer('douyu', {
+        net: async (input, signal) => {
+          if (signal.aborted) throw new DOMException('Aborted', 'AbortError')
+          const parsed = new URL(input.url)
+          const match = parsed.origin === 'https://m.douyu.com' ? /^\/([1-9][0-9]{0,11})$/.exec(parsed.pathname) : null
+          if (!match) return null
+          const room = match[1]!
+          if (!Object.hasOwn(cloned, room)) return null
+          return {
+            status: 200,
+            ok: true,
+            url: input.url,
+            headers: { 'content-type': 'text/html; charset=utf-8' },
+            bodyText: roomFixture!(room),
+            dispatched: true,
+          }
+        },
+        socket: input => {
+          const parsed = new URL(input.url)
+          if (parsed.hostname !== 'danmuproxy.douyu.com' && parsed.hostname !== 'wsproxy.douyu.com') return null
+          return { binaryType: 'arraybuffer', send() {}, close() {}, addEventListener() {} }
+        },
+      }, OFFLINE_LAYER_PRIORITY.douyu)
     }, setToolUpdateFixture(bytes: Uint8Array, outcome: 'success' | 'hash-mismatch' | 'network-error') {
       const content = Buffer.from(bytes)
       if (!content.length || content.length > 64 * 1048576 || !['success', 'hash-mismatch', 'network-error'].includes(outcome)) throw new Error('Invalid update fixture')
@@ -2871,13 +2983,20 @@ async function start(): Promise<void> {
         auth?: PluginAuthOfflineHandler
         media?: (url: string, init?: RequestInit) => Promise<Response | null>
       } | null) {
-        pluginTransportFixtureInstalled = Boolean(fixture)
-        offlinePlatformMediaFixture = fixture?.media
-        pluginNetworkBridge.setOfflineHandlers({ net: fixture?.net, stream: fixture?.stream })
-        pluginSocketBridge.setOfflineHandler(fixture?.socket)
-        pluginToolsBridge?.setOfflineHandler(fixture?.ytdlp)
-        pluginAuthBridge.setOfflineHandler(fixture?.auth)
+        if (offlineFixtureRouter) {
+          if (fixture) {
+            offlineFixtureRouter.registerLayer('transport', fixture, OFFLINE_LAYER_PRIORITY.transport)
+          } else {
+            offlineFixtureRouter.unregisterLayer('transport')
+          }
+        } else {
+          pluginNetworkBridge.setOfflineHandlers({ net: fixture?.net, stream: fixture?.stream })
+          pluginSocketBridge.setOfflineHandler(fixture?.socket)
+          pluginToolsBridge?.setOfflineHandler(fixture?.ytdlp)
+          pluginAuthBridge.setOfflineHandler(fixture?.auth)
+        }
       },
+      getActivePluginWorkerIds: () => pluginManager?.getActiveWorkerIds() ?? [],
       getPlatformInvocationStats: () => platformHost.getInvocationStats(),
       resetPlatformInvocationStats: () => platformHost.resetInvocationStats(),
       getPlatformCatalog: () => platformHost.getPlatformCatalog(),
@@ -2946,7 +3065,7 @@ async function start(): Promise<void> {
     service.dispose()
     acquisition.dispose()
     await Promise.all([media.dispose(), gateway.dispose(), ytdlp.dispose(), buffer.dispose(), logins.dispose(), douyuAccounts?.dispose()])
-    offlinePlatformMediaFixture = undefined
+    offlineFixtureRouter?.clear()
     media.clear()
     protocol.unhandle('app')
     delete (globalThis as { __streamSyncerTest?: unknown }).__streamSyncerTest

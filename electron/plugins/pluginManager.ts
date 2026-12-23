@@ -1421,6 +1421,15 @@ export class PluginManager {
     return all.sort((a, b) => a.timestamp - b.timestamp).slice(-MAX_LOGS_PER_PLUGIN)
   }
 
+  /** Read-only diagnostic list of currently live plugin worker IDs (for verifying lazy boot). */
+  getActiveWorkerIds(): string[] {
+    const active: string[] = []
+    for (const [id, instance] of this.workers.entries()) {
+      if (!instance.exited) active.push(id)
+    }
+    return active.sort()
+  }
+
   /** Broadcasts a host event to every currently running plugin worker. */
   emitHostEvent(topic: string, data: unknown): void {
     if (this.disposed) return

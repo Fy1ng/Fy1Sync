@@ -1088,7 +1088,7 @@ describe('Huya sendRoomParser & HuyaMessageSender', () => {
           },
           async getCookieHeader() { return credSnapshot.checkLoginHeader },
           async getPlatformCredentials(_p, scope) {
-            expect(scope).toBe('send')
+            expect(scope === 'send' || scope === 'check').toBe(true)
             return credSnapshot as never
           },
         },

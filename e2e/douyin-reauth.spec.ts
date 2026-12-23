@@ -16,7 +16,7 @@ test('失效抖音票据重新登录使用干净会话, 输入不被后台轮询
   await openPlayer(page)
   await connectDanmaku(page,'douyin:100')
   const composer=page.getByRole('form',{name:'抖音弹幕发送'}),input=composer.getByRole('textbox',{name:'抖音弹幕内容'})
-  await expect(composer).toContainText('暂时无法确认登录，请刷新账号状态')
+  await expect(composer).toContainText('请重新登录抖音后再发送')
   await expect(input).toBeDisabled()
   await composer.getByRole('button',{name:'重新登录抖音',exact:true}).click()
   const settings=page.getByRole('dialog',{name:'设置',exact:true})

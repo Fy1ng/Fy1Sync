@@ -98,12 +98,10 @@ export class PluginAuthBridge {
     if (platform !== 'douyu' && !isLoginPlatform(platform)) {
       this.extraRevisions.set(platform, (this.extraRevisions.get(platform) ?? 0) + 1)
     }
+    this.offlineSyncCache.delete(platform)
     const sync = this.getRevisionSync(platform)
     const revision = typeof detail?.revision === 'string' ? detail.revision : sync.revision
     const busy = typeof detail?.busy === 'boolean' ? detail.busy : sync.busy
-    if (this.offlineHandler) {
-      this.offlineSyncCache.set(platform, { revision, busy })
-    }
     this.deps.emitHostEvent?.('auth:changed', {
       ...(detail ?? {}),
       platform,
@@ -275,7 +273,11 @@ export class PluginAuthBridge {
       }
     }
     if (platform === 'huya' && this.deps.logins) {
-      return this.deps.logins.readHuyaSendCredentials()
+      const snap = await this.deps.logins.readHuyaSendCredentials()
+      if (scope === 'check') {
+        return { ...snap, sendHeader: '', hasSendAuth: false, scopeTrusted: false }
+      }
+      return snap
     }
     if (platform === 'douyin' && this.deps.logins) {
       const header = await this.deps.logins.cookieHeader('douyin', 'https://live.douyin.com/')
