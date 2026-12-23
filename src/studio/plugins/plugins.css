@@ -1,3 +1,7 @@
+.studio .settings-page.plugin-settings {
+  padding-top: 14px;
+}
+
 .plugin-settings {
   display: flex;
   flex-direction: column;
@@ -13,6 +17,10 @@
   border-radius: var(--r-sm);
   border: 1px solid var(--line);
   background: var(--panel-2);
+}
+
+.plugin-banner p {
+  margin: 0;
 }
 
 .plugin-banner.is-warn {

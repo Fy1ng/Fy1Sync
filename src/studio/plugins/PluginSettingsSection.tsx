@@ -456,7 +456,7 @@ function PluginManagerPane({
 
       <div className="plugin-banner is-notice">
         <p className="muted">
-          开放插件模式：插件运行在独立 Node 子进程与原生前端扩展槽中，具备完整代码运行与网络访问能力，请仅安装来自可信来源的插件。
+          开放插件模式：插件可以为播放器添加新功能并联网工作，权限较高，请仅安装来自官方或可信作者的插件。
         </p>
       </div>
 
