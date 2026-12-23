@@ -373,6 +373,21 @@ function PluginManagerPane({
     setNotice(`已移除插件「${plugin.name}」${plugin.source === 'dev' ? '（开发源码目录未删除）' : ''}`)
   })
 
+  const handleRestoreBundled = (pluginId?: string, pluginName?: string) => void runAction(
+    pluginId ? `restore:${pluginId}` : 'restore:all',
+    async () => {
+      const res = await apiClient.feature('restoreBundledPlugins', pluginId ? { id: pluginId } : undefined)
+      if (!res.ok) { setError(res); return }
+      setNotice(pluginName ? `已恢复预装插件「${pluginName}」` : '已恢复全部预装插件')
+    },
+  )
+
+  const installedPluginIds = useMemo(() => new Set(runtime.plugins.map(p => p.id)), [runtime.plugins])
+  const restorableBundled = useMemo(
+    () => (runtime.bundledPlugins ?? []).filter(item => item.dismissed || !installedPluginIds.has(item.id)),
+    [runtime.bundledPlugins, installedPluginIds],
+  )
+
   return (
     <div className="settings-page plugin-settings">
       {runtime.safeMode && (
@@ -384,6 +399,15 @@ function PluginManagerPane({
           <button type="button" className="btn-solid small" disabled={!!busyAction} onClick={handleExitSafeMode}>
             退出安全模式并重启
           </button>
+        </div>
+      )}
+
+      {runtime.registryRecovered && (
+        <div className="plugin-banner is-warn" role="status">
+          <div>
+            <strong>插件注册表已从异常备份恢复</strong>
+            <p className="muted">为避免静默覆盖旧配置，本次启动未自动重新安装官方预装插件。可在下方按需手动恢复。</p>
+          </div>
         </div>
       )}
 
@@ -444,9 +468,18 @@ function PluginManagerPane({
                     <div className="plugin-card-title">
                       <strong>{plugin.name}</strong>
                       <span className="num muted">v{plugin.version}</span>
-                      <span className="plugin-source-tag">
-                        {plugin.source === 'dev' ? '开发目录' : '插件包'}
-                      </span>
+                      {plugin.source === 'dev' ? (
+                        <span className="plugin-source-tag">开发目录</span>
+                      ) : plugin.origin === 'bundled' ? (
+                        <span className="plugin-source-tag is-bundled">官方预装</span>
+                      ) : (
+                        <>
+                          <span className="plugin-source-tag">插件包</span>
+                          {plugin.origin === 'user' && plugin.bundledAvailable && (
+                            <span className="plugin-source-tag is-hotfix">热修复覆盖</span>
+                          )}
+                        </>
+                      )}
                       {plugin.license && (
                         <span className="plugin-source-tag">{plugin.license}</span>
                       )}
@@ -570,6 +603,44 @@ function PluginManagerPane({
           </ul>
         )}
       </section>
+
+      {restorableBundled.length > 0 && (
+        <section className="group plugin-bundled-restore" aria-label="可恢复的预装插件">
+          <div className="plugin-bundled-restore-head">
+            <div>
+              <h3>可恢复的预装插件 ({restorableBundled.length})</h3>
+              <p className="muted">已移除或未启用的官方预装插件不会在重启时自动重新安装，你可以随时一键恢复。</p>
+            </div>
+            <button
+              type="button"
+              className="btn-quiet small"
+              disabled={!!busyAction}
+              onClick={() => handleRestoreBundled()}
+            >
+              恢复全部预装插件
+            </button>
+          </div>
+          <ul className="plugin-bundled-restore-list">
+            {restorableBundled.map((item) => (
+              <li key={item.id} className="plugin-bundled-restore-row">
+                <div className="plugin-bundled-restore-info">
+                  <strong>{item.name}</strong>
+                  <span className="num muted">v{item.version}</span>
+                  <span className="num muted">{item.id}</span>
+                </div>
+                <button
+                  type="button"
+                  className="btn-quiet small"
+                  disabled={!!busyAction}
+                  onClick={() => handleRestoreBundled(item.id, item.name)}
+                >
+                  恢复
+                </button>
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
 
       {logsOpenId !== null && (
         <section className="group plugin-logs-box" aria-label="插件运行日志">

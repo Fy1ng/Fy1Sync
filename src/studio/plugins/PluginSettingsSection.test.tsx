@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { StreamSyncerBridge } from '../../../electron/contracts'
 import type { PluginLogEntry } from '../../../packages/plugin-sdk'
@@ -199,5 +199,117 @@ describe('PluginSettingsSection logs', () => {
     expect(biliBadge).toHaveClass('is-failed')
     expect(screen.getByText('进程异常（已暂停）')).toBeInTheDocument()
     expect(screen.getByRole('alert')).toHaveTextContent('插件进程连续异常已暂停（累计 3 次）')
+  })
+
+  it('renders 官方预装 and 热修复覆盖 badges, recovery notice, and invokes restoreBundledPlugins for single and batch restore', async () => {
+    const invoke = vi.fn(async (method: string, args?: unknown) => {
+      if (method === 'restoreBundledPlugins') {
+        return {
+          ok: true,
+          value: {
+            safeMode: false,
+            hostState: 'running',
+            crashCount: 0,
+            plugins: [],
+            bundledPlugins: [],
+          },
+        }
+      }
+      if (method === 'getPluginLogs') return { ok: true, value: [] }
+      return { ok: true, value: args ?? {} }
+    })
+    vi.stubGlobal('streamSyncer', {
+      invoke: invoke as unknown as StreamSyncerBridge['invoke'],
+      subscribeDanmaku: () => () => {},
+      subscribeDouyuAccounts: () => () => {},
+      subscribeDouyuTasks: () => () => {},
+      subscribeFeatures: () => () => {},
+    } satisfies StreamSyncerBridge)
+
+    const session = new Session({ createSampler: () => null })
+    sessions.push(session)
+
+    act(() => {
+      pluginHost.applyRuntimeSnapshot({
+        safeMode: false,
+        hostState: 'running',
+        crashCount: 0,
+        registryRecovered: true,
+        plugins: [
+          {
+            id: 'fy1.platform-bilibili',
+            name: '哔哩哔哩平台插件',
+            version: '1.0.0',
+            source: 'installed',
+            origin: 'bundled',
+            bundledVersion: '1.0.0',
+            bundledAvailable: true,
+            sourcePath: '/plugins/installed/fy1.platform-bilibili/1.0.0-aaaaaaaa',
+            enabled: true,
+            status: 'enabled',
+            generation: 1,
+            hasBackend: true,
+            hasFrontend: false,
+            styles: [],
+            hostState: 'running',
+            installedAt: 1,
+            updatedAt: 1,
+          },
+          {
+            id: 'fy1.platform-douyin',
+            name: '抖音平台插件',
+            version: '1.0.2',
+            source: 'installed',
+            origin: 'user',
+            bundledVersion: '1.0.0',
+            bundledAvailable: true,
+            sourcePath: '/plugins/installed/fy1.platform-douyin/1.0.2-bbbbbbbb',
+            enabled: true,
+            status: 'enabled',
+            generation: 1,
+            hasBackend: true,
+            hasFrontend: false,
+            styles: [],
+            hostState: 'running',
+            installedAt: 2,
+            updatedAt: 2,
+          },
+        ],
+        bundledPlugins: [
+          { id: 'fy1.platform-bilibili', name: '哔哩哔哩平台插件', version: '1.0.0', dismissed: false },
+          { id: 'fy1.platform-douyin', name: '抖音平台插件', version: '1.0.0', dismissed: false },
+          { id: 'fy1.platform-huya', name: '虎牙平台插件', version: '1.0.0', dismissed: true },
+          { id: 'fy1.platform-twitch', name: 'Twitch 平台插件', version: '1.1.0', dismissed: false },
+        ],
+      })
+    })
+
+    render(
+      <SessionProvider session={session}>
+        <PluginSettingsSection />
+      </SessionProvider>,
+    )
+
+    expect(screen.getByText('官方预装')).toBeInTheDocument()
+    expect(screen.getByText('热修复覆盖')).toBeInTheDocument()
+    expect(screen.getByText('插件注册表已从异常备份恢复')).toBeInTheDocument()
+
+    const restoreSection = screen.getByRole('region', { name: '可恢复的预装插件' })
+    expect(restoreSection).toHaveTextContent('虎牙平台插件')
+    expect(restoreSection).toHaveTextContent('Twitch 平台插件')
+    expect(restoreSection).not.toHaveTextContent('哔哩哔哩平台插件')
+
+    // Per-plugin restore button sends { id }
+    const huyaRow = within(restoreSection).getByText('虎牙平台插件').closest('li')!
+    fireEvent.click(within(huyaRow).getByRole('button', { name: '恢复' }))
+    await waitFor(() => {
+      expect(invoke).toHaveBeenCalledWith('restoreBundledPlugins', { id: 'fy1.platform-huya' })
+    })
+
+    // Batch restore button sends undefined
+    fireEvent.click(within(restoreSection).getByRole('button', { name: '恢复全部预装插件' }))
+    await waitFor(() => {
+      expect(invoke).toHaveBeenCalledWith('restoreBundledPlugins', undefined)
+    })
   })
 })

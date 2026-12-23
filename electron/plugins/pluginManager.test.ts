@@ -1,9 +1,11 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { createHash } from 'node:crypto'
 import { crc32 } from 'node:zlib'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { PluginManager, type PluginWorkerProcessLike } from './pluginManager'
+import { PluginManager, resolveBundledPluginsDir, type PluginWorkerProcessLike } from './pluginManager'
+import { createPluginHandlers } from './pluginHandlers'
 import type { DouyuPluginBridge } from './douyuBridge'
 
 const tempDirs: string[] = []
@@ -446,6 +448,842 @@ describe('PluginManager lifecycle, hot reload, packaging, and asset serving', ()
       // Sibling plugin B's in-flight call resolves cleanly!
       pendingBetaReply!(true, { ok: 'beta-survived' })
       expect(await betaSlowPromise).toEqual({ ok: true, value: { ok: 'beta-survived' } })
+    } finally {
+      await manager.dispose()
+    }
+  })
+})
+
+function buildPluginPackageZip(opts: {
+  id: string
+  name: string
+  version: string
+  backendCode?: string
+  frontendCode?: string
+  platforms?: Array<{ id: string; label: string; domains?: string[]; capabilities?: string[] }>
+}): Buffer {
+  const files: Array<{ name: string; data: Buffer }> = []
+  const manifest: Record<string, unknown> = {
+    schemaVersion: 1,
+    apiVersion: 1,
+    id: opts.id,
+    name: opts.name,
+    version: opts.version,
+  }
+  if (opts.backendCode !== undefined) {
+    manifest.backend = 'backend.mjs'
+    files.push({ name: 'backend.mjs', data: Buffer.from(opts.backendCode) })
+  }
+  if (opts.frontendCode !== undefined) {
+    manifest.frontend = 'frontend.mjs'
+    files.push({ name: 'frontend.mjs', data: Buffer.from(opts.frontendCode) })
+  }
+  if (opts.backendCode === undefined && opts.frontendCode === undefined) {
+    manifest.backend = 'backend.mjs'
+    files.push({ name: 'backend.mjs', data: Buffer.from(`export const version = ${JSON.stringify(opts.version)}; export function activate() {}`) })
+  }
+  if (opts.platforms) {
+    manifest.platforms = opts.platforms
+  }
+  files.unshift({ name: 'plugin.json', data: Buffer.from(JSON.stringify(manifest)) })
+  return buildStoredZip(files)
+}
+
+interface BundledFixtureSpec {
+  slug: string
+  id: string
+  name: string
+  version: string
+  file?: string
+  archive?: Buffer
+  sha256Override?: string
+  bytesOverride?: number
+  backendCode?: string
+  frontendCode?: string
+}
+
+function createBundledPluginsFixture(entries: BundledFixtureSpec[], existingDir?: string): string {
+  const dir = existingDir ?? makeTempDir('fy1-bundled-plugins-')
+  const manifestPlugins: Array<Record<string, unknown>> = []
+  for (const item of entries) {
+    const file = item.file ?? `${item.slug}.fy`
+    const archive = item.archive ?? buildPluginPackageZip({
+      id: item.id,
+      name: item.name,
+      version: item.version,
+      backendCode: item.backendCode,
+      frontendCode: item.frontendCode,
+    })
+    if (!file.includes('..') && !file.includes('/') && !file.includes('\\')) {
+      fs.writeFileSync(path.join(dir, file), archive)
+    }
+    const sha256 = item.sha256Override ?? createHash('sha256').update(archive).digest('hex')
+    manifestPlugins.push({
+      slug: item.slug,
+      id: item.id,
+      name: item.name,
+      version: item.version,
+      file,
+      sha256,
+      bytes: item.bytesOverride ?? archive.length,
+    })
+  }
+  fs.writeFileSync(path.join(dir, 'manifest.json'), JSON.stringify({ schemaVersion: 1, plugins: manifestPlugins }, null, 2))
+  return dir
+}
+
+function createFakeWorkerFactory(records: Array<{ pluginId?: string; worker: FakeWorker }> = []) {
+  return (_entryPath: string, pluginId?: string): PluginWorkerProcessLike => {
+    const worker = new FakeWorker()
+    records.push({ pluginId, worker })
+    queueMicrotask(() => worker.emitMessage({ type: 'ready' }))
+    return worker
+  }
+}
+
+describe('PluginManager bundled plugin lifecycle, immutable dirs, and cross-slot rollback', () => {
+  it('1. seeds bundled .fy on clean first-run into immutable <id>/<ver>-<sha8>/ dir and stays no-op on subsequent boots', async () => {
+    const userDataDir = makeTempDir('fy1-b1-ud-')
+    const archive = buildPluginPackageZip({
+      id: 'fy1.platform-bilibili',
+      name: '哔哩哔哩平台插件',
+      version: '1.0.0',
+      backendCode: 'export const marker = "bili-v1"; export function activate() {}',
+    })
+    const expectedSha8 = createHash('sha256').update(archive).digest('hex').slice(0, 8)
+    const bundledDir = createBundledPluginsFixture([
+      { slug: 'platform-bilibili', id: 'fy1.platform-bilibili', name: '哔哩哔哩平台插件', version: '1.0.0', archive },
+    ])
+
+    const workers1: Array<{ pluginId?: string; worker: FakeWorker }> = []
+    const m1 = new PluginManager({
+      userDataDir,
+      workerEntryPath: path.join(userDataDir, 'plugin-worker.cjs'),
+      bundledPluginsDir: bundledDir,
+      forkWorker: createFakeWorkerFactory(workers1),
+    })
+    let installedDir = ''
+    try {
+      await m1.start()
+      const snap = m1.snapshot()
+      expect(snap.plugins).toHaveLength(1)
+      expect(snap.plugins[0]).toMatchObject({
+        id: 'fy1.platform-bilibili',
+        version: '1.0.0',
+        source: 'installed',
+        origin: 'bundled',
+        bundledVersion: '1.0.0',
+        bundledAvailable: true,
+        enabled: true,
+        status: 'enabled',
+        hostState: 'running',
+      })
+      expect(snap.bundledPlugins).toEqual([
+        { id: 'fy1.platform-bilibili', name: '哔哩哔哩平台插件', version: '1.0.0', dismissed: false },
+      ])
+      expect(workers1).toHaveLength(1)
+
+      installedDir = snap.plugins[0]!.sourcePath
+      expect(installedDir).toBe(path.join(userDataDir, 'plugins', 'installed', 'fy1.platform-bilibili', `1.0.0-${expectedSha8}`))
+      expect(fs.existsSync(path.join(installedDir, 'plugin.json'))).toBe(true)
+
+      const registry = JSON.parse(fs.readFileSync(path.join(userDataDir, 'plugins', 'registry.json'), 'utf8')) as {
+        version: number
+        bundledInitialized?: boolean
+        plugins: Array<{ id: string; path: string; origin?: string; bundledVersion?: string; packageSha256?: string }>
+      }
+      expect(registry.version).toBe(1)
+      expect(registry.bundledInitialized).toBe(true)
+      expect(registry.plugins[0]).toMatchObject({
+        id: 'fy1.platform-bilibili',
+        path: `fy1.platform-bilibili/1.0.0-${expectedSha8}`,
+        origin: 'bundled',
+        bundledVersion: '1.0.0',
+      })
+    } finally {
+      await m1.dispose()
+    }
+
+    // Add a sentinel file inside the immutable dir to prove second boot does NOT re-extract on same version.
+    const sentinel = path.join(installedDir, 'no-reextract.sentinel')
+    fs.writeFileSync(sentinel, 'untouched')
+
+    const m2 = new PluginManager({
+      userDataDir,
+      workerEntryPath: path.join(userDataDir, 'plugin-worker.cjs'),
+      bundledPluginsDir: bundledDir,
+      forkWorker: createFakeWorkerFactory(),
+    })
+    try {
+      await m2.start()
+      expect(fs.existsSync(sentinel)).toBe(true)
+      expect(m2.snapshot().plugins[0]?.version).toBe('1.0.0')
+    } finally {
+      await m2.dispose()
+    }
+
+    // If the installed dir is deleted externally on disk, same-version sync repairs it cleanly.
+    fs.rmSync(installedDir, { recursive: true, force: true })
+    const m3 = new PluginManager({
+      userDataDir,
+      workerEntryPath: path.join(userDataDir, 'plugin-worker.cjs'),
+      bundledPluginsDir: bundledDir,
+      forkWorker: createFakeWorkerFactory(),
+    })
+    try {
+      await m3.start()
+      expect(fs.existsSync(path.join(installedDir, 'plugin.json'))).toBe(true)
+      expect(m3.snapshot().plugins[0]).toMatchObject({ version: '1.0.0', status: 'enabled', enabled: true })
+    } finally {
+      await m3.dispose()
+    }
+  })
+
+  it('2. preserves disabled state across restart AND across bundled upgrade (1.0.0 -> 1.1.0)', async () => {
+    const userDataDir = makeTempDir('fy1-b2-ud-')
+    const bundledV1 = createBundledPluginsFixture([
+      { slug: 'platform-bilibili', id: 'fy1.platform-bilibili', name: 'B站', version: '1.0.0' },
+    ])
+
+    const m1 = new PluginManager({
+      userDataDir,
+      workerEntryPath: path.join(userDataDir, 'plugin-worker.cjs'),
+      bundledPluginsDir: bundledV1,
+      forkWorker: createFakeWorkerFactory(),
+    })
+    let v1Dir = ''
+    try {
+      await m1.start()
+      v1Dir = m1.snapshot().plugins[0]!.sourcePath
+      await m1.setEnabled('fy1.platform-bilibili', false)
+      expect(m1.snapshot().plugins[0]?.enabled).toBe(false)
+    } finally {
+      await m1.dispose()
+    }
+
+    // Restart with same version -> still disabled, zero worker spawn.
+    const forkRestart = vi.fn(createFakeWorkerFactory())
+    const m2 = new PluginManager({
+      userDataDir,
+      workerEntryPath: path.join(userDataDir, 'plugin-worker.cjs'),
+      bundledPluginsDir: bundledV1,
+      forkWorker: forkRestart,
+    })
+    try {
+      await m2.start()
+      expect(m2.snapshot().plugins[0]).toMatchObject({ version: '1.0.0', enabled: false, status: 'disabled' })
+      expect(forkRestart).not.toHaveBeenCalled()
+    } finally {
+      await m2.dispose()
+    }
+
+    // Upgrade bundled plugin 1.0.0 -> 1.1.0 -> files upgraded, old dir pruned, STILL disabled!
+    const bundledV2 = createBundledPluginsFixture([
+      { slug: 'platform-bilibili', id: 'fy1.platform-bilibili', name: 'B站', version: '1.1.0' },
+    ])
+    const forkUpgrade = vi.fn(createFakeWorkerFactory())
+    const m3 = new PluginManager({
+      userDataDir,
+      workerEntryPath: path.join(userDataDir, 'plugin-worker.cjs'),
+      bundledPluginsDir: bundledV2,
+      forkWorker: forkUpgrade,
+    })
+    try {
+      await m3.start()
+      const plugin = m3.snapshot().plugins[0]!
+      expect(plugin).toMatchObject({
+        id: 'fy1.platform-bilibili',
+        version: '1.1.0',
+        origin: 'bundled',
+        bundledVersion: '1.1.0',
+        enabled: false,
+        status: 'disabled',
+      })
+      expect(plugin.sourcePath).not.toBe(v1Dir)
+      expect(fs.existsSync(plugin.sourcePath)).toBe(true)
+      expect(fs.existsSync(v1Dir)).toBe(false)
+      expect(forkUpgrade).not.toHaveBeenCalled()
+    } finally {
+      await m3.dispose()
+    }
+  })
+
+  it('3. records dismissedBundled on uninstall, prevents resurrection on restart, and restores via restoreBundledPlugins', async () => {
+    const userDataDir = makeTempDir('fy1-b3-ud-')
+    const bundledDir = createBundledPluginsFixture([
+      { slug: 'platform-bilibili', id: 'fy1.platform-bilibili', name: 'B站', version: '1.0.0' },
+      { slug: 'platform-huya', id: 'fy1.platform-huya', name: '虎牙', version: '1.0.0' },
+    ])
+
+    const m1 = new PluginManager({
+      userDataDir,
+      workerEntryPath: path.join(userDataDir, 'plugin-worker.cjs'),
+      bundledPluginsDir: bundledDir,
+      forkWorker: createFakeWorkerFactory(),
+    })
+    try {
+      await m1.start()
+      expect(m1.snapshot().plugins.map(p => p.id).sort()).toEqual(['fy1.platform-bilibili', 'fy1.platform-huya'])
+
+      const afterUninstall = await m1.uninstallPlugin('fy1.platform-bilibili', false)
+      expect(afterUninstall.plugins.map(p => p.id)).toEqual(['fy1.platform-huya'])
+      expect(afterUninstall.bundledPlugins).toEqual([
+        { id: 'fy1.platform-bilibili', name: 'B站', version: '1.0.0', dismissed: true },
+        { id: 'fy1.platform-huya', name: '虎牙', version: '1.0.0', dismissed: false },
+      ])
+    } finally {
+      await m1.dispose()
+    }
+
+    // Restart -> dismissed plugin MUST NOT resurrect even if bundled version bumps!
+    const bundledV2 = createBundledPluginsFixture([
+      { slug: 'platform-bilibili', id: 'fy1.platform-bilibili', name: 'B站', version: '1.2.0' },
+      { slug: 'platform-huya', id: 'fy1.platform-huya', name: '虎牙', version: '1.0.0' },
+    ])
+    const workers2: Array<{ pluginId?: string; worker: FakeWorker }> = []
+    const m2 = new PluginManager({
+      userDataDir,
+      workerEntryPath: path.join(userDataDir, 'plugin-worker.cjs'),
+      bundledPluginsDir: bundledV2,
+      forkWorker: createFakeWorkerFactory(workers2),
+    })
+    try {
+      await m2.start()
+      expect(m2.snapshot().plugins.map(p => p.id)).toEqual(['fy1.platform-huya'])
+      expect(workers2.map(w => w.pluginId)).toEqual(['fy1.platform-huya'])
+
+      // Explicit restore brings it back at v1.2.0, clears dismissed, and starts its worker!
+      const restored = await m2.restoreBundledPlugins('fy1.platform-bilibili')
+      const bili = restored.plugins.find(p => p.id === 'fy1.platform-bilibili')
+      expect(bili).toMatchObject({
+        id: 'fy1.platform-bilibili',
+        version: '1.2.0',
+        origin: 'bundled',
+        enabled: true,
+        hostState: 'running',
+      })
+      expect(restored.bundledPlugins?.find(b => b.id === 'fy1.platform-bilibili')?.dismissed).toBe(false)
+      expect(workers2.map(w => w.pluginId)).toContain('fy1.platform-bilibili')
+    } finally {
+      await m2.dispose()
+    }
+  })
+
+  it('4. preserves newer user hotfix (1.0.1 over bundled 1.0.0) without downgrading on restart and clears dismissed on manual install', async () => {
+    const userDataDir = makeTempDir('fy1-b4-ud-')
+    const bundledDir = createBundledPluginsFixture([
+      { slug: 'platform-bilibili', id: 'fy1.platform-bilibili', name: 'B站', version: '1.0.0' },
+    ])
+    const hotfixZip = buildPluginPackageZip({
+      id: 'fy1.platform-bilibili',
+      name: 'B站热修复',
+      version: '1.0.1',
+      backendCode: 'export const hotfix = true; export function activate() {}',
+    })
+
+    const m1 = new PluginManager({
+      userDataDir,
+      workerEntryPath: path.join(userDataDir, 'plugin-worker.cjs'),
+      bundledPluginsDir: bundledDir,
+      forkWorker: createFakeWorkerFactory(),
+    })
+    try {
+      await m1.start()
+      // Dismiss first, then manually install hotfix -> must clear dismissedBundled and set origin: 'user'!
+      await m1.uninstallPlugin('fy1.platform-bilibili')
+      const installed = await m1.installPackageBuffer(hotfixZip)
+      expect(installed).toMatchObject({
+        id: 'fy1.platform-bilibili',
+        version: '1.0.1',
+        source: 'installed',
+        origin: 'user',
+        bundledAvailable: true,
+        bundledVersion: '1.0.0',
+      })
+      expect(m1.snapshot().bundledPlugins?.[0]?.dismissed).toBe(false)
+    } finally {
+      await m1.dispose()
+    }
+
+    // Restart -> bundled 1.0.0 MUST NEVER downgrade user hotfix 1.0.1!
+    const m2 = new PluginManager({
+      userDataDir,
+      workerEntryPath: path.join(userDataDir, 'plugin-worker.cjs'),
+      bundledPluginsDir: bundledDir,
+      forkWorker: createFakeWorkerFactory(),
+    })
+    try {
+      await m2.start()
+      expect(m2.snapshot().plugins[0]).toMatchObject({
+        id: 'fy1.platform-bilibili',
+        version: '1.0.1',
+        origin: 'user',
+        bundledAvailable: true,
+        bundledVersion: '1.0.0',
+      })
+    } finally {
+      await m2.dispose()
+    }
+  })
+
+  it('5. upgrades bundled plugins preserving dataDir, pruning old dirs, handling legacy unversioned installs, and keeping removed slugs intact', async () => {
+    const userDataDir = makeTempDir('fy1-b5-ud-')
+
+    // Seed a legacy unversioned install at plugins/installed/fy1.platform-legacy/ + user dataDir file!
+    const legacyDir = path.join(userDataDir, 'plugins', 'installed', 'fy1.platform-legacy')
+    fs.mkdirSync(legacyDir, { recursive: true })
+    fs.writeFileSync(path.join(legacyDir, 'plugin.json'), JSON.stringify({
+      schemaVersion: 1,
+      apiVersion: 1,
+      id: 'fy1.platform-legacy',
+      name: '旧版插件',
+      version: '0.9.0',
+      frontend: 'frontend.mjs',
+    }))
+    fs.writeFileSync(path.join(legacyDir, 'frontend.mjs'), 'export const oldLegacy = true;')
+    fs.mkdirSync(path.join(userDataDir, 'plugins', 'data', 'fy1.platform-legacy'), { recursive: true })
+    fs.writeFileSync(path.join(userDataDir, 'plugins', 'data', 'fy1.platform-legacy', 'state.json'), '{"saved":true}')
+    fs.writeFileSync(path.join(userDataDir, 'plugins', 'registry.json'), JSON.stringify({
+      version: 1,
+      plugins: [{
+        id: 'fy1.platform-legacy',
+        source: 'installed',
+        path: 'fy1.platform-legacy',
+        enabled: true,
+        installedAt: 100,
+        updatedAt: 100,
+      }],
+    }))
+
+    const bundledV1 = createBundledPluginsFixture([
+      { slug: 'platform-legacy', id: 'fy1.platform-legacy', name: '旧版插件', version: '1.0.0', frontendCode: 'export const v = 100;' },
+      { slug: 'platform-extra', id: 'fy1.platform-extra', name: '扩展插件', version: '1.0.0', frontendCode: 'export const extra = 1;' },
+    ])
+
+    let legacyV1Dir = ''
+    const m1 = new PluginManager({
+      userDataDir,
+      workerEntryPath: path.join(userDataDir, 'plugin-worker.cjs'),
+      bundledPluginsDir: bundledV1,
+      forkWorker: createFakeWorkerFactory(),
+    })
+    try {
+      await m1.start()
+      const upgraded = m1.snapshot().plugins.find(p => p.id === 'fy1.platform-legacy')!
+      expect(upgraded).toMatchObject({ version: '1.0.0', origin: 'bundled', enabled: true })
+      legacyV1Dir = upgraded.sourcePath
+      expect(fs.existsSync(path.join(legacyV1Dir, 'plugin.json'))).toBe(true)
+      // Legacy root files pruned without deleting the new nested versioned dir!
+      expect(fs.existsSync(path.join(legacyDir, 'plugin.json'))).toBe(false)
+      expect(fs.existsSync(path.join(legacyDir, 'frontend.mjs'))).toBe(false)
+      // dataDir preserved!
+      expect(fs.readFileSync(path.join(userDataDir, 'plugins', 'data', 'fy1.platform-legacy', 'state.json'), 'utf8')).toBe('{"saved":true}')
+    } finally {
+      await m1.dispose()
+    }
+
+    // Newer app removes platform-extra from bundled manifest and bumps platform-legacy to 1.1.0!
+    const bundledV2 = createBundledPluginsFixture([
+      { slug: 'platform-legacy', id: 'fy1.platform-legacy', name: '旧版插件', version: '1.1.0', frontendCode: 'export const v = 110;' },
+    ])
+    const m2 = new PluginManager({
+      userDataDir,
+      workerEntryPath: path.join(userDataDir, 'plugin-worker.cjs'),
+      bundledPluginsDir: bundledV2,
+      forkWorker: createFakeWorkerFactory(),
+    })
+    try {
+      await m2.start()
+      const snap = m2.snapshot()
+      const upgraded = snap.plugins.find(p => p.id === 'fy1.platform-legacy')!
+      expect(upgraded.version).toBe('1.1.0')
+      expect(fs.existsSync(upgraded.sourcePath)).toBe(true)
+      expect(fs.existsSync(legacyV1Dir)).toBe(false)
+      expect(fs.readFileSync(path.join(userDataDir, 'plugins', 'data', 'fy1.platform-legacy', 'state.json'), 'utf8')).toBe('{"saved":true}')
+      // Removed slug MUST remain installed!
+      const extra = snap.plugins.find(p => p.id === 'fy1.platform-extra')
+      expect(extra).toMatchObject({ id: 'fy1.platform-extra', version: '1.0.0', enabled: true })
+    } finally {
+      await m2.dispose()
+    }
+  })
+
+  it('6. never overwrites a source === "dev" plugin during bundled sync or restore', async () => {
+    const userDataDir = makeTempDir('fy1-b6-ud-')
+    const devDir = createDevPluginDir('fy1.platform-bilibili')
+    const bundledDir = createBundledPluginsFixture([
+      { slug: 'platform-bilibili', id: 'fy1.platform-bilibili', name: 'B站', version: '9.9.9' },
+    ])
+
+    const m1 = new PluginManager({
+      userDataDir,
+      workerEntryPath: path.join(userDataDir, 'plugin-worker.cjs'),
+      forkWorker: createFakeWorkerFactory(),
+    })
+    try {
+      await m1.start()
+      await m1.loadDevDirectory(devDir)
+    } finally {
+      await m1.dispose()
+    }
+
+    const m2 = new PluginManager({
+      userDataDir,
+      workerEntryPath: path.join(userDataDir, 'plugin-worker.cjs'),
+      bundledPluginsDir: bundledDir,
+      forkWorker: createFakeWorkerFactory(),
+    })
+    try {
+      await m2.start()
+      expect(m2.snapshot().plugins[0]).toMatchObject({
+        id: 'fy1.platform-bilibili',
+        source: 'dev',
+        origin: 'dev',
+        version: '1.0.0',
+        sourcePath: path.resolve(devDir),
+      })
+
+      await m2.restoreBundledPlugins()
+      expect(m2.snapshot().plugins[0]).toMatchObject({
+        id: 'fy1.platform-bilibili',
+        source: 'dev',
+        origin: 'dev',
+        version: '1.0.0',
+      })
+    } finally {
+      await m2.dispose()
+    }
+  })
+
+  it('7. quarantines corrupt registry.json, exposes registryRecovered: true, skips auto-seeding until explicit restore', async () => {
+    const userDataDir = makeTempDir('fy1-b7-ud-')
+    const pluginsDir = path.join(userDataDir, 'plugins')
+    fs.mkdirSync(pluginsDir, { recursive: true })
+    fs.writeFileSync(path.join(pluginsDir, 'registry.json'), '{not-valid-json')
+
+    const bundledDir = createBundledPluginsFixture([
+      { slug: 'platform-bilibili', id: 'fy1.platform-bilibili', name: 'B站', version: '1.0.0' },
+    ])
+
+    const m1 = new PluginManager({
+      userDataDir,
+      workerEntryPath: path.join(userDataDir, 'plugin-worker.cjs'),
+      bundledPluginsDir: bundledDir,
+      forkWorker: createFakeWorkerFactory(),
+    })
+    try {
+      await m1.start()
+      const snap = m1.snapshot()
+      expect(snap.registryRecovered).toBe(true)
+      expect(snap.plugins).toEqual([])
+      expect(snap.bundledPlugins).toEqual([
+        { id: 'fy1.platform-bilibili', name: 'B站', version: '1.0.0', dismissed: false },
+      ])
+      const backups = fs.readdirSync(pluginsDir).filter(f => f.startsWith('registry.json.corrupt-') && f.endsWith('.bak'))
+      expect(backups).toHaveLength(1)
+    } finally {
+      await m1.dispose()
+    }
+
+    // Even on a second restart before user clicks restore, recovery lock prevents silent resurrection!
+    const m2 = new PluginManager({
+      userDataDir,
+      workerEntryPath: path.join(userDataDir, 'plugin-worker.cjs'),
+      bundledPluginsDir: bundledDir,
+      forkWorker: createFakeWorkerFactory(),
+    })
+    try {
+      await m2.start()
+      expect(m2.snapshot().registryRecovered).toBe(true)
+      expect(m2.snapshot().plugins).toEqual([])
+
+      // Explicit user restore installs bundled plugins and clears registryRecovered!
+      const restored = await m2.restoreBundledPlugins()
+      expect(restored.registryRecovered).toBeUndefined()
+      expect(restored.plugins).toHaveLength(1)
+      expect(restored.plugins[0]).toMatchObject({ id: 'fy1.platform-bilibili', version: '1.0.0', origin: 'bundled', enabled: true })
+    } finally {
+      await m2.dispose()
+    }
+  })
+
+  it('8. skips bundled seeding, upgrades, and worker startup completely in safeMode', async () => {
+    const userDataDir = makeTempDir('fy1-b8-ud-')
+    const bundledDir = createBundledPluginsFixture([
+      { slug: 'platform-bilibili', id: 'fy1.platform-bilibili', name: 'B站', version: '1.0.0' },
+    ])
+    const forkSpy = vi.fn(createFakeWorkerFactory())
+
+    const manager = new PluginManager({
+      userDataDir,
+      workerEntryPath: path.join(userDataDir, 'plugin-worker.cjs'),
+      bundledPluginsDir: bundledDir,
+      safeMode: true,
+      safeModeReason: '--safe-mode',
+      forkWorker: forkSpy,
+    })
+    try {
+      await manager.start()
+      expect(manager.snapshot().safeMode).toBe(true)
+      expect(manager.snapshot().plugins).toEqual([])
+      expect(forkSpy).not.toHaveBeenCalled()
+    } finally {
+      await manager.dispose()
+    }
+  })
+
+  it('9. supports Windows A/B cross-slot rollback without touching sibling user hotfixes, and prunes old dirs on commitPendingBundledTx', async () => {
+    const userDataDir = makeTempDir('fy1-b9-ud-')
+    const slotABundled = createBundledPluginsFixture([
+      { slug: 'platform-bilibili', id: 'fy1.platform-bilibili', name: 'B站', version: '1.0.0' },
+      { slug: 'platform-douyin', id: 'fy1.platform-douyin', name: '抖音', version: '1.0.0' },
+      { slug: 'platform-huya', id: 'fy1.platform-huya', name: '虎牙', version: '1.0.0' },
+    ])
+    const douyinHotfixZip = buildPluginPackageZip({
+      id: 'fy1.platform-douyin',
+      name: '抖音热修复',
+      version: '1.0.5',
+    })
+    const huyaHotfixZip = buildPluginPackageZip({
+      id: 'fy1.platform-huya',
+      name: '虎牙验证期热修复',
+      version: '1.2.0',
+    })
+
+    // Step 1: Slot A (committed, 0.9.2) seeds bundled v1.0.0 plugins + user installs Douyin v1.0.5 hotfix.
+    let biliV1Dir = ''
+    let huyaV1Dir = ''
+    let douyinHotfixDir = ''
+    const slotA1 = new PluginManager({
+      userDataDir,
+      workerEntryPath: path.join(userDataDir, 'plugin-worker.cjs'),
+      bundledPluginsDir: slotABundled,
+      coreBootContext: { phase: 'committed', activeSlot: 'a', version: '0.9.2' },
+      forkWorker: createFakeWorkerFactory(),
+    })
+    try {
+      await slotA1.start()
+      biliV1Dir = slotA1.snapshot().plugins.find(p => p.id === 'fy1.platform-bilibili')!.sourcePath
+      huyaV1Dir = slotA1.snapshot().plugins.find(p => p.id === 'fy1.platform-huya')!.sourcePath
+      const hotfix = await slotA1.installPackageBuffer(douyinHotfixZip)
+      douyinHotfixDir = hotfix.sourcePath
+    } finally {
+      await slotA1.dispose()
+    }
+
+    // Step 2: Slot B (verifying, 0.9.3) upgrades Bilibili & Huya 1.0.0 -> 1.1.0 & adds new bundled plugin, retaining 1.0.0 dirs!
+    // User also manually hotfixes Huya to 1.2.0 during verifying -> rollback MUST NOT clobber Huya 1.2.0!
+    const slotBBundled = createBundledPluginsFixture([
+      { slug: 'platform-bilibili', id: 'fy1.platform-bilibili', name: 'B站', version: '1.1.0' },
+      { slug: 'platform-douyin', id: 'fy1.platform-douyin', name: '抖音', version: '1.0.0' },
+      { slug: 'platform-huya', id: 'fy1.platform-huya', name: '虎牙', version: '1.1.0' },
+      { slug: 'platform-new', id: 'fy1.platform-new', name: '新平台', version: '1.0.0' },
+    ])
+    let biliV2Dir = ''
+    let huyaHotfixDir = ''
+    let newPluginDir = ''
+    const slotBVerifying = new PluginManager({
+      userDataDir,
+      workerEntryPath: path.join(userDataDir, 'plugin-worker.cjs'),
+      bundledPluginsDir: slotBBundled,
+      coreBootContext: { phase: 'verifying', activeSlot: 'b', version: '0.9.3' },
+      forkWorker: createFakeWorkerFactory(),
+    })
+    try {
+      await slotBVerifying.start()
+      const snap = slotBVerifying.snapshot()
+      const bili = snap.plugins.find(p => p.id === 'fy1.platform-bilibili')!
+      const newPlug = snap.plugins.find(p => p.id === 'fy1.platform-new')!
+      const douyin = snap.plugins.find(p => p.id === 'fy1.platform-douyin')!
+      expect(bili.version).toBe('1.1.0')
+      expect(newPlug.version).toBe('1.0.0')
+      expect(douyin).toMatchObject({ version: '1.0.5', origin: 'user' })
+      biliV2Dir = bili.sourcePath
+      newPluginDir = newPlug.sourcePath
+      // CRITICAL: old v1.0.0 dir MUST be retained on disk during verifying!
+      expect(fs.existsSync(biliV1Dir)).toBe(true)
+      expect(fs.existsSync(biliV2Dir)).toBe(true)
+      // User installs manual Huya 1.2.0 hotfix during verifying phase.
+      huyaHotfixDir = (await slotBVerifying.installPackageBuffer(huyaHotfixZip)).sourcePath
+    } finally {
+      await slotBVerifying.dispose()
+    }
+
+    // Step 3: Simulate Slot B crash & rollback back to Slot A (committed, 0.9.2)!
+    const slotARollback = new PluginManager({
+      userDataDir,
+      workerEntryPath: path.join(userDataDir, 'plugin-worker.cjs'),
+      bundledPluginsDir: slotABundled,
+      coreBootContext: { phase: 'committed', activeSlot: 'a', version: '0.9.2' },
+      forkWorker: createFakeWorkerFactory(),
+    })
+    try {
+      await slotARollback.start()
+      const snap = slotARollback.snapshot()
+      expect(snap.plugins.find(p => p.id === 'fy1.platform-bilibili')).toMatchObject({
+        version: '1.0.0',
+        sourcePath: biliV1Dir,
+        origin: 'bundled',
+      })
+      // Slot B's new bundled plugin removed & pruned; Slot B's 1.1.0 dir pruned!
+      expect(snap.plugins.find(p => p.id === 'fy1.platform-new')).toBeUndefined()
+      expect(fs.existsSync(biliV2Dir)).toBe(false)
+      expect(fs.existsSync(newPluginDir)).toBe(false)
+      expect(fs.existsSync(biliV1Dir)).toBe(true)
+      // Sibling user hotfix AND user hotfix installed during verifying MUST remain untouched!
+      expect(snap.plugins.find(p => p.id === 'fy1.platform-douyin')).toMatchObject({
+        version: '1.0.5',
+        origin: 'user',
+        sourcePath: douyinHotfixDir,
+      })
+      expect(fs.existsSync(douyinHotfixDir)).toBe(true)
+      expect(snap.plugins.find(p => p.id === 'fy1.platform-huya')).toMatchObject({
+        version: '1.2.0',
+        origin: 'user',
+        sourcePath: huyaHotfixDir,
+      })
+      expect(fs.existsSync(huyaHotfixDir)).toBe(true)
+      expect(fs.existsSync(huyaV1Dir)).toBe(false)
+    } finally {
+      await slotARollback.dispose()
+    }
+
+    // Step 4: Happy path — Slot B boots verifying again, then commits healthy via commitPendingBundledTx()!
+    const slotBHealthy = new PluginManager({
+      userDataDir,
+      workerEntryPath: path.join(userDataDir, 'plugin-worker.cjs'),
+      bundledPluginsDir: slotBBundled,
+      coreBootContext: { phase: 'verifying', activeSlot: 'b', version: '0.9.3' },
+      forkWorker: createFakeWorkerFactory(),
+    })
+    try {
+      await slotBHealthy.start()
+      const biliV2 = slotBHealthy.snapshot().plugins.find(p => p.id === 'fy1.platform-bilibili')!
+      expect(biliV2.version).toBe('1.1.0')
+      expect(fs.existsSync(biliV1Dir)).toBe(true)
+
+      slotBHealthy.commitPendingBundledTx()
+      expect(fs.existsSync(biliV1Dir)).toBe(false)
+      expect(fs.existsSync(biliV2.sourcePath)).toBe(true)
+      const registry = JSON.parse(fs.readFileSync(path.join(userDataDir, 'plugins', 'registry.json'), 'utf8')) as {
+        pendingCoreBundledTx?: unknown
+      }
+      expect(registry.pendingCoreBundledTx).toBeUndefined()
+    } finally {
+      await slotBHealthy.dispose()
+    }
+  })
+
+  it('10. rejects tampered .fy SHA-256, path traversal, and forbidden fy1.douyu-ex-pilot fail-closed without blocking valid siblings', async () => {
+    const userDataDir = makeTempDir('fy1-b10-ud-')
+    const bundledDir = createBundledPluginsFixture([
+      { slug: 'douyu-ex-pilot', id: 'fy1.douyu-ex-pilot', name: '禁止预装插件', version: '1.0.0' },
+      {
+        slug: 'tampered',
+        id: 'fy1.platform-tampered',
+        name: '被篡改插件',
+        version: '1.0.0',
+        sha256Override: '0'.repeat(64),
+      },
+      {
+        slug: 'traversal',
+        id: 'fy1.platform-traversal',
+        name: '越界路径插件',
+        version: '1.0.0',
+        file: '../escape.fy',
+      },
+      { slug: 'platform-bilibili', id: 'fy1.platform-bilibili', name: 'B站', version: '1.0.0' },
+    ])
+
+    const manager = new PluginManager({
+      userDataDir,
+      workerEntryPath: path.join(userDataDir, 'plugin-worker.cjs'),
+      bundledPluginsDir: bundledDir,
+      forkWorker: createFakeWorkerFactory(),
+    })
+    try {
+      await manager.start()
+      const snap = manager.snapshot()
+      expect(snap.plugins.map(p => p.id)).toEqual(['fy1.platform-bilibili'])
+      // Forbidden & traversal entries are rejected from bundled catalog; tampered fails verification during sync!
+      expect(snap.bundledPlugins?.some(b => b.id === 'fy1.douyu-ex-pilot')).toBe(false)
+      expect(snap.bundledPlugins?.some(b => b.id === 'fy1.platform-traversal')).toBe(false)
+      expect(manager.getLogs('fy1.platform-tampered').some(l => l.level === 'error' && l.message.includes('SHA-256'))).toBe(true)
+      expect(manager.getLogs('fy1.douyu-ex-pilot').some(l => l.level === 'warn')).toBe(true)
+    } finally {
+      await manager.dispose()
+    }
+  })
+
+  it('resolves bundledPluginsDir with exact env/packaged/dev/e2e precedence', () => {
+    const mainDir = path.resolve('/repo/dist/electron')
+    expect(resolveBundledPluginsDir({
+      env: { STREAM_SYNC_DISABLE_BUNDLED_PLUGINS: '1', STREAM_SYNC_BUNDLED_PLUGINS_DIR: '/custom' },
+      isPackaged: true,
+      mainDir,
+      e2e: false,
+      offlineE2e: false,
+    })).toBeUndefined()
+
+    expect(resolveBundledPluginsDir({
+      env: { STREAM_SYNC_BUNDLED_PLUGINS_DIR: '/custom/plugins' },
+      isPackaged: false,
+      mainDir,
+      e2e: true,
+      offlineE2e: true,
+    })).toBe(path.resolve('/custom/plugins'))
+
+    expect(resolveBundledPluginsDir({
+      env: {},
+      isPackaged: true,
+      mainDir,
+      e2e: false,
+      offlineE2e: false,
+    })).toBe(path.join(mainDir, '..', 'plugins'))
+
+    expect(resolveBundledPluginsDir({
+      env: {},
+      isPackaged: false,
+      mainDir,
+      e2e: false,
+      offlineE2e: false,
+    })).toBe(path.join(path.resolve(mainDir, '../..'), 'dist', 'plugins'))
+
+    expect(resolveBundledPluginsDir({
+      env: {},
+      isPackaged: false,
+      mainDir,
+      e2e: true,
+      offlineE2e: false,
+    })).toBeUndefined()
+  })
+
+  it('validates restoreBundledPlugins arguments in pluginHandlers and delegates cleanly', async () => {
+    const userDataDir = makeTempDir('fy1-bh-ud-')
+    const bundledDir = createBundledPluginsFixture([
+      { slug: 'platform-bilibili', id: 'fy1.platform-bilibili', name: 'B站', version: '1.0.0' },
+    ])
+    const manager = new PluginManager({
+      userDataDir,
+      workerEntryPath: path.join(userDataDir, 'plugin-worker.cjs'),
+      bundledPluginsDir: bundledDir,
+      forkWorker: createFakeWorkerFactory(),
+    })
+    const handlers = createPluginHandlers({
+      manager,
+      choosePackageFile: async () => null,
+      chooseDevDirectory: async () => null,
+      exitSafeModeAndRestart: async () => ({ restarting: false }),
+    })
+    try {
+      await manager.start()
+      await manager.uninstallPlugin('fy1.platform-bilibili')
+      await expect(handlers.restoreBundledPlugins!({ id: '' }, {})).rejects.toMatchObject({ code: 'invalid-arguments' })
+      await expect(handlers.restoreBundledPlugins!({ id: 123 as unknown as string }, {})).rejects.toMatchObject({ code: 'invalid-arguments' })
+      const restored = await handlers.restoreBundledPlugins!({ id: 'fy1.platform-bilibili' }, {}) as {
+        readonly plugins: readonly { readonly id: string }[]
+      }
+      expect(restored.plugins.map(p => p.id)).toEqual(['fy1.platform-bilibili'])
     } finally {
       await manager.dispose()
     }

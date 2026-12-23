@@ -149,6 +149,17 @@ export function createPluginHandlers(deps: PluginHandlersDeps): FeatureHandlers 
         mapPluginError(error)
       }
     },
+    restoreBundledPlugins: async (args) => {
+      const obj = readOptionalObject(args)
+      if (obj.id !== undefined && (typeof obj.id !== 'string' || !obj.id)) {
+        throw new FeatureApiError('invalid-arguments')
+      }
+      try {
+        return await deps.manager.restoreBundledPlugins(obj.id)
+      } catch (error) {
+        mapPluginError(error)
+      }
+    },
     restartPluginHost: async (args) => {
       if (args !== undefined) throw new FeatureApiError('invalid-arguments')
       try {
