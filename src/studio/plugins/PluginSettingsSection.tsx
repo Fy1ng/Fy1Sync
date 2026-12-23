@@ -19,14 +19,6 @@ import './plugins.css'
 
 const MANAGE_TAB_ID = '__manage__'
 
-const HOST_STATE_LABEL: Record<PluginHostProcessState, string> = {
-  idle: '空闲（无运行中后端插件）',
-  starting: '正在启动',
-  running: '运行中',
-  restarting: '正在重启',
-  faulted: '已暂停（连续异常）',
-}
-
 const PLUGIN_HOST_STATE_BADGE: Partial<Record<PluginHostProcessState, string>> = {
   starting: '进程启动中',
   restarting: '进程重启中',
@@ -70,6 +62,28 @@ function formatLogDetail(detail: unknown): string | null {
   }
   if (!text || text === '{}') return null
   return text.length > 400 ? `${text.slice(0, 400)}…` : text
+}
+
+function matchesPluginSearch(plugin: PluginSummary, tokens: readonly string[]): boolean {
+  if (tokens.length === 0) return true
+  const parts: string[] = [
+    plugin.name,
+    plugin.id,
+    plugin.version,
+    plugin.description ?? '',
+    plugin.author ?? '',
+    plugin.license ?? '',
+    plugin.source === 'dev' ? '开发目录' : plugin.origin === 'bundled' ? '官方预装' : '插件包',
+    plugin.origin === 'user' && plugin.bundledAvailable ? '热修复覆盖' : '',
+  ]
+  for (const platform of plugin.platforms ?? []) {
+    parts.push(platform.id, platform.label, ...(platform.domains ?? []))
+    for (const cap of platform.capabilities ?? []) {
+      parts.push(cap, PLATFORM_CAPABILITY_LABEL[cap] ?? '')
+    }
+  }
+  const haystack = parts.join(' ').toLowerCase()
+  return tokens.every(token => haystack.includes(token))
 }
 
 export function PluginSettingsSection({
@@ -302,6 +316,7 @@ function PluginManagerPane({
   const [removeData, setRemoveData] = useState(false)
   const [logsOpenId, setLogsOpenId] = useState<string | null>(null)
   const [logs, setLogs] = useState<PluginLogEntry[]>([])
+  const [pluginQuery, setPluginQuery] = useState('')
 
   const runAction = useCallback(async (key: string, work: () => Promise<void>) => {
     if (busyAction) return
@@ -408,16 +423,12 @@ function PluginManagerPane({
     () => (runtime.bundledPlugins ?? []).filter(item => item.dismissed || !installedPluginIds.has(item.id)),
     [runtime.bundledPlugins, installedPluginIds],
   )
-  const hasDormantPlatformPlugin = useMemo(
-    () => platforms.some(item => item.source === 'plugin' && item.state === 'dormant'),
-    [platforms],
-  )
-  const hostStateLabel = runtime.hostState === 'idle' && hasDormantPlatformPlugin
-    ? '待命（按需启动）'
-    : HOST_STATE_LABEL[runtime.hostState]
-  const hostStateClass = runtime.hostState === 'idle' && hasDormantPlatformPlugin
-    ? 'dormant'
-    : runtime.hostState
+  const trimmedPluginQuery = pluginQuery.trim()
+  const filteredPlugins = useMemo(() => {
+    if (!trimmedPluginQuery) return runtime.plugins
+    const tokens = trimmedPluginQuery.toLowerCase().split(/\s+/).filter(Boolean)
+    return runtime.plugins.filter(plugin => matchesPluginSearch(plugin, tokens))
+  }, [runtime.plugins, trimmedPluginQuery])
 
   return (
     <div className="settings-page plugin-settings">
@@ -480,11 +491,6 @@ function PluginManagerPane({
               {logsOpenId === '__all__' ? '收起宿主日志' : '查看宿主日志'}
             </button>
           </div>
-          <div className="plugin-host-meta">
-            <span className={`plugin-host-badge is-${hostStateClass}`}>
-              宿主状态：{hostStateLabel}
-            </span>
-          </div>
         </div>
         <p className="muted plugin-drop-hint">也可以把 .fy 或 .zip 插件包直接拖入窗口任意位置，或在资源管理器中双击 .fy 文件安装。</p>
         {runtime.hostError && <p className="form-error" role="alert">{runtime.hostError}</p>}
@@ -493,12 +499,42 @@ function PluginManagerPane({
       </section>
 
       <section className="group" aria-label="已安装插件">
-        <h3>已安装插件 ({runtime.plugins.length})</h3>
+        <div className="plugin-list-head">
+          <h3 className="num">
+            {trimmedPluginQuery
+              ? `已安装插件 (${filteredPlugins.length} / ${runtime.plugins.length})`
+              : `已安装插件 (${runtime.plugins.length})`}
+          </h3>
+          {runtime.plugins.length > 0 && (
+            <input
+              type="search"
+              className="text-input plugin-search-input"
+              aria-label="搜索已安装插件"
+              placeholder="搜索插件名称、平台或能力…"
+              value={pluginQuery}
+              onChange={(event) => setPluginQuery(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === 'Escape' && pluginQuery) {
+                  event.preventDefault()
+                  event.stopPropagation()
+                  setPluginQuery('')
+                }
+              }}
+            />
+          )}
+        </div>
         {runtime.plugins.length === 0 ? (
           <p className="muted">尚未安装任何插件。点击上方「导入插件包」或「加载本地开发目录」即可体验。</p>
+        ) : filteredPlugins.length === 0 ? (
+          <div className="plugin-search-empty" role="status">
+            <p className="muted">未找到与「{trimmedPluginQuery}」匹配的插件</p>
+            <button type="button" className="btn-quiet small" onClick={() => setPluginQuery('')}>
+              清空搜索
+            </button>
+          </div>
         ) : (
           <ul className="plugin-list">
-            {runtime.plugins.map((plugin) => {
+            {filteredPlugins.map((plugin) => {
               const uiError = frontendErrors[plugin.id]
               const combinedError = plugin.lastError || uiError
               const isRemoving = confirmUninstall === plugin.id

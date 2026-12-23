@@ -261,8 +261,9 @@ export async function installPilotPluginInUi(
   await settings.getByRole('tablist', { name: '插件' }).getByRole('tab', { name: '插件管理', exact: true }).click()
   const buttonName = mode === 'package' ? '导入插件包 (.fy)' : '加载本地开发目录'
   await settings.getByRole('button', { name: buttonName, exact: true }).click()
-  await expect(settings.locator('.plugin-card').filter({ hasText: 'DouyuEx' })).toHaveCount(1, { timeout: 15_000 })
-  await expect(settings).toContainText('宿主状态：运行中', { timeout: 15_000 })
+  const douyuExCard = settings.locator('.plugin-card').filter({ hasText: 'DouyuEx' })
+  await expect(douyuExCard).toHaveCount(1, { timeout: 15_000 })
+  await expect(douyuExCard).toHaveAttribute('data-host-state', 'running', { timeout: 15_000 })
   return settings
 }
 

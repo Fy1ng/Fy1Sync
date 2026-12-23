@@ -47,8 +47,16 @@ test.describe('open plugin host, unified Plugins tab, dock customization, settin
 
       const cleanPlugins = await openSettingsSection(running.page, '插件')
       await expect(cleanPlugins).toContainText('开放插件模式')
-      await expect(cleanPlugins).toContainText(/宿主状态：(空闲|待命)/)
+      await expect(cleanPlugins).not.toContainText('宿主状态')
       await expect(cleanPlugins.locator('.plugin-card').filter({ hasText: 'DouyuEx' })).toHaveCount(0)
+      const pluginListSearch = cleanPlugins.getByRole('searchbox', { name: '搜索已安装插件' })
+      await expect(pluginListSearch).toBeVisible()
+      await pluginListSearch.fill('斗鱼')
+      await expect(cleanPlugins.locator('.plugin-card')).toHaveCount(1)
+      await expect(cleanPlugins.locator('.plugin-card').first()).toContainText('斗鱼平台插件')
+      await pluginListSearch.press('Escape')
+      await expect(pluginListSearch).toHaveValue('')
+      await expect(cleanPlugins.locator('.plugin-card')).toHaveCount(7)
       await cleanPlugins.getByRole('button', { name: '关闭', exact: true }).click()
 
       if (fixturesReady()) {
@@ -315,7 +323,7 @@ test.describe('open plugin host, unified Plugins tab, dock customization, settin
       const reloadCard = reloadPane.locator('.plugin-card').filter({ hasText: 'DouyuEx' })
       await reloadCard.getByRole('button', { name: '热重载', exact: true }).click()
       await expect(reloadCard).toContainText('#2', { timeout: 15_000 })
-      await expect(reloadPane).toContainText('宿主状态：运行中')
+      await expect(reloadCard).toHaveAttribute('data-host-state', 'running', { timeout: 15_000 })
 
       // 6. Real Electron restart preserves installed plugin AND saved automation data.
       await running.restart()
@@ -329,7 +337,8 @@ test.describe('open plugin host, unified Plugins tab, dock customization, settin
       const safePlugins = await openSettingsSection(running.page, '插件')
       await expect(safePlugins.getByRole('alert')).toContainText('当前处于插件安全模式')
       await expect(safePlugins.getByRole('button', { name: '退出安全模式并重启', exact: true })).toBeVisible()
-      await expect(safePlugins).toContainText('宿主状态：空闲')
+      await expect(safePlugins).not.toContainText('宿主状态')
+      await expect(safePlugins.locator('.plugin-card').filter({ hasText: 'DouyuEx' })).toHaveAttribute('data-host-state', 'idle')
       await expect(safePlugins.getByRole('tablist', { name: '插件' }).getByRole('tab', { name: 'DouyuEx', exact: true })).toHaveCount(0)
 
       // 8. Return to normal boot, disable plugin (tab vanishes), then uninstall.
@@ -343,7 +352,7 @@ test.describe('open plugin host, unified Plugins tab, dock customization, settin
       await expect(toggle).toBeChecked()
       await toggle.locator('..').click()
       await expect(toggle).not.toBeChecked({ timeout: 10_000 })
-      await expect(managePane).toContainText(/宿主状态：(空闲|待命)/)
+      await expect(manageCard).toHaveAttribute('data-host-state', 'idle', { timeout: 10_000 })
       await expect(managePane.getByRole('tablist', { name: '插件' }).getByRole('tab', { name: 'DouyuEx', exact: true })).toHaveCount(0)
 
       await manageCard.getByRole('button', { name: '移除', exact: true }).click()

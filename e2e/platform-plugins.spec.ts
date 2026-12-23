@@ -299,7 +299,7 @@ test.describe('pure-core platform plugins (fy1.platform-bilibili)', () => {
       await expect(card).toContainText('插件包')
       await expect(card).toContainText('GPL-3.0-or-later')
       await expect(card.getByRole('switch', { name: '启用插件 哔哩哔哩平台插件' })).toBeChecked()
-      await expect(settings).toContainText('宿主状态：运行中', { timeout: 15_000 })
+      await expect(card).toHaveAttribute('data-host-state', 'running', { timeout: 15_000 })
 
       await settings.getByRole('button', { name: '关闭', exact: true }).click()
       await expect(settings).toBeHidden({ timeout: 10_000 })
@@ -492,7 +492,8 @@ test.describe('pure-core platform plugins (fy1.platform-bilibili)', () => {
       await uninstallCard.getByRole('button', { name: '移除', exact: true }).click()
       await uninstallCard.getByRole('button', { name: '确认移除', exact: true }).click()
       await expect(uninstallSettings.locator('.plugin-card')).toHaveCount(0, { timeout: 15_000 })
-      await expect(uninstallSettings).toContainText('宿主状态：空闲', { timeout: 10_000 })
+      await expect(uninstallSettings).not.toContainText('宿主状态')
+      await expect.poll(() => readActiveWorkerIds(running.application), { timeout: 10_000 }).toEqual([])
 
       await uninstallSettings.getByRole('button', { name: '关闭', exact: true }).click()
       await expect(uninstallSettings).toBeHidden()
@@ -568,7 +569,7 @@ test.describe('pure-core platform plugins (fy1.platform-bilibili)', () => {
         await expect(card).toContainText('待命（按需启动）')
       }
       await expect(coldSettings.locator('.plugin-card').filter({ hasText: 'DouyuEx' })).toHaveCount(0)
-      await expect(coldSettings).toContainText(/宿主状态：(空闲|待命（按需启动）)/)
+      await expect(coldSettings).not.toContainText('宿主状态')
       await coldSettings.getByRole('button', { name: '关闭', exact: true }).click()
       await expect(coldSettings).toBeHidden()
       expect(await readActiveWorkerIds(running.application)).toEqual([])

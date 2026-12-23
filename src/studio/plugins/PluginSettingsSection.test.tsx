@@ -534,11 +534,12 @@ describe('PluginSettingsSection logs', () => {
     await waitFor(() => {
       expect(invoke).toHaveBeenCalledWith('restoreBundledPlugins', undefined)
       expect(screen.queryByText('插件注册表已从异常备份恢复')).toBeNull()
+      expect(screen.getByText('已解除恢复锁定，所有预装插件均已就绪')).toBeInTheDocument()
+      expect(screen.getByRole('button', { name: '导入插件包 (.fy)' })).not.toBeDisabled()
     })
-    expect(screen.getByText('已解除恢复锁定，所有预装插件均已就绪')).toBeInTheDocument()
   })
 
-  it('displays 待命（按需启动） badge for dormant platform plugins and idle host banner without marking platform failed', () => {
+  it('displays 待命（按需启动） badge for dormant platform plugins while omitting toolbar host status banner', () => {
     const session = new Session({ createSampler: () => null })
     sessions.push(session)
 
@@ -598,10 +599,188 @@ describe('PluginSettingsSection logs', () => {
       </SessionProvider>,
     )
 
-    expect(screen.getByText('宿主状态：待命（按需启动）')).toBeInTheDocument()
+    expect(screen.queryByText(/宿主状态/)).toBeNull()
     expect(screen.getByText('待命（按需启动）')).toBeInTheDocument()
     const platformBadge = screen.getByText('平台：哔哩哔哩')
     expect(platformBadge).not.toHaveClass('is-failed')
     expect(screen.queryByRole('alert')).toBeNull()
+  })
+
+  it('filters installed plugins by name, id, platform, and capability, handles empty state, and clears on Escape without bubbling', () => {
+    const session = new Session({ createSampler: () => null })
+    sessions.push(session)
+
+    act(() => {
+      pluginHost.applyRuntimeSnapshot({
+        safeMode: false,
+        hostState: 'running',
+        crashCount: 0,
+        builtinPlatformsEnabled: false,
+        platforms: [
+          {
+            id: 'douyu',
+            label: '斗鱼',
+            ownerPluginId: 'fy1.platform-douyu',
+            ownerGeneration: 1,
+            source: 'plugin',
+            state: 'ready',
+            domains: ['www.douyu.com'],
+            mediaHosts: [],
+            capabilities: ['stream', 'danmaku', 'gift'],
+          },
+          {
+            id: 'twitch',
+            label: 'Twitch',
+            ownerPluginId: 'fy1.platform-twitch',
+            ownerGeneration: 1,
+            source: 'plugin',
+            state: 'dormant',
+            domains: ['www.twitch.tv'],
+            mediaHosts: [],
+            capabilities: ['stream', 'search'],
+          },
+        ],
+        plugins: [
+          {
+            id: 'fy1.platform-douyu',
+            name: '斗鱼平台插件',
+            version: '1.0.1',
+            description: '支持斗鱼直播取流、弹幕与送礼',
+            author: 'Fy1Sync',
+            source: 'installed',
+            origin: 'bundled',
+            sourcePath: '/plugins/douyu',
+            enabled: true,
+            status: 'enabled',
+            generation: 1,
+            hasBackend: true,
+            hasFrontend: true,
+            styles: [],
+            hostState: 'running',
+            platforms: [
+              {
+                id: 'douyu',
+                label: '斗鱼',
+                domains: ['www.douyu.com'],
+                capabilities: ['stream', 'danmaku', 'gift'],
+              },
+            ],
+            installedAt: 1,
+            updatedAt: 1,
+          },
+          {
+            id: 'fy1.platform-twitch',
+            name: 'Twitch 平台插件',
+            version: '1.0.0',
+            description: '支持 Twitch 多画质取流与搜索',
+            author: 'Fy1Sync',
+            source: 'installed',
+            origin: 'bundled',
+            sourcePath: '/plugins/twitch',
+            enabled: true,
+            status: 'enabled',
+            generation: 1,
+            hasBackend: true,
+            hasFrontend: false,
+            styles: [],
+            hostState: 'idle',
+            platforms: [
+              {
+                id: 'twitch',
+                label: 'Twitch',
+                domains: ['www.twitch.tv'],
+                capabilities: ['stream', 'search'],
+              },
+            ],
+            installedAt: 2,
+            updatedAt: 2,
+          },
+          {
+            id: 'fy1.douyu-ex-pilot',
+            name: 'DouyuEx 扩展',
+            version: '0.2.0',
+            description: '斗鱼签到、续牌与背包估价辅助',
+            author: 'Community',
+            source: 'dev',
+            sourcePath: '/dev/douyuex',
+            enabled: true,
+            status: 'enabled',
+            generation: 1,
+            hasBackend: true,
+            hasFrontend: true,
+            styles: [],
+            hostState: 'running',
+            installedAt: 3,
+            updatedAt: 3,
+          },
+        ],
+      })
+    })
+
+    const onParentKeyDown = vi.fn()
+    render(
+      <div onKeyDown={onParentKeyDown}>
+        <SessionProvider session={session}>
+          <PluginSettingsSection />
+        </SessionProvider>
+      </div>,
+    )
+
+    const installedSection = screen.getByRole('region', { name: '已安装插件' })
+    const searchInput = within(installedSection).getByRole('searchbox', { name: '搜索已安装插件' })
+    expect(within(installedSection).getByRole('heading', { name: '已安装插件 (3)' })).toBeInTheDocument()
+
+    // Filter by capability Chinese label (`送礼`) -> matches only official Douyu platform plugin
+    fireEvent.change(searchInput, { target: { value: '送礼' } })
+    expect(within(installedSection).getByRole('heading', { name: '已安装插件 (1 / 3)' })).toBeInTheDocument()
+    expect(within(installedSection).getByText('斗鱼平台插件')).toBeInTheDocument()
+    expect(within(installedSection).queryByText('Twitch 平台插件')).toBeNull()
+    expect(within(installedSection).queryByText('DouyuEx 扩展')).toBeNull()
+
+    // Multi-token AND case-insensitive search (`官方预装 TWITCH`) -> narrows 2 bundled plugins down to Twitch only
+    fireEvent.change(searchInput, { target: { value: '官方预装 TWITCH' } })
+    expect(within(installedSection).getByRole('heading', { name: '已安装插件 (1 / 3)' })).toBeInTheDocument()
+    expect(within(installedSection).getByText('Twitch 平台插件')).toBeInTheDocument()
+    expect(within(installedSection).queryByText('斗鱼平台插件')).toBeNull()
+
+    // Filter by source tag (`开发目录`) -> matches DouyuEx dev plugin
+    fireEvent.change(searchInput, { target: { value: '开发目录' } })
+    expect(within(installedSection).getByRole('heading', { name: '已安装插件 (1 / 3)' })).toBeInTheDocument()
+    expect(within(installedSection).getByText('DouyuEx 扩展')).toBeInTheDocument()
+
+    // Unmatched query shows empty state + clear action
+    fireEvent.change(searchInput, { target: { value: '不存在的插件xyz' } })
+    expect(within(installedSection).getByRole('heading', { name: '已安装插件 (0 / 3)' })).toBeInTheDocument()
+    expect(within(installedSection).getByRole('status')).toHaveTextContent('未找到与「不存在的插件xyz」匹配的插件')
+    fireEvent.click(within(installedSection).getByRole('button', { name: '清空搜索' }))
+    expect(searchInput).toHaveValue('')
+    expect(within(installedSection).getByRole('heading', { name: '已安装插件 (3)' })).toBeInTheDocument()
+
+    // Pressing Escape when non-empty clears the search query and stops propagation to parent dialog
+    fireEvent.change(searchInput, { target: { value: 'douyu' } })
+    expect(within(installedSection).getByRole('heading', { name: '已安装插件 (2 / 3)' })).toBeInTheDocument()
+    onParentKeyDown.mockClear()
+    fireEvent.keyDown(searchInput, { key: 'Escape' })
+    expect(searchInput).toHaveValue('')
+    expect(onParentKeyDown).not.toHaveBeenCalled()
+    expect(within(installedSection).getByRole('heading', { name: '已安装插件 (3)' })).toBeInTheDocument()
+
+    // Pressing Escape when already empty allows parent dialog Escape handling to work normally
+    fireEvent.keyDown(searchInput, { key: 'Escape' })
+    expect(onParentKeyDown).toHaveBeenCalledTimes(1)
+  })
+
+  it('hides plugin list search input when no plugins are installed', () => {
+    const session = new Session({ createSampler: () => null })
+    sessions.push(session)
+
+    render(
+      <SessionProvider session={session}>
+        <PluginSettingsSection />
+      </SessionProvider>,
+    )
+
+    const installedSection = screen.getByRole('region', { name: '已安装插件' })
+    expect(within(installedSection).queryByRole('searchbox', { name: '搜索已安装插件' })).toBeNull()
   })
 })
