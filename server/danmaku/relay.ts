@@ -80,8 +80,14 @@ export class DanmakuRelay {
         const nextSig = this.ownerSignature(platformId)
         for (const room of [...this.rooms.values()]) {
           if (room.identity.platform !== platformId) continue
+          if (room.ownerSignature === 'catalog-pending') continue
           if (room.ownerSignature === nextSig) continue
-          if (reason === 'boot-activating' && pluginId && room.ownerSignature === `plugin:${pluginId}:0`) {
+          if (
+            reason === 'boot-activating'
+            && pluginId
+            && room.ownerSignature === `plugin:${pluginId}:0`
+            && room.client.state !== 'closed'
+          ) {
             // Same plugin transitioning from reserved generation 0 (dormant/boot) -> active generation N:
             // the existing PluginDanmakuClient is already awaiting `whenPlatformReady`, so adopt the
             // new generation signature without closing & double-opening the session.
@@ -159,7 +165,7 @@ export class DanmakuRelay {
     } else if (room.idleTimer !== null) {
       this.clearTimer(room.idleTimer)
       room.idleTimer = null
-      if (identity.platform === 'douyin') {
+      if (identity.platform === 'douyin' && room.ownerSignature !== 'catalog-pending') {
         // An explicit disconnect/reconnect must refresh session metadata and login state.
         room.recent = []
         room.client.close()
@@ -240,6 +246,11 @@ export class DanmakuRelay {
   reconnectRoom(roomId: string): boolean {
     const room = this.rooms.get(danmakuRoom(roomId).key)
     if (!room || room.subscribers.size === 0) return false
+    if (this.deps.platformHost && !this.deps.platformHost.isCatalogPrepared()) {
+      if (room.ownerSignature === 'catalog-pending') return true
+      this.startCatalogWait(room)
+      return true
+    }
     const nextSig = this.ownerSignature(room.identity.platform)
     if (room.ownerSignature !== nextSig) {
       this.rebuildRoomClient(room, nextSig)
@@ -393,6 +404,14 @@ export class DanmakuRelay {
         this.broadcast(room, event, data)
       },
     }
+    if (this.deps.platformHost && !this.deps.platformHost.isCatalogPrepared()) {
+      const detail = this.deps.platformHost.getCatalogError() ?? '平台插件目录正在初始化，请稍后重试'
+      return {
+        get state(): DanmakuState { return 'closed' },
+        connect() { events.onState('closed', detail) },
+        close() {},
+      }
+    }
     const pluginClient = this.deps.platformHost?.createDanmakuClient(identity.platform, identity.room, events) ?? null
     if (pluginClient) return pluginClient
     const customClient = this.deps.createClient?.(identity.platform, identity.room, events)
@@ -428,12 +447,52 @@ export class DanmakuRelay {
               }
   }
 
+  private startCatalogWait(room: Room): void {
+    const platformHost = this.deps.platformHost
+    if (!platformHost) return
+    room.clientGen += 1
+    room.client?.close()
+    room.ownerSignature = 'catalog-pending'
+    room.state = 'connecting'
+    room.detail = undefined
+    const pendingController = new AbortController()
+    let pendingState: DanmakuState = 'connecting'
+    const capturedGen = room.clientGen
+    room.client = {
+      get state(): DanmakuState { return pendingState },
+      connect() {},
+      close() {
+        pendingState = 'closed'
+        pendingController.abort()
+      },
+    }
+    void platformHost.whenCatalogPrepared(pendingController.signal).then(prep => {
+      if (pendingController.signal.aborted || this.rooms.get(room.key) !== room || room.clientGen !== capturedGen) {
+        return
+      }
+      if (!prep.ok) {
+        pendingState = 'closed'
+        room.state = 'closed'
+        room.detail = prep.message
+        room.ownerSignature = 'catalog-failed'
+        this.observeRaw({ platform: room.identity.platform, type: 'state', room: room.identity.external, state: 'closed' })
+        this.broadcast(room, 'state', { room: room.identity.external, state: 'closed', detail: prep.message })
+        return
+      }
+      const nextSig = this.ownerSignature(room.identity.platform)
+      room.ownerSignature = nextSig
+      room.client = this.createClientForRoom(room, capturedGen)
+      room.client.connect()
+    })
+  }
+
   private openRoom(roomId: string): Room {
     const identity = danmakuRoom(roomId)
+    const waitForCatalog = Boolean(this.deps.platformHost && !this.deps.platformHost.isCatalogPrepared())
     const room: Room = {
       key: identity.key,
       identity,
-      ownerSignature: this.ownerSignature(identity.platform),
+      ownerSignature: waitForCatalog ? 'catalog-pending' : this.ownerSignature(identity.platform),
       clientGen: 1,
       subscribers: new Map(),
       recent: [],
@@ -446,8 +505,12 @@ export class DanmakuRelay {
       removedSuperChats: new Set(),
       client: null as unknown as DanmakuClient,
     }
-    room.client = this.createClientForRoom(room, room.clientGen)
     this.rooms.set(identity.key, room)
+    if (waitForCatalog) {
+      this.startCatalogWait(room)
+      return room
+    }
+    room.client = this.createClientForRoom(room, room.clientGen)
     room.client.connect()
     return room
   }

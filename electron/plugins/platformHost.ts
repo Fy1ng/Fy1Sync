@@ -444,6 +444,32 @@ export class PluginDanmakuClient implements DanmakuClient {
  * 4. Pure-Core mode (`builtinPlatformsEnabled === false`): built-in resolvers/danmaku/search/
  *    room-metadata/following are bypassed; missing platforms return `'plugin-required'`.
  */
+export type CatalogBarrierState = 'pending' | 'ready' | 'failed'
+
+export type CatalogPreparedResult =
+  | { readonly ok: true }
+  | { readonly ok: false; readonly reason: 'aborted' | 'timeout' | 'failed'; readonly message: string }
+
+export interface PlatformReservationOptions {
+  /** Emit `onPlatformOwnerChanged` listeners immediately (default: true). Pass `false` to emit after registry commit. */
+  readonly emit?: boolean
+  /** Mark replaced active worker generations terminated immediately (default: true). */
+  readonly terminatePrevious?: boolean
+}
+
+export interface PlatformOwnershipRollbackSnapshot {
+  readonly pluginId: string
+  readonly entries: ReadonlyArray<{
+    readonly platformId: string
+    readonly generation: number
+    readonly state: Exclude<PluginPlatformOwnerState, 'missing'>
+    readonly manifestPlatform?: PluginManifestPlatform
+    readonly descriptor?: PluginPlatformDescriptor
+    readonly error?: string
+    readonly waiters: Set<ReadyWaiter>
+  }>
+}
+
 export class PlatformHostRouter {
   readonly builtinPlatformsEnabled: boolean
   private readonly readyTimeoutMs: number
@@ -453,7 +479,8 @@ export class PlatformHostRouter {
   private readonly danmakuSessions = new Map<string, ActiveDanmakuSession>()
   private readonly stats = new Map<string, Map<string, PlatformCapabilityStats>>()
   private transport: PlatformWorkerTransport | null = null
-  private catalogPrepared: boolean
+  private catalogState: CatalogBarrierState
+  private catalogError?: string
   private catalogPreparedPromise: Promise<void>
   private resolveCatalogPrepared: (() => void) | null = null
 
@@ -462,54 +489,107 @@ export class PlatformHostRouter {
       ?? (process.env.STREAM_SYNC_DISABLE_BUILTIN_PLATFORMS !== '1')
     this.readyTimeoutMs = options.readyTimeoutMs ?? DEFAULT_READY_TIMEOUT_MS
     if (options.deferCatalogReady) {
-      this.catalogPrepared = false
+      this.catalogState = 'pending'
       this.catalogPreparedPromise = new Promise<void>(resolve => {
         this.resolveCatalogPrepared = resolve
       })
     } else {
-      this.catalogPrepared = true
+      this.catalogState = 'ready'
       this.catalogPreparedPromise = Promise.resolve()
     }
   }
 
   /** Gate platform consumers until static bundled catalog seeding finishes. */
   deferCatalogReady(): void {
-    if (!this.catalogPrepared) return
-    this.catalogPrepared = false
+    if (this.catalogState === 'pending') return
+    this.catalogState = 'pending'
+    this.catalogError = undefined
     this.catalogPreparedPromise = new Promise<void>(resolve => {
       this.resolveCatalogPrepared = resolve
     })
   }
 
-  /** Release the startup static-catalog barrier (idempotent). */
+  /** Release the startup static-catalog barrier as healthy (idempotent). */
   markCatalogPrepared(): void {
-    if (this.catalogPrepared) return
-    this.catalogPrepared = true
+    if (this.catalogState === 'ready') return
+    this.catalogState = 'ready'
+    this.catalogError = undefined
+    const resolve = this.resolveCatalogPrepared
+    this.resolveCatalogPrepared = null
+    resolve?.()
+  }
+
+  /** Mark static catalog preparation failed so consumers fail closed with a retryable error. */
+  markCatalogFailed(error: string): void {
+    this.catalogState = 'failed'
+    this.catalogError = error.trim() || '平台插件目录初始化失败，请稍后重试'
     const resolve = this.resolveCatalogPrepared
     this.resolveCatalogPrepared = null
     resolve?.()
   }
 
   isCatalogPrepared(): boolean {
-    return this.catalogPrepared
+    return this.catalogState === 'ready'
   }
 
-  /** Wait bounded time for static bundled catalog seeding before dispatching platform calls. */
-  async whenCatalogPrepared(signal?: AbortSignal, timeoutMs = this.readyTimeoutMs): Promise<void> {
-    if (this.catalogPrepared || signal?.aborted) return
+  getCatalogState(): CatalogBarrierState {
+    return this.catalogState
+  }
+
+  getCatalogError(): string | undefined {
+    return this.catalogError
+  }
+
+  /**
+   * Wait bounded time for static bundled catalog seeding before dispatching platform calls.
+   * Aborting `signal` resolves `{ ok: false, reason: 'aborted' }` ONLY for that caller and never disturbs sibling waiters.
+   */
+  async whenCatalogPrepared(signal?: AbortSignal, timeoutMs = this.readyTimeoutMs): Promise<CatalogPreparedResult> {
+    if (this.catalogState === 'ready') return { ok: true }
+    if (signal?.aborted) {
+      return { ok: false, reason: 'aborted', message: '操作已取消' }
+    }
+    if (this.catalogState === 'failed') {
+      return {
+        ok: false,
+        reason: 'failed',
+        message: this.catalogError ?? '平台插件目录初始化失败，请稍后重试',
+      }
+    }
     const pending = this.catalogPreparedPromise
-    await new Promise<void>((resolve) => {
+    return new Promise<CatalogPreparedResult>((resolve) => {
       let done = false
-      const finish = () => {
+      const finish = (result: CatalogPreparedResult) => {
         if (done) return
         done = true
         clearTimeout(timer)
-        signal?.removeEventListener('abort', finish)
-        resolve()
+        if (signal) signal.removeEventListener('abort', onAbort)
+        resolve(result)
       }
-      const timer = setTimeout(finish, Math.max(1, timeoutMs))
-      signal?.addEventListener('abort', finish, { once: true })
-      void pending.then(finish, finish)
+      const onAbort = () => {
+        finish({ ok: false, reason: 'aborted', message: '操作已取消' })
+      }
+      const timer = setTimeout(() => {
+        finish({ ok: false, reason: 'timeout', message: '平台插件目录正在初始化，请稍后重试' })
+      }, Math.max(1, timeoutMs))
+      signal?.addEventListener('abort', onAbort, { once: true })
+      void pending.then(() => {
+        if (this.catalogState === 'ready') {
+          finish({ ok: true })
+        } else {
+          finish({
+            ok: false,
+            reason: 'failed',
+            message: this.catalogError ?? '平台插件目录初始化失败，请稍后重试',
+          })
+        }
+      }, () => {
+        finish({
+          ok: false,
+          reason: 'failed',
+          message: this.catalogError ?? '平台插件目录初始化失败，请稍后重试',
+        })
+      })
     })
   }
 
@@ -536,15 +616,114 @@ export class PlatformHostRouter {
     }
   }
 
-  private settleWaiters(owner: PlatformOwnership, error?: Error): void {
-    for (const waiter of [...owner.waiters]) {
-      owner.waiters.delete(waiter)
+  /** Flush deferred ownership change events AFTER registry & plugin state have committed. */
+  emitOwnerChanges(events: readonly PlatformOwnerChangeEvent[]): void {
+    for (const event of events) {
+      this.emitOwnerChanged(event)
+    }
+  }
+
+  private settleWaitersSet(waiters: Set<ReadyWaiter>, error?: Error): void {
+    for (const waiter of [...waiters]) {
+      waiters.delete(waiter)
       clearTimeout(waiter.timer)
       if (waiter.signal && waiter.onAbort) {
         waiter.signal.removeEventListener('abort', waiter.onAbort)
       }
       if (error) waiter.reject(error)
       else waiter.resolve()
+    }
+  }
+
+  private settleWaiters(owner: PlatformOwnership, error?: Error): void {
+    this.settleWaitersSet(owner.waiters, error)
+  }
+
+  /** Capture prior platform ownership owned by `pluginId` for atomic rollback if persistence fails. */
+  snapshotPluginOwnership(pluginId: string): PlatformOwnershipRollbackSnapshot {
+    const entries: Array<PlatformOwnershipRollbackSnapshot['entries'][number]> = []
+    for (const owner of this.ownership.values()) {
+      if (owner.pluginId !== pluginId) continue
+      entries.push({
+        platformId: owner.platformId,
+        generation: owner.generation,
+        state: owner.state,
+        manifestPlatform: owner.manifestPlatform,
+        descriptor: owner.descriptor,
+        error: owner.error,
+        waiters: owner.waiters,
+      })
+    }
+    return { pluginId, entries }
+  }
+
+  /** Restore previously snapshotted ownership silently (or with notifications when requested). */
+  restorePluginOwnership(
+    pluginId: string,
+    snapshot: PlatformOwnershipRollbackSnapshot,
+    options?: { readonly emit?: boolean },
+  ): void {
+    const emit = options?.emit ?? false
+    const byPlatform = new Map(snapshot.entries.map(item => [item.platformId, item]))
+    for (const [platformId, owner] of [...this.ownership.entries()]) {
+      if (owner.pluginId !== pluginId) continue
+      if (!byPlatform.has(platformId)) {
+        this.ownership.delete(platformId)
+        if (emit) {
+          this.emitOwnerChanged({ platformId, pluginId: null, generation: null, state: 'missing', reason: 'released' })
+        }
+      }
+    }
+    for (const prev of snapshot.entries) {
+      const existing = this.ownership.get(prev.platformId)
+      if (existing && existing.pluginId === pluginId) {
+        existing.generation = prev.generation
+        existing.state = prev.state
+        existing.manifestPlatform = prev.manifestPlatform
+        existing.descriptor = prev.descriptor
+        existing.error = prev.error
+      } else {
+        this.ownership.set(prev.platformId, {
+          platformId: prev.platformId,
+          pluginId,
+          generation: prev.generation,
+          state: prev.state,
+          manifestPlatform: prev.manifestPlatform,
+          descriptor: prev.descriptor,
+          error: prev.error,
+          waiters: prev.waiters,
+        })
+      }
+      if (emit) {
+        this.emitOwnerChanged({
+          platformId: prev.platformId,
+          pluginId,
+          generation: prev.generation,
+          state: prev.state,
+          reason: 'owner-changed',
+        })
+      }
+    }
+  }
+
+  /**
+   * Finalize replaced/removed platform entries from a deferred reservation once committed:
+   * marks superseded worker generations terminated and settles orphaned waiters.
+   */
+  finalizeReplacedOwnership(pluginId: string, snapshot: PlatformOwnershipRollbackSnapshot): void {
+    for (const prev of snapshot.entries) {
+      const current = this.ownership.get(prev.platformId)
+      if (!current || current.pluginId !== pluginId) {
+        if (prev.generation > 0) this.markGenerationTerminated(pluginId, prev.generation)
+        this.settleWaitersSet(prev.waiters)
+        continue
+      }
+      if (current.generation !== prev.generation) {
+        if (prev.generation > 0) this.markGenerationTerminated(pluginId, prev.generation)
+        if (current.state === 'dormant') {
+          this.settleWaiters(current)
+        }
+      }
     }
   }
 
@@ -567,32 +746,36 @@ export class PlatformHostRouter {
   reserveDormantPlatforms(
     pluginId: string,
     manifestPlatforms?: readonly PluginManifestPlatform[],
-  ): void {
+    options?: PlatformReservationOptions,
+  ): PlatformOwnerChangeEvent[] {
     this.assertNoManifestConflict(pluginId, manifestPlatforms)
+    const emit = options?.emit ?? true
+    const terminatePrevious = options?.terminatePrevious ?? true
+    const events: PlatformOwnerChangeEvent[] = []
     const declaredIds = new Set((manifestPlatforms ?? []).map(p => p.id))
 
     // Release any platforms previously owned by this plugin that are no longer declared.
     for (const [platformId, owner] of [...this.ownership.entries()]) {
       if (owner.pluginId !== pluginId) continue
       if (!declaredIds.has(platformId)) {
-        if (owner.generation > 0) this.markGenerationTerminated(pluginId, owner.generation)
+        if (terminatePrevious && owner.generation > 0) this.markGenerationTerminated(pluginId, owner.generation)
         this.ownership.delete(platformId)
-        this.settleWaiters(owner)
-        this.emitOwnerChanged({ platformId, pluginId: null, generation: null, state: 'missing', reason: 'released' })
+        if (terminatePrevious) this.settleWaiters(owner)
+        events.push({ platformId, pluginId: null, generation: null, state: 'missing', reason: 'released' })
       }
     }
 
     for (const mp of manifestPlatforms ?? []) {
       const existing = this.ownership.get(mp.id)
       if (existing && existing.pluginId === pluginId) {
-        if (existing.generation > 0) this.markGenerationTerminated(pluginId, existing.generation)
+        if (terminatePrevious && existing.generation > 0) this.markGenerationTerminated(pluginId, existing.generation)
         existing.generation = 0
         existing.state = 'dormant'
         existing.manifestPlatform = mp
         existing.descriptor = undefined
         existing.error = undefined
-        this.settleWaiters(existing)
-        this.emitOwnerChanged({
+        if (terminatePrevious) this.settleWaiters(existing)
+        events.push({
           platformId: mp.id,
           pluginId,
           generation: 0,
@@ -608,7 +791,7 @@ export class PlatformHostRouter {
           manifestPlatform: mp,
           waiters: new Set(),
         })
-        this.emitOwnerChanged({
+        events.push({
           platformId: mp.id,
           pluginId,
           generation: 0,
@@ -617,6 +800,9 @@ export class PlatformHostRouter {
         })
       }
     }
+
+    if (emit) this.emitOwnerChanges(events)
+    return events
   }
 
   /**
@@ -627,18 +813,22 @@ export class PlatformHostRouter {
     pluginId: string,
     generation: number,
     manifestPlatforms?: readonly PluginManifestPlatform[],
-  ): void {
+    options?: PlatformReservationOptions,
+  ): PlatformOwnerChangeEvent[] {
     this.assertNoManifestConflict(pluginId, manifestPlatforms)
+    const emit = options?.emit ?? true
+    const terminatePrevious = options?.terminatePrevious ?? true
+    const events: PlatformOwnerChangeEvent[] = []
     const declaredIds = new Set((manifestPlatforms ?? []).map(p => p.id))
 
     // Release any platforms previously owned by this plugin that are no longer declared.
     for (const [platformId, owner] of [...this.ownership.entries()]) {
       if (owner.pluginId !== pluginId) continue
       if (!declaredIds.has(platformId)) {
-        if (owner.generation > 0) this.markGenerationTerminated(pluginId, owner.generation)
+        if (terminatePrevious && owner.generation > 0) this.markGenerationTerminated(pluginId, owner.generation)
         this.ownership.delete(platformId)
-        this.settleWaiters(owner)
-        this.emitOwnerChanged({ platformId, pluginId: null, generation: null, state: 'missing', reason: 'released' })
+        if (terminatePrevious) this.settleWaiters(owner)
+        events.push({ platformId, pluginId: null, generation: null, state: 'missing', reason: 'released' })
       }
     }
 
@@ -653,7 +843,7 @@ export class PlatformHostRouter {
         existing.manifestPlatform = mp
         existing.descriptor = undefined
         existing.error = undefined
-        this.emitOwnerChanged({
+        events.push({
           platformId: mp.id,
           pluginId,
           generation,
@@ -669,9 +859,12 @@ export class PlatformHostRouter {
           manifestPlatform: mp,
           waiters: new Set(),
         })
-        this.emitOwnerChanged({ platformId: mp.id, pluginId, generation, state: 'activating', reason: 'owner-changed' })
+        events.push({ platformId: mp.id, pluginId, generation, state: 'activating', reason: 'owner-changed' })
       }
     }
+
+    if (emit) this.emitOwnerChanges(events)
+    return events
   }
 
   /** Mark `(pluginId, generation)` terminated/failed so late `platform-register` messages can never resurrect it. */
@@ -930,8 +1123,9 @@ export class PlatformHostRouter {
    * Aborting `signal` stops ONLY this caller from waiting — NEVER cancelling shared worker activation.
    */
   async whenPlatformReady(platformId: string, signal?: AbortSignal, timeoutMs = this.readyTimeoutMs): Promise<PlatformOwnership | null> {
-    if (!this.catalogPrepared) {
-      await this.whenCatalogPrepared(signal, timeoutMs)
+    if (this.catalogState !== 'ready') {
+      const prep = await this.whenCatalogPrepared(signal, timeoutMs)
+      if (!prep.ok) return null
     }
     if (signal?.aborted) {
       return this.ownership.get(platformId) ?? null
@@ -1247,9 +1441,12 @@ export class PlatformHostRouter {
   }
 
   /** Async input classification checking enabled plugin domains + `matchInput` hooks before built-ins. */
-  async classifyMediaInput(input: string): Promise<PluginInputClassification> {
-    if (!this.catalogPrepared) {
-      await this.whenCatalogPrepared(undefined, DEFAULT_MATCH_INPUT_TIMEOUT_MS)
+  async classifyMediaInput(input: string, signal?: AbortSignal): Promise<PluginInputClassification> {
+    if (this.catalogState !== 'ready') {
+      const prep = await this.whenCatalogPrepared(signal, Math.min(this.readyTimeoutMs, DEFAULT_MATCH_INPUT_TIMEOUT_MS))
+      if (!prep.ok) {
+        return { matched: false, error: prep.message }
+      }
     }
     const trimmed = input.trim()
     if (!trimmed) return { matched: false }
@@ -1486,8 +1683,19 @@ export class PlatformHostRouter {
     signal?: AbortSignal,
   ): Promise<ResolveResult | null> {
     if (platformId === 'direct') return null
-    if (!this.catalogPrepared) {
-      await this.whenCatalogPrepared(signal)
+    if (this.catalogState !== 'ready') {
+      const prep = await this.whenCatalogPrepared(signal)
+      if (!prep.ok) {
+        return {
+          ok: false,
+          failure: {
+            code: 'upstream-error',
+            stage: 'resolve',
+            reason: prep.reason === 'aborted' ? 'cancelled' : 'catalog-unavailable',
+            message: prep.message,
+          },
+        }
+      }
     }
     if (signal?.aborted) {
       return { ok: false, failure: { code: 'upstream-error', stage: 'resolve', reason: 'cancelled', message: '取流操作已取消' } }
@@ -1597,8 +1805,16 @@ export class PlatformHostRouter {
     signal?: AbortSignal,
     options?: { readonly requireExplicitMethod?: boolean },
   ): Promise<{ handled: false } | { handled: true; ok: true; resolution: PluginRoomResolution } | { handled: true; ok: false; code: string; message: string }> {
-    if (!this.catalogPrepared) {
-      await this.whenCatalogPrepared(signal)
+    if (this.catalogState !== 'ready') {
+      const prep = await this.whenCatalogPrepared(signal)
+      if (!prep.ok) {
+        return {
+          handled: true,
+          ok: false,
+          code: prep.reason === 'aborted' ? 'cancelled' : 'plugin-host-unavailable',
+          message: prep.message,
+        }
+      }
     }
     if (signal?.aborted) {
       return { handled: true, ok: false, code: 'cancelled', message: '操作已取消' }
@@ -1658,6 +1874,20 @@ export class PlatformHostRouter {
   /** Internal helper called by PluginDanmakuClient.connect(). */
   async _startDanmakuSession(session: ActiveDanmakuSession, signal: AbortSignal): Promise<void> {
     this.danmakuSessions.set(session.sessionId, session)
+    if (this.catalogState !== 'ready') {
+      const prep = await this.whenCatalogPrepared(signal)
+      if (!prep.ok) {
+        if (this.danmakuSessions.get(session.sessionId) === session) {
+          this.danmakuSessions.delete(session.sessionId)
+          session.lifecycle = 'closed'
+          session.closed = true
+          if (prep.reason !== 'aborted') {
+            session.client._setState('closed', prep.message)
+          }
+        }
+        return
+      }
+    }
     const owner = await this.whenPlatformReady(session.platformId, signal)
     if (signal.aborted || session.closed || session.lifecycle !== 'waiting-ready' || this.danmakuSessions.get(session.sessionId) !== session) {
       if (this.danmakuSessions.get(session.sessionId) === session && (signal.aborted || session.closed)) {
@@ -1793,8 +2023,14 @@ export class PlatformHostRouter {
     req: { readonly query: string; readonly refresh?: boolean },
     signal?: AbortSignal,
   ): Promise<{ handled: false } | { handled: true; items: readonly PluginPlatformSearchItem[] }> {
-    if (!this.catalogPrepared) {
-      await this.whenCatalogPrepared(signal)
+    if (this.catalogState !== 'ready') {
+      const prep = await this.whenCatalogPrepared(signal)
+      if (!prep.ok) {
+        if (prep.reason === 'aborted') throw new FeatureApiError('cancelled')
+        const err = new Error(prep.message) as Error & { code?: string }
+        err.code = 'unavailable'
+        throw err
+      }
     }
     if (signal?.aborted) {
       throw new FeatureApiError('cancelled')
@@ -1831,8 +2067,14 @@ export class PlatformHostRouter {
     req: { readonly input: string; readonly roomId?: string; readonly url?: string },
     signal?: AbortSignal,
   ): Promise<{ handled: false } | { handled: true; metadata: PluginPlatformRoomMetadata }> {
-    if (!this.catalogPrepared) {
-      await this.whenCatalogPrepared(signal)
+    if (this.catalogState !== 'ready') {
+      const prep = await this.whenCatalogPrepared(signal)
+      if (!prep.ok) {
+        if (prep.reason === 'aborted') throw new FeatureApiError('cancelled')
+        const err = new Error(prep.message) as Error & { code?: string }
+        err.code = 'plugin-host-unavailable'
+        throw err
+      }
     }
     if (signal?.aborted) {
       throw new FeatureApiError('cancelled')
@@ -1866,8 +2108,11 @@ export class PlatformHostRouter {
     platformId: string,
     signal?: AbortSignal,
   ): Promise<{ handled: false } | { handled: true; status: PluginPlatformFollowingSourceStatus }> {
-    if (!this.catalogPrepared) {
-      await this.whenCatalogPrepared(signal)
+    if (this.catalogState !== 'ready') {
+      const prep = await this.whenCatalogPrepared(signal)
+      if (!prep.ok) {
+        throw new FeatureApiError(prep.reason === 'aborted' ? 'cancelled' : 'plugin-host-unavailable')
+      }
     }
     if (signal?.aborted) {
       throw new FeatureApiError('cancelled')
@@ -1929,8 +2174,11 @@ export class PlatformHostRouter {
     req: { readonly accountId?: string; readonly refresh?: boolean },
     signal?: AbortSignal,
   ): Promise<{ handled: false } | { handled: true; result: PluginPlatformFollowingReadResult }> {
-    if (!this.catalogPrepared) {
-      await this.whenCatalogPrepared(signal)
+    if (this.catalogState !== 'ready') {
+      const prep = await this.whenCatalogPrepared(signal)
+      if (!prep.ok) {
+        throw new FeatureApiError(prep.reason === 'aborted' ? 'cancelled' : 'plugin-host-unavailable')
+      }
     }
     if (signal?.aborted) {
       throw new FeatureApiError('cancelled')
@@ -1968,8 +2216,16 @@ export class PlatformHostRouter {
     args: Record<string, unknown>,
     signal?: AbortSignal,
   ): Promise<{ handled: false } | { handled: true; ok: true; value: unknown } | { handled: true; ok: false; code: string; message: string }> {
-    if (!this.catalogPrepared) {
-      await this.whenCatalogPrepared(signal)
+    if (this.catalogState !== 'ready') {
+      const prep = await this.whenCatalogPrepared(signal)
+      if (!prep.ok) {
+        return {
+          handled: true,
+          ok: false,
+          code: prep.reason === 'aborted' ? 'cancelled' : 'plugin-host-unavailable',
+          message: prep.message,
+        }
+      }
     }
     if (signal?.aborted) {
       return { handled: true, ok: false, code: 'cancelled', message: '操作已取消' }
@@ -2010,8 +2266,11 @@ export class PlatformHostRouter {
     args: unknown,
     signal?: AbortSignal,
   ): Promise<{ handled: false } | { handled: true; value: unknown }> {
-    if (!this.catalogPrepared) {
-      await this.whenCatalogPrepared(signal)
+    if (this.catalogState !== 'ready') {
+      const prep = await this.whenCatalogPrepared(signal)
+      if (!prep.ok) {
+        throw new FeatureApiError(prep.reason === 'aborted' ? 'cancelled' : 'plugin-host-unavailable')
+      }
     }
     if (signal?.aborted) {
       throw new FeatureApiError('cancelled')
@@ -2065,7 +2324,9 @@ export class PlatformHostRouter {
   }
 
   dispose(): void {
-    this.markCatalogPrepared()
+    if (this.catalogState === 'pending') {
+      this.markCatalogFailed('平台宿主已关闭')
+    }
     for (const session of [...this.danmakuSessions.values()]) {
       session.closed = true
       this.danmakuSessions.delete(session.sessionId)

@@ -73,8 +73,19 @@ export async function resolveStream(
   hostOptions?: ResolveStreamHostOptions,
 ): Promise<ResolveResult> {
   const platformHost = hostOptions?.platformHost
-  if (platformHost) {
-    await platformHost.whenCatalogPrepared?.(hostOptions?.signal)
+  if (platformHost?.whenCatalogPrepared) {
+    const prep = await platformHost.whenCatalogPrepared(hostOptions?.signal)
+    if (!prep.ok) {
+      return {
+        ok: false,
+        failure: {
+          code: 'upstream-error',
+          stage: 'resolve',
+          reason: prep.reason === 'aborted' ? 'cancelled' : 'catalog-unavailable',
+          message: prep.message,
+        },
+      }
+    }
   }
   const platform = detectPlatform(input, explicit, platformHost)
   const builtinEnabled = hostOptions?.builtinPlatformsEnabled ?? platformHost?.builtinPlatformsEnabled ?? true

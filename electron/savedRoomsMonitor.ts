@@ -31,7 +31,7 @@ export class SavedRoomsMonitor {
     changed: (rooms: SavedRoom[]) => void
     live?: (event: SavedRoomLiveEvent) => void
     noticesEnabled?: () => boolean
-    waitReady?: (signal: AbortSignal) => Promise<void>
+    waitReady?: (signal: AbortSignal) => Promise<void | { readonly ok: boolean; readonly reason?: string; readonly message?: string }>
     now?: () => number
     enabled?: boolean
     intervalMs?: number
@@ -46,8 +46,17 @@ export class SavedRoomsMonitor {
 
   start(): void {
     if (this.options.waitReady) {
-      void this.options.waitReady(this.lifetime.signal).then(() => {
-        if (!this.lifetime.signal.aborted) this.schedule(1_000)
+      void this.options.waitReady(this.lifetime.signal).then(res => {
+        if (this.lifetime.signal.aborted) return
+        if (res && res.ok === false) {
+          // Fail closed on timeout/failed catalog: never collect() on incomplete platform ownership.
+          // For transient startup timeout, retry scheduling later; failed catalog stays idle until recovered.
+          if (res.reason === 'timeout') {
+            this.schedule(Math.min(this.options.intervalMs ?? INTERVAL, 5_000))
+          }
+          return
+        }
+        this.schedule(1_000)
       }, () => {})
       return
     }
@@ -82,8 +91,12 @@ export class SavedRoomsMonitor {
   async refresh(args?: { id?: string }, automatic = false): Promise<SavedRoom[]> {
     if (this.lifetime.signal.aborted) return this.options.store.list()
     if (this.options.waitReady) {
-      await this.options.waitReady(this.lifetime.signal)
+      const res = await this.options.waitReady(this.lifetime.signal)
       if (this.lifetime.signal.aborted) return this.options.store.list()
+      if (res && res.ok === false) {
+        // Skip this refresh cycle cleanly without touching collect() or persisting false failures.
+        return this.options.store.list()
+      }
     }
     const currentRooms = this.options.store.peek()
     const matching = args?.id === undefined ? currentRooms : currentRooms.filter(room => room.id === args.id)

@@ -175,9 +175,12 @@ export class FollowingService {
       return structuredClone(this.options.offlineFixture.listSources())
     }
     const platformHost = this.options.platformHost
-    if (platformHost) {
-      await platformHost.whenCatalogPrepared?.(this.lifetime.signal)
+    if (platformHost?.whenCatalogPrepared) {
+      const prep = await platformHost.whenCatalogPrepared(this.lifetime.signal)
       if (this.disposed) throw new FeatureApiError('service-closed')
+      if (!prep.ok) {
+        throw new FeatureApiError(prep.reason === 'aborted' ? 'cancelled' : 'plugin-host-unavailable')
+      }
     }
     const builtinEnabled = this.options.builtinPlatformsEnabled ?? platformHost?.builtinPlatformsEnabled ?? true
     const targetPlatforms: string[] = platformHost
@@ -255,16 +258,13 @@ export class FollowingService {
 
   async read(rawRequest: FollowingReadRequest, senderId = 0): Promise<FollowingListResult> {
     if (this.disposed) throw new FeatureApiError('service-closed')
-    if (this.options.platformHost) {
-      await this.options.platformHost.whenCatalogPrepared?.(this.lifetime.signal)
-      if (this.disposed) throw new FeatureApiError('service-closed')
-    }
-    const rawPlatform = (rawRequest as { platform?: unknown } | null)?.platform
-    const isPluginFollowing = typeof rawPlatform === 'string' && Boolean(this.options.platformHost?.hasPlatform(rawPlatform))
-    if (!rawRequest || typeof rawRequest !== 'object' || (!isFollowingPlatform(rawPlatform) && !isPluginFollowing)) {
+    if (!rawRequest || typeof rawRequest !== 'object') {
       throw new FeatureApiError('invalid-arguments')
     }
-    const platform = rawPlatform as FollowingPlatform
+    const rawPlatform = (rawRequest as { platform?: unknown }).platform
+    if (typeof rawPlatform !== 'string' || !rawPlatform) {
+      throw new FeatureApiError('invalid-arguments')
+    }
     const refresh = rawRequest.refresh === true
     const requestId = rawRequest.requestId
     if (requestId !== undefined && (typeof requestId !== 'string' || !REQUEST_ID_RE.test(requestId))) {
@@ -275,8 +275,11 @@ export class FollowingService {
     }
 
     if (this.options.offlineFixture) {
+      if (!isFollowingPlatform(rawPlatform)) {
+        throw new FeatureApiError('invalid-arguments')
+      }
       return structuredClone(await this.options.offlineFixture.read({
-        platform,
+        platform: rawPlatform,
         ...(rawRequest.accountId ? { accountId: rawRequest.accountId } : {}),
         refresh,
         ...(requestId ? { requestId } : {}),
@@ -301,6 +304,19 @@ export class FollowingService {
     try {
       const callerSignal = AbortSignal.any([this.lifetime.signal, callerController.signal])
       const platformHost = this.options.platformHost
+      if (platformHost?.whenCatalogPrepared) {
+        const prep = await platformHost.whenCatalogPrepared(callerSignal)
+        if (this.disposed) throw new FeatureApiError('service-closed')
+        if (callerSignal.aborted) throw new FeatureApiError('cancelled')
+        if (!prep.ok) {
+          throw new FeatureApiError(prep.reason === 'aborted' ? 'cancelled' : 'plugin-host-unavailable')
+        }
+      }
+      const isPluginFollowing = Boolean(platformHost?.hasPlatform(rawPlatform))
+      if (!isFollowingPlatform(rawPlatform) && !isPluginFollowing) {
+        throw new FeatureApiError('invalid-arguments')
+      }
+      const platform = rawPlatform as FollowingPlatform
       const builtinEnabled = this.options.builtinPlatformsEnabled ?? platformHost?.builtinPlatformsEnabled ?? true
 
       if (platformHost && (platformHost.isPluginOwned(platform) || !builtinEnabled)) {

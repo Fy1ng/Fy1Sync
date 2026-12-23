@@ -2098,8 +2098,17 @@ async function start(): Promise<void> {
   }))
   // Wait for bundled static manifest catalog seeding (0 lazy workers forked) BEFORE releasing
   // SavedRoomsMonitor, window restore, or IPC callers, then start eager plugins in background.
-  await pluginManager.prepareStaticCatalog()
-  void pluginManager.start()
+  // If seeding fails, keep app startup alive while platformHost stays `'failed'` (fail-closed).
+  try {
+    await pluginManager.prepareStaticCatalog()
+  } catch (error) {
+    crashLogger.error('plugin-static-catalog-prepare-failed', error)
+  }
+  if (platformHost.isCatalogPrepared()) {
+    void pluginManager.start().catch(error => {
+      crashLogger.error('plugin-manager-start-failed', error)
+    })
+  }
   promoteNextQueuedPluginFile()
   const service = createDesktopService({
     dataDir: process.env.STREAM_SYNC_DATA_DIR || userDataDir, proxy, relay, resolveDouyuRoom: roomResolver.resolve, resolveHuyaRoom,

@@ -20,7 +20,10 @@ import type { PluginToolsBridge } from './toolsBridge'
 import {
   PlatformConflictError,
   PlatformHostRouter,
+  type CatalogPreparedResult,
   type PlatformCallOperation,
+  type PlatformOwnerChangeEvent,
+  type PlatformReservationOptions,
   type PluginPlatformDescriptor,
 } from './platformHost'
 import type {
@@ -1218,23 +1221,29 @@ export class PluginManager {
         if (!this.disposed && !this.safeMode) {
           await this.syncBundledPlugins({ startWorkers: false })
         }
-      } finally {
+        if (this.disposed) {
+          this.platformHost.markCatalogFailed('插件服务已关闭')
+          return
+        }
         this.staticCatalogPrepared = true
         this.platformHost.markCatalogPrepared()
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        this.appendLog('host', 'error', `预装插件静态目录初始化失败: ${message}`)
+        this.platformHost.markCatalogFailed(`平台插件目录初始化失败：${message}`)
+        throw error
       }
     })()
     this.staticCatalogPromise = promise
     return promise
   }
 
-  /** Wait until static bundled catalog seeding has completed (no-op once prepared). */
-  async whenStaticCatalogPrepared(): Promise<void> {
-    if (this.staticCatalogPrepared) return
-    if (this.staticCatalogPromise) {
-      await this.staticCatalogPromise
-      return
+  /** Wait until static bundled catalog seeding settles (returns explicit ok / timeout / aborted / failed). */
+  async whenStaticCatalogPrepared(signal?: AbortSignal): Promise<CatalogPreparedResult> {
+    if (this.staticCatalogPrepared && this.platformHost.isCatalogPrepared()) {
+      return { ok: true }
     }
-    await this.platformHost.whenCatalogPrepared()
+    return this.platformHost.whenCatalogPrepared(signal)
   }
 
   /** Synchronize bundled plugins and activate ONLY eager enabled backend plugins on boot (lazy platform plugins stay `'dormant'`). */
@@ -1467,9 +1476,16 @@ export class PluginManager {
       if (this.plugins.has(record.id) && this.options.douyuBridge?.hasActiveWrites()) {
         throw new PluginManagerError('plugin-write-busy', '当前有正在进行的写入操作，请等待完成后再重载或替换插件')
       }
+      const ownershipSnapshot = this.platformHost.snapshotPluginOwnership(record.id)
       let reservedGeneration: number | undefined
+      let deferredEvents: PlatformOwnerChangeEvent[] = []
       if (record.enabled && !this.safeMode) {
-        reservedGeneration = this.reservePlatformsAtomically(record.id, manifest.platforms)
+        const reserved = this.reservePlatformsAtomically(record.id, manifest.platforms, {
+          emit: false,
+          terminatePrevious: false,
+        })
+        reservedGeneration = reserved.generation
+        deferredEvents = reserved.events
       }
       inspected.crashTimestamps = []
       inspected.hostError = undefined
@@ -1488,6 +1504,7 @@ export class PluginManager {
         else this.plugins.delete(record.id)
         if (prevPending) this.pendingVerifyingBundled.set(record.id, prevPending)
         if (prevOverride !== undefined) this.bundledEnabledOverrides[record.id] = prevOverride
+        this.platformHost.restorePluginOwnership(record.id, ownershipSnapshot, { emit: false })
         throw error
       }
       if (prevPending) {
@@ -1509,7 +1526,9 @@ export class PluginManager {
       if (prevPending?.previousDiskRecord?.source === 'installed') {
         this.pruneUnreferencedInstallDir(prevPending.previousDiskRecord.path)
       }
+      this.platformHost.finalizeReplacedOwnership(record.id, ownershipSnapshot)
       if (!this.safeMode && record.enabled && manifest.backend) {
+        this.platformHost.emitOwnerChanges(deferredEvents)
         await this.ensurePluginWorkerRunning(inspected, true, reservedGeneration)
       } else {
         await this.stopPluginWorker(record.id, true)
@@ -1539,12 +1558,16 @@ export class PluginManager {
    * Synchronously check & atomically reserve all declared platforms as `'activating'` BEFORE
    * mutating registry or persisting `enabled: true` to disk.
    */
-  private reservePlatformsAtomically(pluginId: string, platforms?: PluginManifest['platforms']): number {
+  private reservePlatformsAtomically(
+    pluginId: string,
+    platforms?: PluginManifest['platforms'],
+    options?: PlatformReservationOptions,
+  ): { readonly generation: number; readonly events: PlatformOwnerChangeEvent[] } {
     this.assertPlatformNoConflict(pluginId, platforms)
     const generation = ++this.workerGeneration
     try {
-      this.platformHost.beginPluginActivation(pluginId, generation, platforms)
-      return generation
+      const events = this.platformHost.beginPluginActivation(pluginId, generation, platforms, options)
+      return { generation, events }
     } catch (error) {
       if (error instanceof PlatformConflictError) {
         throw new PluginManagerError('platform-conflict', error.message)
@@ -1557,10 +1580,14 @@ export class PluginManager {
    * Synchronously check & atomically reserve all declared platforms as `'dormant'` (generation 0)
    * WITHOUT spawning a worker.
    */
-  private reserveDormantPlatformsAtomically(pluginId: string, platforms?: PluginManifest['platforms']): void {
+  private reserveDormantPlatformsAtomically(
+    pluginId: string,
+    platforms?: PluginManifest['platforms'],
+    options?: PlatformReservationOptions,
+  ): PlatformOwnerChangeEvent[] {
     this.assertPlatformNoConflict(pluginId, platforms)
     try {
-      this.platformHost.reserveDormantPlatforms(pluginId, platforms)
+      return this.platformHost.reserveDormantPlatforms(pluginId, platforms, options)
     } catch (error) {
       if (error instanceof PlatformConflictError) {
         throw new PluginManagerError('platform-conflict', error.message)
@@ -1806,10 +1833,12 @@ export class PluginManager {
       }
 
       const renameDir = this.options.renameDir ?? fs.renameSync
+      const ownershipSnapshot = this.platformHost.snapshotPluginOwnership(manifest.id)
       let placedFinalDir = false
       let stoppedExistingWorker = false
       let reservedGeneration: number | undefined
       let reservedBootZero = false
+      let deferredEvents: PlatformOwnerChangeEvent[] = []
       let installedEntry!: ManagedPlugin
       const deferToVerifying = Boolean(
         input.deferVerifyingPersist
@@ -1832,13 +1861,24 @@ export class PluginManager {
 
         if (effectiveEnabled && !this.safeMode) {
           if (input.startWorker) {
-            reservedGeneration = this.reservePlatformsAtomically(manifest.id, manifest.platforms)
+            const reserved = this.reservePlatformsAtomically(manifest.id, manifest.platforms, {
+              emit: false,
+              terminatePrevious: false,
+            })
+            reservedGeneration = reserved.generation
+            deferredEvents = reserved.events
           } else if (manifest.platforms?.length) {
             if (isLazyPlatformPlugin(manifest) && installedEntry.status !== 'error') {
-              this.reserveDormantPlatformsAtomically(manifest.id, manifest.platforms)
+              deferredEvents = this.reserveDormantPlatformsAtomically(manifest.id, manifest.platforms, {
+                emit: false,
+                terminatePrevious: false,
+              })
               installedEntry.hostState = 'idle'
             } else {
-              this.platformHost.beginPluginActivation(manifest.id, 0, manifest.platforms)
+              deferredEvents = this.platformHost.beginPluginActivation(manifest.id, 0, manifest.platforms, {
+                emit: false,
+                terminatePrevious: false,
+              })
             }
             reservedBootZero = true
           }
@@ -1892,14 +1932,14 @@ export class PluginManager {
           try { fs.rmSync(finalDir, { recursive: true, force: true }) } catch { /* Best-effort rollback cleanup. */ }
         }
 
-        if (stoppedExistingWorker || reservedGeneration !== undefined || reservedBootZero) {
+        if (stoppedExistingWorker) {
           if (!existing) {
             this.platformHost.releasePlugin(manifest.id)
           } else if (existing.record.enabled && !this.safeMode) {
             if (prevPlatforms?.length) {
               if (isLazyPlatformPlugin(existing.manifest) && existing.status !== 'error' && !prevWorkerWasActive) {
-                this.platformHost.reserveDormantPlatforms(manifest.id, prevPlatforms)
                 existing.hostState = 'idle'
+                this.platformHost.reserveDormantPlatforms(manifest.id, prevPlatforms)
               } else {
                 const rollbackGen = ++this.workerGeneration
                 this.platformHost.beginPluginActivation(manifest.id, rollbackGen, prevPlatforms)
@@ -1924,6 +1964,8 @@ export class PluginManager {
           } else {
             this.platformHost.releasePlugin(manifest.id)
           }
+        } else if (reservedGeneration !== undefined || reservedBootZero) {
+          this.platformHost.restorePluginOwnership(manifest.id, ownershipSnapshot, { emit: false })
         }
         throw error
       }
@@ -1951,8 +1993,11 @@ export class PluginManager {
         }
       }
 
+      this.platformHost.finalizeReplacedOwnership(commitRecord.id, ownershipSnapshot)
+
       if (input.startWorker) {
         if (!this.safeMode && installedEntry.record.enabled && installedEntry.manifest?.backend && installedEntry.status !== 'error') {
+          this.platformHost.emitOwnerChanges(deferredEvents)
           await this.ensurePluginWorkerRunning(installedEntry, true, reservedGeneration)
         } else {
           if (!installedEntry.record.enabled) {
@@ -1982,8 +2027,11 @@ export class PluginManager {
             false,
             installedEntry.lastError ?? '插件后端入口缺失或不可用',
           )
-        } else if (!this.safeMode && isLazyPlatformPlugin(installedEntry.manifest)) {
-          installedEntry.hostState = 'idle'
+        } else if (!this.safeMode) {
+          if (isLazyPlatformPlugin(installedEntry.manifest)) {
+            installedEntry.hostState = 'idle'
+          }
+          this.platformHost.emitOwnerChanges(deferredEvents)
         }
       }
     } catch (error) {
@@ -2002,12 +2050,14 @@ export class PluginManager {
     this.ensureAlive()
     const entry = this.plugins.get(pluginId)
     if (!entry) throw new PluginManagerError('plugin-not-found', '未找到指定插件')
-    const alreadyHealthyEnabled = entry.status === 'enabled' && (
-      !entry.manifest?.backend
-      || entry.hostState === 'running'
-      || (isLazyPlatformPlugin(entry.manifest) && entry.hostState === 'idle')
+    const isHealthyEnabled = (target: ManagedPlugin): boolean => (
+      target.status === 'enabled' && (
+        !target.manifest?.backend
+        || target.hostState === 'running'
+        || (isLazyPlatformPlugin(target.manifest) && target.hostState === 'idle')
+      )
     )
-    if (entry.record.enabled === enabled && (!enabled || alreadyHealthyEnabled)) {
+    if (entry.record.enabled === enabled && (!enabled || isHealthyEnabled(entry))) {
       return this.requireSummary(pluginId)
     }
     if (!enabled && this.options.douyuBridge?.hasActiveWrites()) {
@@ -2017,6 +2067,11 @@ export class PluginManager {
     await this.enqueuePluginLifecycle(pluginId, async () => {
       const current = this.plugins.get(pluginId)
       if (!current) throw new PluginManagerError('plugin-not-found', '未找到指定插件')
+      // Re-check idempotency INSIDE the serialized per-plugin queue so a duplicate `setEnabled(id, true)`
+      // queued while lazy activation was `'starting'` never resets a now-running worker back to `'dormant'`.
+      if (current.record.enabled === enabled && (!enabled || isHealthyEnabled(current))) {
+        return
+      }
       if (!enabled && this.options.douyuBridge?.hasActiveWrites()) {
         throw new PluginManagerError('plugin-write-busy', '插件当前有正在执行的写入操作，请等待结束后再停用')
       }
@@ -2031,12 +2086,22 @@ export class PluginManager {
         && !this.safeMode
         && refreshed.status !== 'error'
         && isLazyPlatformPlugin(refreshed.manifest)
+      const ownershipSnapshot = this.platformHost.snapshotPluginOwnership(pluginId)
       let reservedGeneration: number | undefined
+      let deferredEvents: PlatformOwnerChangeEvent[] = []
       if (enabled && !this.safeMode) {
         if (shouldKeepLazyDormant) {
-          this.reserveDormantPlatformsAtomically(pluginId, effectivePlatforms)
+          deferredEvents = this.reserveDormantPlatformsAtomically(pluginId, effectivePlatforms, {
+            emit: false,
+            terminatePrevious: false,
+          })
         } else {
-          reservedGeneration = this.reservePlatformsAtomically(pluginId, effectivePlatforms)
+          const reserved = this.reservePlatformsAtomically(pluginId, effectivePlatforms, {
+            emit: false,
+            terminatePrevious: false,
+          })
+          reservedGeneration = reserved.generation
+          deferredEvents = reserved.events
         }
       }
       refreshed.crashTimestamps = []
@@ -2062,8 +2127,8 @@ export class PluginManager {
         if (pending) pending.userToggledEnabled = prevUserToggle
         if (prevOverride !== undefined) this.bundledEnabledOverrides[pluginId] = prevOverride
         else delete this.bundledEnabledOverrides[pluginId]
-        if (enabled && !current.record.enabled && !this.safeMode) {
-          this.platformHost.releasePlugin(pluginId)
+        if (enabled && !this.safeMode) {
+          this.platformHost.restorePluginOwnership(pluginId, ownershipSnapshot, { emit: false })
         }
         throw error
       }
@@ -2078,11 +2143,17 @@ export class PluginManager {
         refreshed.hostState = 'idle'
         this.publishState()
       } else if (shouldKeepLazyDormant) {
+        await this.stopPluginWorker(pluginId, true)
+        this.platformHost.finalizeReplacedOwnership(pluginId, ownershipSnapshot)
         refreshed.hostState = 'idle'
+        this.platformHost.emitOwnerChanges(deferredEvents)
         this.publishState()
       } else if (refreshed.manifest?.backend && refreshed.status !== 'error') {
+        this.platformHost.finalizeReplacedOwnership(pluginId, ownershipSnapshot)
+        this.platformHost.emitOwnerChanges(deferredEvents)
         await this.ensurePluginWorkerRunning(refreshed, true, reservedGeneration)
       } else {
+        this.platformHost.finalizeReplacedOwnership(pluginId, ownershipSnapshot)
         if (reservedGeneration !== undefined && effectivePlatforms?.length) {
           this.platformHost.completePluginActivation(
             pluginId,
@@ -2116,8 +2187,11 @@ export class PluginManager {
         || current.status === 'error'
         || (current.manifest?.platforms ?? []).some(p => this.platformHost.getPlatformState(p.id) === 'failed')
 
-      current.record.updatedAt = this.now()
-      const refreshed = this.inspectPluginEntry(current.record, current.rootDir, current.generation + 1, current)
+      const nextRecord: InstalledPluginRecord = {
+        ...current.record,
+        updatedAt: this.now(),
+      }
+      const refreshed = this.inspectPluginEntry(nextRecord, current.rootDir, current.generation + 1, current)
       const effectivePlatforms = refreshed.manifest?.platforms ?? (refreshed.status === 'error' ? current.manifest?.platforms : undefined)
       const isLazyReload = isLazyPlatformPlugin(refreshed.manifest)
       const shouldStartEagerly = !this.safeMode
@@ -2131,32 +2205,62 @@ export class PluginManager {
         && isLazyReload
         && !shouldStartEagerly
 
+      const ownershipSnapshot = this.platformHost.snapshotPluginOwnership(pluginId)
       let reservedGeneration: number | undefined
+      let deferredEvents: PlatformOwnerChangeEvent[] = []
       if (shouldStartEagerly) {
-        reservedGeneration = this.reservePlatformsAtomically(pluginId, effectivePlatforms)
+        const reserved = this.reservePlatformsAtomically(pluginId, effectivePlatforms, {
+          emit: false,
+          terminatePrevious: false,
+        })
+        reservedGeneration = reserved.generation
+        deferredEvents = reserved.events
       } else if (shouldReturnDormant) {
-        this.assertPlatformNoConflict(pluginId, effectivePlatforms)
+        // Synchronously claim the new dormant platform set BEFORE any registry mutation or await
+        // so concurrent cross-plugin reloads cannot both pass conflict checks and corrupt state.
+        deferredEvents = this.reserveDormantPlatformsAtomically(pluginId, effectivePlatforms, {
+          emit: false,
+          terminatePrevious: false,
+        })
       } else if (refreshed.record.enabled && !this.safeMode) {
-        reservedGeneration = this.reservePlatformsAtomically(pluginId, effectivePlatforms)
+        const reserved = this.reservePlatformsAtomically(pluginId, effectivePlatforms, {
+          emit: false,
+          terminatePrevious: false,
+        })
+        reservedGeneration = reserved.generation
+        deferredEvents = reserved.events
       }
 
       refreshed.crashTimestamps = []
       refreshed.hostError = undefined
       this.plugins.set(pluginId, refreshed)
-      this.saveRegistry()
+      try {
+        this.saveRegistry()
+      } catch (error) {
+        this.plugins.set(pluginId, current)
+        this.platformHost.restorePluginOwnership(pluginId, ownershipSnapshot, { emit: false })
+        throw error
+      }
       this.appendLog(pluginId, 'info', `开始热重载 (第 ${refreshed.generation} 代)`)
 
       if (shouldStartEagerly) {
+        this.platformHost.finalizeReplacedOwnership(pluginId, ownershipSnapshot)
+        this.platformHost.emitOwnerChanges(deferredEvents)
         // Restart ONLY this plugin's isolated worker; sibling plugins remain undisturbed.
         await this.ensurePluginWorkerRunning(refreshed, true, reservedGeneration)
       } else if (shouldReturnDormant) {
-        // Idle lazy platform plugin reload: terminate any active worker and return cleanly to `'dormant'` (0 idle worker).
-        await this.stopPluginWorker(pluginId, true)
-        this.reserveDormantPlatformsAtomically(pluginId, effectivePlatforms)
+        // Idle lazy platform plugin reload: notify owner-change BEFORE stopping the old worker so
+        // in-flight Search / Following requests observe generation invalidation (`account-changed`)
+        // instead of a raw RPC disconnect, while `hostState = 'idle'` ensures any synchronous
+        // re-activation queues cleanly behind `stopPluginWorker` in this lifecycle chain.
+        this.platformHost.finalizeReplacedOwnership(pluginId, ownershipSnapshot)
         refreshed.hostState = 'idle'
+        this.platformHost.emitOwnerChanges(deferredEvents)
+        await this.stopPluginWorker(pluginId, true)
         this.publishState()
       } else {
         await this.stopPluginWorker(pluginId, true)
+        this.platformHost.finalizeReplacedOwnership(pluginId, ownershipSnapshot)
         if (!refreshed.record.enabled) {
           this.platformHost.releasePlugin(pluginId)
         } else if (!this.safeMode && reservedGeneration !== undefined && effectivePlatforms?.length) {
@@ -2269,8 +2373,8 @@ export class PluginManager {
         }
         if (isLazyPlatformPlugin(current.manifest) && !hadLiveDanmaku && !wasFaultedOrFailed) {
           await this.stopPluginWorker(pluginId, true)
-          this.reserveDormantPlatformsAtomically(pluginId, current.manifest.platforms)
           current.hostState = 'idle'
+          this.reserveDormantPlatformsAtomically(pluginId, current.manifest.platforms)
           return
         }
         await this.ensurePluginWorkerRunning(current, true)
@@ -2375,8 +2479,9 @@ export class PluginManager {
     }
     const ids = [...this.workers.keys()]
     await Promise.all(ids.map(id => this.stopPluginWorker(id, true)))
-    this.staticCatalogPrepared = true
-    this.platformHost.markCatalogPrepared()
+    if (!this.staticCatalogPrepared) {
+      this.platformHost.markCatalogFailed('插件服务已关闭')
+    }
     this.platformHost.dispose()
     this.options.networkBridge?.dispose()
     this.options.socketBridge?.dispose()
@@ -2443,6 +2548,7 @@ export class PluginManager {
       this.appendLog(pluginId, 'error', `平台声明冲突: ${entry.lastError}`)
       return
     }
+    this.publishState()
 
     let child: PluginWorkerProcessLike
     try {

@@ -307,9 +307,16 @@ export function createRoomMetadataCollector(options: {
     const input = savedRoomTarget(room)
     const platformHost = options.platformHost
     const builtinEnabled = options.builtinPlatformsEnabled ?? platformHost?.builtinPlatformsEnabled ?? true
-    if (platformHost) {
-      await platformHost.whenCatalogPrepared?.(signal)
-      if (signal.aborted) throw new Error('Metadata request cancelled')
+    if (platformHost?.whenCatalogPrepared) {
+      const prep = await platformHost.whenCatalogPrepared(signal)
+      if (signal.aborted || (!prep.ok && prep.reason === 'aborted')) {
+        throw new Error('Metadata request cancelled')
+      }
+      if (!prep.ok) {
+        const err = new Error(prep.message) as Error & { code?: string }
+        err.code = 'plugin-host-unavailable'
+        throw err
+      }
     }
     const dynamicMediaHosts = platformHost?.getMediaHosts(platform) ?? []
     const allowedHosts = [...new Set([...(HOSTS[platform] ?? []), ...dynamicMediaHosts])]

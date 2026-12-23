@@ -47,7 +47,10 @@ export function createPluginHandlers(deps: PluginHandlersDeps): FeatureHandlers 
   return {
     getPluginsState: async (args) => {
       if (args !== undefined) throw new FeatureApiError('invalid-arguments')
-      await deps.manager.whenStaticCatalogPrepared()
+      const prep = await deps.manager.whenStaticCatalogPrepared()
+      if (prep && !prep.ok) {
+        throw makePluginApiError(prep.reason === 'aborted' ? 'cancelled' : 'plugin-host-unavailable', prep.message)
+      }
       return deps.manager.snapshot()
     },
     installPluginPackage: async (args, context) => {
@@ -193,7 +196,10 @@ export function createPluginHandlers(deps: PluginHandlersDeps): FeatureHandlers 
     },
     getPlatformCatalog: async (args) => {
       if (args !== undefined) throw new FeatureApiError('invalid-arguments')
-      await deps.manager.whenStaticCatalogPrepared()
+      const prep = await deps.manager.whenStaticCatalogPrepared()
+      if (prep && !prep.ok) {
+        throw makePluginApiError(prep.reason === 'aborted' ? 'cancelled' : 'plugin-host-unavailable', prep.message)
+      }
       return deps.getPlatformCatalog ? await deps.getPlatformCatalog() : (deps.manager.snapshot().platforms ?? [])
     },
     classifyMediaInput: async (args) => {

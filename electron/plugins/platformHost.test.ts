@@ -43,6 +43,34 @@ function makeTempDir(prefix = 'fy1-ph-test-'): string {
   return dir
 }
 
+function createZipBuffer(entries: Record<string, string>): Buffer {
+  const files = Object.entries(entries).map(([name, text]) => ({ name, data: Buffer.from(text, 'utf8') }))
+  const local: Buffer[] = []
+  const central: Buffer[] = []
+  let offset = 0
+  for (const f of files) {
+    const nameBuf = Buffer.from(f.name, 'utf8')
+    const crc = crc32(f.data) >>> 0
+    const lh = Buffer.alloc(30)
+    lh.writeUInt32LE(0x04034b50, 0); lh.writeUInt16LE(20, 4); lh.writeUInt16LE(0x0800, 6)
+    lh.writeUInt32LE(crc, 14); lh.writeUInt32LE(f.data.length, 18); lh.writeUInt32LE(f.data.length, 22)
+    lh.writeUInt16LE(nameBuf.length, 26)
+    local.push(lh, nameBuf, f.data)
+    const ch = Buffer.alloc(46)
+    ch.writeUInt32LE(0x02014b50, 0); ch.writeUInt16LE((3 << 8) | 20, 4); ch.writeUInt16LE(20, 6)
+    ch.writeUInt16LE(0x0800, 8); ch.writeUInt32LE(crc, 16); ch.writeUInt32LE(f.data.length, 20)
+    ch.writeUInt32LE(f.data.length, 24); ch.writeUInt16LE(nameBuf.length, 28)
+    ch.writeUInt32LE((0o100644 << 16) >>> 0, 38); ch.writeUInt32LE(offset, 42)
+    central.push(ch, nameBuf)
+    offset += lh.length + nameBuf.length + f.data.length
+  }
+  const cd = Buffer.concat(central)
+  const eocd = Buffer.alloc(22)
+  eocd.writeUInt32LE(0x06054b50, 0); eocd.writeUInt16LE(files.length, 8); eocd.writeUInt16LE(files.length, 10)
+  eocd.writeUInt32LE(cd.length, 12); eocd.writeUInt32LE(offset, 16)
+  return Buffer.concat([...local, cd, eocd])
+}
+
 /**
  * Forks the REAL compiled `pluginWorker.ts` inside an isolated OS Node child process
  * using V8 structured clone IPC (`serialization: 'advanced'`) so `Uint8Array`,
@@ -4453,4 +4481,800 @@ export function activate(ctx) {
       await safeManager.dispose()
     }
   }, 30_000)
+
+  it('[Track3-R1] startup barrier fails closed on timeout, syncBundledPlugins failure, and isolates single-caller AbortSignal', async () => {
+    // Part A: Timeout with builtinPlatformsEnabled: true -> ZERO silent built-in fallbacks, NO false plugin-required!
+    const timeoutUd = makeTempDir('fy1-t3-r1-to-')
+    const timeoutHost = new PlatformHostRouter({
+      builtinPlatformsEnabled: true,
+      deferCatalogReady: true,
+      readyTimeoutMs: 70,
+    })
+    const savedStore = new SavedRoomsStore(timeoutUd)
+    savedStore.save({ role: 'official', input: 'https://live.bilibili.com/777', platform: 'bilibili', label: 'B站收藏' })
+    const savedRoom = savedStore.list()[0]!
+
+    let monitorCollectCalls = 0
+    const monitor = new SavedRoomsMonitor({
+      store: savedStore,
+      collect: async () => {
+        monitorCollectCalls += 1
+        throw new Error('monitor collect must not run when barrier times out')
+      },
+      waitReady: (signal) => timeoutHost.whenCatalogPrepared(signal),
+      changed: () => {},
+    })
+    const metadataCollect = createRoomMetadataCollector({
+      proxy: resolveConfig({}).proxy,
+      userDataDir: timeoutUd,
+      resolveRoom: async () => { throw new Error('built-in resolveRoom must not run') },
+      platformHost: timeoutHost,
+      builtinPlatformsEnabled: true,
+    })
+    let searchRunnerCalls = 0
+    const searchService = new LiveSearchService({
+      platformHost: timeoutHost,
+      builtinPlatformsEnabled: true,
+      runner: async () => {
+        searchRunnerCalls += 1
+        return []
+      },
+    })
+    const followingService = new FollowingService({
+      platformHost: timeoutHost,
+      builtinPlatformsEnabled: true,
+    })
+    let builtinDanmakuCreated = 0
+    const relay = new DanmakuRelay({
+      platformHost: timeoutHost,
+      createClient: () => {
+        builtinDanmakuCreated += 1
+        return { state: 'connected', connect() {}, close() {} }
+      },
+    })
+    const timeoutManager = new PluginManager({
+      userDataDir: timeoutUd,
+      workerEntryPath: builtWorkerPath,
+      bundledPluginsDir: makeTempDir('fy1-t3-r1-empty-b-'),
+      platformHost: timeoutHost,
+      builtinPlatformsEnabled: true,
+      forkWorker: (e) => forkRealPluginWorker(e),
+    })
+    const timeoutHandlers = createPluginHandlers({
+      manager: timeoutManager,
+      choosePackageFile: async () => null,
+      chooseDevDirectory: async () => null,
+      exitSafeModeAndRestart: async () => ({ restarting: false }),
+      getPlatformCatalog: () => timeoutHost.getPlatformCatalog(),
+      classifyMediaInput: input => timeoutHost.classifyMediaInput(input),
+    })
+
+    try {
+      // Single-caller abort isolation BEFORE timeout fires: aborting caller A returns 'aborted' without affecting caller B!
+      const acA = new AbortController()
+      const waiterA = timeoutHost.whenCatalogPrepared(acA.signal, 5_000)
+      const waiterB = timeoutHost.whenCatalogPrepared(undefined, 220)
+      acA.abort()
+      const resA = await waiterA
+      expect(resA).toMatchObject({ ok: false, reason: 'aborted' })
+
+      const dmStates: Array<{ state: string; detail?: string }> = []
+      const unsub = relay.subscribe('bilibili:777', {
+        write: (ev, data) => {
+          if (ev === 'state') dmStates.push(data as { state: string; detail?: string })
+        },
+        close: () => {},
+      })!
+
+      const [resolved, classified, refreshedRooms] = await Promise.all([
+        resolveStream('https://live.bilibili.com/777', makeStubResolverDeps(), undefined, {
+          platformHost: timeoutHost,
+          builtinPlatformsEnabled: true,
+        }),
+        timeoutHost.classifyMediaInput('https://live.bilibili.com/777'),
+        monitor.refresh(),
+      ])
+
+      expect(resolved.ok).toBe(false)
+      if (!resolved.ok) {
+        expect(resolved.failure.code).toBe('upstream-error')
+        expect(resolved.failure.reason).toBe('catalog-unavailable')
+        expect(resolved.failure.code).not.toBe('plugin-required')
+      }
+      expect(classified.matched).toBe(false)
+      expect(classified.pluginRequired).toBeFalsy()
+      expect(classified.error).toBeTruthy()
+      expect(refreshedRooms).toHaveLength(1)
+      expect(monitorCollectCalls).toBe(0)
+      expect(savedStore.list()[0]?.refreshError).toBeUndefined()
+      expect(savedStore.list()[0]?.lastAttemptAt).toBeUndefined()
+
+      await expect(metadataCollect(savedRoom, new AbortController().signal)).rejects.toMatchObject({
+        code: 'plugin-host-unavailable',
+      })
+      await expect(searchService.search({ query: 'hero', platforms: ['bilibili'] })).rejects.toMatchObject({
+        code: 'plugin-host-unavailable',
+      })
+      await expect(followingService.listSources()).rejects.toMatchObject({
+        code: 'plugin-host-unavailable',
+      })
+      await expect(followingService.read({ platform: 'bilibili' })).rejects.toMatchObject({
+        code: 'plugin-host-unavailable',
+      })
+      await expect(timeoutHandlers.getPluginsState!(undefined, {})).rejects.toMatchObject({
+        code: 'plugin-host-unavailable',
+      })
+      await expect(timeoutHandlers.getPlatformCatalog!(undefined, {})).rejects.toMatchObject({
+        code: 'plugin-host-unavailable',
+      })
+
+      await waitFor(() => dmStates.some(s => s.state === 'closed'))
+      const closedDm = dmStates.find(s => s.state === 'closed')!
+      expect(closedDm.detail).toContain('初始化')
+      expect(closedDm.detail).not.toContain('尚未安装')
+      expect(builtinDanmakuCreated).toBe(0)
+      expect(searchRunnerCalls).toBe(0)
+      expect(timeoutHost.getInvocationStats().totalBuiltinCalls).toBe(0)
+      expect(await waiterB).toMatchObject({ ok: false, reason: 'timeout' })
+      unsub()
+    } finally {
+      relay.closeAll()
+      monitor.dispose()
+      searchService.dispose()
+      followingService.dispose()
+      await timeoutManager.dispose()
+    }
+
+    // Part B: syncBundledPlugins failure with builtinPlatformsEnabled: false -> stays 'failed' (NEVER marked ready in finally!)
+    const failUd = makeTempDir('fy1-t3-r1-fail-')
+    const failBundled = makeTempDir('fy1-t3-r1-fail-b-')
+    const failHost = new PlatformHostRouter({
+      builtinPlatformsEnabled: false,
+      deferCatalogReady: true,
+    })
+    const failManager = new PluginManager({
+      userDataDir: failUd,
+      workerEntryPath: builtWorkerPath,
+      bundledPluginsDir: failBundled,
+      platformHost: failHost,
+      builtinPlatformsEnabled: false,
+      forkWorker: (e) => forkRealPluginWorker(e),
+    })
+    vi.spyOn(failManager, 'syncBundledPlugins').mockRejectedValueOnce(new Error('disk-io-boom'))
+
+    const failStore = new SavedRoomsStore(failUd)
+    failStore.save({ role: 'official', input: 'https://live.bilibili.com/888', platform: 'bilibili', label: 'B站888' })
+    const failRoom = failStore.list()[0]!
+    let failCollectCalls = 0
+    const failMonitor = new SavedRoomsMonitor({
+      store: failStore,
+      collect: async () => {
+        failCollectCalls += 1
+        throw new Error('must not run')
+      },
+      waitReady: (signal) => failHost.whenCatalogPrepared(signal),
+      changed: () => {},
+    })
+    const failMeta = createRoomMetadataCollector({
+      proxy: resolveConfig({}).proxy,
+      userDataDir: failUd,
+      resolveRoom: async () => { throw new Error('must not run') },
+      platformHost: failHost,
+      builtinPlatformsEnabled: false,
+    })
+    const failSearch = new LiveSearchService({ platformHost: failHost, builtinPlatformsEnabled: false })
+    const failFollowing = new FollowingService({ platformHost: failHost, builtinPlatformsEnabled: false })
+    const failRelay = new DanmakuRelay({ platformHost: failHost })
+    const failHandlers = createPluginHandlers({
+      manager: failManager,
+      choosePackageFile: async () => null,
+      chooseDevDirectory: async () => null,
+      exitSafeModeAndRestart: async () => ({ restarting: false }),
+      getPlatformCatalog: () => failHost.getPlatformCatalog(),
+      classifyMediaInput: input => failHost.classifyMediaInput(input),
+    })
+
+    try {
+      await expect(failManager.prepareStaticCatalog()).rejects.toThrow('disk-io-boom')
+      expect(failHost.isCatalogPrepared()).toBe(false)
+      expect(failHost.getCatalogState()).toBe('failed')
+      expect(failHost.getCatalogError()).toContain('disk-io-boom')
+
+      const resStream = await resolveStream('https://live.bilibili.com/888', makeStubResolverDeps(), undefined, {
+        platformHost: failHost,
+        builtinPlatformsEnabled: false,
+      })
+      expect(resStream.ok).toBe(false)
+      if (!resStream.ok) {
+        expect(resStream.failure.code).toBe('upstream-error')
+        expect(resStream.failure.reason).toBe('catalog-unavailable')
+        expect(resStream.failure.message).toContain('disk-io-boom')
+      }
+
+      const classified = await failHost.classifyMediaInput('https://live.bilibili.com/888')
+      expect(classified.matched).toBe(false)
+      expect(classified.pluginRequired).toBeFalsy()
+      expect(classified.error).toContain('disk-io-boom')
+
+      await failMonitor.refresh()
+      expect(failCollectCalls).toBe(0)
+      await expect(failMeta(failRoom, new AbortController().signal)).rejects.toMatchObject({
+        code: 'plugin-host-unavailable',
+      })
+      await expect(failSearch.search({ query: 'hero', platforms: ['bilibili'] })).rejects.toMatchObject({
+        code: 'plugin-host-unavailable',
+      })
+      await expect(failFollowing.read({ platform: 'bilibili' })).rejects.toMatchObject({
+        code: 'plugin-host-unavailable',
+      })
+      await expect(failHandlers.getPlatformCatalog!(undefined, {})).rejects.toMatchObject({
+        code: 'plugin-host-unavailable',
+      })
+
+      const failDmStates: Array<{ state: string; detail?: string }> = []
+      const unsub = failRelay.subscribe('bilibili:888', {
+        write: (ev, data) => {
+          if (ev === 'state') failDmStates.push(data as { state: string; detail?: string })
+        },
+        close: () => {},
+      })!
+      await waitFor(() => failDmStates.some(s => s.state === 'closed'))
+      expect(failDmStates.find(s => s.state === 'closed')?.detail).toContain('disk-io-boom')
+      expect(failHost.getInvocationStats().totalBuiltinCalls).toBe(0)
+      unsub()
+    } finally {
+      failRelay.closeAll()
+      failMonitor.dispose()
+      failSearch.dispose()
+      failFollowing.dispose()
+      await failManager.dispose()
+    }
+  }, 20_000)
+
+  it('[Track3-R2] setEnabled(true) and restoreBundledPlugins on a lazy platform plugin automatically recover active Main + PiP Danmaku subscriptions', async () => {
+    const { createHash } = await import('node:crypto')
+    const userDataDir = makeTempDir('fy1-t3-r2-ud-')
+    const bundledDir = makeTempDir('fy1-t3-r2-bundled-')
+    const counterFile = path.join(userDataDir, 'dm-open-count.txt')
+    fs.writeFileSync(counterFile, '0')
+
+    const mockDmZip = createZipBuffer({
+      'plugin.json': JSON.stringify({
+        schemaVersion: 1,
+        apiVersion: 1,
+        id: 'fy1.platform-mockdm',
+        name: 'MockDM 平台',
+        version: '1.0.0',
+        backend: 'backend.mjs',
+        platforms: [{ id: 'mockdm', label: 'MockDM', domains: ['mockdm.example'], capabilities: ['stream', 'danmaku'] }],
+      }),
+      'backend.mjs': `
+import fs from 'node:fs';
+export function activate(ctx) {
+  ctx.platform.register({
+    id: 'mockdm',
+    label: 'MockDM',
+    domains: ['mockdm.example'],
+    capabilities: ['stream', 'danmaku'],
+    async resolveStream() {
+      return { ok: true, stream: { platform: 'mockdm', url: 'https://mockdm.example/live.m3u8', kind: 'hls', label: 'MockDM', channel: '100', requiresProxy: true } };
+    },
+    danmaku: {
+      async openSession(_req, emit) {
+        const next = Number(fs.readFileSync(${JSON.stringify(counterFile)}, 'utf8').trim()) + 1;
+        fs.writeFileSync(${JSON.stringify(counterFile)}, String(next));
+        emit.state('connected');
+        emit.message({ id: 'live-' + next, text: 'live-msg-' + next, username: '主播', color: 0xffffff, level: 1, receivedAt: Date.now(), room: 'mockdm:100', system: false, platform: 'mockdm' });
+      },
+      async closeSession() {},
+    },
+  });
+}
+`,
+    })
+    fs.writeFileSync(path.join(bundledDir, 'platform-mockdm.fy'), mockDmZip)
+    fs.writeFileSync(path.join(bundledDir, 'manifest.json'), JSON.stringify({
+      schemaVersion: 1,
+      plugins: [{
+        slug: 'platform-mockdm',
+        id: 'fy1.platform-mockdm',
+        name: 'MockDM 平台',
+        version: '1.0.0',
+        file: 'platform-mockdm.fy',
+        sha256: createHash('sha256').update(mockDmZip).digest('hex'),
+        bytes: mockDmZip.length,
+      }],
+    }))
+
+    let forkCount = 0
+    const platformHost = new PlatformHostRouter({ builtinPlatformsEnabled: false, deferCatalogReady: true })
+    const manager = new PluginManager({
+      userDataDir,
+      workerEntryPath: builtWorkerPath,
+      bundledPluginsDir: bundledDir,
+      platformHost,
+      builtinPlatformsEnabled: false,
+      forkWorker: (e) => {
+        forkCount += 1
+        return forkRealPluginWorker(e)
+      },
+    })
+    const relay = new DanmakuRelay({ platformHost })
+
+    try {
+      await manager.start()
+      expect(forkCount).toBe(0)
+
+      const mainMsgs: string[] = []
+      const pipMsgs: string[] = []
+      const mainStates: string[] = []
+      const unsubMain = relay.subscribe('mockdm:100', {
+        write: (ev, data) => {
+          if (ev === 'danmaku') mainMsgs.push((data as ChatMessage).text)
+          if (ev === 'state') mainStates.push((data as { state: string }).state)
+        },
+        close: () => {},
+      })!
+      const unsubPip = relay.subscribe('mockdm:100', {
+        write: (ev, data) => {
+          if (ev === 'danmaku') pipMsgs.push((data as ChatMessage).text)
+        },
+        close: () => {},
+      })!
+
+      await waitFor(() => mainMsgs.includes('live-msg-1') && pipMsgs.includes('live-msg-1'))
+      expect(forkCount).toBe(1)
+      expect(Number(fs.readFileSync(counterFile, 'utf8').trim())).toBe(1)
+
+      // (a) Disable -> Re-enable lazy plugin: active Main + PiP subscribers MUST auto-recover with strictly 1 worker & 1 openSession!
+      await manager.setEnabled('fy1.platform-mockdm', false)
+      await waitFor(() => relay.stateOf('mockdm:100') === 'closed')
+      await manager.setEnabled('fy1.platform-mockdm', true)
+      await waitFor(() => mainMsgs.includes('live-msg-2') && pipMsgs.includes('live-msg-2'), 10_000)
+      expect(forkCount).toBe(2)
+      expect(Number(fs.readFileSync(counterFile, 'utf8').trim())).toBe(2)
+
+      // (b) Uninstall -> restoreBundledPlugins lazy plugin: active Main + PiP subscribers MUST auto-recover with strictly 1 worker & 1 openSession!
+      await manager.uninstallPlugin('fy1.platform-mockdm', false)
+      await waitFor(() => relay.stateOf('mockdm:100') === 'closed')
+      const restored = await manager.restoreBundledPlugins('fy1.platform-mockdm')
+      expect(restored.restored).toEqual(['fy1.platform-mockdm'])
+      await waitFor(() => mainMsgs.includes('live-msg-3') && pipMsgs.includes('live-msg-3'), 10_000)
+      expect(forkCount).toBe(3)
+      expect(Number(fs.readFileSync(counterFile, 'utf8').trim())).toBe(3)
+
+      unsubMain()
+      unsubPip()
+    } finally {
+      relay.closeAll()
+      await manager.dispose()
+    }
+  }, 30_000)
+
+  it('[Track3-R3] duplicate setEnabled(id, true) while lazy activation is starting keeps worker/generation intact AND publishes starting before running', async () => {
+    const userDataDir = makeTempDir('fy1-t3-r3-ud-')
+    const openCountFile = path.join(userDataDir, 'slow-open-count.txt')
+    fs.writeFileSync(openCountFile, '0')
+    const slowPluginDir = writeDevPlugin(
+      {
+        schemaVersion: 1,
+        apiVersion: 1,
+        id: 'fy1.lazy-slow-enable',
+        name: 'Lazy Slow Enable',
+        version: '1.0.0',
+        backend: 'backend.mjs',
+        platforms: [{ id: 'slowtv', label: 'SlowTV', domains: ['slowtv.example'], capabilities: ['stream', 'danmaku'] }],
+      },
+      `
+import fs from 'node:fs';
+export async function activate(ctx) {
+  await new Promise(r => setTimeout(r, 240));
+  ctx.platform.register({
+    id: 'slowtv',
+    label: 'SlowTV',
+    domains: ['slowtv.example'],
+    capabilities: ['stream', 'danmaku'],
+    async resolveStream() {
+      return { ok: true, stream: { platform: 'slowtv', url: 'https://slowtv.example/live.m3u8', kind: 'hls', label: 'Slow', channel: '1', requiresProxy: true } };
+    },
+    danmaku: {
+      async openSession(_req, emit) {
+        const next = Number(fs.readFileSync(${JSON.stringify(openCountFile)}, 'utf8').trim()) + 1;
+        fs.writeFileSync(${JSON.stringify(openCountFile)}, String(next));
+        emit.state('connected');
+        emit.message({ id: 'slow-' + next, text: 'slow-msg-' + next, username: 'U', color: 0xffffff, level: 1, receivedAt: Date.now(), room: 'slowtv:1', system: false, platform: 'slowtv' });
+      },
+      async closeSession() {},
+    },
+  });
+}
+`,
+    )
+
+    const seed = new PluginManager({ userDataDir, workerEntryPath: builtWorkerPath, forkWorker: e => forkRealPluginWorker(e) })
+    try {
+      await seed.start()
+      await seed.loadDevDirectory(slowPluginDir)
+    } finally {
+      await seed.dispose()
+    }
+
+    let forkCount = 0
+    const observedHostStates: string[] = []
+    const ownerEvents: Array<{ state: string; reason: string; generation: number | null }> = []
+    const platformHost = new PlatformHostRouter({ builtinPlatformsEnabled: false })
+    platformHost.onPlatformOwnerChanged(ev => {
+      if (ev.platformId === 'slowtv') {
+        ownerEvents.push({ state: ev.state, reason: ev.reason, generation: ev.generation })
+      }
+    })
+    const manager = new PluginManager({
+      userDataDir,
+      workerEntryPath: builtWorkerPath,
+      platformHost,
+      builtinPlatformsEnabled: false,
+      onStateChanged: (snap) => {
+        const st = snap.plugins.find(p => p.id === 'fy1.lazy-slow-enable')?.hostState
+        if (st) observedHostStates.push(st)
+      },
+      forkWorker: (e) => {
+        forkCount += 1
+        return forkRealPluginWorker(e)
+      },
+    })
+    const relay = new DanmakuRelay({ platformHost })
+
+    try {
+      await manager.start()
+      expect(forkCount).toBe(0)
+      expect(platformHost.getPlatformState('slowtv')).toBe('dormant')
+      ownerEvents.length = 0
+      observedHostStates.length = 0
+
+      const dmMsgs: string[] = []
+      const unsub = relay.subscribe('slowtv:1', {
+        write: (ev, data) => { if (ev === 'danmaku') dmMsgs.push((data as ChatMessage).text) },
+        close: () => {},
+      })!
+
+      // NB3: Settings UI immediately receives `'starting'` snapshot before activation finishes!
+      await waitFor(() => observedHostStates.includes('starting'))
+      expect(observedHostStates.includes('running')).toBe(false)
+      const startingGen = platformHost.getPlatformCatalog().find(p => p.id === 'slowtv')?.ownerGeneration
+      expect(typeof startingGen).toBe('number')
+      expect(startingGen!).toBeGreaterThan(0)
+
+      // Blocker 3: Fire duplicate `setEnabled(id, true)` while activation is `'starting'`!
+      const dupEnableSummary = await manager.setEnabled('fy1.lazy-slow-enable', true)
+      await waitFor(() => dmMsgs.includes('slow-msg-1'))
+
+      // Verify starting was published BEFORE running (NB3)
+      const firstStartingIdx = observedHostStates.indexOf('starting')
+      const firstRunningIdx = observedHostStates.indexOf('running')
+      expect(firstStartingIdx).toBeGreaterThanOrEqual(0)
+      expect(firstRunningIdx).toBeGreaterThan(firstStartingIdx)
+
+      // Verify worker was NOT orphaned and ownership was NOT reset back to dormant!
+      expect(dupEnableSummary.hostState).toBe('running')
+      expect(manager.snapshot().plugins.find(p => p.id === 'fy1.lazy-slow-enable')?.hostState).toBe('running')
+      expect(platformHost.getPlatformState('slowtv')).toBe('ready')
+      expect(platformHost.getPlatformCatalog().find(p => p.id === 'slowtv')?.ownerGeneration).toBe(startingGen)
+      expect(forkCount).toBe(1)
+      expect(Number(fs.readFileSync(openCountFile, 'utf8').trim())).toBe(1)
+      expect(ownerEvents.some(e => e.state === 'dormant')).toBe(false)
+
+      // Verify the single live worker still serves calls directly with 0 extra forks!
+      const resolved = await platformHost.resolveStream('slowtv', { input: 'https://slowtv.example/1', platform: 'slowtv' })
+      expect(resolved?.ok).toBe(true)
+      expect(forkCount).toBe(1)
+
+      unsub()
+    } finally {
+      relay.closeAll()
+      await manager.dispose()
+    }
+  }, 20_000)
+
+  it('[Track3-R4] concurrent idle lazy reloadPlugin atomically resolves cross-plugin conflict and rolls back cleanly on conflict or registry failure', async () => {
+    const userDataDir = makeTempDir('fy1-t3-r4-ud-')
+    const alphaDir = writeDevPlugin(
+      {
+        schemaVersion: 1,
+        apiVersion: 1,
+        id: 'fy1.dev-alpha',
+        name: 'Dev Alpha',
+        version: '1.0.0',
+        backend: 'backend.mjs',
+        platforms: [{ id: 'alphatv', label: 'AlphaTV', domains: ['alpha.example'], capabilities: ['stream'] }],
+      },
+      `
+export function activate(ctx) {
+  ctx.platform.register({
+    id: 'alphatv',
+    label: 'AlphaTV',
+    domains: ['alpha.example'],
+    capabilities: ['stream'],
+    async resolveStream() {
+      return { ok: true, stream: { platform: 'alphatv', url: 'https://alpha.example/live.m3u8', kind: 'hls', label: 'Alpha', channel: '1', requiresProxy: true } };
+    },
+  });
+}
+`,
+    )
+    const betaDir = writeDevPlugin(
+      {
+        schemaVersion: 1,
+        apiVersion: 1,
+        id: 'fy1.dev-beta',
+        name: 'Dev Beta',
+        version: '1.0.0',
+        backend: 'backend.mjs',
+        platforms: [{ id: 'betatv', label: 'BetaTV', domains: ['beta.example'], capabilities: ['stream'] }],
+      },
+      `
+export function activate(ctx) {
+  ctx.platform.register({
+    id: 'betatv',
+    label: 'BetaTV',
+    domains: ['beta.example'],
+    capabilities: ['stream'],
+    async resolveStream() {
+      return { ok: true, stream: { platform: 'betatv', url: 'https://beta.example/live.m3u8', kind: 'hls', label: 'Beta', channel: '1', requiresProxy: true } };
+    },
+  });
+}
+`,
+    )
+
+    const platformHost = new PlatformHostRouter({ builtinPlatformsEnabled: false })
+    const manager = new PluginManager({
+      userDataDir,
+      workerEntryPath: builtWorkerPath,
+      platformHost,
+      builtinPlatformsEnabled: false,
+      forkWorker: (e) => forkRealPluginWorker(e),
+    })
+
+    try {
+      await manager.start()
+      await manager.loadDevDirectory(alphaDir)
+      await manager.loadDevDirectory(betaDir)
+
+      // Both workers are running & ready (so idle lazy reload will hit `await stopPluginWorker`!).
+      expect(platformHost.getPlatformState('alphatv')).toBe('ready')
+      expect(platformHost.getPlatformState('betatv')).toBe('ready')
+      const alphaBefore = manager.snapshot().plugins.find(p => p.id === 'fy1.dev-alpha')!
+      const betaBefore = manager.snapshot().plugins.find(p => p.id === 'fy1.dev-beta')!
+      const alphaGenBefore = platformHost.getPlatformCatalog().find(p => p.id === 'alphatv')!.ownerGeneration!
+      const betaGenBefore = platformHost.getPlatformCatalog().find(p => p.id === 'betatv')!.ownerGeneration!
+
+      // Mutate BOTH dev manifests on disk to add the exact same newly claimed platform `'sharedtv'`!
+      fs.writeFileSync(path.join(alphaDir, 'plugin.json'), JSON.stringify({
+        schemaVersion: 1,
+        apiVersion: 1,
+        id: 'fy1.dev-alpha',
+        name: 'Dev Alpha',
+        version: '1.0.1',
+        backend: 'backend.mjs',
+        platforms: [
+          { id: 'alphatv', label: 'AlphaTV', domains: ['alpha.example'], capabilities: ['stream'] },
+          { id: 'sharedtv', label: 'SharedTV', domains: ['shared.example'], capabilities: ['stream'] },
+        ],
+      }))
+      fs.writeFileSync(path.join(betaDir, 'plugin.json'), JSON.stringify({
+        schemaVersion: 1,
+        apiVersion: 1,
+        id: 'fy1.dev-beta',
+        name: 'Dev Beta',
+        version: '1.0.1',
+        backend: 'backend.mjs',
+        platforms: [
+          { id: 'betatv', label: 'BetaTV', domains: ['beta.example'], capabilities: ['stream'] },
+          { id: 'sharedtv', label: 'SharedTV', domains: ['shared.example'], capabilities: ['stream'] },
+        ],
+      }))
+
+      // Fire BOTH reloads concurrently!
+      const [alphaRes, betaRes] = await Promise.allSettled([
+        manager.reloadPlugin('fy1.dev-alpha'),
+        manager.reloadPlugin('fy1.dev-beta'),
+      ])
+      const fulfilledCount = [alphaRes, betaRes].filter(r => r.status === 'fulfilled').length
+      const rejected = [alphaRes, betaRes].filter((r): r is PromiseRejectedResult => r.status === 'rejected')
+      expect(fulfilledCount).toBe(1)
+      expect(rejected).toHaveLength(1)
+      expect((rejected[0]!.reason as { code?: string }).code).toBe('platform-conflict')
+
+      const winnerId = alphaRes.status === 'fulfilled' ? 'fy1.dev-alpha' : 'fy1.dev-beta'
+      const loserId = alphaRes.status === 'rejected' ? 'fy1.dev-alpha' : 'fy1.dev-beta'
+      const loserPlat = loserId === 'fy1.dev-alpha' ? 'alphatv' : 'betatv'
+      const loserBefore = loserId === 'fy1.dev-alpha' ? alphaBefore : betaBefore
+      const loserGenBefore = loserId === 'fy1.dev-alpha' ? alphaGenBefore : betaGenBefore
+
+      // Winner owns sharedtv in dormant state, idle worker stopped.
+      expect(platformHost.getOwnerPluginId('sharedtv')).toBe(winnerId)
+      expect(platformHost.getPlatformState('sharedtv')).toBe('dormant')
+      expect(manager.snapshot().plugins.find(p => p.id === winnerId)?.hostState).toBe('idle')
+
+      // Loser's record, updatedAt, generation, original platform ownership, AND live worker remain 100% intact!
+      const loserAfter = manager.snapshot().plugins.find(p => p.id === loserId)!
+      expect(loserAfter.generation).toBe(loserBefore.generation)
+      expect(loserAfter.updatedAt).toBe(loserBefore.updatedAt)
+      expect(loserAfter.version).toBe('1.0.0')
+      expect(loserAfter.hostState).toBe('running')
+      expect(platformHost.getOwnerPluginId(loserPlat)).toBe(loserId)
+      expect(platformHost.getPlatformState(loserPlat)).toBe('ready')
+      expect(platformHost.getPlatformCatalog().find(p => p.id === loserPlat)?.ownerGeneration).toBe(loserGenBefore)
+
+      // Loser's live worker still resolves streams without error!
+      const loserStream = await platformHost.resolveStream(loserPlat, { input: `https://${loserPlat}.example/1`, platform: loserPlat })
+      expect(loserStream?.ok).toBe(true)
+
+      // Also verify saveRegistry() failure rollback leaves loser intact without leaking any new platform!
+      fs.writeFileSync(path.join(loserId === 'fy1.dev-alpha' ? alphaDir : betaDir, 'plugin.json'), JSON.stringify({
+        schemaVersion: 1,
+        apiVersion: 1,
+        id: loserId,
+        name: loserBefore.name,
+        version: '1.0.2',
+        backend: 'backend.mjs',
+        platforms: [
+          { id: loserPlat, label: loserPlat, domains: [`${loserPlat}.example`], capabilities: ['stream'] },
+          { id: 'rollbacktv', label: 'RollbackTV', domains: ['rollback.example'], capabilities: ['stream'] },
+        ],
+      }))
+      const saveSpy = vi.spyOn(manager as unknown as { saveRegistry: () => void }, 'saveRegistry').mockImplementationOnce(() => {
+        throw new Error('simulated-registry-write-error')
+      })
+      await expect(manager.reloadPlugin(loserId)).rejects.toThrow('simulated-registry-write-error')
+      saveSpy.mockRestore()
+
+      expect(platformHost.isPluginOwned('rollbacktv')).toBe(false)
+      expect(platformHost.getOwnerPluginId(loserPlat)).toBe(loserId)
+      expect(platformHost.getPlatformState(loserPlat)).toBe('ready')
+      expect(platformHost.getPlatformCatalog().find(p => p.id === loserPlat)?.ownerGeneration).toBe(loserGenBefore)
+      expect(manager.snapshot().plugins.find(p => p.id === loserId)?.updatedAt).toBe(loserBefore.updatedAt)
+      expect(manager.snapshot().plugins.find(p => p.id === loserId)?.version).toBe('1.0.0')
+    } finally {
+      await manager.dispose()
+    }
+  }, 25_000)
+
+  it('[Track3-R5] NB1 FollowingService cancels/releases callers waiting on barrier AND NB2 DanmakuRelay awaits catalog barrier cleanly', async () => {
+    const userDataDir = makeTempDir('fy1-t3-r5-ud-')
+    const bundledDir = makeTempDir('fy1-t3-r5-bundled-')
+    const { createHash } = await import('node:crypto')
+    const openCountFile = path.join(userDataDir, 'nb2-open.txt')
+    fs.writeFileSync(openCountFile, '0')
+
+    const mockZip = createZipBuffer({
+      'plugin.json': JSON.stringify({
+        schemaVersion: 1,
+        apiVersion: 1,
+        id: 'fy1.platform-nbtest',
+        name: 'NBTest',
+        version: '1.0.0',
+        backend: 'backend.mjs',
+        platforms: [{ id: 'nbplat', label: 'NBPlat', domains: ['nb.example'], capabilities: ['danmaku', 'following'] }],
+      }),
+      'backend.mjs': `
+import fs from 'node:fs';
+export function activate(ctx) {
+  ctx.platform.register({
+    id: 'nbplat',
+    label: 'NBPlat',
+    domains: ['nb.example'],
+    capabilities: ['danmaku', 'following'],
+    danmaku: {
+      async openSession(_req, emit) {
+        const next = Number(fs.readFileSync(${JSON.stringify(openCountFile)}, 'utf8').trim()) + 1;
+        fs.writeFileSync(${JSON.stringify(openCountFile)}, String(next));
+        emit.state('connected');
+        emit.message({ id: 'nb-' + next, text: 'nb-hello-' + next, username: 'U', color: 0xffffff, level: 1, receivedAt: Date.now(), room: 'nbplat:7', system: false, platform: 'nbplat' });
+      },
+      async closeSession() {},
+    },
+    following: {
+      async getSourceStatus() {
+        return { platform: 'nbplat', loggedIn: true, busy: false, feedScope: 'all', supportsLiveStatus: true };
+      },
+      async readFollowing() {
+        return {
+          platform: 'nbplat',
+          checkedAt: Date.now(),
+          coverage: 'complete',
+          feedScope: 'all',
+          supportsLiveStatus: true,
+          channels: [{ id: 'nbplat:7', platform: 'nbplat', input: 'https://nb.example/7', roomId: '7', nickname: 'NB主播', title: '开播中', status: 'live' }],
+          notice: null,
+        };
+      },
+    },
+  });
+}
+`,
+    })
+    fs.writeFileSync(path.join(bundledDir, 'platform-nbtest.fy'), mockZip)
+    fs.writeFileSync(path.join(bundledDir, 'manifest.json'), JSON.stringify({
+      schemaVersion: 1,
+      plugins: [{
+        slug: 'platform-nbtest',
+        id: 'fy1.platform-nbtest',
+        name: 'NBTest',
+        version: '1.0.0',
+        file: 'platform-nbtest.fy',
+        sha256: createHash('sha256').update(mockZip).digest('hex'),
+        bytes: mockZip.length,
+      }],
+    }))
+
+    let forkCount = 0
+    let builtinRelayClientCalls = 0
+    const platformHost = new PlatformHostRouter({
+      builtinPlatformsEnabled: false,
+      deferCatalogReady: true,
+      readyTimeoutMs: 5_000,
+    })
+    const manager = new PluginManager({
+      userDataDir,
+      workerEntryPath: builtWorkerPath,
+      bundledPluginsDir: bundledDir,
+      platformHost,
+      builtinPlatformsEnabled: false,
+      forkWorker: (e) => {
+        forkCount += 1
+        return forkRealPluginWorker(e)
+      },
+    })
+    const following = new FollowingService({ platformHost, builtinPlatformsEnabled: false })
+    const relay = new DanmakuRelay({
+      platformHost,
+      createClient: () => {
+        builtinRelayClientCalls += 1
+        return { state: 'connected', connect() {}, close() {} }
+      },
+    })
+
+    try {
+      expect(platformHost.isCatalogPrepared()).toBe(false)
+
+      // NB1: Start 3 FollowingService.read() calls while catalog is pending; cancel #1 and releaseSender #2!
+      const t0 = Date.now()
+      const pCancel = following.read({ platform: 'nbplat' as FollowingPlatform, requestId: 'req-nb1-cancel' }, 101)
+      const pRelease = following.read({ platform: 'nbplat' as FollowingPlatform, requestId: 'req-nb1-release' }, 102)
+      const pSibling = following.read({ platform: 'nbplat' as FollowingPlatform, requestId: 'req-nb1-keep' }, 103)
+
+      expect(following.cancel('req-nb1-cancel', 101)).toEqual({ cancelled: true })
+      following.releaseSender(102)
+
+      await expect(pCancel).rejects.toMatchObject({ code: 'cancelled' })
+      await expect(pRelease).rejects.toMatchObject({ code: 'cancelled' })
+      expect(Date.now() - t0).toBeLessThan(1_000) // Cancelled immediately without waiting 5s barrier timeout!
+
+      // NB2 (success path): Subscribe DanmakuRelay while catalog is still pending!
+      const dmMsgs: string[] = []
+      const unsub = relay.subscribe('nbplat:7', {
+        write: (ev, data) => { if (ev === 'danmaku') dmMsgs.push((data as ChatMessage).text) },
+        close: () => {},
+      })!
+      expect(relay.stateOf('nbplat:7')).toBe('connecting')
+      expect(builtinRelayClientCalls).toBe(0)
+      expect(forkCount).toBe(0)
+
+      // Release startup barrier -> both sibling Following read AND pending Danmaku room succeed with strictly 1 worker & 1 openSession!
+      await manager.prepareStaticCatalog()
+      const siblingResult = await pSibling
+      expect(siblingResult.channels).toHaveLength(1)
+      expect(siblingResult.channels[0]?.nickname).toBe('NB主播')
+      await waitFor(() => dmMsgs.includes('nb-hello-1'))
+      expect(forkCount).toBe(1)
+      expect(Number(fs.readFileSync(openCountFile, 'utf8').trim())).toBe(1)
+      expect(builtinRelayClientCalls).toBe(0)
+      unsub()
+    } finally {
+      relay.closeAll()
+      following.dispose()
+      await manager.dispose()
+    }
+  }, 25_000)
 })
