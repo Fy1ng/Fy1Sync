@@ -190,4 +190,45 @@ describe('last loaded sources', () => {
     })!
     expect(unsafeHeader.streamerName).toBeUndefined()
   })
+
+  it('persists and restores ytdlp-generic and custom plugin platforms while keeping URL, credential, RTMP and spoof guards strict', () => {
+    const storage = memory()
+    const generic = lastSource({
+      ...descriptor,
+      platform: 'ytdlp-generic',
+      input: 'https://www.nicovideo.jp/watch/sm12345',
+      label: '通用取流 / www.nicovideo.jp',
+    })!
+    const customPlugin = lastSource({
+      ...descriptor,
+      platform: 'kick',
+      input: 'https://kick.com/xqc',
+      label: 'Kick / xqc',
+      streamerName: 'xQc',
+    })!
+    expect(generic).toEqual({
+      input: 'https://www.nicovideo.jp/watch/sm12345',
+      platform: 'ytdlp-generic',
+      label: '通用取流 / www.nicovideo.jp',
+    })
+    expect(customPlugin).toEqual({
+      input: 'https://kick.com/xqc',
+      platform: 'kick',
+      label: 'kick xQc',
+      streamerName: 'xQc',
+    })
+
+    saveLastSources({ official: generic, commentary: customPlugin }, storage)
+    expect(loadLastSources(storage)).toEqual({ official: generic, commentary: customPlugin })
+    expect(lastSourceDisplayTitle({ input: 'https://www.nicovideo.jp/watch/sm12345', platform: 'ytdlp-generic', label: '通用取流 / www.nicovideo.jp' }))
+      .toBe('通用取流 / www.nicovideo.jp')
+
+    // Built-in mainstream URLs must NOT be spoofed as ytdlp-generic, and unsafe URLs/IDs remain rejected.
+    expect(lastSource({ ...descriptor, platform: 'ytdlp-generic', input: 'https://www.youtube.com/watch?v=abcdefghijk' })).toBeNull()
+    expect(lastSource({ ...descriptor, platform: 'ytdlp-generic', input: 'https://user:secret@example.com/live' })).toBeNull()
+    expect(lastSource({ ...descriptor, platform: 'ytdlp-generic', input: 'rtmp://live.example.com/app/key' })).toBeNull()
+    expect(lastSource({ ...descriptor, platform: 'ytdlp-generic', input: 'https://cdn.example.com/stream.mpd' })).toBeNull()
+    expect(lastSource({ ...descriptor, platform: 'INVALID_ID', input: 'https://example.com/live' })).toBeNull()
+    expect(lastSource({ ...descriptor, platform: '../escape', input: 'https://example.com/live' })).toBeNull()
+  })
 })

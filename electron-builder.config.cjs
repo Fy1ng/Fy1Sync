@@ -1,4 +1,5 @@
 /** Only a generated minimal application and verified tool resources enter the release. */
+const path = require('node:path')
 const hasMacSigningCertificate = [process.env.CSC_LINK, process.env.CSC_NAME, process.env.CSC_KEYCHAIN]
   .some(value => typeof value === 'string' && value.trim().length > 0)
 const hasMacNotarization = hasMacSigningCertificate && [
@@ -84,6 +85,7 @@ module.exports = {
         ext: 'fy',
         name: 'Fy1Sync 插件包',
         description: 'Fy1Sync 插件包',
+        icon: 'packaging/fy-plugin-source.png',
         mimeType: 'application/x-fy1sync-plugin',
       },
     ],
@@ -93,6 +95,12 @@ module.exports = {
   },
   deb: {
     depends: ['libgtk-3-0', 'libnotify4', 'libnss3', 'libxss1', 'libxtst6', 'xdg-utils', 'libatspi2.0-0', 'libuuid1', 'libsecret-1-0', 'libgbm1', 'libasound2', 'libgnutls30', 'ca-certificates'],
+    // Install custom hicolor MIME icon and override electron-builder's hardcoded x-office-document icon
+    // so GNOME/KDE file managers display Fy1Sync's dedicated .fy plugin icon.
+    fpm: [
+      `${path.join(__dirname, 'packaging', 'fy-plugin-512.png')}=/usr/share/icons/hicolor/512x512/mimetypes/application-x-fy1sync-plugin.png`,
+      `${path.join(__dirname, 'packaging', 'fy-mime.xml')}=/usr/share/mime/packages/z-fy1sync-plugin.xml`,
+    ],
   },
   nsis: {
     artifactName: 'Fy1Sync-${version}-win-x64-nsis.${ext}',

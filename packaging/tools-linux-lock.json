@@ -3,19 +3,19 @@
   "targets": ["linux-x64", "linux-arm64"],
   "minimumDistribution": "Ubuntu 22.04 / glibc 2.35",
   "ffmpegRuntimeOrigin": "native-local-build",
-  "ytdlpVersion": "2026.12.06",
+  "ytdlpVersion": "2026.12.12",
   "assets": [
     {
       "name": "yt-dlp_linux",
-      "url": "https://github.com/yt-dlp/yt-dlp/releases/download/2026.12.06/yt-dlp_linux",
-      "sha256": "babeaad74de6d6457ea026b3934fff8de57e0d65a353d93895957af07c427046",
-      "size": 41146552
+      "url": "https://github.com/yt-dlp/yt-dlp/releases/download/2026.12.12/yt-dlp_linux",
+      "sha256": "57fb976d662123be366065e364f0f4a8924007c2988c7b1ca3b309201333cc7a",
+      "size": 41443808
     },
     {
       "name": "yt-dlp_linux_aarch64",
-      "url": "https://github.com/yt-dlp/yt-dlp/releases/download/2026.12.06/yt-dlp_linux_aarch64",
-      "sha256": "08f4e51c5b8ed97db1a9ee4b0a30d4865472223f8ebb8684dc343f726e2cac31",
-      "size": 40762104
+      "url": "https://github.com/yt-dlp/yt-dlp/releases/download/2026.12.12/yt-dlp_linux_aarch64",
+      "sha256": "13bfe554bc33a4c476a57f95484ddc3003a67d57381002ce2193005b84cbb81a",
+      "size": 40853744
     }
   ]
 }

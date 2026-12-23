@@ -4,13 +4,13 @@
   "minimumSystemVersion": "13.0",
   "ffmpegBuild": "packaging/ffmpeg/build-lock.json",
   "ffmpegRuntimeOrigin": "native-local-build",
-  "ytdlpVersion": "2026.12.06",
+  "ytdlpVersion": "2026.12.12",
   "assets": [
     {
       "name": "yt-dlp_macos",
-      "url": "https://github.com/yt-dlp/yt-dlp/releases/download/2026.12.06/yt-dlp_macos",
-      "sha256": "4cc85940e10e5d7f8705d1461dba87fda6d9f703fc3ea3de978349c4492c1417",
-      "size": 37491008
+      "url": "https://github.com/yt-dlp/yt-dlp/releases/download/2026.12.12/yt-dlp_macos",
+      "sha256": "1f5896e8d8f6a29c97ce1b9831923284cbe852d086a52b9d7286065e5bbed619",
+      "size": 37929376
     }
   ]
 }

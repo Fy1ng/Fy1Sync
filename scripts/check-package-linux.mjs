@@ -59,6 +59,20 @@ export function assertLinuxAsarEntries(entries, verifySpanPayload, options = {})
   }
 }
 
+export async function assertLinuxDebMimeIcon(extractedDir, repoRoot = root) {
+  const expectedIcon = await readFile(path.join(repoRoot, 'packaging', 'fy-plugin-512.png'))
+  const actualIconPath = path.join(extractedDir, 'usr', 'share', 'icons', 'hicolor', '512x512', 'mimetypes', 'application-x-fy1sync-plugin.png')
+  const actualIcon = await readFile(actualIconPath)
+  assert(actualIcon.equals(expectedIcon), 'Linux DEB .fy MIME icon differs from packaging/fy-plugin-512.png')
+
+  const expectedMimeXml = await readFile(path.join(repoRoot, 'packaging', 'fy-mime.xml'), 'utf8')
+  const actualMimeXmlPath = path.join(extractedDir, 'usr', 'share', 'mime', 'packages', 'z-fy1sync-plugin.xml')
+  const actualMimeXml = await readFile(actualMimeXmlPath, 'utf8')
+  assert(actualMimeXml === expectedMimeXml, 'Linux DEB .fy MIME override XML differs from packaging/fy-mime.xml')
+  assert(actualMimeXml.includes('<mime-type type="application/x-fy1sync-plugin">'), 'Linux DEB .fy MIME XML missing MIME type')
+  assert(actualMimeXml.includes('<icon name="application-x-fy1sync-plugin"/>'), 'Linux DEB .fy MIME XML missing custom icon name')
+}
+
 export async function checkLinuxPackage() {
   const target = packagingTarget()
   assert(target.platform === 'linux', 'Linux 包检查必须在原生 Linux 主机执行')
@@ -112,6 +126,7 @@ export async function checkLinuxPackage() {
       assert((await nativeRun('/usr/bin/dpkg-deb', ['--field', file, 'Version'])).trim() === version, 'DEB version differs')
       await nativeRun('/usr/bin/dpkg-deb', ['--extract', file, destination])
       await comparePayload(tree, path.join(destination, 'opt', 'Fy1Sync'), 'deb')
+      await assertLinuxDebMimeIcon(destination, root)
     } else if (extension === 'AppImage') {
       assert(elfArchitecture(await readFile(file)) === target.arch, 'AppImage CPU differs')
       await nativeRun(file, ['--appimage-extract'], { cwd: destination, timeout: 300_000 })

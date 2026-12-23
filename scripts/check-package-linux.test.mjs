@@ -1,6 +1,10 @@
 import assert from 'node:assert/strict'
+import { copyFile, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
 import test from 'node:test'
-import { assertLinuxAsarEntries, compareLinuxPayloadFiles } from './check-package-linux.mjs'
+import { fileURLToPath } from 'node:url'
+import { assertLinuxAsarEntries, assertLinuxDebMimeIcon, compareLinuxPayloadFiles } from './check-package-linux.mjs'
 
 const payload = () => new Map([
   ['fy1sync', { size: 4, sha256: 'a'.repeat(64) }],
@@ -56,4 +60,33 @@ test('Linux ASAR checks require exactly one hashed SPAN weights .bin and reject 
   assert.throws(() => assertLinuxAsarEntries([...valid, 'client/assets/live-action-span-Dup999.bin']), /Expected exactly 1 packaged SPAN weights/)
   assert.throws(() => assertLinuxAsarEntries([...valid, 'client/assets/evil.bin']), /Unexpected Linux ASAR entry/)
   assert.throws(() => assertLinuxAsarEntries(valid, () => { throw new Error('checksum mismatch') }), /checksum mismatch/)
+})
+
+test('Linux DEB MIME icon check verifies exact 512px icon and MIME override XML and rejects missing or tampered files', async () => {
+  const repoRoot = fileURLToPath(new URL('../', import.meta.url))
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'fy1-linux-mime-'))
+  try {
+    const iconDst = path.join(dir, 'usr', 'share', 'icons', 'hicolor', '512x512', 'mimetypes', 'application-x-fy1sync-plugin.png')
+    const xmlDst = path.join(dir, 'usr', 'share', 'mime', 'packages', 'z-fy1sync-plugin.xml')
+    await mkdir(path.dirname(iconDst), { recursive: true })
+    await mkdir(path.dirname(xmlDst), { recursive: true })
+
+    // Missing files must fail.
+    await assert.rejects(() => assertLinuxDebMimeIcon(dir, repoRoot))
+
+    await copyFile(path.join(repoRoot, 'packaging', 'fy-plugin-512.png'), iconDst)
+    await copyFile(path.join(repoRoot, 'packaging', 'fy-mime.xml'), xmlDst)
+    await assertLinuxDebMimeIcon(dir, repoRoot)
+
+    // Tampered XML must fail.
+    await writeFile(xmlDst, '<mime-info><mime-type type="application/x-fy1sync-plugin"><icon name="x-office-document"/></mime-type></mime-info>')
+    await assert.rejects(() => assertLinuxDebMimeIcon(dir, repoRoot), /MIME override XML differs/)
+
+    // Restore XML and tamper PNG -> must fail.
+    await copyFile(path.join(repoRoot, 'packaging', 'fy-mime.xml'), xmlDst)
+    await writeFile(iconDst, Buffer.from('not-a-png'))
+    await assert.rejects(() => assertLinuxDebMimeIcon(dir, repoRoot), /MIME icon differs/)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
 })
