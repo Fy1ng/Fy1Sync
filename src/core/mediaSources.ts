@@ -21,6 +21,8 @@ export interface DynamicPlatformMatchEntry {
   readonly label: string
   readonly domains?: readonly string[]
   readonly supportsRoomId?: boolean
+  readonly isFallback?: boolean
+  readonly state?: string
 }
 
 const RESERVED_DYNAMIC_PLATFORM_IDS = new Set(['direct', 'file', 'test'])
@@ -276,7 +278,7 @@ function matchDynamicPlatform(
 ): SourceClassification | null {
   for (const entry of dynamicPlatforms) {
     const id = entry.id?.trim()
-    if (!id || RESERVED_DYNAMIC_PLATFORM_IDS.has(id)) continue
+    if (!id || RESERVED_DYNAMIC_PLATFORM_IDS.has(id) || entry.isFallback) continue
     if (!matchesPlatformDomain(url.hostname, entry.domains)) continue
     const channel = firstPathSegment(url) ?? undefined
     const displayLabel = entry.label?.trim() || id
@@ -289,6 +291,26 @@ function matchDynamicPlatform(
       needsResolve: true,
       suggestProxy: true,
       label: channel ? `${displayLabel} / ${channel}` : displayLabel,
+    }
+  }
+  const fallback = dynamicPlatforms
+    .filter(entry => entry.isFallback === true
+      && entry.id?.trim()
+      && !RESERVED_DYNAMIC_PLATFORM_IDS.has(entry.id.trim())
+      && entry.state !== 'failed'
+      && entry.state !== 'missing')
+    .sort((a, b) => a.id.localeCompare(b.id))[0]
+  if (fallback) {
+    const id = fallback.id.trim()
+    const displayLabel = fallback.label?.trim() || id
+    return {
+      ok: true,
+      platform: id,
+      kind: 'hls',
+      url: url.href,
+      needsResolve: true,
+      suggestProxy: true,
+      label: `${displayLabel} / ${url.hostname}`,
     }
   }
   return null

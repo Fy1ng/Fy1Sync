@@ -4,7 +4,7 @@ import path from 'node:path'
 import { EventEmitter } from 'node:events'
 import type { ChildProcess, spawn } from 'node:child_process'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { getYouTubeExtractionBinding, YOUTUBE_METADATA_TEMPLATE, youtubeSingleRouteDigest, YtDlpRunner, type YtDlpDiagnostic } from './ytdlp'
+import { classifyYtDlpGenericTarget, GENERIC_METADATA_TEMPLATE, getYouTubeExtractionBinding, YOUTUBE_METADATA_TEMPLATE, youtubeSingleRouteDigest, YtDlpRunner, type YtDlpDiagnostic } from './ytdlp'
 import { createDirectIpv4Controller } from '../server/directIpv4Probe'
 import { createSystemCaController } from '../server/systemCa'
 import { CookieStore } from './cookies'
@@ -2050,5 +2050,77 @@ describe('optional yt-dlp PO token script integration', () => {
       expect(retryArgs[1]).toContain('--no-check-certificates')
       expect(ca.isPreferred()).toBe(startPreferred)
     }
+  })
+
+  it('strictly isolates allowGenericAnonymous mode (zero cookies/JS/plugins, blocks private/loopback hosts and DNS rebinding, handles null formats)', async () => {
+    // 1. Target classifier rejects loopback, private IPv4/IPv6, local suffixes, non-HTTP(S), and credentials.
+    expect(classifyYtDlpGenericTarget('https://kick.com/xqc')).toBe('generic')
+    expect(classifyYtDlpGenericTarget('https://www.youtube.com/watch?v=dQw4w9WgXcQ')).toBe('generic')
+    expect(classifyYtDlpGenericTarget('http://live.nicovideo.jp/watch/lv123')).toBe('generic')
+    expect(classifyYtDlpGenericTarget('http://localhost:8080/live')).toBeNull()
+    expect(classifyYtDlpGenericTarget('http://127.0.0.1/live')).toBeNull()
+    expect(classifyYtDlpGenericTarget('http://192.168.1.10/live')).toBeNull()
+    expect(classifyYtDlpGenericTarget('http://169.254.169.254/latest/meta-data')).toBeNull()
+    expect(classifyYtDlpGenericTarget('http://[::1]:8080/live')).toBeNull()
+    expect(classifyYtDlpGenericTarget('http://printer.local/stream')).toBeNull()
+    expect(classifyYtDlpGenericTarget('file:///etc/passwd')).toBeNull()
+    expect(classifyYtDlpGenericTarget('https://user:pass@kick.com/xqc')).toBeNull()
+
+    // 2. Direct DNS rebinding to a private IP is blocked BEFORE spawning yt-dlp.
+    const cookiesSpy = vi.fn(async () => { throw new Error('cookies must never be touched in generic mode') })
+    const rebindSpawn = vi.fn() as unknown as typeof spawn
+    const rebindRunner = new YtDlpRunner({
+      electronPath: '/electron.exe',
+      networkRuntimePath: '/application/runtime/network-runtime.cjs',
+      cookies: { withTemporaryCookies: cookiesSpy },
+      spawn: rebindSpawn,
+      resolveDns: async () => ['127.0.0.1'],
+    })
+    await expect(
+      rebindRunner.resolve('https://rebind.example.com/live', true, { route: async () => ({ kind: 'direct' }) }, undefined, { allowGenericAnonymous: true }),
+    ).rejects.toMatchObject({ failure: { code: 'host-not-allowed' } })
+    expect(rebindSpawn).not.toHaveBeenCalled()
+    expect(cookiesSpy).not.toHaveBeenCalled()
+
+    // 3. Even a YouTube URL in allowGenericAnonymous mode runs strictly anonymous with zero cookies,
+    // zero JS runtime, zero plugins, GENERIC_METADATA_TEMPLATE, and tolerates formats: null.
+    const capturedArgs: string[][] = []
+    const okRunner = new YtDlpRunner({
+      electronPath: '/electron.exe',
+      networkRuntimePath: '/application/runtime/network-runtime.cjs',
+      cookies: { withTemporaryCookies: cookiesSpy },
+      resolveDns: async () => ['93.184.216.34'],
+      spawn: vi.fn((_exec, args) => {
+        capturedArgs.push([...args])
+        const child = Object.assign(new EventEmitter(), { stdout: new EventEmitter(), stderr: new EventEmitter(), kill: vi.fn() }) as unknown as ChildProcess
+        queueMicrotask(() => {
+          child.stdout!.emit('data', Buffer.from(JSON.stringify({
+            metadata: { id: 'vid1', title: 'Single Format', url: 'https://cdn.example.com/single.mp4', protocol: 'https', ext: 'mp4' },
+            formats: null,
+          })))
+          child.emit('close', 0)
+        })
+        return child
+      }) as unknown as typeof spawn,
+    })
+    const info = await okRunner.resolve(
+      'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+      true,
+      { route: async () => ({ kind: 'direct' }) },
+      undefined,
+      { allowGenericAnonymous: true },
+    ) as Record<string, unknown>
+    expect(cookiesSpy).not.toHaveBeenCalled()
+    expect(getYouTubeExtractionBinding(info)).toBeUndefined()
+    expect(info.url).toBe('https://cdn.example.com/single.mp4')
+    expect(info.formats).toEqual([])
+    expect(capturedArgs).toHaveLength(1)
+    expect(capturedArgs[0]).toContain('--no-cookies')
+    expect(capturedArgs[0]).toContain('--no-plugin-dirs')
+    expect(capturedArgs[0]).toContain('--no-js-runtimes')
+    expect(capturedArgs[0]).toContain('--no-remote-components')
+    expect(capturedArgs[0]).toContain(GENERIC_METADATA_TEMPLATE)
+    expect(capturedArgs[0]).not.toContain('--cookies')
+    expect(capturedArgs[0]).not.toContain('--js-runtimes')
   })
 })

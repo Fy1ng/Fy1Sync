@@ -1130,7 +1130,7 @@ async function start(): Promise<void> {
     diagnostic: e2e ? event => { youtubeDiagnostics.push(event); if (youtubeDiagnostics.length > 100) youtubeDiagnostics.shift() } : undefined,
   })
   pluginToolsBridge = new PluginToolsBridge({
-    runYtDlp: (url, adaptive, context) => ytdlp.resolve(url, adaptive, context),
+    runYtDlp: (url, adaptive, context, options) => ytdlp.resolve(url, adaptive, context, undefined, options),
     network: platform => network.mediaContext(platform),
     authBridge: pluginAuthBridge,
   })

@@ -142,6 +142,15 @@ export const SOURCE_KINDS = '未添加'
 
 const CORE_NON_PLUGIN_PLATFORMS = new Set<string>(['direct', 'file', 'test'])
 
+export function findActiveFallbackPlatform(
+  platforms: readonly PluginHostViewSnapshot['platforms'][number][],
+): PluginHostViewSnapshot['platforms'][number] | null {
+  const candidates = platforms
+    .filter(item => item.isFallback === true && (item.state === 'ready' || item.state === 'activating'))
+    .sort((a, b) => a.id.localeCompare(b.id))
+  return candidates[0] ?? null
+}
+
 export function isPlatformMissingPlugin(
   platform: PlatformId,
   pluginSnapshot: Pick<PluginHostViewSnapshot, 'platforms' | 'builtinPlatformsEnabled'>,
@@ -542,7 +551,11 @@ export function SourceLoaderProvider({ children, onOpenSettings, onSourceAttachi
     const roomInput = typed && roomPlatform === 'douyin' ? `https://live.douyin.com/${typed.room}`
       : typed && roomPlatform === 'huya' ? `https://www.huya.com/${typed.room}` : typed ? typed.room : input
     let pluginSnapshot = pluginHost.getSnapshot()
-    const initialParsed = parseSourceInput(roomInput, pluginSnapshot.platforms)
+    const explicitDirectHeaders = hasExplicitDirectHeaders(validatedDirect)
+    const platformsForParse = (snap: PluginHostViewSnapshot) => (
+      explicitDirectHeaders ? snap.platforms.filter(item => !item.isFallback) : snap.platforms
+    )
+    const initialParsed = parseSourceInput(roomInput, platformsForParse(pluginSnapshot))
     if (!initialParsed.ok) {
       patch(role, { problem: { message: initialParsed.message, reason: initialParsed.reason, ok: false }, login: null })
       return false
@@ -572,7 +585,7 @@ export function SourceLoaderProvider({ children, onOpenSettings, onSourceAttachi
       if (!skipCatalogWait && pluginHost.hasPendingInit()) {
         pluginSnapshot = await pluginHost.whenReady()
         if (generation !== session.sourceRevision(role) || loads.current[role] !== request) return false
-        const reparsed = parseSourceInput(roomInput, pluginSnapshot.platforms)
+        const reparsed = parseSourceInput(roomInput, platformsForParse(pluginSnapshot))
         if (!reparsed.ok) {
           patch(role, { problem: { message: reparsed.message, reason: reparsed.reason, ok: false }, login: null })
           return false
@@ -584,12 +597,18 @@ export function SourceLoaderProvider({ children, onOpenSettings, onSourceAttachi
       }
       // Pure-core / missing-plugin check must precede YouTube pre-login, tool checks, and resolution.
       if (isPlatformMissingPlugin(platformOf, pluginSnapshot)) {
-        patch(role, {
-          problem: buildPluginRequiredProblem(platformOf, pluginSnapshot),
-          login: null,
-          signedIn: false,
-        })
-        return false
+        const fallback = explicitDirectHeaders ? null : findActiveFallbackPlatform(pluginSnapshot.platforms)
+        if (fallback && /^https?:\/\//iu.test(parsed.url)) {
+          parsed = { ...parsed, platform: fallback.id }
+          platformOf = fallback.id
+        } else {
+          patch(role, {
+            problem: buildPluginRequiredProblem(platformOf, pluginSnapshot),
+            login: null,
+            signedIn: false,
+          })
+          return false
+        }
       }
       // Most YouTube live streams reject anonymous sessions with misleading bot-check / network errors.
       // Check YouTube login status first so signed-out viewers are prompted to sign in immediately.

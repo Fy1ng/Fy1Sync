@@ -77,9 +77,13 @@ export async function resolveStream(
 
   if (platform && platform !== 'direct') {
     if (platformHost && (platformHost.isPluginOwned(platform) || !builtinEnabled)) {
-      const delegated = await platformHost.resolveStream(platform, {
+      const fallbackPlatform = !platformHost.isPluginOwned(platform) && !builtinEnabled && /^https?:\/\//i.test(input.trim())
+        ? platformHost.getFallbackPlatformId()
+        : null
+      const targetPlatform = fallbackPlatform ?? platform
+      const delegated = await platformHost.resolveStream(targetPlatform, {
         input,
-        platform,
+        platform: targetPlatform,
         ...(deps.quality !== undefined ? { quality: deps.quality } : {}),
         ...(deps.preferAdaptive !== undefined ? { preferAdaptive: deps.preferAdaptive } : {}),
         ...(deps.preferHighestQuality !== undefined ? { preferHighestQuality: deps.preferHighestQuality } : {}),

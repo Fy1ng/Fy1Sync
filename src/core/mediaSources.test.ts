@@ -287,4 +287,33 @@ describe('dynamic plugin platform matching', () => {
     expect(getPlatformLabel('mocktv', { mocktv: '   ' })).toBe('mocktv')
     expect(getPlatformLabel('unknown_tv')).toBe('unknown_tv')
   })
+
+  it('routes unknown non-direct URLs to an active fallback platform while keeping explicit direct media and dedicated platforms prioritized', () => {
+    const withFallback: readonly DynamicPlatformMatchEntry[] = [
+      // Even if a fallback plugin appears FIRST and declares overlapping domains, dedicated platforms MUST still win.
+      { id: 'ytdlp-generic', label: '通用取流', domains: ['live.mocktv.example'], isFallback: true, state: 'ready' },
+      ...dynamicPlatforms,
+    ]
+    // Dedicated dynamic platform wins over fallback.
+    expect(parseSourceInput('https://live.mocktv.example/room99', withFallback)).toMatchObject({ ok: true, platform: 'mocktv' })
+    // Built-in platforms keep their platform identity (renderer sources.tsx handles pure-core fallback if unowned).
+    expect(parseSourceInput('https://www.twitch.tv/shroud', withFallback)).toMatchObject({ ok: true, platform: 'twitch' })
+    // Explicit direct media & RTMP never get hijacked by fallback.
+    expect(parseSourceInput('https://kick.com/cdn/live.m3u8', withFallback)).toMatchObject({ ok: true, platform: 'direct', kind: 'hls' })
+    expect(parseSourceInput('https://kick.com/vod/clip.mp4', withFallback)).toMatchObject({ ok: true, platform: 'direct', kind: 'progressive' })
+    expect(parseSourceInput('rtmp://kick.com/app/key', withFallback)).toMatchObject({ ok: true, platform: 'direct' })
+    // Unknown webpage URL routes to active fallback platform.
+    expect(parseSourceInput('https://kick.com/xqc', withFallback)).toMatchObject({
+      ok: true,
+      platform: 'ytdlp-generic',
+      url: 'https://kick.com/xqc',
+      needsResolve: true,
+      label: '通用取流 / kick.com',
+    })
+    // Failed or missing fallback platform does NOT hijack unknown URLs.
+    const failedFallback: readonly DynamicPlatformMatchEntry[] = [
+      { id: 'ytdlp-generic', label: '通用取流', isFallback: true, state: 'failed' },
+    ]
+    expect(parseSourceInput('https://kick.com/xqc', failedFallback)).toMatchObject({ ok: true, platform: 'direct' })
+  })
 })

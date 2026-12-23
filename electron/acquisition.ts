@@ -3250,7 +3250,9 @@ export class Acquisition implements AcquisitionService {
       return { ok: false, failure: { code: 'unsupported-url', message: 'RTMP 直播流不支持自定义 HTTP 请求头' } }
     }
     const resolver = createResolverDeps(this.deps.proxy, (url) => url, this.deps.fetchImpl, network)
-    const detected = this.detectInputPlatform(input, platform)
+    const detected = hasExplicitDirectHeaders(direct)
+      ? 'direct'
+      : this.detectInputPlatform(input, platform)
     const adaptiveExtraction = extra.youtubeAdaptive ?? !hlsOnly
     const preferLowBitrateCodec = isYouTubePreferLowBitrateEnabled(network.media)
     const platformHost = this.deps.platformHost
@@ -3258,12 +3260,16 @@ export class Acquisition implements AcquisitionService {
 
     let result: ResolveResult
     if (detected && detected !== 'direct' && (platformHost?.isPluginOwned(detected) || !builtinEnabled)) {
+      const fallbackPlatform = !platformHost?.isPluginOwned(detected) && !builtinEnabled && /^https?:\/\//i.test(input.trim())
+        ? platformHost?.getFallbackPlatformId() ?? null
+        : null
+      const targetPlatform = fallbackPlatform ?? detected
       if (!platformHost) {
         result = pluginRequiredFailure(detected)
       } else {
-        const delegated = await platformHost.resolveStream(detected, {
+        const delegated = await platformHost.resolveStream(targetPlatform, {
           input,
-          platform: detected,
+          platform: targetPlatform,
           ...(quality !== undefined ? { quality } : {}),
           ...(preferAdaptive ? { preferAdaptive: true } : {}),
           ...(extra.preferHighestQuality !== undefined ? { preferHighestQuality: extra.preferHighestQuality } : {}),

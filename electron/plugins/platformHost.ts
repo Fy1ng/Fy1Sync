@@ -61,6 +61,7 @@ export interface PluginPlatformDescriptor {
   readonly socketHosts: readonly string[]
   readonly referer?: string
   readonly supportsRoomId?: boolean
+  readonly isFallback?: boolean
   readonly capabilities: readonly PluginPlatformCapability[]
   readonly methods: {
     readonly matchInput: boolean
@@ -998,6 +999,7 @@ export class PlatformHostRouter {
     const referer = desc?.referer ?? mp?.referer
     const capabilities = desc?.capabilities ?? mp?.capabilities ?? []
     const supportsRoomId = desc?.supportsRoomId ?? mp?.supportsRoomId
+    const isFallback = desc?.isFallback ?? mp?.isFallback
     return {
       id: owner.platformId,
       label: desc?.label ?? mp?.label ?? owner.platformId,
@@ -1011,13 +1013,26 @@ export class PlatformHostRouter {
       ...(referer ? { referer } : {}),
       capabilities: [...capabilities],
       ...(supportsRoomId !== undefined ? { supportsRoomId } : {}),
+      ...(isFallback ? { isFallback: true } : {}),
       ...(owner.error ? { error: owner.error } : {}),
     }
   }
 
+  private isFallbackOwner(owner: PlatformOwnership): boolean {
+    return Boolean(owner.descriptor?.isFallback ?? owner.manifestPlatform?.isFallback)
+  }
+
+  /** Return the deterministic active fallback platform ID (e.g. `ytdlp-generic`), if any is enabled. */
+  getFallbackPlatformId(): string | null {
+    const candidates = [...this.ownership.values()]
+      .filter(owner => this.isFallbackOwner(owner) && (owner.state === 'ready' || owner.state === 'activating'))
+      .sort((a, b) => a.platformId.localeCompare(b.platformId))
+    return candidates[0]?.platformId ?? null
+  }
+
   /**
    * Synchronous input -> platform detection prioritizing enabled platform plugins' domains
-   * BEFORE generic direct-URL fallback, preserving bare numeric Douyu IDs and direct media URLs.
+   * BEFORE generic fallback or direct-URL fallback, preserving bare numeric Douyu IDs and direct media URLs.
    */
   detectPlatform(input: string, explicit?: PlatformKind): PlatformKind | null {
     if (explicit) return explicit
@@ -1026,7 +1041,7 @@ export class PlatformHostRouter {
     if (isRtmpScheme(trimmed)) return 'direct'
     if (looksLikeDirectMediaUrl(trimmed)) return 'direct'
 
-    // Match plugin-declared domains first (e.g. `https://live.mocktv.example/room99` -> `'mocktv'`).
+    // Match dedicated (non-fallback) plugin-declared domains first (e.g. `https://live.mocktv.example/room99` -> `'mocktv'`).
     let host = ''
     try {
       host = new URL(/^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`).hostname.toLowerCase()
@@ -1035,6 +1050,7 @@ export class PlatformHostRouter {
     }
     if (host) {
       for (const owner of this.ownership.values()) {
+        if (this.isFallbackOwner(owner)) continue
         const domains = owner.descriptor?.domains ?? owner.manifestPlatform?.domains ?? []
         if (domains.length > 0 && hostAllowed(host, domains)) {
           return owner.platformId
@@ -1042,11 +1058,22 @@ export class PlatformHostRouter {
       }
     }
 
-    // Match known built-in platform URLs (even in pure-core mode so they route to `plugin-required` rather than `direct`).
-    const builtin = detectBuiltinDomain(trimmed)
-    if (builtin) return builtin
+    const fallbackId = this.getFallbackPlatformId()
+    const isHttpUrl = /^https?:\/\//i.test(trimmed)
 
-    return /^https?:\/\//i.test(trimmed) ? 'direct' : null
+    // Match known built-in platform URLs; in pure-core mode without a dedicated plugin,
+    // allow an enabled generic fallback plugin to handle HTTP(S) URLs anonymously.
+    const builtin = detectBuiltinDomain(trimmed)
+    if (builtin) {
+      if (this.ownership.has(builtin) || this.builtinPlatformsEnabled) return builtin
+      if (fallbackId && isHttpUrl) return fallbackId
+      return builtin
+    }
+
+    if (isHttpUrl) {
+      return fallbackId ?? 'direct'
+    }
+    return null
   }
 
   /** Async input classification checking enabled plugin domains + `matchInput` hooks before built-ins. */
@@ -1057,7 +1084,7 @@ export class PlatformHostRouter {
       return { matched: false }
     }
 
-    // Check explicit domain match on owned plugins first.
+    // Check explicit domain match on dedicated (non-fallback) owned plugins first.
     let host = ''
     try {
       host = new URL(/^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`).hostname.toLowerCase()
@@ -1067,6 +1094,7 @@ export class PlatformHostRouter {
 
     if (host) {
       for (const owner of this.ownership.values()) {
+        if (this.isFallbackOwner(owner)) continue
         const domains = owner.descriptor?.domains ?? owner.manifestPlatform?.domains ?? []
         if (domains.length > 0 && hostAllowed(host, domains)) {
           const settled = await this.whenPlatformReady(owner.platformId, undefined, DEFAULT_MATCH_INPUT_TIMEOUT_MS)
@@ -1105,9 +1133,10 @@ export class PlatformHostRouter {
       }
     }
 
-    // Allow ready plugins with `matchInput` to claim custom prefixes / room-id formats (excluding bare numeric IDs).
+    // Allow ready dedicated plugins with `matchInput` to claim custom prefixes / room-id formats (excluding bare numeric IDs).
     if (!/^[1-9]\d{0,11}$/.test(trimmed) && this.transport) {
       for (const owner of this.ownership.values()) {
+        if (this.isFallbackOwner(owner)) continue
         if (owner.state !== 'ready' || !owner.descriptor?.methods.matchInput) continue
         const res = await this.transport.callPlatform(
           owner.pluginId,
@@ -1167,6 +1196,10 @@ export class PlatformHostRouter {
     }
 
     // Check known built-in platform URLs.
+    const fallbackId = this.getFallbackPlatformId()
+    const fallbackOwner = fallbackId ? this.ownership.get(fallbackId) : undefined
+    const isHttpUrl = /^https?:\/\//i.test(trimmed)
+
     const builtin = detectBuiltinDomain(trimmed)
     if (builtin) {
       const meta = BUILTIN_MAP.get(builtin)
@@ -1178,12 +1211,29 @@ export class PlatformHostRouter {
           source: 'builtin',
         }
       }
+      if (fallbackOwner && isHttpUrl) {
+        return {
+          matched: true,
+          platform: fallbackOwner.platformId,
+          label: fallbackOwner.descriptor?.label ?? fallbackOwner.manifestPlatform?.label ?? fallbackOwner.platformId,
+          source: 'plugin',
+        }
+      }
       return {
         matched: true,
         platform: builtin,
         label: meta?.label ?? builtin,
         pluginRequired: true,
         error: ERROR_TEXT['plugin-required'],
+      }
+    }
+
+    if (fallbackOwner && isHttpUrl) {
+      return {
+        matched: true,
+        platform: fallbackOwner.platformId,
+        label: fallbackOwner.descriptor?.label ?? fallbackOwner.manifestPlatform?.label ?? fallbackOwner.platformId,
+        source: 'plugin',
       }
     }
 
