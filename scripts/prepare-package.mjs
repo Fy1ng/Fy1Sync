@@ -4,6 +4,7 @@ import { createRequire } from 'node:module'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { computeMaxInstallDir, packagingTarget } from './packaging-platform.mjs'
+import { stageBundledPlugins, verifyAsarBundledPlugins } from './bundled-plugins.mjs'
 
 const require = createRequire(import.meta.url)
 const { createPackage } = require('@electron/asar')
@@ -90,6 +91,14 @@ if (!spanReferenced) {
 const toolInventory = JSON.parse(await readFile(path.join(root, '.packaging', 'tools', 'inventory.json'), 'utf8'))
 const teamLogosDir = path.join(root, '.packaging', 'team-logos')
 const teamLogoFiles = await lstat(teamLogosDir).then(() => listRelativeFiles(teamLogosDir), () => [])
+// Stage official bundled `.fy` plugins + `manifest.json` directly into `.packaging/app/plugins`
+// BEFORE Windows copies `.packaging/app` into `core-stage` (so Windows A/B core ASAR + core.bin
+// and macOS/Linux app.asar all carry the exact same verified official bundled plugin set).
+const bundledPlugins = await stageBundledPlugins({
+  rootDir: root,
+  outputDir: path.join(destination, 'plugins'),
+})
+console.log(`Staged ${bundledPlugins.manifest.plugins.length} bundled official plugins (${bundledPlugins.totalBytes} bytes) into .packaging/app/plugins.`)
 if (target.platform === 'win32') {
   const coreStageDir = path.join(root, '.packaging', 'core-stage')
   const coreDestDir = path.join(root, '.packaging', 'core')
@@ -106,6 +115,7 @@ if (target.platform === 'win32') {
   const coreAsarPath = path.join(coreSlotADir, 'app.asar')
   await createPackage(coreStageDir, coreAsarPath)
   await rm(coreStageDir, { recursive: true, force: true })
+  await verifyAsarBundledPlugins({ asarPath: coreAsarPath, rootDir: root })
 
   const coreNetworkRuntimePath = path.join(coreSlotADir, 'network-runtime.cjs')
   await cp(path.join(root, 'dist', 'electron', 'network-runtime.cjs'), coreNetworkRuntimePath)
