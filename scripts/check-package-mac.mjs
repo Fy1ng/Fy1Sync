@@ -5,6 +5,11 @@ import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { assertRequiredPackageLicenses, macMinimumSystemVersion, macRuntimeFiles, nativeMacArch } from './packaging-platform.mjs'
 import { assertMacDeploymentTarget, fileIdentity, macRun, machoArchitectures, verifyMacRuntime } from './build-ffmpeg-mac.mjs'
+import {
+  containsForbiddenBundledSlug,
+  expectedAsarBundledPluginPaths,
+  verifyAsarBundledPlugins,
+} from './bundled-plugins.mjs'
 
 const root = fileURLToPath(new URL('../', import.meta.url))
 const require = createRequire(import.meta.url)
@@ -15,6 +20,7 @@ const digest = bytes => createHash('sha256').update(bytes).digest('hex')
 const assert = (condition, message) => { if (!condition) throw new Error(message) }
 const forbidden = /(?:^|\/)(?:test-sources|cookies|login-cookies|browser-profile|\.runtime-cache|\.tools|\.git|\.env[^/]*)(?:\/|$)/i
 function forbiddenPath(name) {
+  if (containsForbiddenBundledSlug(name)) return true
   if (/(?:^|\/)provider\/server\/node_modules\/undici\/lib\/web\/cookies(?:\/|$)/.test(name)) return false
   return forbidden.test(name)
 }
@@ -120,11 +126,21 @@ export async function checkSignedTool(file, entry, temporary, run = macRun) {
 export const MAC_ASAR_ENTRY = /^(?:package\.json|electron(?:\/(?:main|preload|login-card-preload|network-runtime|plugin-worker)\.cjs)?|electron\/icon\.png|client(?:\/assets)?|client\/index\.html|client\/assets\/(?:[A-Za-z0-9_.-]+\.(?:js|css|wasm|woff2)|live-action-span-[A-Za-z0-9_-]+\.bin))$/
 export const SPAN_WEIGHTS_ASAR_ENTRY = /^client\/assets\/live-action-span-[A-Za-z0-9_-]+\.bin$/
 
-export function assertMacAsarEntries(entries, verifySpanPayload) {
-  for (const name of entries) assert(MAC_ASAR_ENTRY.test(name), 'Unexpected macOS ASAR entry: ' + name)
+export function assertMacAsarEntries(entries, verifySpanPayload, options = {}) {
+  const allowedBundledPluginPaths = options.allowedBundledPluginPaths
+    ?? expectedAsarBundledPluginPaths(options.rootDir ?? root, options.configPath)
+  for (const name of entries) {
+    assert(!containsForbiddenBundledSlug(name), 'Forbidden plugin entry in macOS ASAR: ' + name)
+    assert(MAC_ASAR_ENTRY.test(name) || allowedBundledPluginPaths.has(name), 'Unexpected macOS ASAR entry: ' + name)
+  }
   const spanEntries = entries.filter(name => SPAN_WEIGHTS_ASAR_ENTRY.test(name))
   assert(spanEntries.length === 1, `Expected exactly 1 packaged SPAN weights entry in macOS ASAR, found ${spanEntries.length}`)
   if (verifySpanPayload) verifySpanPayload(spanEntries[0])
+  if (options.requireBundledPlugins) {
+    for (const required of allowedBundledPluginPaths) {
+      assert(entries.includes(required), 'Missing expected bundled plugin entry in macOS ASAR: ' + required)
+    }
+  }
 }
 
 export async function checkMacPackage() {
@@ -142,7 +158,10 @@ export async function checkMacPackage() {
   assertMacAsarEntries(asar, entry => {
     const payload = extractFile(asarPath, entry)
     assert(payload.length === spanManifest.bytes && digest(payload) === spanManifest.sha256, 'macOS packaged SPAN weights differ from live-action-span.json')
-  })
+  }, { rootDir: root, requireBundledPlugins: true })
+  const bundledPluginsCheck = await verifyAsarBundledPlugins({ asarPath, rootDir: root })
+  const unpackedPlugins = await lstat(path.join(resources, 'app.asar.unpacked', 'plugins')).catch(error => error.code === 'ENOENT' ? null : Promise.reject(error))
+  assert(!unpackedPlugins, 'macOS build must not unpack plugins outside app.asar')
   assert(extractFile(asarPath, 'electron/icon.png').equals(await readFile(path.join(root, 'packaging', 'icon.png'))), 'macOS runtime icon differs from release artwork')
   const network = statFile(asarPath, 'electron/network-runtime.cjs'), physical = await lstat(path.join(resources, 'app.asar.unpacked', 'electron', 'network-runtime.cjs'))
   assert(network.unpacked && physical.isFile() && !physical.isSymbolicLink() && physical.size === network.size && physical.size > 0, 'Physical macOS network runtime differs from ASAR')
@@ -228,7 +247,7 @@ export async function checkMacPackage() {
     await macRun('/usr/bin/xcrun', ['stapler', 'validate', directory], { cwd: temporary })
     await macRun('/usr/sbin/spctl', ['--assess', '--type', 'execute', '--verbose=2', directory], { cwd: temporary })
   }
-  const report = { target: target.target, bundleSignature, asarEntries: asar.length, toolFiles: actualTools.length, signatureChanges, artifacts,
+  const report = { target: target.target, bundleSignature, asarEntries: asar.length, bundledPlugins: bundledPluginsCheck.manifest.plugins.length, bundledPluginsTotalBytes: bundledPluginsCheck.totalBytes, toolFiles: actualTools.length, signatureChanges, artifacts,
     ffmpegBuildId: lock.ffmpegBuildId, status: 'local-evaluation-only', validation: 'macOS-native', runtimeSmoke: 'passed' }
   const evidence = process.env.STREAM_SYNC_PACKAGE_EVIDENCE ? path.resolve(root, process.env.STREAM_SYNC_PACKAGE_EVIDENCE) : temporary
   assert(evidence.startsWith(path.join(root, '.runtime-cache') + path.sep), 'Package evidence must stay under .runtime-cache')

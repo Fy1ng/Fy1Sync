@@ -7,6 +7,11 @@ import { builtinModules, isBuiltin } from 'node:module'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { crc32, deflateRawSync } from 'node:zlib'
+import {
+  buildBundledManifest,
+  loadBundledPluginConfig,
+  stageBundledPlugins,
+} from './bundled-plugins.mjs'
 
 const defaultRepoRoot = path.resolve(fileURLToPath(new URL('../', import.meta.url)))
 const VALID_IDENT = /^[A-Za-z_$][A-Za-z0-9_$]*$/
@@ -804,6 +809,24 @@ export async function buildAllPlugins(options = {}) {
   const pluginsDir = path.resolve(options.pluginsDir ?? path.join(repoRoot, 'plugins'))
   const outRoot = path.resolve(options.outRoot ?? path.join(repoRoot, 'dist', 'plugins'))
   const pluginFilter = options.pluginFilter?.trim() || undefined
+  const bundledOnly = Boolean(options.bundledOnly)
+
+  if (bundledOnly && pluginFilter) {
+    throw new Error('Cannot combine --bundled-only with --plugin filter')
+  }
+
+  if (bundledOnly) {
+    const staged = await stageBundledPlugins({
+      rootDir: repoRoot,
+      outputDir: outRoot,
+      configPath: options.configPath,
+      pluginsDir,
+      rebuild: true,
+      buildPluginImpl: buildPlugin,
+      ...(options.allowedBackendPackages ? { allowedBackendPackages: options.allowedBackendPackages } : {}),
+    })
+    return staged.results
+  }
 
   const discovered = await discoverPlugins(pluginsDir)
   const targets = pluginFilter
@@ -827,31 +850,71 @@ export async function buildAllPlugins(options = {}) {
     })
     results.push(result)
   }
+
+  // On default full build, also write `dist/plugins/manifest.json` for the configured
+  // official bundled slugs ONLY (strictly excluding `douyu-ex-pilot` and non-bundled plugins).
+  if (!pluginFilter) {
+    const resolvedConfigPath = options.configPath
+      ? path.resolve(options.configPath)
+      : path.join(repoRoot, 'packaging', 'bundled-plugins.json')
+    if (existsSync(resolvedConfigPath)) {
+      const config = loadBundledPluginConfig(repoRoot, resolvedConfigPath)
+      const builtBySlug = new Map(results.map(item => [item.dirName, item]))
+      const missingBundled = config.plugins.filter(slug => !builtBySlug.has(slug))
+      if (missingBundled.length > 0) {
+        throw new Error(`Full plugin build is missing configured bundled plugin(s): ${missingBundled.join(', ')}`)
+      }
+      const bundledItems = await Promise.all(
+        config.plugins.map(async slug => ({
+          slug,
+          buffer: await readFile(builtBySlug.get(slug).archivePath),
+        })),
+      )
+      const { manifest } = buildBundledManifest(bundledItems, config.configPath)
+      await writeFile(path.join(outRoot, 'manifest.json'), JSON.stringify(manifest, null, 2) + '\n', 'utf8')
+    }
+  }
+
   return results
 }
 
 function parseCliArgs(argv) {
   let pluginFilter
+  let bundledOnly = false
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i]
-    if (arg.startsWith('--plugin=')) {
+    if (arg === '--bundled-only') {
+      bundledOnly = true
+    } else if (arg.startsWith('--plugin=')) {
       pluginFilter = arg.slice('--plugin='.length)
     } else if (arg === '--plugin' && i + 1 < argv.length) {
       pluginFilter = argv[i + 1]
       i += 1
+    } else if (arg.startsWith('--')) {
+      throw new Error(`Unknown CLI option for build-plugins.mjs: ${arg}`)
     }
   }
-  return { pluginFilter }
+  return { pluginFilter, bundledOnly }
 }
 
 const isDirectCli = process.argv[1]
   && normalizeComparePath(process.argv[1]) === normalizeComparePath(fileURLToPath(import.meta.url))
 
 if (isDirectCli) {
-  const { pluginFilter } = parseCliArgs(process.argv.slice(2))
-  const results = await buildAllPlugins({ pluginFilter })
+  const { pluginFilter, bundledOnly } = parseCliArgs(process.argv.slice(2))
+  const results = await buildAllPlugins({ pluginFilter, bundledOnly })
   for (const result of results) {
-    console.log(`Built plugin [${result.dirName}]: ${result.outDir}`)
+    if (result.outDir) {
+      console.log(`Built plugin [${result.dirName}]: ${result.outDir}`)
+    }
     console.log(`Packed archive: ${result.archivePath} (${result.bytes} bytes, ${result.files.length} files)`)
+  }
+  if (bundledOnly || !pluginFilter) {
+    const manifestPath = path.join(defaultRepoRoot, 'dist', 'plugins', 'manifest.json')
+    if (existsSync(manifestPath)) {
+      const manifest = JSON.parse(await readFile(manifestPath, 'utf8'))
+      const totalBytes = manifest.plugins.reduce((sum, entry) => sum + entry.bytes, 0)
+      console.log(`Wrote bundled plugin manifest: ${manifestPath} (${manifest.plugins.length} plugins, ${totalBytes} bytes)`)
+    }
   }
 }

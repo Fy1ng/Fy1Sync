@@ -15,6 +15,11 @@ if (process.platform === 'linux') {
 import { fingerprintRelease, verifyPackageArchive } from './package-archive.mjs'
 import { unpackCoreUpdateBuffer } from './build-core-update.mjs'
 import { assertRequiredPackageLicenses } from './packaging-platform.mjs'
+import {
+  containsForbiddenBundledSlug,
+  expectedAsarBundledPluginPaths,
+  verifyAsarBundledPlugins,
+} from './bundled-plugins.mjs'
 const require = createRequire(import.meta.url)
 const { extractFile, listPackage } = require('@electron/asar')
 const root = fileURLToPath(new URL('../', import.meta.url))
@@ -26,6 +31,7 @@ const directory = path.join(root, '.release', 'win-unpacked')
 const resources = path.join(directory, 'resources')
 const forbidden = /(?:^|\/)(?:test-sources|cookies|login-cookies|browser-profile|\.runtime-cache|\.tools|\.git|\.env[^/]*)(?:\/|$)/i
 function forbiddenPath(name) {
+  if (containsForbiddenBundledSlug(name)) return true
   // This is locked undici implementation code, not browser/account cookie data.
   if (/^(?:resources\/tools\/)?provider\/server\/node_modules\/undici\/lib\/web\/cookies(?:\/|$)/.test(name)) return false
   return forbidden.test(name)
@@ -99,9 +105,15 @@ const applicationMetadata = JSON.parse(extractFile(coreAsarPath, 'package.json')
 if (applicationMetadata.name !== 'fy1sync' || applicationMetadata.version !== version || applicationMetadata.main !== 'electron/main.cjs') {
   throw new Error('Unexpected Fy1Sync core application metadata')
 }
+const allowedBundledPluginPaths = expectedAsarBundledPluginPaths(root)
 for (const name of asar) {
-  if (!/^(?:package\.json|electron(?:\/(?:main|preload|login-card-preload|plugin-worker)\.cjs)?|electron\/icon\.png|client(?:\/assets)?|client\/index\.html|client\/assets\/(?:[A-Za-z0-9_.-]+\.(?:js|css|wasm|woff2)|live-action-span-[A-Za-z0-9_-]+\.bin))$/.test(name)) throw new Error('Unexpected core ASAR entry: ' + name)
+  if (containsForbiddenBundledSlug(name)) throw new Error('Forbidden plugin entry in core ASAR: ' + name)
+  if (!/^(?:package\.json|electron(?:\/(?:main|preload|login-card-preload|plugin-worker)\.cjs)?|electron\/icon\.png|client(?:\/assets)?|client\/index\.html|client\/assets\/(?:[A-Za-z0-9_.-]+\.(?:js|css|wasm|woff2)|live-action-span-[A-Za-z0-9_-]+\.bin))$/.test(name)
+    && !allowedBundledPluginPaths.has(name)) {
+    throw new Error('Unexpected core ASAR entry: ' + name)
+  }
 }
+const bundledPluginsCheck = await verifyAsarBundledPlugins({ asarPath: coreAsarPath, rootDir: root })
 const spanAsarEntries = asar.filter(name => /^client\/assets\/live-action-span-[A-Za-z0-9_-]+\.bin$/.test(name))
 if (spanAsarEntries.length !== 1) throw new Error(`Expected exactly 1 packaged SPAN weights entry in core ASAR, found ${spanAsarEntries.length}`)
 const spanManifest = JSON.parse(await readFile(path.join(root, 'src', 'media', 'upscale', 'models', 'live-action-span.json'), 'utf8'))
@@ -158,6 +170,21 @@ for (const name of releaseFiles) {
     artifact.core = { asar: unpackedCore.asar, networkRuntime: unpackedCore.networkRuntime }
   }
 }
-const report = { bootstrapAsarEntries: bootstrapAsar, asarEntries: asar, toolFiles: actual.length, artifacts, status: 'local-evaluation-only', ffmpegBuildId: JSON.parse(await readFile(path.join(resources, 'tools', 'tools-lock.json'), 'utf8')).ffmpegBuildId }
+const report = {
+  bootstrapAsarEntries: bootstrapAsar,
+  asarEntries: asar,
+  bundledPlugins: bundledPluginsCheck.manifest.plugins.map(entry => ({
+    slug: entry.slug,
+    id: entry.id,
+    version: entry.version,
+    bytes: entry.bytes,
+    sha256: entry.sha256,
+  })),
+  bundledPluginsTotalBytes: bundledPluginsCheck.totalBytes,
+  toolFiles: actual.length,
+  artifacts,
+  status: 'local-evaluation-only',
+  ffmpegBuildId: JSON.parse(await readFile(path.join(resources, 'tools', 'tools-lock.json'), 'utf8')).ffmpegBuildId,
+}
 await writeFile(path.join(evidence, 'package-report.json'), JSON.stringify(report, null, 2) + '\n')
 console.log(JSON.stringify(report, null, 2))
