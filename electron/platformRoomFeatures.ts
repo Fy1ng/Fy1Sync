@@ -48,7 +48,10 @@ export function registerPlatformRoomFeatures(options: PlatformRoomOptions) {
         if (delegated.handled) {
           const snapshot = delegated.value as BilibiliLotterySnapshot
           const now = Date.now()
-          return typeof snapshot.checkedAt === 'number' && snapshot.checkedAt > now
+          return typeof snapshot.checkedAt === 'number'
+            && Number.isFinite(snapshot.checkedAt)
+            && snapshot.checkedAt > now
+            && snapshot.checkedAt - now <= 5_000
             ? { ...snapshot, checkedAt: now }
             : snapshot
         }

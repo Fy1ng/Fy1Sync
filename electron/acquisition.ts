@@ -458,7 +458,11 @@ export class Acquisition implements AcquisitionService {
                 await abortAndReleasePending()
                 return cancelled()
               }
+              const returnedHandleId = getPluginStreamExtractionHandle(candidate.stream)
+              const handleMatchedCache = !cachedEntry.extractionHandleId
+                || returnedHandleId === cachedEntry.extractionHandleId
               if (this.isYouTubeCacheEntryLive(role, cachedEntry)
+                && handleMatchedCache
                 && authAfterHit !== null
                 && authAfterHit === cachedEntry.authKey
                 && targetRoutesOk) {

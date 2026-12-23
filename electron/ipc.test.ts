@@ -1434,4 +1434,95 @@ describe('Huya dynamic Player IPC authorization and H2 navigation lock', () => {
       platformHost.dispose()
     }
   })
+
+  it('separates Bilibili room format validation from plugin ownership when wired solely through PlatformHostRouter (B3)', async () => {
+    const { PlatformHostRouter } = await import('./plugins/platformHost')
+
+    // 1. Missing/disabled platform-bilibili -> valid `bilibili:25` returns `plugin-required` (NOT `bad-room`),
+    // while malformed `bilibili:abc` still fails format validation with `bad-room`!
+    const missingHost = new PlatformHostRouter()
+    const missingFixture = fixture({ platformHost: missingHost })
+    try {
+      expect(await missingFixture.call('subscribe', 'bilibili:25', '1')).toMatchObject({
+        ok: false,
+        code: 'plugin-required',
+      })
+      expect(await missingFixture.call('subscribe', 'bilibili:abc', '2')).toMatchObject({
+        ok: false,
+        code: 'bad-room',
+      })
+      expect(missingFixture.subscribe).not.toHaveBeenCalled()
+    } finally {
+      missingFixture.installed.dispose()
+      missingHost.dispose()
+    }
+
+    // 2. While static catalog is still preparing (`deferCatalogReady: true`), `bilibili:25` waits for catalog
+    // readiness and normalizes through the installed Bilibili plugin!
+    const deferredHost = new PlatformHostRouter({ deferCatalogReady: true, readyTimeoutMs: 5_000 })
+    const resolveRoomSpy = vi.fn(async (_pluginId: string, _gen: number, platformId: string, op: string, args: unknown) => {
+      if (platformId === 'bilibili' && op === 'resolveRoom' && (args as { input?: string })?.input === '25') {
+        return {
+          ok: true as const,
+          value: { roomId: '21452505', canonicalRoom: 'bilibili:21452505', displayRoom: '25' },
+        }
+      }
+      return { ok: false as const, code: 'not-available', message: 'unexpected' }
+    })
+    deferredHost.bindTransport({
+      callPlatform: resolveRoomSpy,
+      openDanmakuSession: async () => ({ ok: true, value: {} }),
+      closeDanmakuSession: async () => {},
+      queryDanmakuSession: async () => ({ ok: true, value: null }),
+    })
+    const deferredFixture = fixture({ platformHost: deferredHost })
+    try {
+      const pendingSub = deferredFixture.call('subscribe', 'bilibili:25', '1')
+      // Still waiting on catalog preparation — not rejected early as bad-room!
+      await new Promise(r => setTimeout(r, 25))
+      expect(resolveRoomSpy).not.toHaveBeenCalled()
+
+      deferredHost.beginPluginActivation('fy1.platform-bilibili', 1, [{
+        id: 'bilibili',
+        label: '哔哩哔哩',
+        domains: ['live.bilibili.com'],
+        capabilities: ['stream', 'danmaku'],
+      }])
+      deferredHost.registerPlatformDescriptor('fy1.platform-bilibili', 1, {
+        id: 'bilibili',
+        label: '哔哩哔哩',
+        domains: ['live.bilibili.com'],
+        mediaHosts: [],
+        socketHosts: [],
+        capabilities: ['stream', 'danmaku'],
+        methods: {
+          matchInput: false,
+          resolveRoom: true,
+          resolveStream: true,
+          danmaku: true,
+          danmakuQuery: false,
+          danmakuSend: false,
+          danmakuSendColors: false,
+          danmakuSendSetColor: false,
+          search: false,
+          roomMetadata: false,
+          following: false,
+          followingStatus: false,
+          roomFeatures: false,
+        },
+      }, false)
+      deferredHost.completePluginActivation('fy1.platform-bilibili', 1, true)
+      deferredHost.markCatalogPrepared()
+
+      expect(await pendingSub).toEqual({
+        ok: true,
+        value: { ok: true, room: 'bilibili:21452505' },
+      })
+      expect(resolveRoomSpy).toHaveBeenCalledTimes(1)
+      expect(deferredFixture.subscribe).toHaveBeenLastCalledWith('bilibili:21452505', expect.any(Object))
+    } finally {
+      deferredFixture.installed.dispose()
+      deferredHost.dispose()
+    }
+  })
 })

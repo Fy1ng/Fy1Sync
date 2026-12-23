@@ -31,6 +31,7 @@ import { createPluginHandlers } from './pluginHandlers'
 import { PluginManager, type PluginWorkerProcessLike } from './pluginManager'
 import { PluginSocketBridge } from './socketBridge'
 import { PluginToolsBridge } from './toolsBridge'
+import { BilibiliDanmakuSender } from '../../plugins/platform-bilibili/src/backend/danmakuSender'
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..')
 const tempDirs: string[] = []
@@ -6795,4 +6796,433 @@ export function activate(ctx) {
       else delete process.env.STREAM_SYNC_DISABLE_BUILTIN_PLATFORMS
     }
   })
+
+  it('isolates concurrent real-Worker stream resolve network/tools contexts by parentCallId without leaking into independent API/send calls', async () => {
+    const userDataDir = makeTempDir('fy1-b1-iso-ud-')
+    const pluginDir = writeDevPlugin(
+      {
+        schemaVersion: 1,
+        apiVersion: 1,
+        id: 'fy1.b1iso',
+        name: 'B1 Isolation Platform',
+        version: '1.0.0',
+        backend: 'backend.mjs',
+        hostCapabilities: ['network', 'tools'],
+        platforms: [
+          {
+            id: 'b1iso',
+            label: 'B1Iso',
+            domains: ['live.b1iso.example'],
+            mediaHosts: ['cdn.b1iso.example'],
+            capabilities: ['stream', 'danmaku-send'],
+          },
+        ],
+      },
+      `
+export function activate(ctx) {
+  ctx.platform.register({
+    id: 'b1iso',
+    label: 'B1Iso',
+    domains: ['live.b1iso.example'],
+    mediaHosts: ['cdn.b1iso.example'],
+    capabilities: ['stream', 'danmaku-send'],
+    async resolveStream(req) {
+      const resp = await ctx.net.request({
+        url: 'https://live.b1iso.example/api/play?tag=' + encodeURIComponent(req.input),
+        platform: 'b1iso',
+        networkPurpose: 'media',
+      });
+      const parsed = JSON.parse(resp.bodyText);
+      const yt = await ctx.tools.runYtDlp({
+        url: 'https://live.b1iso.example/video/' + encodeURIComponent(req.input),
+        platform: 'b1iso',
+      });
+      return {
+        ok: true,
+        stream: {
+          platform: 'b1iso',
+          url: parsed.streamUrl,
+          kind: 'hls',
+          label: 'B1Iso ' + yt.info.title,
+          requiresProxy: true,
+        },
+      };
+    },
+    danmakuSend: {
+      async getState(args) {
+        return { platform: 'b1iso', loggedIn: true, canSend: true, nickname: 'tester', message: 'ok', room: args.room };
+      },
+      async send(args) {
+        const resp = await ctx.net.request({
+          url: 'https://live.b1iso.example/api/send?msg=' + encodeURIComponent(args.text),
+          method: 'POST',
+          platform: 'b1iso',
+          body: 'msg=' + encodeURIComponent(args.text),
+        });
+        const parsed = JSON.parse(resp.bodyText);
+        return { status: 'accepted', message: parsed.routeTag, nextAllowedAt: null };
+      },
+    },
+  });
+}
+`,
+    )
+
+    const routeLog: Array<{ url: string; routeTag: string }> = []
+    const ctrl1 = new AbortController()
+    const ctrl2 = new AbortController()
+    const diag1Events: Array<unknown> = []
+    const diag2Events: Array<unknown> = []
+    const toolsObserved: Array<{ url: string; routeTag: string }> = []
+
+    const makeTaggedNetwork = (routeTag: string, signal?: AbortSignal) => ({
+      signal,
+      route: async (url: string) => {
+        routeLog.push({ url, routeTag })
+        return { kind: 'direct' as const }
+      },
+    })
+
+    const netDefault = makeTaggedNetwork('default')
+    const net1 = makeTaggedNetwork('route-1', ctrl1.signal)
+    const net2 = makeTaggedNetwork('route-2', ctrl2.signal)
+
+    let markR1Entered!: () => void
+    const r1Entered = new Promise<void>(r => { markR1Entered = r })
+    let markR2Entered!: () => void
+    const r2Entered = new Promise<void>(r => { markR2Entered = r })
+    let markSend1Entered!: () => void
+    const send1Entered = new Promise<void>(r => { markSend1Entered = r })
+
+    let releaseR2!: () => void
+    const r2Gate = new Promise<void>(r => { releaseR2 = r })
+    let releaseSend1!: () => void
+    const send1Gate = new Promise<void>(r => { releaseSend1 = r })
+
+    let r2Signal: AbortSignal | undefined
+    let send1Signal: AbortSignal | undefined
+
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+      const reqSignal = init?.signal ?? undefined
+      if (url.includes('tag=r1')) {
+        markR1Entered()
+        return await new Promise<Response>((_resolve, reject) => {
+          const onAbort = () => reject(reqSignal?.reason ?? new DOMException('aborted', 'AbortError'))
+          if (reqSignal?.aborted) { onAbort(); return }
+          reqSignal?.addEventListener('abort', onAbort, { once: true })
+        })
+      }
+      if (url.includes('tag=r2')) {
+        r2Signal = reqSignal
+        markR2Entered()
+        await r2Gate
+        if (reqSignal?.aborted) throw reqSignal.reason ?? new DOMException('aborted', 'AbortError')
+        return new Response(JSON.stringify({ streamUrl: 'https://cdn.b1iso.example/r2.m3u8' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      if (url.includes('msg=concurrent-2')) {
+        send1Signal = reqSignal
+        markSend1Entered()
+        await send1Gate
+        if (reqSignal?.aborted) throw reqSignal.reason ?? new DOMException('aborted', 'AbortError')
+        return new Response(JSON.stringify({ routeTag: 'send1-ok' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      if (url.includes('msg=concurrent-with-single')) {
+        return new Response(JSON.stringify({ routeTag: 'send2-ok' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      throw new Error(`Unexpected fetch URL: ${url}`)
+    }
+
+    const authBridge = new PluginAuthBridge({})
+    const networkBridge = new PluginNetworkBridge({
+      proxy: resolveConfig({}).proxy,
+      authBridge,
+      network: () => netDefault,
+      mediaNetwork: () => netDefault,
+      fetchImpl,
+      resolve: async () => ['93.184.216.34'],
+    })
+    const toolsBridge = new PluginToolsBridge({
+      authBridge,
+      runYtDlp: async (url, _adaptive, net, _opts, diagnostic) => {
+        const tag = net?.route === net1.route ? 'route-1' : net?.route === net2.route ? 'route-2' : 'default'
+        toolsObserved.push({ url, routeTag: tag })
+        diagnostic?.({ stage: 'resolve', status: 'resolved', route: 'direct', extractionId: tag === 'route-2' ? 2 : 1 })
+        return {
+          title: `yt-${tag}`,
+          formats: [{ url: 'https://cdn.b1iso.example/r2.m3u8', protocol: 'm3u8_native', ext: 'mp4', height: 1080 }],
+        }
+      },
+    })
+    const platformHost = new PlatformHostRouter({
+      builtinPlatformsEnabled: false,
+      networkBridge,
+      toolsBridge,
+    })
+    const manager = new PluginManager({
+      userDataDir,
+      workerEntryPath: builtWorkerPath,
+      platformHost,
+      networkBridge,
+      authBridge,
+      toolsBridge,
+      builtinPlatformsEnabled: false,
+      forkWorker: (entry) => forkRealPluginWorker(entry),
+    })
+
+    try {
+      await manager.start()
+      const loaded = await manager.loadDevDirectory(pluginDir)
+      expect(loaded.status).toBe('enabled')
+
+      // Launch TWO concurrent resolves on the same platform PLUS an independent danmaku send.
+      const res1Promise = platformHost.resolveStream(
+        'b1iso',
+        { input: 'r1', platform: 'b1iso' },
+        ctrl1.signal,
+        { network: net1, diagnostic: (ev) => diag1Events.push(ev) },
+      )
+      const res2Promise = platformHost.resolveStream(
+        'b1iso',
+        { input: 'r2', platform: 'b1iso' },
+        ctrl2.signal,
+        { network: net2, diagnostic: (ev) => diag2Events.push(ev) },
+      )
+      const send1Promise = platformHost.callDanmakuSend('b1iso', 'danmakuSend.send', { room: '100', text: 'concurrent-2' })
+
+      await Promise.all([r1Entered, r2Entered, send1Entered])
+
+      // Each in-flight call must have used its OWN exact network route!
+      expect(routeLog.find(e => e.url.includes('tag=r1'))?.routeTag).toBe('route-1')
+      expect(routeLog.find(e => e.url.includes('tag=r2'))?.routeTag).toBe('route-2')
+      expect(routeLog.find(e => e.url.includes('msg=concurrent-2'))?.routeTag).toBe('default')
+
+      // Aborting resolve #1 cancels ONLY resolve #1 — never resolve #2 or the independent send!
+      ctrl1.abort(new Error('cancel-r1'))
+      const res1 = await res1Promise
+      expect(res1?.ok).toBe(false)
+      expect(r2Signal?.aborted).toBe(false)
+      expect(send1Signal?.aborted).toBe(false)
+
+      // Now ONLY resolve #2 is active (old `size === 1` leak scenario!):
+      // A fresh independent send MUST STILL use default network, NEVER route-2!
+      const send2 = await platformHost.callDanmakuSend('b1iso', 'danmakuSend.send', { room: '100', text: 'concurrent-with-single' })
+      expect(send2).toMatchObject({ handled: true, ok: true, value: { status: 'accepted', message: 'send2-ok' } })
+      expect(routeLog.find(e => e.url.includes('msg=concurrent-with-single'))?.routeTag).toBe('default')
+
+      // Release resolve #2 and send #1 -> resolve #2 runs yt-dlp with exact net2 + diag2 attribution!
+      releaseR2()
+      releaseSend1()
+      const [res2, send1] = await Promise.all([res2Promise, send1Promise])
+      expect(res2).toMatchObject({ ok: true, stream: { url: 'https://cdn.b1iso.example/r2.m3u8', label: 'B1Iso yt-route-2' } })
+      expect(send1).toMatchObject({ handled: true, ok: true, value: { status: 'accepted', message: 'send1-ok' } })
+      expect(toolsObserved).toEqual([{ url: 'https://live.b1iso.example/video/r2', routeTag: 'route-2' }])
+      expect(diag1Events).toEqual([])
+      expect(diag2Events).toEqual([{ stage: 'resolve', status: 'resolved', route: 'direct', extractionId: 2 }])
+    } finally {
+      await manager.dispose()
+      networkBridge.dispose()
+      toolsBridge.dispose()
+      platformHost.dispose()
+    }
+  }, 20_000)
+
+  it('never mutates a shared AbortSignal.reason across concurrent dispatched/undispatched requests and tags pre-dispatch failures dispatched:false', async () => {
+    const sharedCtrl = new AbortController()
+    const sharedReason = new Error('shared-network-abort')
+
+    let markGetPaused!: () => void
+    const getPaused = new Promise<void>(r => { markGetPaused = r })
+    let markPostEntered!: () => void
+    const postEntered = new Promise<void>(r => { markPostEntered = r })
+
+    const networkBridge = new PluginNetworkBridge({
+      proxy: resolveConfig({}).proxy,
+      network: () => ({
+        signal: sharedCtrl.signal,
+        route: async (url: string) => {
+          if (url.includes('/get_info')) {
+            markGetPaused()
+            // Stay paused pre-dispatch until the shared signal aborts `withSignal`.
+            return await new Promise(() => {})
+          }
+          return { kind: 'direct' as const }
+        },
+      }),
+      resolve: async () => ['93.184.216.34'],
+      fetchImpl: async (input, init) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+        if (url.includes('/msg/send')) {
+          markPostEntered()
+          return await new Promise<Response>((_resolve, reject) => {
+            const onAbort = () => reject(init?.signal?.reason ?? new DOMException('aborted', 'AbortError'))
+            if (init?.signal?.aborted) { onAbort(); return }
+            init?.signal?.addEventListener('abort', onAbort, { once: true })
+          })
+        }
+        throw new Error(`Unexpected URL: ${url}`)
+      },
+    })
+
+    const getPromise = networkBridge.request('fy1.bilibili', 1, {
+      url: 'https://api.live.bilibili.com/room/v1/Room/get_info?room_id=25',
+      method: 'GET',
+      platform: 'bilibili',
+    })
+    const postPromise = networkBridge.request('fy1.bilibili', 1, {
+      url: 'https://api.live.bilibili.com/msg/send',
+      method: 'POST',
+      platform: 'bilibili',
+      body: 'msg=hello',
+    })
+
+    await Promise.all([getPaused, postEntered])
+    sharedCtrl.abort(sharedReason)
+
+    const [getRes, postRes] = await Promise.allSettled([getPromise, postPromise])
+    expect(getRes.status).toBe('rejected')
+    expect(postRes.status).toBe('rejected')
+    const getErr = (getRes as PromiseRejectedResult).reason as Error & { dispatched?: unknown; cause?: unknown }
+    const postErr = (postRes as PromiseRejectedResult).reason as Error & { dispatched?: unknown }
+
+    // Undispatched GET must receive a fresh cloned error with dispatched:false; sharedReason & POST must NOT be mutated!
+    expect(getErr.dispatched).toBe(false)
+    expect(getErr).not.toBe(sharedReason)
+    expect(getErr.cause).toBe(sharedReason)
+    expect('dispatched' in sharedReason).toBe(false)
+    expect(postErr).not.toBe(getErr)
+    expect(postErr.dispatched).not.toBe(false)
+    networkBridge.dispose()
+
+    // End-to-end check with real BilibiliDanmakuSender sharing the same network AbortController:
+    // POST already entered fetchImpl while a concurrent GET aborted pre-dispatch -> sender MUST keep waiting-user + cooldown!
+    const senderSharedCtrl = new AbortController()
+    const senderSharedReason = new Error('sender-shared-abort')
+    let markSenderGetPaused!: () => void
+    const senderGetPaused = new Promise<void>(r => { markSenderGetPaused = r })
+    let markSenderPostEntered!: () => void
+    const senderPostEntered = new Promise<void>(r => { markSenderPostEntered = r })
+
+    const cookieHeader = 'SESSDATA=sess123; DedeUserID=42; bili_jct=csrf42'
+    const senderAuthBridge = new PluginAuthBridge({
+      offlineAuthHandler: {
+        getRevisionSync: () => ({ revision: 'rev-1', busy: false }),
+        getCookieHeader: async () => cookieHeader,
+      },
+    })
+    const senderNetBridge = new PluginNetworkBridge({
+      proxy: resolveConfig({}).proxy,
+      authBridge: senderAuthBridge,
+      network: () => ({
+        signal: senderSharedCtrl.signal,
+        route: async (url: string) => {
+          if (url.includes('/pre-dispatch-get')) {
+            markSenderGetPaused()
+            return await new Promise(() => {})
+          }
+          return { kind: 'direct' as const }
+        },
+      }),
+      resolve: async () => ['93.184.216.34'],
+      fetchImpl: async (input, init) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+        if (url.includes('/x/web-interface/nav')) {
+          return new Response(JSON.stringify({ code: 0, data: { isLogin: true, mid: 42, uname: '测试号' } }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          })
+        }
+        if (url.includes('/xlive/web-room/v1/index/getInfoByUser')) {
+          return new Response(JSON.stringify({ code: 0, data: { property: { danmu: { length: 20, color: 16777215 } } } }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          })
+        }
+        if (url.includes('/msg/send')) {
+          markSenderPostEntered()
+          return await new Promise<Response>((_resolve, reject) => {
+            const onAbort = () => reject(init?.signal?.reason ?? new DOMException('aborted', 'AbortError'))
+            if (init?.signal?.aborted) { onAbort(); return }
+            init?.signal?.addEventListener('abort', onAbort, { once: true })
+          })
+        }
+        throw new Error(`Unexpected sender fetch URL: ${url}`)
+      },
+    })
+
+    const sender = new BilibiliDanmakuSender(
+      {
+        net: {
+          request: (req) => senderNetBridge.request('fy1.bilibili', 1, req),
+          openStream: async () => { throw new Error('unused') },
+          openSocket: async () => { throw new Error('unused') },
+        },
+        auth: {
+          getStatus: async () => ({ platform: 'bilibili', loggedIn: true, busy: false, revision: 'rev-1' }),
+          getCookieHeader: async () => cookieHeader,
+          getAuthorization: async () => null,
+          getPlatformCredentials: async () => null,
+        },
+      },
+      () => 1_000_000,
+    )
+
+    const concurrentGet = senderNetBridge.request('fy1.bilibili', 1, {
+      url: 'https://api.live.bilibili.com/pre-dispatch-get',
+      method: 'GET',
+      platform: 'bilibili',
+    })
+    const sendPromise = sender.send({ room: 'bilibili:600001', text: '测试防污染' })
+
+    await Promise.all([senderGetPaused, senderPostEntered])
+    senderSharedCtrl.abort(senderSharedReason)
+
+    const [concurrentGetSettled, sendOutcome] = await Promise.all([
+      concurrentGet.then(() => null, err => err as Error & { dispatched?: unknown }),
+      sendPromise,
+    ])
+    expect(concurrentGetSettled?.dispatched).toBe(false)
+    expect('dispatched' in senderSharedReason).toBe(false)
+    expect(sendOutcome.status).toBe('waiting-user')
+    expect(sendOutcome.nextAllowedAt).toBeGreaterThan(1_000_000)
+    expect(sendOutcome.message).not.toContain('未发送弹幕')
+    sender.dispose()
+    senderNetBridge.dispose()
+
+    // Pre-dispatch prepareHeadersAndAuth failure must also carry dispatched:false without mutating thrown error!
+    const rawAuthErr = new Error('cookie-store-boom')
+    const failingAuthBridge = new PluginAuthBridge({
+      offlineAuthHandler: {
+        getRevisionSync: () => ({ revision: 'rev-1', busy: false }),
+        getCookieHeader: async () => { throw rawAuthErr },
+      },
+    })
+    const authFailBridge = new PluginNetworkBridge({
+      proxy: resolveConfig({}).proxy,
+      authBridge: failingAuthBridge,
+      resolve: async () => ['93.184.216.34'],
+    })
+    const authErrCaught = await authFailBridge.request('fy1.bilibili', 1, {
+      url: 'https://api.live.bilibili.com/msg/send',
+      method: 'POST',
+      platform: 'bilibili',
+      authPlatform: 'bilibili',
+      authEpoch: 'rev-1',
+    }).then(() => null, err => err as Error & { dispatched?: unknown; cause?: unknown })
+    expect(authErrCaught?.dispatched).toBe(false)
+    expect(authErrCaught?.message).toBe('cookie-store-boom')
+    expect(authErrCaught).not.toBe(rawAuthErr)
+    expect(authErrCaught?.cause).toBe(rawAuthErr)
+    expect('dispatched' in rawAuthErr).toBe(false)
+    authFailBridge.dispose()
+  }, 15_000)
 })

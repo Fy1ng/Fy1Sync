@@ -5,7 +5,10 @@ import type {
   PluginNetSocketRequest,
 } from '../../../../packages/plugin-sdk'
 import {
+  CONNECT_TIMEOUT_MS,
   DouyuDanmakuSessionManager,
+  DouyuPluginDanmakuClient,
+  INBOUND_TIMEOUT_MS,
   KEEPALIVE_INTERVAL_MS,
   MAX_GIFT_MESSAGES_PER_SECOND,
   RECONNECT_BASE_MS,
@@ -272,5 +275,179 @@ describe('DouyuPluginDanmakuClient session lifecycle', () => {
 
     expect(lateSocket.isClosed()).toBe(true)
     expect(lateSocket.sent).toHaveLength(0)
+  })
+})
+
+describe('DouyuPluginDanmakuClient watchdog, liveness, and protocol refusals', () => {
+  function createFakeTimers() {
+    let clock = 100_000
+    let nextId = 1
+    const entries = new Map<number, { fn: () => void; at: number; delay: number }>()
+    return {
+      now: () => clock,
+      get size() { return entries.size },
+      setTimer: (fn: () => void, ms: number) => {
+        const id = nextId++
+        entries.set(id, { fn, at: clock + ms, delay: ms })
+        return id
+      },
+      clearTimer: (handle: unknown) => {
+        entries.delete(handle as number)
+      },
+      delays: () => [...entries.values()].map(e => e.delay),
+      callbacks: () => [...entries.values()].map(e => e.fn),
+      advance: (ms: number) => {
+        const target = clock + ms
+        for (;;) {
+          let earliestId: number | null = null
+          let earliestAt = target + 1
+          for (const [id, entry] of entries) {
+            if (entry.at <= target && entry.at < earliestAt) {
+              earliestAt = entry.at
+              earliestId = id
+            }
+          }
+          if (earliestId === null) break
+          const item = entries.get(earliestId)!
+          entries.delete(earliestId)
+          clock = item.at
+          item.fn()
+        }
+        clock = target
+      },
+    }
+  }
+
+  function setupWatchdogHarness(room = '6979222') {
+    const timers = createFakeTimers()
+    const sockets: Array<ReturnType<typeof createFakeSocketHandle>> = []
+    const messages: Array<Record<string, unknown>> = []
+    const states: Array<[string, string | undefined]> = []
+    const client = new DouyuPluginDanmakuClient(
+      room,
+      {
+        message: m => messages.push(m),
+        observedMessage: () => {},
+        signal: () => {},
+        state: (state, detail) => states.push([state, detail]),
+      },
+      {
+        openSocket: async () => {
+          const sock = createFakeSocketHandle()
+          sockets.push(sock)
+          return sock.handle
+        },
+        now: timers.now,
+        setTimer: timers.setTimer,
+        clearTimer: timers.clearTimer,
+      },
+    )
+    return {
+      client,
+      timers,
+      sockets,
+      messages,
+      states,
+      get socket() { return sockets.at(-1)! },
+    }
+  }
+
+  it('keeps a quiet room alive with the normal mrkl and keeplive replies', async () => {
+    const harness = setupWatchdogHarness()
+    harness.client.connect()
+    await Promise.resolve()
+    harness.socket.triggerOpen()
+    harness.socket.pushServerStt({ type: 'loginres', userid: '0' })
+
+    for (let index = 0; index < 6; index++) {
+      harness.timers.advance(KEEPALIVE_INTERVAL_MS)
+      harness.socket.pushServerStt(index % 2 ? { type: 'keeplive', tick: '123' } : { type: 'mrkl' })
+      expect(harness.client.state).toBe('connected')
+    }
+    expect(harness.messages).toEqual([])
+    expect(harness.sockets).toHaveLength(1)
+    expect(harness.socket.sent).toHaveLength(8)
+
+    harness.client.close()
+    expect(harness.timers.size).toBe(0)
+  })
+
+  it('reconnects a half-open socket after two unanswered heartbeat periods', async () => {
+    const harness = setupWatchdogHarness()
+    harness.client.connect()
+    await Promise.resolve()
+    harness.socket.triggerOpen()
+    harness.socket.pushServerStt({ type: 'loginres', userid: '0' })
+
+    const inactive = harness.socket
+    harness.timers.advance(INBOUND_TIMEOUT_MS - 1)
+    expect(harness.client.state).toBe('connected')
+    expect(inactive.sent).toHaveLength(4)
+
+    harness.timers.advance(1)
+    expect(inactive.isClosed()).toBe(true)
+    expect(harness.client.state).toBe('reconnecting')
+    expect(harness.states.at(-1)?.[1]).toContain('长时间')
+    expect(harness.timers.delays()).toEqual([RECONNECT_BASE_MS])
+    harness.client.close()
+  })
+
+  it('refreshes liveness on actual chat but not unknown or wrong-room frames', async () => {
+    const harness = setupWatchdogHarness('6979222')
+    harness.client.connect()
+    await Promise.resolve()
+    harness.socket.triggerOpen()
+    harness.socket.pushServerStt({ type: 'loginres', userid: '0' })
+
+    harness.timers.advance(80_000)
+    harness.socket.pushServerStt({ type: 'chatmsg', txt: 'still here' })
+    harness.timers.advance(80_000)
+    harness.socket.pushServerStt({ type: 'unknown', value: 'x' })
+    harness.socket.pushServerStt({ type: 'chatmsg', rid: '123', txt: 'other room' })
+    expect(harness.client.state).toBe('connected')
+    expect(harness.messages).toHaveLength(1)
+
+    harness.timers.advance(10_000)
+    expect(harness.client.state).toBe('reconnecting')
+    harness.client.close()
+  })
+
+  it.each([
+    { type: 'error', code: '59' },
+    { type: 'loginres', code: '1' },
+  ])('reconnects an explicit protocol refusal: %o', async (payload) => {
+    const harness = setupWatchdogHarness()
+    harness.client.connect()
+    await Promise.resolve()
+    harness.socket.triggerOpen()
+    harness.socket.pushServerStt(payload)
+
+    expect(harness.client.state).toBe('reconnecting')
+    expect(harness.messages).toEqual([])
+    expect(harness.timers.delays()).toEqual([RECONNECT_BASE_MS])
+    harness.client.close()
+  })
+
+  it('ignores a cancelled watchdog on the same socket and after replacement', async () => {
+    const harness = setupWatchdogHarness()
+    harness.client.connect()
+    const initialWatchdog = harness.timers.callbacks()[0]!
+    await Promise.resolve()
+    harness.socket.triggerOpen()
+    harness.socket.pushServerStt({ type: 'loginres', userid: '0' })
+
+    initialWatchdog()
+    expect(harness.client.state).toBe('connected')
+
+    const oldCallbacks = harness.timers.callbacks()
+    harness.socket.triggerClose(1006, 'drop')
+    harness.timers.advance(RECONNECT_BASE_MS)
+    await Promise.resolve()
+
+    for (const callback of oldCallbacks) callback()
+    expect(harness.client.state).toBe('connecting')
+    expect(harness.sockets).toHaveLength(2)
+    expect(harness.timers.delays()).toEqual([CONNECT_TIMEOUT_MS])
+    harness.client.close()
   })
 })

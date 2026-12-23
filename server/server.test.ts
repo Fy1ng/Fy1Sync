@@ -81,21 +81,22 @@ describe('desktop main-process service', () => {
   let registered: string[]
   let fetchImpl: ReturnType<typeof vi.fn<typeof fetch>>
 
-  function setup(overrides: Partial<Parameters<typeof createDesktopService>[0]> = {}) {
-    const effectiveProxy = overrides.proxy ?? proxy
-    const effectiveFetch = overrides.fetchImpl ?? fetchImpl
-    const inProcessHost = overrides.platformHost
+  function setup(overrides: Partial<Parameters<typeof createDesktopService>[0]> & { dns?: import('./safeFetch').Resolver } = {}) {
+    const { dns, ...serviceOverrides } = overrides
+    const effectiveProxy = serviceOverrides.proxy ?? proxy
+    const effectiveFetch = serviceOverrides.fetchImpl ?? fetchImpl
+    const inProcessHost = serviceOverrides.platformHost
       ? null
       : createInProcessPluginHost({
           proxy: effectiveProxy,
           fetchImpl: effectiveFetch,
-          dns: async () => ['93.184.216.34'],
+          dns: dns ?? (async () => ['93.184.216.34']),
         })
     const created = createDesktopService({
       dataDir, proxy: effectiveProxy, fetchImpl: effectiveFetch,
       ...(inProcessHost ? { platformHost: inProcessHost.platformHost } : {}),
       registerMedia: (url) => { registered.push(url); return `app://app/media/test-${registered.length}` },
-      ...overrides,
+      ...serviceOverrides,
     })
     if (inProcessHost) {
       const origDispose = created.dispose.bind(created)
@@ -347,7 +348,33 @@ describe('desktop main-process service', () => {
       }))
     })
 
-    it('keeps resolver API targets inside the safeFetch allow list', async () => {
+    it('keeps resolver API targets inside the safeFetch allow list and network policy boundary', async () => {
+      // 1. End-to-end through service.invoke('resolve') -> PlatformHostRouter -> PluginNetworkBridge -> safeFetch:
+      // private/loopback DNS targets MUST fail closed before any upstream fetch!
+      const privateTarget = setup({ dns: async () => ['127.0.0.1'] })
+      try {
+        expect(value(await privateTarget.invoke('resolve', { input: '288016', platform: 'douyu' })))
+          .toMatchObject({ ok: false, failure: { code: 'upstream-error' } })
+        expect(fetchImpl).not.toHaveBeenCalled()
+      } finally {
+        privateTarget.dispose()
+      }
+
+      // 2. End-to-end through service.invoke('resolve'): a redirect to an unlisted public host
+      // MUST be blocked by safeFetch's allow list without issuing a second request!
+      const restrictedHost = setup({ proxy: { ...proxy, hosts: ['8.8.8.8'] } })
+      try {
+        fetchImpl.mockResolvedValueOnce(new Response(null, { status: 302, headers: { location: 'https://evil.example/steal' } }))
+        expect(value(await restrictedHost.invoke('resolve', { input: '288016', platform: 'douyu' })))
+          .toMatchObject({ ok: false, failure: { code: 'upstream-error' } })
+        expect(fetchImpl).toHaveBeenCalledOnce()
+        expect(String(fetchImpl.mock.calls[0]?.[0])).not.toContain('evil.example')
+      } finally {
+        restrictedHost.dispose()
+      }
+
+      // 3. Direct API policy allowlist enforced by createResolverDeps before any upstream fetch.
+      fetchImpl.mockClear()
       const restricted = createResolverDeps({ ...proxy, hosts: ['8.8.8.8'] }, url => url, fetchImpl)
       await expect(restricted.fetchText('https://www.douyu.com/288016')).rejects.toMatchObject({
         name: 'StreamFailureError',

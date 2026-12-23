@@ -59,7 +59,7 @@ export class PluginToolsBridge {
   private readonly handles = new Map<string, MainYtDlpExtractionRecord>()
   private readonly activeAborts = new Map<string, { ownerKey: string; controller: AbortController }>()
   private readonly contextStorage = new AsyncLocalStorage<ToolsCallContextOverride>()
-  private readonly activePlatformContexts = new Map<string, Set<ToolsCallContextOverride>>()
+  private readonly callContexts = new Map<string, ToolsCallContextOverride>()
   private readonly now: () => number
   private offlineHandler?: PluginOfflineYtDlpHandler
   private disposed = false
@@ -70,33 +70,32 @@ export class PluginToolsBridge {
   }
 
   runWithContext<T>(override: ToolsCallContextOverride, fn: () => Promise<T>): Promise<T> {
-    const platform = override.platform
-    let bucket: Set<ToolsCallContextOverride> | undefined
-    if (platform) {
-      bucket = this.activePlatformContexts.get(platform)
-      if (!bucket) {
-        bucket = new Set()
-        this.activePlatformContexts.set(platform, bucket)
-      }
-      bucket.add(override)
-    }
-    return this.contextStorage.run(override, async () => {
-      try {
-        return await fn()
-      } finally {
-        if (platform && bucket) {
-          bucket.delete(override)
-          if (bucket.size === 0) this.activePlatformContexts.delete(platform)
-        }
-      }
-    })
+    return this.contextStorage.run(override, () => fn())
   }
 
-  private resolveCallContext(platform: string): ToolsCallContextOverride | undefined {
+  getCurrentContextOverride(): ToolsCallContextOverride | undefined {
+    return this.contextStorage.getStore()
+  }
+
+  bindCallContext(ownerKey: string, callId: string, override: ToolsCallContextOverride): void {
+    this.callContexts.set(`${ownerKey}:${callId}`, override)
+  }
+
+  unbindCallContext(ownerKey: string, callId: string): void {
+    this.callContexts.delete(`${ownerKey}:${callId}`)
+  }
+
+  private resolveCallContext(
+    ownerKey: string,
+    platform: string,
+    parentCallId?: string,
+  ): ToolsCallContextOverride | undefined {
+    if (parentCallId) {
+      const bound = this.callContexts.get(`${ownerKey}:${parentCallId}`)
+      if (bound && (!bound.platform || bound.platform === platform)) return bound
+    }
     const local = this.contextStorage.getStore()
     if (local && (!local.platform || local.platform === platform)) return local
-    const active = this.activePlatformContexts.get(platform)
-    if (active && active.size === 1) return active.values().next().value
     return undefined
   }
 
@@ -118,6 +117,7 @@ export class PluginToolsBridge {
     generation: number,
     input: PluginYtDlpRunRequest,
     requestId?: string,
+    parentCallId?: string,
   ): Promise<PluginYtDlpRunResult> {
     if (this.disposed) throw new Error('工具桥接服务已关闭')
     if (!input || typeof input.url !== 'string' || !input.url.trim()) {
@@ -162,7 +162,7 @@ export class PluginToolsBridge {
           throw new Error('yt-dlp 工具服务不可用')
         }
         const netPlatform = allowGeneric ? null : (platform as PlatformKind)
-        const callCtx = this.resolveCallContext(platform)
+        const callCtx = this.resolveCallContext(ownerKey, platform, parentCallId)
         const baseNet = callCtx?.network ?? this.deps.network?.(netPlatform) ?? networkContext(netPlatform)
         const net: NetworkContext = abortKey
           ? {
@@ -273,6 +273,10 @@ export class PluginToolsBridge {
         this.handles.delete(id)
       }
     }
+    const callPrefix = `${ownerKey}:`
+    for (const key of [...this.callContexts.keys()]) {
+      if (key.startsWith(callPrefix)) this.callContexts.delete(key)
+    }
   }
 
   activeHandleCount(): number {
@@ -285,5 +289,6 @@ export class PluginToolsBridge {
     for (const pending of this.activeAborts.values()) pending.controller.abort()
     this.activeAborts.clear()
     this.handles.clear()
+    this.callContexts.clear()
   }
 }

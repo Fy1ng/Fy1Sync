@@ -513,7 +513,7 @@ export function installIpcHandlers(ipc: Pick<IpcMain, 'handle' | 'removeHandler'
     const parsed = pluginOwnedExplicit
       ? (validPluginRoomInput(input) ? (explicitPrefix === 'douyu' ? input : `${explicitPrefix}:${input}`) : null)
       : douyin ? (/^[1-9][0-9]{0,19}$/.test(input) ? `douyin:${input}` : null)
-        : bilibili ? (/^[1-9]\d{0,11}$/.test(input) && (options.resolveBilibiliRoom || options.platformHost?.isPluginOwned('bilibili')) ? `bilibili:${input}` : null)
+        : bilibili ? (/^[1-9]\d{0,11}$/.test(input) && (options.resolveBilibiliRoom || options.platformHost) ? `bilibili:${input}` : null)
           : huya ? (/^[A-Za-z0-9_-]{1,64}$/.test(input) ? `huya:${input}` : null) : parseDouyuRoom(input)
     if (!validId(subscriptionId) || typeof room !== 'string' || room.length > 8192 || !parsed) {
       return { ok: false, code: 'bad-room', message: '房间号或订阅标识无效' }
@@ -558,7 +558,11 @@ export function installIpcHandlers(ipc: Pick<IpcMain, 'handle' | 'removeHandler'
         // A web room id is stable across live sessions. The client resolves its current session.
         canonical = `douyin:${input}`
       } else if (bilibili) {
-        const formal = await options.resolveBilibiliRoom!(input)
+        if (!options.resolveBilibiliRoom) {
+          discard()
+          return { ok: false, code: 'plugin-required', message: ERROR_TEXT['plugin-required'] }
+        }
+        const formal = await options.resolveBilibiliRoom(input)
         if (!/^[1-9]\d{0,11}$/.test(formal)) throw new Error('哔哩哔哩房间身份无效')
         canonical = `bilibili:${formal}`
       } else if (huya) {
