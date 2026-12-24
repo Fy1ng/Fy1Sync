@@ -735,7 +735,8 @@ export function ImportFollowingView({
           className={feedback.kind === 'error' ? 'form-error' : `following-banner${feedback.kind === 'warn' ? ' is-warn' : ' is-success'}`}
           role={feedback.kind === 'error' ? 'alert' : 'status'}
         >
-          {feedback.text}
+          {feedback.kind !== 'error' && feedback.kind !== 'warn' && <Icon name="check" />}
+          <span>{feedback.text}</span>
         </p>
       )}
 

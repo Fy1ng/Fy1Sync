@@ -899,6 +899,7 @@ const PATHS = {
   splitDown: <><rect x="3.5" y="4.5" width="17" height="15" rx="1.6" /><path d="M3.5 12h17" /></>,
   layout: <><rect x="3.5" y="4.5" width="17" height="15" rx="1.6" /><path d="M12 4.5v15M12 12h8.5" /></>,
   zap: <path d="M13 3.5 5.5 13h5.5l-1 7.5L18.5 11H13V3.5Z" />,
+  check: <path d="m5 12.5 4.5 4.5L19 7.5" />,
 } as const
 
 export type IconName = keyof typeof PATHS

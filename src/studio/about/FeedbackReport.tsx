@@ -310,10 +310,13 @@ export function FeedbackReport({
         </p>
         {trigger && (trigger.summary || trigger.detail || trigger.telemetrySummary) && (
           <div className="about-feedback-trigger" role="status">
-            <span>
-              {trigger.telemetrySummary
-                ? '已附带当前播放统计信息（已脱敏）'
-                : '已附带刚才触发的报错信息（已脱敏）'}
+            <span className="about-feedback-trigger-text">
+              <Icon name="check" />
+              <span>
+                {trigger.telemetrySummary
+                  ? '已附带当前播放统计信息（已脱敏）'
+                  : '已附带刚才触发的报错信息（已脱敏）'}
+              </span>
             </span>
             {onClearTrigger && (
               <button type="button" className="btn-quiet small" disabled={busy !== null} onClick={onClearTrigger}>

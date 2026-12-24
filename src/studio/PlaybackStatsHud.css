@@ -60,7 +60,7 @@
 .studio .stats-hud-decoder {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: 5px;
   padding: 2px 7px;
   border-radius: 5px;
   font-size: 11px;
@@ -71,7 +71,22 @@
 
 .studio .stats-hud-decoder[data-mode='hardware'] {
   color: var(--chalk);
-  background: rgb(255 255 255 / 9%);
+  background: rgb(255 255 255 / 8%);
+}
+
+.studio .stats-hud-decoder[data-mode='hardware']::before,
+.studio .stats-hud-decoder[data-mode='software-decoder']::before,
+.studio .stats-hud-decoder[data-mode='safe-mode']::before,
+.studio .stats-hud-decoder[data-mode='cli-disabled']::before {
+  content: '';
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex: none;
+}
+
+.studio .stats-hud-decoder[data-mode='hardware']::before {
+  background: var(--lock);
 }
 
 .studio .stats-hud-decoder[data-mode='software-decoder'],
@@ -79,6 +94,12 @@
 .studio .stats-hud-decoder[data-mode='cli-disabled'] {
   color: var(--drift);
   background: rgb(255 255 255 / 8%);
+}
+
+.studio .stats-hud-decoder[data-mode='software-decoder']::before,
+.studio .stats-hud-decoder[data-mode='safe-mode']::before,
+.studio .stats-hud-decoder[data-mode='cli-disabled']::before {
+  background: var(--drift);
 }
 
 .studio .stats-hud-actions {
@@ -227,8 +248,8 @@
 }
 
 .studio .stats-hud-badge[data-tone='ok'] {
-  color: var(--ash);
-  background: rgb(255 255 255 / 7%);
+  color: var(--lock);
+  background: rgb(255 255 255 / 8%);
 }
 
 .studio .stats-hud-badge[data-tone='warn'] {

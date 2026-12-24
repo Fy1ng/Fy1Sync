@@ -83,7 +83,8 @@
 .studio .following-account-label.is-muted { color: #96969d; }
 .studio .following-banner { padding: 9px 12px; border-radius: 8px; border: 1px solid #ffffff1a; background: #ffffff08; font-size: 12px; line-height: 1.5; color: #cfcfd6; }
 .studio .following-banner.is-warn { border-color: var(--line-2); background: rgb(255 255 255 / 5%); color: var(--drift); }
-.studio .following-banner.is-success { border-color: var(--line-2); background: rgb(255 255 255 / 6%); color: var(--chalk); }
+.studio .following-banner.is-success { display: flex; align-items: center; gap: 6px; border-color: var(--line-2); background: rgb(255 255 255 / 6%); color: var(--chalk); }
+.studio .following-banner.is-success .icon { width: 14px; height: 14px; flex: none; color: var(--lock); }
 .studio .following-filters { display: flex; flex-direction: column; gap: 10px; }
 .studio .following-filters > input[type="search"] { width: 100%; }
 .studio .following-filter-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }

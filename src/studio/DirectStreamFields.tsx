@@ -48,7 +48,10 @@ export function DirectStreamFields({
     <div className="direct-options" data-open={open || undefined}>
       <div className={`direct-options-bar${compact && !detected ? ' is-compact' : ''}`}>
         {detected ? (
-          <span className="direct-badge" role="status">{rtmp ? '已识别 RTMP 直播流' : '已识别纯直播流直链'}</span>
+          <span className="direct-badge" role="status">
+            <Icon name="check" />
+            <span>{rtmp ? '已识别 RTMP 直播流' : '已识别纯直播流直链'}</span>
+          </span>
         ) : !compact ? (
           <span className="muted direct-hint">支持直接粘贴 m3u8、flv、ts、rtmp/rtmps 等直播流</span>
         ) : null}

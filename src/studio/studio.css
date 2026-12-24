@@ -1874,7 +1874,7 @@ button {
 .studio .direct-badge {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   padding: 2px 8px;
   font-size: 11px;
   font-weight: 500;
@@ -1882,6 +1882,13 @@ button {
   background: rgb(255 255 255 / 8%);
   border: 1px solid rgb(255 255 255 / 14%);
   border-radius: 5px;
+}
+
+.studio .direct-badge .icon {
+  width: 12px;
+  height: 12px;
+  flex: none;
+  color: var(--lock);
 }
 
 .studio .direct-toggle {

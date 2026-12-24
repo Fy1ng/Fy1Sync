@@ -272,9 +272,9 @@
   border: 1px solid var(--line);
 }
 .studio .startup-update-mode-badge.is-core {
-  color: var(--chalk);
-  border-color: rgb(243 240 234 / 20%);
-  background: rgb(243 240 234 / 10%);
+  color: var(--lock);
+  border-color: var(--line-2);
+  background: rgb(255 255 255 / 8%);
 }
 .studio .startup-update-mode-badge.is-full {
   color: var(--ash);
@@ -344,6 +344,20 @@
   background: rgb(255 255 255 / 4.5%);
   color: var(--chalk);
   font-size: 12px;
+}
+
+.studio .about-feedback-trigger-text {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.studio .about-feedback-trigger-text .icon {
+  width: 14px;
+  height: 14px;
+  flex: none;
+  color: var(--lock);
 }
 
 .studio .about-feedback-controls {

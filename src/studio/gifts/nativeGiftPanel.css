@@ -429,7 +429,8 @@
 }
 
 .studio .native-gift-panel .ngp-card-meta.is-verified-free {
-  color: var(--ash);
+  color: var(--lock);
+  font-weight: 500;
 }
 
 .studio .native-gift-panel .ngp-card-meta.is-valuable {
@@ -582,8 +583,8 @@
 }
 
 .studio .native-gift-panel .ngp-sel-badge.is-free {
-  background: rgb(255 255 255 / 10%);
-  color: var(--chalk);
+  background: rgb(255 255 255 / 9%);
+  color: var(--lock);
 }
 
 .studio .native-gift-panel .ngp-sel-badge.is-paid {
@@ -614,7 +615,7 @@
 }
 
 .studio .native-gift-panel .ngp-cost-free {
-  color: var(--chalk);
+  color: var(--lock);
   font-weight: 600;
 }
 
