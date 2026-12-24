@@ -203,6 +203,7 @@ function createGiftTestHarness(options?: {
   return {
     ctx,
     handlers,
+    hostListenerCount: () => [...hostListeners.values()].reduce((sum, set) => sum + set.size, 0),
     emittedEvents,
     reportedPrices,
     resolveRoomSpy,
@@ -512,7 +513,8 @@ describe('fy1.platform-douyu giftRuntime', () => {
     await expect(
       createDouyuGiftRuntime(h.ctx, { roomResolver: { resolve: h.resolveRoomSpy } }),
     ).rejects.toThrow('simulated-register-failure')
-    // Earlier handlers registered before failure must have been cleaned up.
+    // Earlier handlers and host event listeners registered before failure must have been cleaned up.
     expect(h.handlers.size).toBe(0)
+    expect(h.hostListenerCount()).toBe(0)
   })
 })
