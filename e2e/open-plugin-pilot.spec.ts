@@ -315,6 +315,143 @@ test.describe('open plugin host, unified Plugins tab, dock customization, settin
         })
         await running.page.screenshot({ path: testInfo.outputPath('settings-dock-horizontal.png') })
 
+        // Verify equal center-to-center spacing for the coupled 弹幕+设置 control in BOTH the real
+        // player dock and the horizontal customizer bar.
+        const dockBar = dockSection.getByRole('list', { name: '底栏当前显示按钮' })
+        const realDockSpacing = await running.page.locator('.dock-right').evaluate((dockRight) => {
+          const centerX = (el: Element): number => {
+            const r = el.getBoundingClientRect()
+            return r.left + r.width / 2
+          }
+          const dmToggle = dockRight.querySelector('.dm-switch .dm-toggle')!
+          const dmTune = dockRight.querySelector('.dm-switch .dm-tune-btn')!
+          const fullscreenBtn = dockRight.querySelector('.dm-switch + .icon-btn')!
+          return {
+            dmGap: Math.abs(centerX(dmTune) - centerX(dmToggle)),
+            normalGap: Math.abs(centerX(fullscreenBtn) - centerX(dmTune)),
+          }
+        })
+        const customizerSpacing = await dockBar.evaluate((bar) => {
+          const centerX = (el: Element): number => {
+            const r = el.getBoundingClientRect()
+            return r.left + r.width / 2
+          }
+          const dmCells = bar.querySelectorAll('[data-dock-slot-id="builtin:danmaku"] .dock-glyph-dm-cell')
+          const camBtn = bar.querySelector('[data-dock-slot-id="builtin:camera"] .dock-stage-btn')!
+          const capBtn = bar.querySelector('[data-dock-slot-id="builtin:capture"] .dock-stage-btn')!
+          return {
+            dmCellCount: dmCells.length,
+            dmGap: dmCells.length === 2 ? Math.abs(centerX(dmCells[1]!) - centerX(dmCells[0]!)) : -1,
+            normalGap: Math.abs(centerX(capBtn) - centerX(camBtn)),
+          }
+        })
+        expect(customizerSpacing.dmCellCount).toBe(2)
+        expect(Math.abs(realDockSpacing.dmGap - realDockSpacing.normalGap)).toBeLessThanOrEqual(1)
+        expect(Math.abs(customizerSpacing.dmGap - customizerSpacing.normalGap)).toBeLessThanOrEqual(1)
+
+        // Helper: record 8 consecutive rAF frames across mouse.up() and assert zero out-of-bounds
+        // overshoot, zero sibling overlap/collision, and zero reverse bounce on settled siblings.
+        const recordPostReleaseFrames = async (
+          barLoc: typeof dockSection,
+          draggedId: string,
+        ) => {
+          const midDrag = await barLoc.evaluate((bar) => {
+            const barRect = bar.getBoundingClientRect()
+            const snap = [...bar.querySelectorAll<HTMLElement>('[data-dock-slot-id]')].map((node) => {
+              const r = node.getBoundingClientRect()
+              return {
+                id: node.dataset.dockSlotId ?? '',
+                left: r.left - barRect.left,
+                right: r.right - barRect.left,
+              }
+            })
+            const w = window as unknown as {
+              __dockFrames?: Array<Array<{ id: string; left: number; right: number }>>
+              __dockFramesDone?: boolean
+            }
+            w.__dockFrames = []
+            w.__dockFramesDone = false
+            const step = (): void => {
+              const curBarLeft = bar.getBoundingClientRect().left
+              w.__dockFrames!.push(
+                [...bar.querySelectorAll<HTMLElement>('[data-dock-slot-id]')].map((node) => {
+                  const r = node.getBoundingClientRect()
+                  return {
+                    id: node.dataset.dockSlotId ?? '',
+                    left: r.left - curBarLeft,
+                    right: r.right - curBarLeft,
+                  }
+                }),
+              )
+              if (w.__dockFrames!.length < 8) {
+                requestAnimationFrame(step)
+              } else {
+                w.__dockFramesDone = true
+              }
+            }
+            requestAnimationFrame(step)
+            return { barWidth: Math.max(barRect.width, bar.scrollWidth), snap }
+          })
+          await running.page.mouse.up()
+          await running.page.waitForFunction(
+            () => (window as unknown as { __dockFramesDone?: boolean }).__dockFramesDone === true,
+          )
+          const frames = await running.page.evaluate(() => {
+            const w = window as unknown as {
+              __dockFrames?: Array<Array<{ id: string; left: number; right: number }>>
+              __dockFramesDone?: boolean
+            }
+            const collected = w.__dockFrames ?? []
+            delete w.__dockFrames
+            delete w.__dockFramesDone
+            return collected
+          })
+          const finalSnap = await barLoc.evaluate(async (bar) => {
+            await Promise.all(bar.getAnimations({ subtree: true }).map((anim) => anim.finished.catch(() => {})))
+            const barLeft = bar.getBoundingClientRect().left
+            return [...bar.querySelectorAll<HTMLElement>('[data-dock-slot-id]')].map((node) => {
+              const r = node.getBoundingClientRect()
+              return { id: node.dataset.dockSlotId ?? '', left: r.left - barLeft, right: r.right - barLeft }
+            })
+          })
+          const midById = new Map(midDrag.snap.map((item) => [item.id, item]))
+          const finalById = new Map(finalSnap.map((item) => [item.id, item.left]))
+          const midDraggedLeft = midById.get(draggedId)!.left
+          const finalDraggedLeft = finalById.get(draggedId)!
+          const releasedOnSlot = Math.abs(midDraggedLeft - finalDraggedLeft) <= 2
+          const allowedMinDragLeft = Math.min(midDraggedLeft, finalDraggedLeft) - 2
+          const allowedMaxDragLeft = Math.max(midDraggedLeft, finalDraggedLeft) + 2
+
+          expect(frames).toHaveLength(8)
+          for (const frame of frames) {
+            const byLeft = [...frame].sort((a, b) => a.left - b.left)
+            for (const item of byLeft) {
+              // Zero out-of-bounds fly-out past bar edges.
+              expect(item.left).toBeGreaterThanOrEqual(-1)
+              expect(item.right).toBeLessThanOrEqual(midDrag.barWidth + 1)
+              if (item.id === draggedId) {
+                // Dragged item must settle monotonically between mid-drag X and final resting X (never overshoot!).
+                expect(item.left).toBeGreaterThanOrEqual(allowedMinDragLeft)
+                expect(item.left).toBeLessThanOrEqual(allowedMaxDragLeft)
+              } else {
+                // Already-displaced siblings must stay rock-solid with zero reverse bounce.
+                expect(Math.abs(item.left - midById.get(item.id)!.left)).toBeLessThanOrEqual(2)
+              }
+            }
+            // Non-dragged siblings must NEVER collide/overlap on any frame; when released on-slot,
+            // every button including the dragged one must have zero overlap on every frame.
+            const checkOverlapList = releasedOnSlot ? byLeft : byLeft.filter((item) => item.id !== draggedId)
+            for (let i = 0; i < checkOverlapList.length - 1; i++) {
+              expect(checkOverlapList[i]!.right).toBeLessThanOrEqual(checkOverlapList[i + 1]!.left + 1)
+            }
+          }
+          // After settle finishes, every adjacent pair (including the dragged item) must have zero overlap.
+          const finalByLeft = [...finalSnap].sort((a, b) => a.left - b.left)
+          for (let i = 0; i < finalByLeft.length - 1; i++) {
+            expect(finalByLeft[i]!.right).toBeLessThanOrEqual(finalByLeft[i + 1]!.left + 1)
+          }
+        }
+
         const exSlotBtn = dockSection.locator('[data-dock-slot-id="plugin:fy1.douyu-ex-pilot:douyu-ex"] .dock-stage-btn')
         const firstSlotBtn = dockSection.locator('[data-dock-slot-id="builtin:quality"] .dock-stage-btn')
         const exBox = await exSlotBtn.boundingBox()
@@ -324,11 +461,39 @@ test.describe('open plugin host, unified Plugins tab, dock customization, settin
         await running.page.mouse.move(exBox!.x + exBox!.width / 2, exBox!.y + exBox!.height / 2)
         await running.page.mouse.down()
         await running.page.mouse.move(firstBox!.x + 4, firstBox!.y + firstBox!.height / 2, { steps: 10 })
-        await running.page.mouse.up()
+        // In-bar horizontal reorder only: zero floating drag ghost and zero drop caret.
+        await expect(running.page.locator('.dock-drag-ghost')).toHaveCount(0)
+        await expect(dockSection.locator('.dock-drop-caret')).toHaveCount(0)
+        await expect(dockBar).toHaveClass(/is-reordering/)
+        await dockBar.evaluate(async (bar) => {
+          await Promise.all(bar.getAnimations({ subtree: true }).map((anim) => anim.finished.catch(() => {})))
+        })
+        await recordPostReleaseFrames(dockBar, 'plugin:fy1.douyu-ex-pilot:douyu-ex')
 
-        // Verify DouyuEx is now the leftmost slot on the horizontal bar, then reset defaults cleanly.
+        // Verify DouyuEx is now the leftmost slot on the horizontal bar.
         const firstAfterDrag = await dockSection.locator('[data-dock-slot-id]').first().getAttribute('data-dock-slot-id')
         expect(firstAfterDrag).toBe('plugin:fy1.douyu-ex-pilot:douyu-ex')
+
+        // Also drag wider coupled 弹幕+设置 slot (78px) slightly off-center left past 礼物/投屏 and verify
+        // smooth settle with zero sibling bounce or collision, then reset defaults cleanly.
+        await dockBar.evaluate(async (bar) => {
+          await Promise.all(bar.getAnimations({ subtree: true }).map((anim) => anim.finished.catch(() => {})))
+        })
+        const dmSlotBtn = dockSection.locator('[data-dock-slot-id="builtin:danmaku"] .dock-stage-btn')
+        const dmBox = await dmSlotBtn.boundingBox()
+        expect(dmBox).not.toBeNull()
+        await running.page.mouse.move(dmBox!.x + dmBox!.width / 2, dmBox!.y + dmBox!.height / 2)
+        await running.page.mouse.down()
+        await running.page.mouse.move(dmBox!.x + dmBox!.width / 2 - 72, dmBox!.y + dmBox!.height / 2, { steps: 8 })
+        await dockBar.evaluate(async (bar) => {
+          await Promise.all(bar.getAnimations({ subtree: true }).map((anim) => anim.finished.catch(() => {})))
+        })
+        await recordPostReleaseFrames(dockBar, 'builtin:danmaku')
+        const slotIdsAfterDmDrag = await dockSection.locator('[data-dock-slot-id]').evaluateAll(
+          (nodes) => nodes.map((node) => node.getAttribute('data-dock-slot-id')),
+        )
+        expect(slotIdsAfterDmDrag.indexOf('builtin:danmaku')).toBeLessThan(slotIdsAfterDmDrag.indexOf('builtin:gift'))
+
         await dockSection.getByRole('button', { name: '恢复默认', exact: true }).click()
         const firstAfterReset = await dockSection.locator('[data-dock-slot-id]').first().getAttribute('data-dock-slot-id')
         expect(firstAfterReset).toBe('builtin:quality')
