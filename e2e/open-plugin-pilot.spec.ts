@@ -38,7 +38,8 @@ test.describe('open plugin host, unified Plugins tab, dock customization, settin
 
       await openPlayer(running.page)
 
-      // 1. Clean core 账号 -> 斗鱼 is flat (no nested 关注/plugin tabs); player dock has no DouyuEx Pokeball or gift button.
+      // 1. Clean core 账号 -> 斗鱼 is flat (no nested 关注/plugin tabs); player dock has no DouyuEx Pokeball,
+      //    while built-in 礼物 button IS already available out-of-the-box via official bundled fy1.platform-douyu!
       const cleanDesk = await openDouyuDesk(running.page)
       await expect(cleanDesk.getByRole('tablist', { name: '斗鱼' })).toHaveCount(0)
       await expect(cleanDesk.getByRole('tab', { name: '关注', exact: true })).toHaveCount(0)
@@ -46,8 +47,17 @@ test.describe('open plugin host, unified Plugins tab, dock customization, settin
 
       const cleanPlugins = await openSettingsSection(running.page, '插件')
       await expect(cleanPlugins).toContainText('开放插件模式')
-      await expect(cleanPlugins).toContainText(/宿主状态：(空闲|待命)/)
+      await expect(cleanPlugins).not.toContainText('宿主状态')
+      await expect(cleanPlugins.getByRole('button', { name: '加载本地开发目录', exact: true })).toHaveCount(0)
       await expect(cleanPlugins.locator('.plugin-card').filter({ hasText: 'DouyuEx' })).toHaveCount(0)
+      const pluginListSearch = cleanPlugins.getByRole('searchbox', { name: '搜索已安装插件' })
+      await expect(pluginListSearch).toBeVisible()
+      await pluginListSearch.fill('斗鱼')
+      await expect(cleanPlugins.locator('.plugin-card')).toHaveCount(1)
+      await expect(cleanPlugins.locator('.plugin-card').first()).toContainText('斗鱼平台插件')
+      await pluginListSearch.press('Escape')
+      await expect(pluginListSearch).toHaveValue('')
+      await expect(cleanPlugins.locator('.plugin-card')).toHaveCount(7)
       await cleanPlugins.getByRole('button', { name: '关闭', exact: true }).click()
 
       if (fixturesReady()) {
@@ -56,7 +66,16 @@ test.describe('open plugin host, unified Plugins tab, dock customization, settin
         await connectDanmaku(running.page, '288016')
         await revealOverlay(running.page)
         await expect(running.page.locator('.dock').getByRole('button', { name: 'DouyuEx', exact: true })).toHaveCount(0)
-        await expect(running.page.locator('.dock').getByRole('button', { name: '礼物', exact: true })).toHaveCount(0)
+        // Native 礼物 button is provided out-of-the-box by bundled fy1.platform-douyu (with NO DouyuEx extension yet).
+        const oobGiftBtn = running.page.locator('.dock').getByRole('button', { name: '礼物', exact: true })
+        await expect(oobGiftBtn).toBeVisible()
+        await oobGiftBtn.click()
+        const oobGiftPanel = running.page.getByRole('complementary', { name: '斗鱼礼物' })
+        await expect(oobGiftPanel).toBeVisible()
+        await expect(oobGiftPanel).toContainText('请先登录斗鱼账号')
+        await expect(oobGiftPanel.getByRole('button', { name: '插件扩展', exact: true })).toHaveCount(0)
+        await oobGiftPanel.getByRole('button', { name: '关闭礼物面板', exact: true }).click()
+        await expect(oobGiftPanel).toBeHidden()
       }
 
       // 2. Import `.fy` archive through real 设置 -> 插件 -> 插件管理 UI.
@@ -64,8 +83,25 @@ test.describe('open plugin host, unified Plugins tab, dock customization, settin
       const douyuExCard = pluginsPane.locator('.plugin-card').filter({ hasText: 'DouyuEx' })
       await expect(douyuExCard).toContainText('插件包')
       await expect(douyuExCard).toContainText('MIT')
-      await expect(douyuExCard).toContainText('#1')
+      await expect(douyuExCard).toHaveAttribute('data-generation', '1')
+      await expect(douyuExCard).not.toContainText('#1')
       await running.page.screenshot({ path: testInfo.outputPath('plugins-installed.png') })
+
+      // Verify Option A logs placement: host logs directly under toolbar, card logs inline inside card.
+      const hostSection = pluginsPane.getByRole('region', { name: '插件宿主与导入' })
+      await hostSection.getByRole('button', { name: '查看宿主日志', exact: true }).click()
+      const hostLogs = hostSection.getByRole('region', { name: '插件运行日志' })
+      await expect(hostLogs).toBeVisible()
+      await running.page.screenshot({ path: testInfo.outputPath('plugins-host-logs.png') })
+
+      await douyuExCard.scrollIntoViewIfNeeded()
+      await douyuExCard.getByRole('button', { name: '日志', exact: true }).click()
+      await expect(hostSection.getByRole('region', { name: '插件运行日志' })).toHaveCount(0)
+      const cardLogs = douyuExCard.getByRole('region', { name: '插件运行日志' })
+      await expect(cardLogs).toBeVisible()
+      await running.page.screenshot({ path: testInfo.outputPath('plugins-card-logs.png') })
+      await cardLogs.getByRole('button', { name: '收起', exact: true }).click()
+      await expect(cardLogs).toHaveCount(0)
 
       // Login Douyu account so plugin tabs & quick panels are ready.
       const accountsDesk = await openDouyuTab(running.page, '账号')
@@ -279,6 +315,143 @@ test.describe('open plugin host, unified Plugins tab, dock customization, settin
         })
         await running.page.screenshot({ path: testInfo.outputPath('settings-dock-horizontal.png') })
 
+        // Verify equal center-to-center spacing for the coupled 弹幕+设置 control in BOTH the real
+        // player dock and the horizontal customizer bar.
+        const dockBar = dockSection.getByRole('list', { name: '底栏当前显示按钮' })
+        const realDockSpacing = await running.page.locator('.dock-right').evaluate((dockRight) => {
+          const centerX = (el: Element): number => {
+            const r = el.getBoundingClientRect()
+            return r.left + r.width / 2
+          }
+          const dmToggle = dockRight.querySelector('.dm-switch .dm-toggle')!
+          const dmTune = dockRight.querySelector('.dm-switch .dm-tune-btn')!
+          const fullscreenBtn = dockRight.querySelector('.dm-switch + .icon-btn')!
+          return {
+            dmGap: Math.abs(centerX(dmTune) - centerX(dmToggle)),
+            normalGap: Math.abs(centerX(fullscreenBtn) - centerX(dmTune)),
+          }
+        })
+        const customizerSpacing = await dockBar.evaluate((bar) => {
+          const centerX = (el: Element): number => {
+            const r = el.getBoundingClientRect()
+            return r.left + r.width / 2
+          }
+          const dmCells = bar.querySelectorAll('[data-dock-slot-id="builtin:danmaku"] .dock-glyph-dm-cell')
+          const camBtn = bar.querySelector('[data-dock-slot-id="builtin:camera"] .dock-stage-btn')!
+          const capBtn = bar.querySelector('[data-dock-slot-id="builtin:capture"] .dock-stage-btn')!
+          return {
+            dmCellCount: dmCells.length,
+            dmGap: dmCells.length === 2 ? Math.abs(centerX(dmCells[1]!) - centerX(dmCells[0]!)) : -1,
+            normalGap: Math.abs(centerX(capBtn) - centerX(camBtn)),
+          }
+        })
+        expect(customizerSpacing.dmCellCount).toBe(2)
+        expect(Math.abs(realDockSpacing.dmGap - realDockSpacing.normalGap)).toBeLessThanOrEqual(1)
+        expect(Math.abs(customizerSpacing.dmGap - customizerSpacing.normalGap)).toBeLessThanOrEqual(1)
+
+        // Helper: record 8 consecutive rAF frames across mouse.up() and assert zero out-of-bounds
+        // overshoot, zero sibling overlap/collision, and zero reverse bounce on settled siblings.
+        const recordPostReleaseFrames = async (
+          barLoc: typeof dockSection,
+          draggedId: string,
+        ) => {
+          const midDrag = await barLoc.evaluate((bar) => {
+            const barRect = bar.getBoundingClientRect()
+            const snap = [...bar.querySelectorAll<HTMLElement>('[data-dock-slot-id]')].map((node) => {
+              const r = node.getBoundingClientRect()
+              return {
+                id: node.dataset.dockSlotId ?? '',
+                left: r.left - barRect.left,
+                right: r.right - barRect.left,
+              }
+            })
+            const w = window as unknown as {
+              __dockFrames?: Array<Array<{ id: string; left: number; right: number }>>
+              __dockFramesDone?: boolean
+            }
+            w.__dockFrames = []
+            w.__dockFramesDone = false
+            const step = (): void => {
+              const curBarLeft = bar.getBoundingClientRect().left
+              w.__dockFrames!.push(
+                [...bar.querySelectorAll<HTMLElement>('[data-dock-slot-id]')].map((node) => {
+                  const r = node.getBoundingClientRect()
+                  return {
+                    id: node.dataset.dockSlotId ?? '',
+                    left: r.left - curBarLeft,
+                    right: r.right - curBarLeft,
+                  }
+                }),
+              )
+              if (w.__dockFrames!.length < 8) {
+                requestAnimationFrame(step)
+              } else {
+                w.__dockFramesDone = true
+              }
+            }
+            requestAnimationFrame(step)
+            return { barWidth: Math.max(barRect.width, bar.scrollWidth), snap }
+          })
+          await running.page.mouse.up()
+          await running.page.waitForFunction(
+            () => (window as unknown as { __dockFramesDone?: boolean }).__dockFramesDone === true,
+          )
+          const frames = await running.page.evaluate(() => {
+            const w = window as unknown as {
+              __dockFrames?: Array<Array<{ id: string; left: number; right: number }>>
+              __dockFramesDone?: boolean
+            }
+            const collected = w.__dockFrames ?? []
+            delete w.__dockFrames
+            delete w.__dockFramesDone
+            return collected
+          })
+          const finalSnap = await barLoc.evaluate(async (bar) => {
+            await Promise.all(bar.getAnimations({ subtree: true }).map((anim) => anim.finished.catch(() => {})))
+            const barLeft = bar.getBoundingClientRect().left
+            return [...bar.querySelectorAll<HTMLElement>('[data-dock-slot-id]')].map((node) => {
+              const r = node.getBoundingClientRect()
+              return { id: node.dataset.dockSlotId ?? '', left: r.left - barLeft, right: r.right - barLeft }
+            })
+          })
+          const midById = new Map(midDrag.snap.map((item) => [item.id, item]))
+          const finalById = new Map(finalSnap.map((item) => [item.id, item.left]))
+          const midDraggedLeft = midById.get(draggedId)!.left
+          const finalDraggedLeft = finalById.get(draggedId)!
+          const releasedOnSlot = Math.abs(midDraggedLeft - finalDraggedLeft) <= 2
+          const allowedMinDragLeft = Math.min(midDraggedLeft, finalDraggedLeft) - 2
+          const allowedMaxDragLeft = Math.max(midDraggedLeft, finalDraggedLeft) + 2
+
+          expect(frames).toHaveLength(8)
+          for (const frame of frames) {
+            const byLeft = [...frame].sort((a, b) => a.left - b.left)
+            for (const item of byLeft) {
+              // Zero out-of-bounds fly-out past bar edges.
+              expect(item.left).toBeGreaterThanOrEqual(-1)
+              expect(item.right).toBeLessThanOrEqual(midDrag.barWidth + 1)
+              if (item.id === draggedId) {
+                // Dragged item must settle monotonically between mid-drag X and final resting X (never overshoot!).
+                expect(item.left).toBeGreaterThanOrEqual(allowedMinDragLeft)
+                expect(item.left).toBeLessThanOrEqual(allowedMaxDragLeft)
+              } else {
+                // Already-displaced siblings must stay rock-solid with zero reverse bounce.
+                expect(Math.abs(item.left - midById.get(item.id)!.left)).toBeLessThanOrEqual(2)
+              }
+            }
+            // Non-dragged siblings must NEVER collide/overlap on any frame; when released on-slot,
+            // every button including the dragged one must have zero overlap on every frame.
+            const checkOverlapList = releasedOnSlot ? byLeft : byLeft.filter((item) => item.id !== draggedId)
+            for (let i = 0; i < checkOverlapList.length - 1; i++) {
+              expect(checkOverlapList[i]!.right).toBeLessThanOrEqual(checkOverlapList[i + 1]!.left + 1)
+            }
+          }
+          // After settle finishes, every adjacent pair (including the dragged item) must have zero overlap.
+          const finalByLeft = [...finalSnap].sort((a, b) => a.left - b.left)
+          for (let i = 0; i < finalByLeft.length - 1; i++) {
+            expect(finalByLeft[i]!.right).toBeLessThanOrEqual(finalByLeft[i + 1]!.left + 1)
+          }
+        }
+
         const exSlotBtn = dockSection.locator('[data-dock-slot-id="plugin:fy1.douyu-ex-pilot:douyu-ex"] .dock-stage-btn')
         const firstSlotBtn = dockSection.locator('[data-dock-slot-id="builtin:quality"] .dock-stage-btn')
         const exBox = await exSlotBtn.boundingBox()
@@ -288,24 +461,54 @@ test.describe('open plugin host, unified Plugins tab, dock customization, settin
         await running.page.mouse.move(exBox!.x + exBox!.width / 2, exBox!.y + exBox!.height / 2)
         await running.page.mouse.down()
         await running.page.mouse.move(firstBox!.x + 4, firstBox!.y + firstBox!.height / 2, { steps: 10 })
-        await running.page.mouse.up()
+        // In-bar horizontal reorder only: zero floating drag ghost and zero drop caret.
+        await expect(running.page.locator('.dock-drag-ghost')).toHaveCount(0)
+        await expect(dockSection.locator('.dock-drop-caret')).toHaveCount(0)
+        await expect(dockBar).toHaveClass(/is-reordering/)
+        await dockBar.evaluate(async (bar) => {
+          await Promise.all(bar.getAnimations({ subtree: true }).map((anim) => anim.finished.catch(() => {})))
+        })
+        await recordPostReleaseFrames(dockBar, 'plugin:fy1.douyu-ex-pilot:douyu-ex')
 
-        // Verify DouyuEx is now the leftmost slot on the horizontal bar, then reset defaults cleanly.
+        // Verify DouyuEx is now the leftmost slot on the horizontal bar.
         const firstAfterDrag = await dockSection.locator('[data-dock-slot-id]').first().getAttribute('data-dock-slot-id')
         expect(firstAfterDrag).toBe('plugin:fy1.douyu-ex-pilot:douyu-ex')
+
+        // Also drag wider coupled 弹幕+设置 slot (78px) slightly off-center left past 礼物/投屏 and verify
+        // smooth settle with zero sibling bounce or collision, then reset defaults cleanly.
+        await dockBar.evaluate(async (bar) => {
+          await Promise.all(bar.getAnimations({ subtree: true }).map((anim) => anim.finished.catch(() => {})))
+        })
+        const dmSlotBtn = dockSection.locator('[data-dock-slot-id="builtin:danmaku"] .dock-stage-btn')
+        const dmBox = await dmSlotBtn.boundingBox()
+        expect(dmBox).not.toBeNull()
+        await running.page.mouse.move(dmBox!.x + dmBox!.width / 2, dmBox!.y + dmBox!.height / 2)
+        await running.page.mouse.down()
+        await running.page.mouse.move(dmBox!.x + dmBox!.width / 2 - 72, dmBox!.y + dmBox!.height / 2, { steps: 8 })
+        await dockBar.evaluate(async (bar) => {
+          await Promise.all(bar.getAnimations({ subtree: true }).map((anim) => anim.finished.catch(() => {})))
+        })
+        await recordPostReleaseFrames(dockBar, 'builtin:danmaku')
+        const slotIdsAfterDmDrag = await dockSection.locator('[data-dock-slot-id]').evaluateAll(
+          (nodes) => nodes.map((node) => node.getAttribute('data-dock-slot-id')),
+        )
+        expect(slotIdsAfterDmDrag.indexOf('builtin:danmaku')).toBeLessThan(slotIdsAfterDmDrag.indexOf('builtin:gift'))
+
         await dockSection.getByRole('button', { name: '恢复默认', exact: true }).click()
         const firstAfterReset = await dockSection.locator('[data-dock-slot-id]').first().getAttribute('data-dock-slot-id')
         expect(firstAfterReset).toBe('builtin:quality')
         await running.page.getByRole('dialog', { name: '设置' }).getByRole('button', { name: '关闭', exact: true }).click()
       }
 
-      // 5. Hot reload bumps generation (#1 -> #2) and keeps plugin operational.
+      // 5. Hot reload bumps generation (1 -> 2) without exposing `#2` badge and keeps plugin operational.
       const reloadPane = await openSettingsSection(running.page, '插件')
       await reloadPane.getByRole('tablist', { name: '插件' }).getByRole('tab', { name: '插件管理', exact: true }).click()
       const reloadCard = reloadPane.locator('.plugin-card').filter({ hasText: 'DouyuEx' })
       await reloadCard.getByRole('button', { name: '热重载', exact: true }).click()
-      await expect(reloadCard).toContainText('#2', { timeout: 15_000 })
-      await expect(reloadPane).toContainText('宿主状态：运行中')
+      await expect(reloadCard).toHaveAttribute('data-generation', '2', { timeout: 15_000 })
+      await expect(reloadCard).not.toContainText('#2')
+      await expect(reloadPane).toContainText('已热重载「DouyuEx」')
+      await expect(reloadCard).toHaveAttribute('data-host-state', 'running', { timeout: 15_000 })
 
       // 6. Real Electron restart preserves installed plugin AND saved automation data.
       await running.restart()
@@ -319,7 +522,8 @@ test.describe('open plugin host, unified Plugins tab, dock customization, settin
       const safePlugins = await openSettingsSection(running.page, '插件')
       await expect(safePlugins.getByRole('alert')).toContainText('当前处于插件安全模式')
       await expect(safePlugins.getByRole('button', { name: '退出安全模式并重启', exact: true })).toBeVisible()
-      await expect(safePlugins).toContainText('宿主状态：空闲')
+      await expect(safePlugins).not.toContainText('宿主状态')
+      await expect(safePlugins.locator('.plugin-card').filter({ hasText: 'DouyuEx' })).toHaveAttribute('data-host-state', 'idle')
       await expect(safePlugins.getByRole('tablist', { name: '插件' }).getByRole('tab', { name: 'DouyuEx', exact: true })).toHaveCount(0)
 
       // 8. Return to normal boot, disable plugin (tab vanishes), then uninstall.
@@ -333,7 +537,7 @@ test.describe('open plugin host, unified Plugins tab, dock customization, settin
       await expect(toggle).toBeChecked()
       await toggle.locator('..').click()
       await expect(toggle).not.toBeChecked({ timeout: 10_000 })
-      await expect(managePane).toContainText(/宿主状态：(空闲|待命)/)
+      await expect(manageCard).toHaveAttribute('data-host-state', 'idle', { timeout: 10_000 })
       await expect(managePane.getByRole('tablist', { name: '插件' }).getByRole('tab', { name: 'DouyuEx', exact: true })).toHaveCount(0)
 
       await manageCard.getByRole('button', { name: '移除', exact: true }).click()

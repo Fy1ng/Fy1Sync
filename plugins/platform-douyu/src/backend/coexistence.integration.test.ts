@@ -408,6 +408,7 @@ describe('fy1.platform-douyu + fy1.douyu-ex-pilot Real-Worker Pure-Core Dual-Plu
     let managerRef: PluginManager | null = null
     let platformHostRef: PlatformHostRouter | null = null
 
+    let backpackStock = 12
     const douyuBridge = new DouyuPluginBridge({
       userDataDir,
       proxy: resolveConfig({}).proxy,
@@ -418,6 +419,11 @@ describe('fy1.platform-douyu + fy1.douyu-ex-pilot Real-Worker Pure-Core Dual-Plu
       emitHostEvent: (topic, data) => {
         managerRef?.emitHostEvent(topic, data)
       },
+      offlineBalanceHandler: async () => ({
+        uid: '10086',
+        checkedAt: Date.now(),
+        balances: { YUCHI: 1850, YUWAN: 3420 },
+      }),
       offlineNetHandler: async (req) => {
         if (req.url === 'https://www.douyu.com/japi/prop/backpack/web/v5?rid=6979222') {
           return {
@@ -428,22 +434,72 @@ describe('fy1.platform-douyu + fy1.douyu-ex-pilot Real-Worker Pure-Core Dual-Plu
             bodyText: JSON.stringify({
               error: 0,
               data: {
-                list: [
+                list: backpackStock > 0
+                  ? [
+                      {
+                        id: 268,
+                        name: '粉丝荧光棒',
+                        count: backpackStock,
+                        propType: 2,
+                        isClick: 1,
+                        isValuable: 0,
+                        met: -1,
+                        expiry: 0,
+                        price: 10,
+                        priceType: 2,
+                        intimate: 1,
+                        batchInfo: { '1': { batchNum: 1 }, '10': { batchNum: 10 } },
+                      },
+                    ]
+                  : [],
+              },
+            }),
+            dispatched: true,
+          }
+        }
+        if (req.url === 'https://gift.douyucdn.cn/api/gift/v5/web/list?rid=6979222') {
+          return {
+            status: 200,
+            ok: true,
+            url: req.url,
+            headers: { 'content-type': 'application/json' },
+            bodyText: JSON.stringify({
+              error: 0,
+              data: {
+                onceLimit: 500000,
+                giftList: [
                   {
-                    id: 268,
-                    name: '粉丝荧光棒',
-                    count: 12,
-                    propType: 2,
-                    isClick: 1,
-                    isValuable: 0,
-                    met: -1,
-                    expiry: 0,
-                    price: 10,
-                    priceType: 2,
-                    intimate: 1,
+                    id: 20002,
+                    name: '办卡',
+                    picUrlPrefix: 'https://gfs-op.douyucdn.cn/dygift',
+                    basicInfo: { giftType: 0, guardLevel: 0, giftPic: '/card.png' },
+                    priceInfo: { priceType: 'YUCHI', price: 600 },
+                    donateStatus: 1,
+                    defaultSkinId: 9,
+                    fansLevel: 0,
+                    countLimit: 100,
+                    isBatchLimited: 0,
+                    startTime: 0,
+                    endTime: 0,
                   },
                 ],
               },
+            }),
+            dispatched: true,
+          }
+        }
+        if (req.url === 'https://www.douyu.com/japi/prop/donate/mainsite/v5' && req.method === 'POST') {
+          const params = new URLSearchParams(typeof req.body === 'string' ? req.body : '')
+          const qty = Number(params.get('propCount') ?? '0')
+          backpackStock -= qty
+          return {
+            status: 200,
+            ok: true,
+            url: req.url,
+            headers: { 'content-type': 'application/json' },
+            bodyText: JSON.stringify({
+              error: 0,
+              data: { usedProp: { id: 268, propType: 2 }, list: [], messages: [] },
             }),
             dispatched: true,
           }
@@ -694,6 +750,11 @@ describe('fy1.platform-douyu + fy1.douyu-ex-pilot Real-Worker Pure-Core Dual-Plu
           }
         }
 
+        // 8. Let Douyu gift catalog fall through to douyuBridge (matching real offlineFixtureRouter -> douyuBridge path).
+        if (req.url === 'https://gift.douyucdn.cn/api/gift/v5/web/list?rid=6979222') {
+          return null
+        }
+
         throw new Error(`Unexpected external NetworkBridge request in offline test: ${req.url}`)
       },
     })
@@ -831,7 +892,8 @@ describe('fy1.platform-douyu + fy1.douyu-ex-pilot Real-Worker Pure-Core Dual-Plu
         state: 'ready',
       })
 
-      // 3. Cross-plugin delegation: `fy1.douyu-ex-pilot` -> `ctx.douyu.resolveRoom` -> `PlatformHostRouter` -> `fy1.platform-douyu`!
+      // 3. Cross-plugin delegation (`fy1.douyu-ex-pilot` -> `ctx.douyu.resolveRoom` -> `fy1.platform-douyu`)
+      //    AND native gift RPCs hosted directly inside `fy1.platform-douyu` (using local roomResolver with zero reentrancy!).
       const invCall = await manager.invokePlugin('fy1.douyu-ex-pilot', 'getInventory', {
         accountId: 'default',
         room: '6979222',
@@ -844,6 +906,41 @@ describe('fy1.platform-douyu + fy1.douyu-ex-pilot Real-Worker Pure-Core Dual-Plu
           expect.objectContaining({ propId: '268', name: '粉丝荧光棒', quantity: 12 }),
         ])
       }
+
+      const platformInv = await manager.invokePlugin('fy1.platform-douyu', 'getInventory', {
+        accountId: 'default',
+        room: '6979222',
+      })
+      expect(platformInv.ok).toBe(true)
+      if (platformInv.ok) {
+        const snapshot = platformInv.value as { room: string; items: Array<{ propId: string; name: string; quantity: number; valueClass: string }> }
+        expect(snapshot.room).toBe('6979222')
+        expect(snapshot.items).toEqual([
+          expect.objectContaining({ propId: '268', name: '粉丝荧光棒', quantity: 12, valueClass: 'verified-free' }),
+        ])
+      }
+      const platformCatalog = await manager.invokePlugin('fy1.platform-douyu', 'getGiftCatalog', { room: '6979222' })
+      expect(platformCatalog.ok).toBe(true)
+      const platformBalance = await manager.invokePlugin('fy1.platform-douyu', 'getGiftBalance', {
+        accountId: 'default',
+        room: '6979222',
+      })
+      expect(platformBalance.ok).toBe(true)
+      if (platformBalance.ok) {
+        expect((platformBalance.value as { balances: { YUCHI: number; YUWAN: number } }).balances).toEqual({
+          YUCHI: 1850,
+          YUWAN: 3420,
+        })
+      }
+      const quickFreeRes = await manager.invokePlugin('fy1.platform-douyu', 'quickSendFreeInventory', {
+        accountId: 'default',
+        input: { room: '6979222', propId: '268', quantity: 2 },
+      })
+      expect(quickFreeRes.ok).toBe(true)
+      if (quickFreeRes.ok) {
+        expect(quickFreeRes.value).toMatchObject({ status: 'completed', confirmedQuantity: 2 })
+      }
+      expect(backpackStock).toBe(10)
       expect(builtInResolveRoomSpy).not.toHaveBeenCalled()
 
       // Direct DouyuPluginBridge cross-plugin short-room delegation & reentrant guard!

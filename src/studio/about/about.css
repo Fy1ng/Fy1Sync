@@ -264,17 +264,17 @@
   display: inline-flex;
   align-items: center;
   padding: 1px 6px;
-  border-radius: 999px;
+  border-radius: 5px;
   font-style: normal;
   font-size: 11px;
-  font-weight: 600;
+  font-weight: 500;
   line-height: 1.5;
   border: 1px solid var(--line);
 }
 .studio .startup-update-mode-badge.is-core {
   color: var(--lock);
-  border-color: rgb(111 211 168 / 36%);
-  background: rgb(111 211 168 / 12%);
+  border-color: var(--line-2);
+  background: rgb(255 255 255 / 8%);
 }
 .studio .startup-update-mode-badge.is-full {
   color: var(--ash);
@@ -284,9 +284,9 @@
 .studio .about-update-fallback {
   margin: 0;
   padding: 8px 10px;
-  border-left: 2px solid var(--drift);
+  border: 1px solid var(--line-2);
   border-radius: var(--r-sm);
-  background: rgb(245 196 105 / 9%);
+  background: rgb(255 255 255 / 4.5%);
   color: var(--drift);
   font-size: 12px;
   line-height: 1.5;
@@ -339,11 +339,25 @@
   justify-content: space-between;
   gap: 8px;
   padding: 6px 10px;
-  border: 1px solid rgb(111 211 168 / 30%);
+  border: 1px solid var(--line-2);
   border-radius: var(--r-sm);
-  background: rgb(111 211 168 / 8%);
-  color: var(--lock);
+  background: rgb(255 255 255 / 4.5%);
+  color: var(--chalk);
   font-size: 12px;
+}
+
+.studio .about-feedback-trigger-text {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.studio .about-feedback-trigger-text .icon {
+  width: 14px;
+  height: 14px;
+  flex: none;
+  color: var(--lock);
 }
 
 .studio .about-feedback-controls {
@@ -368,7 +382,7 @@
   width: 14px;
   height: 14px;
   margin: 0;
-  accent-color: var(--lock);
+  accent-color: var(--chalk);
   cursor: pointer;
 }
 
@@ -401,7 +415,7 @@
 }
 
 .studio .about-feedback-preview:focus-visible {
-  outline: 1.5px solid var(--lock);
+  outline: 1.5px solid var(--chalk);
   outline-offset: 1px;
 }
 

@@ -1220,7 +1220,7 @@ export function NativeGiftPanel({
                 disabled={busy}
                 onClick={() => setExtDrawerOpen(open => !open)}
               >
-                <span aria-hidden="true">⚡</span>
+                <Icon name="zap" />
                 <span>扩展</span>
               </button>
             )}

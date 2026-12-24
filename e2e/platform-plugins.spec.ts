@@ -3,7 +3,16 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { test } from '@playwright/test'
 import { expect, launchApplication } from './electron'
-import { dismissOnboardingIfVisible, openPlayer, openSettingsSection, openSourceDialog, revealOverlay, sourceDialog } from './helpers'
+import {
+  connectDanmaku,
+  dismissOnboardingIfVisible,
+  openDouyuTab,
+  openPlayer,
+  openSettingsSection,
+  openSourceDialog,
+  revealOverlay,
+  sourceDialog,
+} from './helpers'
 
 const projectRoot = fileURLToPath(new URL('..', import.meta.url))
 const bundledPluginsDir = path.join(projectRoot, 'dist', 'plugins')
@@ -290,7 +299,7 @@ test.describe('pure-core platform plugins (fy1.platform-bilibili)', () => {
       await expect(card).toContainText('插件包')
       await expect(card).toContainText('GPL-3.0-or-later')
       await expect(card.getByRole('switch', { name: '启用插件 哔哩哔哩平台插件' })).toBeChecked()
-      await expect(settings).toContainText('宿主状态：运行中', { timeout: 15_000 })
+      await expect(card).toHaveAttribute('data-host-state', 'running', { timeout: 15_000 })
 
       await settings.getByRole('button', { name: '关闭', exact: true }).click()
       await expect(settings).toBeHidden({ timeout: 10_000 })
@@ -483,7 +492,8 @@ test.describe('pure-core platform plugins (fy1.platform-bilibili)', () => {
       await uninstallCard.getByRole('button', { name: '移除', exact: true }).click()
       await uninstallCard.getByRole('button', { name: '确认移除', exact: true }).click()
       await expect(uninstallSettings.locator('.plugin-card')).toHaveCount(0, { timeout: 15_000 })
-      await expect(uninstallSettings).toContainText('宿主状态：空闲', { timeout: 10_000 })
+      await expect(uninstallSettings).not.toContainText('宿主状态')
+      await expect.poll(() => readActiveWorkerIds(running.application), { timeout: 10_000 }).toEqual([])
 
       await uninstallSettings.getByRole('button', { name: '关闭', exact: true }).click()
       await expect(uninstallSettings).toBeHidden()
@@ -556,10 +566,11 @@ test.describe('pure-core platform plugins (fy1.platform-bilibili)', () => {
         const card = coldSettings.locator('.plugin-card').filter({ hasText: plugin.name })
         await expect(card).toHaveCount(1)
         await expect(card).toContainText('官方预装')
-        await expect(card).toContainText('待命（按需启动）')
+        await expect(card).toHaveAttribute('data-host-state', 'idle')
+        await expect(card).not.toContainText('待命（按需启动）')
       }
       await expect(coldSettings.locator('.plugin-card').filter({ hasText: 'DouyuEx' })).toHaveCount(0)
-      await expect(coldSettings).toContainText(/宿主状态：(空闲|待命（按需启动）)/)
+      await expect(coldSettings).not.toContainText('宿主状态')
       await coldSettings.getByRole('button', { name: '关闭', exact: true }).click()
       await expect(coldSettings).toBeHidden()
       expect(await readActiveWorkerIds(running.application)).toEqual([])
@@ -729,6 +740,54 @@ test.describe('pure-core platform plugins (fy1.platform-bilibili)', () => {
       const finalStats = await readPlatformStats(running.application)
       expect(finalStats.totalBuiltinCalls).toBe(0)
       expect(finalStats.byPlatform['ytdlp-generic']?.pluginCalls).toBeGreaterThanOrEqual(1)
+
+      // 6. Verify official bundled fy1.platform-douyu powers the Native Gift Panel out-of-the-box
+      //    WITHOUT installing DouyuEx: stays dormant until Douyu room/gift demand, then lazily wakes
+      //    and loads backpack + balances + store with ZERO DouyuEx extension slot and totalBuiltinCalls === 0!
+      expect(await readActiveWorkerIds(running.application)).not.toContain('fy1.platform-douyu')
+      await running.application.evaluate(() => {
+        const main = globalThis as typeof globalThis & {
+          __streamSyncerTest?: {
+            setDouyuToolsFixture(): void
+            setDouyuRoomFixture(mapping: Record<string, string>): void
+            setDouyuRenewalFixture(stock: number, outcome: 'receipt-received' | 'unknown'): void
+          }
+        }
+        main.__streamSyncerTest!.setDouyuToolsFixture()
+        main.__streamSyncerTest!.setDouyuRoomFixture({ '288016': '288016' })
+        main.__streamSyncerTest!.setDouyuRenewalFixture(5, 'receipt-received')
+      })
+
+      const douyuAccountsDialog = await openDouyuTab(running.page, '账号')
+      const douyuCard = douyuAccountsDialog.getByRole('group', { name: '斗鱼账号 默认账号', exact: true })
+      await douyuCard.getByRole('button', { name: '登录', exact: true }).click()
+      await expect(douyuCard).toContainText('已登录', { timeout: 10_000 })
+      await douyuAccountsDialog.getByRole('button', { name: '关闭', exact: true }).click()
+      await expect(douyuAccountsDialog).toBeHidden()
+
+      await connectDanmaku(running.page, '288016')
+      await revealOverlay(running.page)
+      await expect(running.page.locator('.dock').getByRole('button', { name: 'DouyuEx', exact: true })).toHaveCount(0)
+      const oobGiftBtn = running.page.locator('.dock').getByRole('button', { name: '礼物', exact: true })
+      await expect(oobGiftBtn).toBeVisible({ timeout: 10_000 })
+      await oobGiftBtn.click()
+
+      const oobGiftPanel = running.page.getByRole('complementary', { name: '斗鱼礼物' })
+      await expect(oobGiftPanel).toBeVisible()
+      await expect(oobGiftPanel.getByText('18.5 鱼翅')).toBeVisible({ timeout: 15_000 })
+      await expect(oobGiftPanel.getByText('3,420 鱼丸')).toBeVisible()
+      await expect(oobGiftPanel.getByRole('option', { name: /离线测试荧光棒/ })).toBeVisible()
+      await expect(oobGiftPanel.getByRole('option', { name: /离线办卡道具/ })).toBeVisible()
+      await expect(oobGiftPanel.getByRole('button', { name: '插件扩展', exact: true })).toHaveCount(0)
+      await expect(oobGiftPanel.getByText('有 5 个免费道具今天到期')).toHaveCount(0)
+
+      await oobGiftPanel.getByRole('tab', { name: '礼物商店', exact: true }).click()
+      await expect(oobGiftPanel.getByRole('option', { name: /办卡/ })).toBeVisible({ timeout: 10_000 })
+      await oobGiftPanel.getByRole('button', { name: '关闭礼物面板', exact: true }).click()
+      await expect(oobGiftPanel).toBeHidden()
+
+      expect(await readActiveWorkerIds(running.application)).toContain('fy1.platform-douyu')
+      expect((await readPlatformStats(running.application)).totalBuiltinCalls).toBe(0)
     } finally {
       await running.close()
     }

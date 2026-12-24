@@ -110,11 +110,13 @@ function derivePluginOrigin(record: Pick<InstalledPluginRecord, 'source' | 'orig
 }
 
 /**
- * Backend-only platform plugins activate lazily on first platform demand (`dormant -> activating -> ready`).
- * Plugins with frontend UI or without declared platforms (e.g. `douyu-ex-pilot`) stay eager.
+ * Platform plugins activate their backend workers lazily on first platform demand or RPC invoke
+ * (`dormant -> activating -> ready`), even when they expose lightweight frontend UI slots
+ * (such as `fy1.platform-douyu`'s Native Gift Provider). Non-platform plugins without declared
+ * platforms (e.g. `douyu-ex-pilot` with background automations) stay eager.
  */
 export function isLazyPlatformPlugin(manifest: PluginManifest | null | undefined): boolean {
-  return Boolean(manifest?.backend && !manifest.frontend && (manifest.platforms?.length ?? 0) > 0)
+  return Boolean(manifest?.backend && (manifest.platforms?.length ?? 0) > 0)
 }
 
 export function resolveBundledPluginsDir(options: {
@@ -1429,12 +1431,22 @@ export class PluginManager {
     return active.sort()
   }
 
-  /** Broadcasts a host event to every currently running plugin worker. */
+  /**
+   * Broadcasts a host event to every active plugin worker (including workers currently
+   * mid-`activate()` in `starting` / `restarting` state so snapshot transitions emitted
+   * after initial state reads are never dropped before `hostState` flips to `running`).
+   */
   emitHostEvent(topic: string, data: unknown): void {
     if (this.disposed) return
     for (const instance of this.workers.values()) {
+      if (instance.exited || instance.intentionalStop || instance.activationFailed) continue
       const entry = this.plugins.get(instance.pluginId)
-      if (!entry || entry.hostState !== 'running') continue
+      if (
+        !entry
+        || (entry.hostState !== 'running' && entry.hostState !== 'starting' && entry.hostState !== 'restarting')
+      ) {
+        continue
+      }
       try {
         instance.child.postMessage({ type: 'host-event', topic, data })
       } catch {

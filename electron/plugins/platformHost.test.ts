@@ -7252,9 +7252,10 @@ export function activate(ctx) {
         },
       },
     })
+    const { frontend: _frontend, styles: _styles, ...backendOnlyManifest } = douyuManifest
     fs.writeFileSync(
       path.join(douyuPluginDir, 'plugin.json'),
-      JSON.stringify({ ...douyuManifest, backend: 'backend.mjs' }, null, 2),
+      JSON.stringify({ ...backendOnlyManifest, backend: 'backend.mjs' }, null, 2),
       'utf8',
     )
 

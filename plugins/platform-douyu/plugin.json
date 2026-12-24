@@ -3,11 +3,12 @@
   "apiVersion": 1,
   "id": "fy1.platform-douyu",
   "name": "斗鱼平台插件",
-  "version": "1.0.0",
-  "description": "斗鱼独立平台插件：支持房间身份与短号解析、直播流解析（迭代签名与多 CDN 线路轮换）、STT 实时弹幕、弹幕发送与颜色权限、在线搜索、直播间资料刷新与关注列表读取",
+  "version": "1.0.1",
+  "description": "斗鱼独立平台插件：支持房间身份与短号解析、直播流解析（迭代签名与多 CDN 线路轮换）、STT 实时弹幕、弹幕发送与颜色权限、原生背包与礼物赠送、在线搜索、直播间资料刷新与关注列表读取",
   "author": "Fy1Sync",
   "license": "GPL-3.0-or-later",
   "backend": "backend.mjs",
+  "frontend": "frontend.mjs",
   "hostCapabilities": [
     "platform.v1",
     "net.request",
@@ -42,7 +43,8 @@
         "danmaku-send",
         "search",
         "room-metadata",
-        "following"
+        "following",
+        "gift"
       ],
       "supportsRoomId": true
     }

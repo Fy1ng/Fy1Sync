@@ -75,20 +75,21 @@
 .studio .following-platform-tab.is-active { border-color: #ffffff66; background: #ffffff18; color: #fff; font-weight: 600; }
 .studio .following-platform-tab:disabled { opacity: 0.5; cursor: not-allowed; }
 .studio .following-login-dot { width: 6px; height: 6px; border-radius: 50%; background: #ffffff2e; flex: none; }
-.studio .following-login-dot.is-on { background: #73dba5; box-shadow: 0 0 6px rgb(115 219 165 / 45%); }
+.studio .following-login-dot.is-on { background: var(--lock); }
 .studio .following-plugin-tag { font-size: 10px; padding: 1px 5px; border-radius: 4px; background: #ffffff14; color: #c7c7cf; }
 .studio .following-meta-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding: 10px 14px; border: 1px solid #ffffff14; border-radius: 10px; background: #ffffff04; }
 .studio .following-account-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; }
 .studio .following-account-label { font-size: 12px; color: #d7d7dc; }
 .studio .following-account-label.is-muted { color: #96969d; }
 .studio .following-banner { padding: 9px 12px; border-radius: 8px; border: 1px solid #ffffff1a; background: #ffffff08; font-size: 12px; line-height: 1.5; color: #cfcfd6; }
-.studio .following-banner.is-warn { border-color: rgb(223 196 135 / 35%); background: rgb(223 196 135 / 10%); color: #ebd7a5; }
-.studio .following-banner.is-success { border-color: rgb(115 219 165 / 35%); background: rgb(115 219 165 / 10%); color: #9be8bf; }
+.studio .following-banner.is-warn { border-color: var(--line-2); background: rgb(255 255 255 / 5%); color: var(--drift); }
+.studio .following-banner.is-success { display: flex; align-items: center; gap: 6px; border-color: var(--line-2); background: rgb(255 255 255 / 6%); color: var(--chalk); }
+.studio .following-banner.is-success .icon { width: 14px; height: 14px; flex: none; color: var(--lock); }
 .studio .following-filters { display: flex; flex-direction: column; gap: 10px; }
 .studio .following-filters > input[type="search"] { width: 100%; }
 .studio .following-filter-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .studio .following-chip { display: inline-flex; align-items: center; gap: 6px; padding: 5px 10px; border: 1px solid #ffffff1c; border-radius: 8px; background: #ffffff05; font-size: 12px; color: #c9c9cf; cursor: pointer; user-select: none; }
-.studio .following-chip input[type="checkbox"] { margin: 0; accent-color: #73dba5; cursor: pointer; }
+.studio .following-chip input[type="checkbox"] { margin: 0; accent-color: var(--chalk); cursor: pointer; }
 .studio .following-chip.is-checked { border-color: #ffffff44; background: #ffffff12; color: #fff; }
 .studio .following-chip.is-disabled { opacity: 0.45; cursor: not-allowed; }
 .studio .following-select-btns { display: flex; align-items: center; gap: 6px; margin-left: auto; }
@@ -100,22 +101,23 @@
 .studio .following-list { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; }
 .studio .following-row { display: grid; grid-template-columns: auto 36px minmax(0, 1fr) auto; align-items: center; gap: 12px; padding: 10px 14px; border: 1px solid #ffffff14; border-radius: 10px; background: #ffffff04; cursor: pointer; transition: border-color 120ms ease, background-color 120ms ease; }
 .studio .following-row:hover:not(.is-saved) { border-color: #ffffff30; background: #ffffff09; }
-.studio .following-row.is-selected { border-color: rgb(115 219 165 / 55%); background: rgb(115 219 165 / 10%); }
+.studio .following-row.is-selected { border-color: rgb(243 240 234 / 40%); background: rgb(255 255 255 / 7%); }
 .studio .following-row.is-saved { opacity: 0.65; cursor: default; }
-.studio .following-row input[type="checkbox"] { width: 16px; height: 16px; margin: 0; accent-color: #73dba5; cursor: pointer; }
+.studio .following-row input[type="checkbox"] { width: 16px; height: 16px; margin: 0; accent-color: var(--chalk); cursor: pointer; }
 .studio .following-row.is-saved input[type="checkbox"] { cursor: default; }
 .studio .following-avatar { width: 36px; height: 36px; border-radius: 50%; object-fit: cover; background: #ffffff12; flex: none; }
 .studio .following-avatar-fallback { display: grid; place-items: center; font-size: 14px; font-weight: 600; color: #d0d0d6; }
 .studio .following-row-copy { display: grid; gap: 3px; min-width: 0; }
 .studio .following-row-top { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
 .studio .following-row-name { font-size: 14px; font-weight: 600; color: #f2f2f5; overflow-wrap: anywhere; }
-.studio .following-status { font-size: 11px; padding: 1px 6px; border-radius: 999px; background: #ffffff10; color: #a8a8b0; white-space: nowrap; }
-.studio .following-status.is-live { background: rgb(115 219 165 / 16%); color: #73dba5; }
-.studio .following-status.is-replay { background: rgb(223 196 135 / 16%); color: #dfc487; }
+.studio .following-status { font-size: 11px; padding: 1px 6px; border-radius: 5px; background: #ffffff10; color: #a8a8b0; white-space: nowrap; }
+.studio .following-status.is-live { display: inline-flex; align-items: center; gap: 5px; padding: 0 2px; background: transparent; color: var(--chalk); font-weight: 500; }
+.studio .following-status.is-live::before { content: ''; width: 6px; height: 6px; border-radius: 50%; background: var(--lock); flex: none; }
+.studio .following-status.is-replay { background: rgb(255 255 255 / 7%); color: var(--drift); }
 .studio .following-row-area { font-size: 11px; color: #8c8c94; }
 .studio .following-row-sub { font-size: 12px; color: #b6b6be; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .studio .following-row-badges { display: flex; align-items: center; gap: 6px; }
-.studio .following-saved-badge { font-size: 11px; padding: 2px 8px; border-radius: 999px; border: 1px solid #ffffff26; color: #b5b5bd; white-space: nowrap; }
+.studio .following-saved-badge { font-size: 11px; padding: 2px 7px; border-radius: 5px; border: 1px solid #ffffff20; color: #b5b5bd; white-space: nowrap; }
 .studio .following-saved-badge.is-other { border-color: rgb(223 196 135 / 32%); color: #dfc487; }
 .studio .following-footer { position: sticky; bottom: 0; z-index: 2; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 14px; border: 1px solid #ffffff1c; border-radius: 12px; background: rgb(22 22 26 / 95%); backdrop-filter: blur(10px); }
 .studio .following-footer-options { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }

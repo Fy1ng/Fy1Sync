@@ -88,7 +88,7 @@ import { PluginInstallPrompt } from './plugins/PluginInstallPrompt'
 import { displayMediaInput } from '../core/mediaInput'
 import { isRtmpScheme } from '../core/rtmpUrl'
 import { useDouyuLottery } from './douyu/douyuLottery'
-import { usePluginHost, type RegisteredGiftProvider } from '../plugins/pluginHost'
+import { pluginHost, usePluginHost, type RegisteredGiftProvider } from '../plugins/pluginHost'
 import type { PluginSettingsOpenTarget } from '../../packages/plugin-sdk'
 import { usePlayerDockSlots } from './plugins/PlayerDockSlots'
 import { NativeGiftPanel } from './gifts/NativeGiftPanel'
@@ -430,7 +430,15 @@ function StudioView({ settingsAt, setSettingsAt, pluginDockGuardRef, windowMode 
           }))
         } catch { /* Isolate provider errors. */ }
       }
-      if (entry.contribution.getOperationState) {
+      // Skip cold-boot operation polling when the plugin backend is dormant (`idle`) or `faulted`:
+      // a non-running worker cannot own an in-flight gift operation, and invoking RPC would
+      // prematurely wake lazy platform plugins on app startup.
+      const pluginSummary = pluginHost.getSnapshot().runtime.plugins.find(p => p.id === entry.pluginId)
+      const backendDormantOrFaulted = Boolean(
+        pluginSummary?.hasBackend
+        && (pluginSummary.hostState === 'idle' || pluginSummary.hostState === 'faulted'),
+      )
+      if (entry.contribution.getOperationState && !backendDormantOrFaulted) {
         void Promise.resolve(entry.contribution.getOperationState()).then((state) => {
           if (alive && state) giftSessionStore.applyBackendState(meta, state)
         }).catch(() => {})

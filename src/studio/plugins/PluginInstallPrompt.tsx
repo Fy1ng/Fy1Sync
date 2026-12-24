@@ -373,7 +373,7 @@ export function PluginInstallPrompt({
 
                 <div className="plugin-banner is-notice">
                   <p className="muted">
-                    开放插件拥有独立后端进程与前端界面扩展能力，请确认该插件包来自可信来源后再安装。
+                    插件可以为播放器添加新功能并联网工作，请确认该插件包来自官方或可信作者后再安装。
                   </p>
                 </div>
 

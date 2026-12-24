@@ -1,9 +1,11 @@
 /**
- * DouyuEx Native Gift Panel Provider & Extension Adapter.
+ * Official Douyu Platform Plugin Native Gift Provider Adapter.
  *
- * Bridges DouyuEx backend backpack/catalog/balance/plan/quick-send RPCs into
- * Fy1Sync's platform-agnostic `PluginGiftProviderContribution` and
- * `PluginGiftExtensionContribution` contracts.
+ * Bridges `fy1.platform-douyu`'s backend backpack/catalog/balance/plan/quick-send RPCs
+ * into Fy1Sync's platform-agnostic `PluginGiftProviderContribution` contract.
+ * Makes ZERO backend RPC calls during `activate()` or `resolveContext()` so
+ * `fy1.platform-douyu` remains dormant (0 idle workers) until the user opens the
+ * gift panel or resolves/watches a Douyu room.
  */
 
 import type {
@@ -11,9 +13,6 @@ import type {
   PluginFrontendContext,
   PluginGiftBalanceItem,
   PluginGiftExecutionResult,
-  PluginGiftExtensionAction,
-  PluginGiftExtensionBanner,
-  PluginGiftExtensionContribution,
   PluginGiftInventoryItem,
   PluginGiftOperationState,
   PluginGiftPlanSummary,
@@ -25,6 +24,8 @@ import type {
   PluginGiftValueClass,
   PluginPlayerContext,
 } from '../../../../packages/plugin-sdk'
+import type { DouyuAccountsSnapshot } from '../backend/constants'
+import type { DouyuTasksSnapshot } from '../backend/giftShim'
 import type {
   DouyuGiftBalanceRead,
   DouyuGiftCatalog,
@@ -34,14 +35,33 @@ import type {
   DouyuInventoryItem,
   DouyuInventorySnapshot,
 } from '../backend/inventoryTypes'
-import { expiry, money, roomOk, sortCatalogItems } from './giftFormat'
-import { planShapeOk } from './giftPlan'
-import { hostUi } from './hostBridge'
+import { expiry, money, planShapeOk, roomOk, sortCatalogItems } from './giftFormat'
 
 const EXPIRE_SOON_WINDOW_MS = 24 * 60 * 60 * 1000
 const EXPIRE_PAST_GRACE_MS = 60 * 60 * 1000
 
-function rpcError(res: Extract<PluginCallResult<unknown>, { ok: false }>, fallback: string): Error & { code?: string; detail?: unknown } {
+interface DouyuGiftHostUi {
+  douyuLive: {
+    getSnapshot: () => {
+      readonly accounts: DouyuAccountsSnapshot | null
+      readonly tasks: DouyuTasksSnapshot | null
+      readonly version: number
+    }
+    subscribe: (listener: () => void) => () => void
+    refresh: () => Promise<void>
+  }
+  accountName: (account: DouyuAccountsSnapshot['accounts'][number]) => string
+  displayError: (error: unknown, fallback?: string) => { message: string; detail?: unknown }
+}
+
+function getHostUi(ctx: PluginFrontendContext): DouyuGiftHostUi {
+  return ctx.ui as unknown as DouyuGiftHostUi
+}
+
+function rpcError(
+  res: Extract<PluginCallResult<unknown>, { ok: false }>,
+  fallback: string,
+): Error & { code?: string; detail?: unknown } {
   const err = new Error(res.message || fallback) as Error & { code?: string; detail?: unknown }
   err.code = res.code
   err.detail = res.detail
@@ -155,7 +175,13 @@ function mapExecutionState(raw: unknown): PluginGiftOperationState | null {
   if (!raw || typeof raw !== 'object') return null
   const state = raw as Partial<DouyuGiftExecutionState>
   if (typeof state.operationId !== 'string' || !state.operationId || typeof state.room !== 'string') return null
-  if (state.status !== 'running' && state.status !== 'completed' && state.status !== 'waiting-user' && state.status !== 'cancelled' && state.status !== 'failed') {
+  if (
+    state.status !== 'running'
+    && state.status !== 'completed'
+    && state.status !== 'waiting-user'
+    && state.status !== 'cancelled'
+    && state.status !== 'failed'
+  ) {
     return null
   }
   return {
@@ -227,13 +253,15 @@ export function createDouyuGiftProvider(ctx: PluginFrontendContext): PluginGiftP
     id: 'douyu-native-gift',
     platform: 'douyu',
     label: '斗鱼',
-    order: 10,
+    // Higher priority than default (10) so official `fy1.platform-douyu` always wins over
+    // any legacy un-upgraded `fy1.douyu-ex-pilot` plugin (`order: 10`) that sorts earlier by pluginId.
+    order: 5,
 
     resolveContext(player: PluginPlayerContext): PluginGiftTargetContext | null {
       const room = player.douyuRoom
       if (!room || !roomOk(room)) return null
 
-      const { douyuLive, accountName } = hostUi()
+      const { douyuLive, accountName } = getHostUi(ctx)
       const { accounts, tasks } = douyuLive.getSnapshot()
       const active = accounts?.accounts.find(item => item.id === accounts.activeAccountId) ?? null
       const accountId = active?.id ?? null
@@ -291,7 +319,7 @@ export function createDouyuGiftProvider(ctx: PluginFrontendContext): PluginGiftP
     },
 
     subscribe(listener: () => void): () => void {
-      return hostUi().douyuLive.subscribe(listener)
+      return getHostUi(ctx).douyuLive.subscribe(listener)
     },
 
     async loadBackpack(target, options) {
@@ -299,10 +327,10 @@ export function createDouyuGiftProvider(ctx: PluginFrontendContext): PluginGiftP
       if (!accountId || !target.loggedIn) {
         return { checkedAt: Date.now(), section: { status: 'idle', items: [] }, message: null }
       }
+      const { douyuLive, displayError } = getHostUi(ctx)
       if (options?.refresh) {
-        void hostUi().douyuLive.refresh()
+        void douyuLive.refresh()
       }
-      const { displayError } = hostUi()
       try {
         const res = await ctx.invoke<DouyuInventorySnapshot>(
           'getInventory',
@@ -332,7 +360,7 @@ export function createDouyuGiftProvider(ctx: PluginFrontendContext): PluginGiftP
       if (!accountId || !target.loggedIn) {
         return { checkedAt: Date.now(), section: { status: 'idle', items: [] } }
       }
-      const { displayError } = hostUi()
+      const { displayError } = getHostUi(ctx)
       try {
         const res = await ctx.invoke<DouyuGiftBalanceRead>(
           'getGiftBalance',
@@ -357,7 +385,7 @@ export function createDouyuGiftProvider(ctx: PluginFrontendContext): PluginGiftP
       if (!target.loggedIn) {
         return { checkedAt: Date.now(), section: { status: 'idle', items: [] } }
       }
-      const { displayError } = hostUi()
+      const { displayError } = getHostUi(ctx)
       try {
         const res = await ctx.invoke<DouyuGiftCatalog>(
           'getGiftCatalog',
@@ -494,72 +522,6 @@ export function createDouyuGiftProvider(ctx: PluginFrontendContext): PluginGiftP
       return ctx.subscribe('gift-execution', (raw) => {
         listener(mapExecutionState(raw))
       })
-    },
-  }
-}
-
-export function createDouyuGiftExtension(ctx: PluginFrontendContext): PluginGiftExtensionContribution {
-  const collectExpiringFree = (snapshot: PluginGiftSnapshot | null) => {
-    if (!snapshot || snapshot.backpack.status !== 'ready') return []
-    return snapshot.backpack.items.filter(
-      item => item.canGift && item.stock > 0 && item.valueClass === 'verified-free' && item.expireSoon,
-    )
-  }
-
-  return {
-    id: 'douyu-ex-gift-ext',
-    platform: 'douyu',
-    label: 'DouyuEx 扩展',
-    description: '一键清空今日到期免费道具、查看完整背包估值与定时送礼计划',
-    order: 10,
-
-    getBanner({ target, snapshot, busy }): PluginGiftExtensionBanner | null {
-      if (!target.canGift || busy) return null
-      const expiring = collectExpiringFree(snapshot)
-      if (expiring.length === 0) return null
-      const total = expiring.reduce((sum, item) => sum + item.stock, 0)
-      return {
-        text: `有 ${total} 个免费道具今天到期`,
-        buttonLabel: '一键清到期',
-        request: {
-          kind: 'inventory',
-          target,
-          selection: expiring.map(item => ({ itemId: item.id, quantity: item.stock })),
-          intervalMs: 1_000,
-        },
-      }
-    },
-
-    getActions({ target, snapshot, busy }): readonly PluginGiftExtensionAction[] {
-      const expiring = collectExpiringFree(snapshot)
-      const total = expiring.reduce((sum, item) => sum + item.stock, 0)
-      return [
-        {
-          id: 'clear-expiring-free',
-          kind: 'preview-request',
-          title: '一键清空到期免费道具',
-          description: expiring.length > 0
-            ? `已筛选 ${expiring.length} 种（共 ${total} 个）今天到期的免费道具，汇总确认后逐项送出。`
-            : '当前背包没有今天到期的免费道具。',
-          buttonLabel: expiring.length > 0 ? `预览到期免费清单 (${total})` : '暂无今日到期免费道具',
-          disabled: busy || !target.canGift || expiring.length === 0,
-          request: {
-            kind: 'inventory',
-            target,
-            selection: expiring.map(item => ({ itemId: item.id, quantity: item.stock })),
-            intervalMs: 1_000,
-          },
-        },
-        {
-          id: 'open-backpack-workbench',
-          kind: 'open-settings',
-          title: '完整背包估值与高级送礼',
-          description: '跳转到「设置 > 插件 > DouyuEx」查看全部道具明细、亲密度估算与批量续牌工具。',
-          buttonLabel: '前往插件高级面板',
-          section: 'plugins',
-          target: { pluginId: ctx.pluginId, pluginSubTab: 'backpack' },
-        },
-      ]
     },
   }
 }

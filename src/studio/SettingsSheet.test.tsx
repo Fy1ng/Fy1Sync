@@ -142,7 +142,11 @@ describe('playback diagnostics settings', () => {
       generalPage('播放与对齐')
       expect(screen.queryByText(/最近卡顿/)).toBeNull()
       section('账号')
-      fireEvent.click(screen.getByRole('button', { name: '反馈问题' }))
+      const feedbackJump = screen.getByRole('button', { name: '反馈问题' })
+      const closeButton = screen.getByRole('button', { name: '关闭' })
+      expect(feedbackJump.closest('.sheet-head-actions')).not.toBeNull()
+      expect(feedbackJump.nextElementSibling).toBe(closeButton)
+      fireEvent.click(feedbackJump)
       const jumpedFeedback = within(screen.getAllByRole('region', { name: '反馈问题' })[0]!)
       expect(await jumpedFeedback.findByLabelText('反馈内容预览')).toHaveTextContent('Fy1Sync: 0.9.0')
       expect(jumpedFeedback.getByRole('button', { name: '在 GitHub 上反馈' })).toBeEnabled()
@@ -1371,57 +1375,110 @@ describe('settings account navigation', () => {
     expect(session.snapshot.settings.dockLayout).toEqual({ order: [], hidden: [] })
   })
 
-  it('keeps clicks responsive after pointer drag, isolates pointerId, and accounts for bar scrollLeft on drop caret', async () => {
+  it('slides buttons horizontally in-bar without floating ghosts, isolates pointerId, handles scrollLeft & mixed widths, and keeps clicks responsive', async () => {
     const { session } = mount()
     const dockGroup = screen.getByRole('region', { name: '底部控制栏' })
     const previewBar = within(dockGroup).getByRole('list', { name: '底栏当前显示按钮' })
-    const tray = within(dockGroup).getByLabelText('已隐藏的底栏按钮')
 
-    // Stub geometry including an 80px horizontal scroll offset on previewBar.
-    Object.defineProperty(previewBar, 'scrollLeft', { configurable: true, value: 80 })
-    Object.defineProperty(previewBar, 'scrollWidth', { configurable: true, value: 500 })
+    // Verify danmaku + tune renders as two dedicated cells for equal icon rhythm inside the coupled unit.
+    const danmakuSlot = previewBar.querySelector<HTMLElement>('[data-dock-slot-id="builtin:danmaku"]')!
+    expect(danmakuSlot.querySelectorAll('.dock-glyph-dm-cell')).toHaveLength(2)
+
+    // Stub geometry reflecting live DOM order + inline translate3d(Xpx, ...) with mixed widths
+    // (danmaku=78px, others=36px, gap=6px) and a dynamic scrollLeft offset.
+    let currentScrollLeft = 80
+    Object.defineProperty(previewBar, 'scrollLeft', { configurable: true, get: () => currentScrollLeft })
     vi.spyOn(previewBar, 'getBoundingClientRect').mockReturnValue({
       left: 100, right: 400, top: 200, bottom: 248, width: 300, height: 48, x: 100, y: 200, toJSON: () => {},
     })
-    vi.spyOn(tray, 'getBoundingClientRect').mockReturnValue({
-      left: 100, right: 400, top: 300, bottom: 350, width: 300, height: 50, x: 100, y: 300, toJSON: () => {},
-    })
-    const slots = [...previewBar.querySelectorAll<HTMLElement>('[data-dock-slot-id]')]
-    slots.forEach((slot, idx) => {
-      const left = 104 + idx * 40
-      vi.spyOn(slot, 'getBoundingClientRect').mockReturnValue({
-        left, right: left + 36, top: 206, bottom: 242, width: 36, height: 36, x: left, y: 206, toJSON: () => {},
+    const parseTranslateX = (transform: string): number => {
+      const m = /translate3d\(([-\d.]+)px/.exec(transform)
+      return m ? Number(m[1]) : 0
+    }
+    const stubSlotRect = (slot: HTMLElement): void => {
+      vi.spyOn(slot, 'getBoundingClientRect').mockImplementation(() => {
+        const siblings = [...previewBar.querySelectorAll<HTMLElement>('[data-dock-slot-id]')]
+        let x = 104
+        for (const sib of siblings) {
+          const w = sib.dataset.dockSlotId === 'builtin:danmaku' ? 78 : 36
+          if (sib === slot) {
+            const left = x + parseTranslateX(slot.style.transform)
+            return { left, right: left + w, top: 206, bottom: 242, width: w, height: 36, x: left, y: 206, toJSON: () => {} }
+          }
+          x += w + 6
+        }
+        return { left: 104, right: 140, top: 206, bottom: 242, width: 36, height: 36, x: 104, y: 206, toJSON: () => {} }
       })
-    })
+    }
+    for (const slot of previewBar.querySelectorAll<HTMLElement>('[data-dock-slot-id]')) {
+      stubSlotRect(slot)
+    }
 
-    const pipBtn = within(previewBar).getByRole('button', { name: /^画中画$/ })
+    const pipSlot = previewBar.querySelector<HTMLElement>('[data-dock-slot-id="builtin:pip"]')!
+    const cameraSlot = previewBar.querySelector<HTMLElement>('[data-dock-slot-id="builtin:camera"]')!
+    const captureSlot = previewBar.querySelector<HTMLElement>('[data-dock-slot-id="builtin:capture"]')!
+    const pipBtn = within(pipSlot).getByRole('button', { name: /^画中画$/ })
 
-    // 1. Begin dragging 画中画 (pointerId=1) over the hidden tray, then fire an unrelated pointerId=2 pointerup -> MUST NOT hide!
-    fireEvent.pointerDown(pipBtn, { button: 0, pointerId: 1, clientX: 242, clientY: 224 })
-    fireEvent.pointerMove(window, { pointerId: 1, clientX: 242, clientY: 320 })
+    // 1. Begin dragging 画中画 (index 3, pointerId=1) left by 84px (two 42px slots) to index 1:
+    // NO floating ghost & NO drop caret should render; dragged slot moves strictly horizontally while
+    // displaced siblings (camera, capture) smoothly slide right by +(36 + 6) = +42px.
+    fireEvent.pointerDown(pipBtn, { button: 0, pointerId: 1, clientX: 248, clientY: 224 })
+    fireEvent.pointerMove(window, { pointerId: 1, clientX: 164, clientY: 310 })
+    expect(document.querySelector('.dock-drag-ghost')).toBeNull()
+    expect(previewBar.querySelector('.dock-drop-caret')).toBeNull()
+    expect(previewBar.classList.contains('is-reordering')).toBe(true)
+    expect(pipSlot.style.transform).toBe('translate3d(-84px, 0, 0)')
+    expect(cameraSlot.style.transform).toBe('translate3d(42px, 0, 0)')
+    expect(captureSlot.style.transform).toBe('translate3d(42px, 0, 0)')
+
+    // 2. Unrelated pointerId=2 pointerup MUST NOT commit or terminate pointerId=1's drag!
     fireEvent.pointerUp(window, { pointerId: 2, clientX: 50, clientY: 50 })
+    expect(previewBar.classList.contains('is-reordering')).toBe(true)
+    expect(session.snapshot.settings.dockLayout.order).toEqual([])
+
+    // 3. Account for live scrollLeft change during drag: scrolling left by 42px shifts content pointer
+    // another -42px left (total -126px -> index 0), clamping cleanly at the leftmost slot!
+    currentScrollLeft = 38
+    fireEvent.scroll(previewBar)
+    expect(pipSlot.style.transform).toBe('translate3d(-126px, 0, 0)')
+
+    // 4. Release pointerId=1 while session.updateSettings defers snapshot emission via queueMicrotask:
+    // transforms MUST remain held until the reordered DOM commits so zero stale-order FLIP bounce fires!
+    const animateCalls: Array<{ id: string; keyframes: unknown }> = []
+    const origAnimate = HTMLElement.prototype.animate
+    HTMLElement.prototype.animate = function mockAnimate(keyframes: Keyframe[] | PropertyIndexedKeyframes | null) {
+      animateCalls.push({ id: this.dataset.dockSlotId ?? '', keyframes })
+      return { cancel() {}, finished: Promise.resolve() } as unknown as Animation
+    }
+    try {
+      await act(async () => {
+        fireEvent.pointerUp(window, { pointerId: 1, clientX: 164, clientY: 310 })
+      })
+    } finally {
+      HTMLElement.prototype.animate = origAnimate
+    }
+    expect(previewBar.classList.contains('is-reordering')).toBe(false)
     expect(session.snapshot.settings.dockLayout.hidden).not.toContain('builtin:pip')
+    expect(session.snapshot.settings.dockLayout.order[0]).toBe('builtin:pip')
+    expect(animateCalls).toEqual([])
 
-    // 2. Move back over the scrolled bar between slot 0 (right=140) and slot 1 (left=144):
-    // viewport midpoint=142, barRect.left=100, scrollLeft=80 => content caretX MUST be (142 - 100 + 80) = 122px.
-    fireEvent.pointerMove(window, { pointerId: 1, clientX: 142, clientY: 224 })
-    const caret = previewBar.querySelector<HTMLElement>('.dock-drop-caret')
-    expect(caret).not.toBeNull()
-    expect(caret!.style.transform).toBe('translate3d(122px, 0, 0)')
-
-    // 3. Drop into hidden tray with matching pointerId=1 -> hides 画中画.
-    fireEvent.pointerMove(window, { pointerId: 1, clientX: 242, clientY: 320 })
-    await act(async () => {
-      fireEvent.pointerUp(window, { pointerId: 1, clientX: 242, clientY: 320 })
-    })
-    expect(session.snapshot.settings.dockLayout.hidden).toContain('builtin:pip')
-
-    // 4. Wait a tick so the post-drag click suppression resets (verifies cleanup did NOT cancel the reset timer!),
-    // then click the hidden chip -> MUST restore 画中画 cleanly!
+    // 5. Wait a tick so the post-drag click suppression resets, then clicking a button remains responsive.
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)) })
-    const restorePip = within(dockGroup).getByRole('listitem', { name: '恢复显示 画中画' })
-    await act(async () => { fireEvent.click(restorePip) })
-    expect(session.snapshot.settings.dockLayout.hidden).not.toContain('builtin:pip')
+    fireEvent.click(within(previewBar).getByRole('button', { name: /^全屏$/ }))
+    expect(within(previewBar).getByRole('button', { name: /^全屏$/ })).toHaveAttribute('aria-pressed', 'true')
+
+    // 6. Dragging the wider coupled 弹幕 slot (78px) left past a 36px neighbor shifts that neighbor
+    // by +(78 + 6) = +84px, and pressing Escape cancels cleanly without mutating dockLayout.
+    const orderBeforeCancel = [...session.snapshot.settings.dockLayout.order]
+    const castSlot = previewBar.querySelector<HTMLElement>('[data-dock-slot-id="builtin:cast"]')!
+    const danmakuBtn = within(danmakuSlot).getByRole('button', { name: /^弹幕$/ })
+    fireEvent.pointerDown(danmakuBtn, { button: 0, pointerId: 3, clientX: 350, clientY: 224 })
+    fireEvent.pointerMove(window, { pointerId: 3, clientX: 308, clientY: 224 })
+    expect(danmakuSlot.style.transform).toBe('translate3d(-42px, 0, 0)')
+    expect(castSlot.style.transform).toBe('translate3d(84px, 0, 0)')
+    fireEvent.keyDown(window, { key: 'Escape' })
+    expect(previewBar.classList.contains('is-reordering')).toBe(false)
+    expect(session.snapshot.settings.dockLayout.order).toEqual(orderBeforeCancel)
   })
 
   it('keeps every login entry reachable while watching a Huya room', async () => {

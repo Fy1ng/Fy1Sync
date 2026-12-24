@@ -19,14 +19,6 @@ import './plugins.css'
 
 const MANAGE_TAB_ID = '__manage__'
 
-const HOST_STATE_LABEL: Record<PluginHostProcessState, string> = {
-  idle: '空闲（无运行中后端插件）',
-  starting: '正在启动',
-  running: '运行中',
-  restarting: '正在重启',
-  faulted: '已暂停（连续异常）',
-}
-
 const PLUGIN_HOST_STATE_BADGE: Partial<Record<PluginHostProcessState, string>> = {
   starting: '进程启动中',
   restarting: '进程重启中',
@@ -70,6 +62,28 @@ function formatLogDetail(detail: unknown): string | null {
   }
   if (!text || text === '{}') return null
   return text.length > 400 ? `${text.slice(0, 400)}…` : text
+}
+
+function matchesPluginSearch(plugin: PluginSummary, tokens: readonly string[]): boolean {
+  if (tokens.length === 0) return true
+  const parts: string[] = [
+    plugin.name,
+    plugin.id,
+    plugin.version,
+    plugin.description ?? '',
+    plugin.author ?? '',
+    plugin.license ?? '',
+    plugin.source === 'dev' ? '开发目录' : plugin.origin === 'bundled' ? '官方预装' : '插件包',
+    plugin.origin === 'user' && plugin.bundledAvailable ? '热修复覆盖' : '',
+  ]
+  for (const platform of plugin.platforms ?? []) {
+    parts.push(platform.id, platform.label, ...(platform.domains ?? []))
+    for (const cap of platform.capabilities ?? []) {
+      parts.push(cap, PLATFORM_CAPABILITY_LABEL[cap] ?? '')
+    }
+  }
+  const haystack = parts.join(' ').toLowerCase()
+  return tokens.every(token => haystack.includes(token))
 }
 
 export function PluginSettingsSection({
@@ -302,6 +316,8 @@ function PluginManagerPane({
   const [removeData, setRemoveData] = useState(false)
   const [logsOpenId, setLogsOpenId] = useState<string | null>(null)
   const [logs, setLogs] = useState<PluginLogEntry[]>([])
+  const [pluginQuery, setPluginQuery] = useState('')
+  const logsRequestSeqRef = useRef(0)
 
   const runAction = useCallback(async (key: string, work: () => Promise<void>) => {
     if (busyAction) return
@@ -318,8 +334,27 @@ function PluginManagerPane({
   }, [busyAction, setError])
 
   const loadLogs = useCallback(async (pluginId: string | null) => {
+    const seq = ++logsRequestSeqRef.current
     const res = await apiClient.feature('getPluginLogs', pluginId ? { id: pluginId } : undefined)
+    if (seq !== logsRequestSeqRef.current) return
     if (res.ok) setLogs(res.value)
+  }, [])
+
+  const toggleLogs = useCallback((targetId: string) => {
+    setLogsOpenId((current) => {
+      const next = current === targetId ? null : targetId
+      if (next !== current) {
+        logsRequestSeqRef.current += 1
+        setLogs([])
+      }
+      return next
+    })
+  }, [])
+
+  const closeLogs = useCallback(() => {
+    logsRequestSeqRef.current += 1
+    setLogsOpenId(null)
+    setLogs([])
   }, [])
 
   useEffect(() => {
@@ -331,13 +366,6 @@ function PluginManagerPane({
     if (!res.ok) { setError(res); return }
     if (res.value.status === 'cancelled') return
     setNotice(`已安装插件「${res.value.plugin?.name ?? ''}」`)
-  })
-
-  const handleLoadDevDir = () => void runAction('load-dev', async () => {
-    const res = await apiClient.feature('loadDevPluginDirectory', undefined)
-    if (!res.ok) { setError(res); return }
-    if (res.value.status === 'cancelled') return
-    setNotice(`已加载开发目录插件「${res.value.plugin?.name ?? ''}」`)
   })
 
   const handleRestartHost = () => void runAction('restart-host', async () => {
@@ -361,7 +389,7 @@ function PluginManagerPane({
   const handleReload = (plugin: PluginSummary) => void runAction(`reload:${plugin.id}`, async () => {
     const res = await apiClient.feature('reloadPlugin', { id: plugin.id })
     if (!res.ok) { setError(res); return }
-    setNotice(`已热重载「${plugin.name}」(第 ${res.value.generation} 代)`)
+    setNotice(`已热重载「${plugin.name}」`)
   })
 
   const handleUninstall = (plugin: PluginSummary) => void runAction(`uninstall:${plugin.id}`, async () => {
@@ -369,7 +397,7 @@ function PluginManagerPane({
     if (!res.ok) { setError(res); return }
     setConfirmUninstall(null)
     setRemoveData(false)
-    if (logsOpenId === plugin.id) setLogsOpenId(null)
+    if (logsOpenId === plugin.id) closeLogs()
     setNotice(`已移除插件「${plugin.name}」${plugin.source === 'dev' ? '（开发源码目录未删除）' : ''}`)
   })
 
@@ -408,16 +436,12 @@ function PluginManagerPane({
     () => (runtime.bundledPlugins ?? []).filter(item => item.dismissed || !installedPluginIds.has(item.id)),
     [runtime.bundledPlugins, installedPluginIds],
   )
-  const hasDormantPlatformPlugin = useMemo(
-    () => platforms.some(item => item.source === 'plugin' && item.state === 'dormant'),
-    [platforms],
-  )
-  const hostStateLabel = runtime.hostState === 'idle' && hasDormantPlatformPlugin
-    ? '待命（按需启动）'
-    : HOST_STATE_LABEL[runtime.hostState]
-  const hostStateClass = runtime.hostState === 'idle' && hasDormantPlatformPlugin
-    ? 'dormant'
-    : runtime.hostState
+  const trimmedPluginQuery = pluginQuery.trim()
+  const filteredPlugins = useMemo(() => {
+    if (!trimmedPluginQuery) return runtime.plugins
+    const tokens = trimmedPluginQuery.toLowerCase().split(/\s+/).filter(Boolean)
+    return runtime.plugins.filter(plugin => matchesPluginSearch(plugin, tokens))
+  }, [runtime.plugins, trimmedPluginQuery])
 
   return (
     <div className="settings-page plugin-settings">
@@ -456,7 +480,7 @@ function PluginManagerPane({
 
       <div className="plugin-banner is-notice">
         <p className="muted">
-          开放插件模式：插件运行在独立 Node 子进程与原生前端扩展槽中，具备完整代码运行与网络访问能力，请仅安装来自可信来源的插件。
+          开放插件模式：插件可以为播放器添加新功能并联网工作，权限较高，请仅安装来自官方或可信作者的插件。
         </p>
       </div>
 
@@ -466,60 +490,84 @@ function PluginManagerPane({
             <button type="button" className="btn-solid small" disabled={!!busyAction} onClick={handleInstallPackage}>
               导入插件包 (.fy)
             </button>
-            <button type="button" className="btn-quiet small" disabled={!!busyAction} onClick={handleLoadDevDir}>
-              加载本地开发目录
-            </button>
             <button type="button" className="btn-quiet small" disabled={!!busyAction || runtime.safeMode} onClick={handleRestartHost}>
               重启插件宿主
             </button>
             <button
               type="button"
               className="btn-quiet small"
-              onClick={() => setLogsOpenId(current => (current === '__all__' ? null : '__all__'))}
+              onClick={() => toggleLogs('__all__')}
             >
               {logsOpenId === '__all__' ? '收起宿主日志' : '查看宿主日志'}
             </button>
-          </div>
-          <div className="plugin-host-meta">
-            <span className={`plugin-host-badge is-${hostStateClass}`}>
-              宿主状态：{hostStateLabel}
-            </span>
           </div>
         </div>
         <p className="muted plugin-drop-hint">也可以把 .fy 或 .zip 插件包直接拖入窗口任意位置，或在资源管理器中双击 .fy 文件安装。</p>
         {runtime.hostError && <p className="form-error" role="alert">{runtime.hostError}</p>}
         {notice && <p className="lane" role="status">{notice}</p>}
         {error && <p className="form-error" role="alert"><ErrorText error={errorDetail ?? error} message={error} /></p>}
+        {logsOpenId === '__all__' && (
+          <PluginLogPanel
+            variant="host"
+            title="宿主与全部插件日志"
+            logs={logs}
+            onRefresh={() => void loadLogs(null)}
+            onClose={closeLogs}
+          />
+        )}
       </section>
 
       <section className="group" aria-label="已安装插件">
-        <h3>已安装插件 ({runtime.plugins.length})</h3>
+        <div className="plugin-list-head">
+          <h3 className="num">
+            {trimmedPluginQuery
+              ? `已安装插件 (${filteredPlugins.length} / ${runtime.plugins.length})`
+              : `已安装插件 (${runtime.plugins.length})`}
+          </h3>
+          {runtime.plugins.length > 0 && (
+            <input
+              type="search"
+              className="text-input plugin-search-input"
+              aria-label="搜索已安装插件"
+              placeholder="搜索插件名称、平台或能力…"
+              value={pluginQuery}
+              onChange={(event) => setPluginQuery(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === 'Escape' && pluginQuery) {
+                  event.preventDefault()
+                  event.stopPropagation()
+                  setPluginQuery('')
+                }
+              }}
+            />
+          )}
+        </div>
         {runtime.plugins.length === 0 ? (
-          <p className="muted">尚未安装任何插件。点击上方「导入插件包」或「加载本地开发目录」即可体验。</p>
+          <p className="muted">尚未安装任何插件。点击上方「导入插件包」或直接拖入 .fy 文件即可体验。</p>
+        ) : filteredPlugins.length === 0 ? (
+          <div className="plugin-search-empty" role="status">
+            <p className="muted">未找到与「{trimmedPluginQuery}」匹配的插件</p>
+            <button type="button" className="btn-quiet small" onClick={() => setPluginQuery('')}>
+              清空搜索
+            </button>
+          </div>
         ) : (
           <ul className="plugin-list">
-            {runtime.plugins.map((plugin) => {
+            {filteredPlugins.map((plugin) => {
               const uiError = frontendErrors[plugin.id]
               const combinedError = plugin.lastError || uiError
               const isRemoving = confirmUninstall === plugin.id
               const canOpen = openablePluginIds.has(plugin.id)
               const declaredPlatforms = plugin.platforms ?? []
-              const isDormantPlugin = Boolean(
-                !runtime.safeMode
-                && plugin.enabled
-                && plugin.status === 'enabled'
-                && plugin.hasBackend
-                && plugin.hostState === 'idle'
-                && declaredPlatforms.some(p =>
-                  platforms.some(item => item.id === p.id && item.ownerPluginId === plugin.id && item.state === 'dormant'),
-                ),
-              )
-              const pluginHostBadge = isDormantPlugin
-                ? '待命（按需启动）'
-                : (plugin.hostState ? PLUGIN_HOST_STATE_BADGE[plugin.hostState] : undefined)
-              const pluginHostBadgeClass = isDormantPlugin ? 'dormant' : plugin.hostState
+              const pluginHostBadge = plugin.hostState ? PLUGIN_HOST_STATE_BADGE[plugin.hostState] : undefined
               return (
-                <li key={plugin.id} className="plugin-card" data-status={plugin.status} data-host-state={plugin.hostState}>
+                <li
+                  key={plugin.id}
+                  className="plugin-card"
+                  data-status={plugin.status}
+                  data-host-state={plugin.hostState}
+                  data-generation={plugin.generation}
+                >
                   <div className="plugin-card-head">
                     <div className="plugin-card-title">
                       <strong>{plugin.name}</strong>
@@ -540,11 +588,10 @@ function PluginManagerPane({
                         <span className="plugin-source-tag">{plugin.license}</span>
                       )}
                       {pluginHostBadge && (
-                        <span className={`plugin-host-badge is-${pluginHostBadgeClass}`}>
+                        <span className={`plugin-host-badge is-${plugin.hostState}`}>
                           {pluginHostBadge}
                         </span>
                       )}
-                      <span className="muted num">#{plugin.generation}</span>
                     </div>
                     <Switch
                       checked={plugin.enabled}
@@ -622,7 +669,7 @@ function PluginManagerPane({
                     <button
                       type="button"
                       className="btn-quiet small"
-                      onClick={() => setLogsOpenId(current => (current === plugin.id ? null : plugin.id))}
+                      onClick={() => toggleLogs(plugin.id)}
                     >
                       {logsOpenId === plugin.id ? '收起日志' : '日志'}
                     </button>
@@ -653,6 +700,15 @@ function PluginManagerPane({
                       </button>
                     )}
                   </div>
+                  {logsOpenId === plugin.id && (
+                    <PluginLogPanel
+                      variant="card"
+                      title={`${plugin.name} 日志`}
+                      logs={logs}
+                      onRefresh={() => void loadLogs(plugin.id)}
+                      onClose={closeLogs}
+                    />
+                  )}
                 </li>
               )
             })}
@@ -697,38 +753,53 @@ function PluginManagerPane({
           </ul>
         </section>
       )}
+    </div>
+  )
+}
 
-      {logsOpenId !== null && (
-        <section className="group plugin-logs-box" aria-label="插件运行日志">
-          <div className="step-head">
-            <h3>{logsOpenId === '__all__' ? '宿主与全部插件日志' : `插件日志 (${logsOpenId})`}</h3>
-            <button
-              type="button"
-              className="btn-quiet small"
-              onClick={() => void loadLogs(logsOpenId === '__all__' ? null : logsOpenId)}
-            >
-              刷新日志
-            </button>
-          </div>
-          {logs.length === 0 ? (
-            <p className="muted">暂无日志记录</p>
-          ) : (
-            <ul className="plugin-log-list num">
-              {logs.map((entry, idx) => {
-                const detailText = formatLogDetail(entry.detail)
-                return (
-                  <li key={`${entry.timestamp}-${idx}`} data-level={entry.level}>
-                    <span className="muted">[{formatLogTime(entry.timestamp)}]</span>{' '}
-                    <span className="plugin-log-level">[{entry.level.toUpperCase()}]</span>{' '}
-                    <span className="muted">({entry.pluginId})</span>{' '}
-                    <span>{entry.message}</span>
-                    {detailText && <span className="muted plugin-log-detail"> {detailText}</span>}
-                  </li>
-                )
-              })}
-            </ul>
-          )}
-        </section>
+function PluginLogPanel({
+  variant,
+  title,
+  logs,
+  onRefresh,
+  onClose,
+}: {
+  variant: 'host' | 'card'
+  title: string
+  logs: readonly PluginLogEntry[]
+  onRefresh: () => void
+  onClose: () => void
+}): React.ReactNode {
+  return (
+    <div className={`plugin-logs-box is-${variant}`} role="region" aria-label="插件运行日志">
+      <div className="plugin-logs-head">
+        <h4>{title}</h4>
+        <div className="plugin-logs-head-actions">
+          <button type="button" className="btn-quiet small" onClick={onRefresh}>
+            刷新日志
+          </button>
+          <button type="button" className="btn-quiet small" onClick={onClose}>
+            收起
+          </button>
+        </div>
+      </div>
+      {logs.length === 0 ? (
+        <p className="muted plugin-logs-empty">暂无日志记录</p>
+      ) : (
+        <ul className="plugin-log-list num">
+          {logs.map((entry, idx) => {
+            const detailText = formatLogDetail(entry.detail)
+            return (
+              <li key={`${entry.timestamp}-${idx}`} data-level={entry.level}>
+                <span className="muted">[{formatLogTime(entry.timestamp)}]</span>{' '}
+                <span className="plugin-log-level">[{entry.level.toUpperCase()}]</span>{' '}
+                <span className="muted">({entry.pluginId})</span>{' '}
+                <span>{entry.message}</span>
+                {detailText && <span className="muted plugin-log-detail"> {detailText}</span>}
+              </li>
+            )
+          })}
+        </ul>
       )}
     </div>
   )

@@ -15,16 +15,17 @@
   margin: 0 4px;
   padding: 0 9px;
   font-size: 11px;
-  color: var(--chalk);
+  color: #ff8a80;
   white-space: nowrap;
-  background: rgb(255 77 77 / 16%);
-  border: 1px solid rgb(255 77 77 / 40%);
+  background: var(--panel-2);
+  border: 1px solid var(--line-2);
   border-radius: 13px;
 }
 
 .studio .capture-live.is-ready {
-  background: rgb(120 198 255 / 16%);
-  border-color: rgb(120 198 255 / 42%);
+  color: var(--chalk);
+  background: var(--panel-2);
+  border-color: var(--line-2);
 }
 
 .studio .capture-note {
@@ -203,8 +204,8 @@
   padding: 8px 12px;
   font-size: 12px;
   color: var(--chalk);
-  background: rgb(120 198 255 / 12%);
-  border: 1px solid rgb(120 198 255 / 30%);
+  background: rgb(255 255 255 / 4.5%);
+  border: 1px solid var(--line-2);
   border-radius: var(--r-sm);
 }
 

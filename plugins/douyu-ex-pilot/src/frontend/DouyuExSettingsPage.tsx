@@ -178,7 +178,7 @@ export function DouyuExSettingsPage({
         {activeTab === 'backpack' && (
           <>
             <p className="muted douyuex-backpack-note">
-              说明：播放器内原生送礼面板的体验优化已暂缓，后续将统一整合；当前可在此查看背包库存与执行确认送礼。
+              说明：播放器底栏「礼物」已由斗鱼平台插件提供原生送礼面板；此处保留完整背包估值明细与手动房间确认送礼工具。
             </p>
             <Backpack data={data} room={room} />
           </>

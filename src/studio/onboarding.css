@@ -31,10 +31,10 @@
   position: fixed;
   pointer-events: none;
   border-radius: var(--r, 10px);
-  border: 1.5px solid rgb(111 211 168 / 86%);
+  border: 1.5px solid rgb(243 240 234 / 78%);
   box-shadow:
     0 0 0 1px rgb(0 0 0 / 55%),
-    0 0 0 4px rgb(111 211 168 / 16%),
+    0 0 0 4px rgb(243 240 234 / 12%),
     0 8px 28px rgb(0 0 0 / 45%);
   transition: top 180ms var(--ease, cubic-bezier(0.2, 0.7, 0.2, 1)),
     left 180ms var(--ease, cubic-bezier(0.2, 0.7, 0.2, 1)),
@@ -43,7 +43,7 @@
 }
 
 .studio .onboarding-ring.is-interactive {
-  border-color: rgb(111 211 168 / 95%);
+  border-color: rgb(243 240 234 / 92%);
   animation: onboarding-pulse 2.2s ease-in-out infinite;
 }
 
@@ -51,7 +51,7 @@
   border-radius: 9px;
   box-shadow:
     0 0 0 1px rgb(0 0 0 / 45%),
-    0 0 0 2px rgb(111 211 168 / 18%),
+    0 0 0 2px rgb(243 240 234 / 14%),
     0 4px 14px rgb(0 0 0 / 35%);
 }
 
@@ -63,13 +63,13 @@
   0%, 100% {
     box-shadow:
       0 0 0 1px rgb(0 0 0 / 55%),
-      0 0 0 3px rgb(111 211 168 / 20%),
+      0 0 0 3px rgb(243 240 234 / 14%),
       0 8px 28px rgb(0 0 0 / 45%);
   }
   50% {
     box-shadow:
       0 0 0 1px rgb(0 0 0 / 55%),
-      0 0 0 6px rgb(111 211 168 / 30%),
+      0 0 0 6px rgb(243 240 234 / 24%),
       0 8px 32px rgb(0 0 0 / 50%);
   }
 }
@@ -78,13 +78,13 @@
   0%, 100% {
     box-shadow:
       0 0 0 1px rgb(0 0 0 / 45%),
-      0 0 0 2px rgb(111 211 168 / 18%),
+      0 0 0 2px rgb(243 240 234 / 14%),
       0 4px 14px rgb(0 0 0 / 35%);
   }
   50% {
     box-shadow:
       0 0 0 1px rgb(0 0 0 / 45%),
-      0 0 0 4px rgb(111 211 168 / 28%),
+      0 0 0 4px rgb(243 240 234 / 22%),
       0 4px 18px rgb(0 0 0 / 42%);
   }
 }
@@ -148,7 +148,7 @@
   justify-content: space-between;
   gap: 12px 18px;
   background: rgb(26 28 32 / 94%);
-  border: 1px solid rgb(111 211 168 / 28%);
+  border: 1px solid var(--line-2, rgb(255 255 255 / 15%));
   box-shadow: 0 8px 24px rgb(0 0 0 / 32%);
   backdrop-filter: none;
 }
@@ -204,7 +204,7 @@
   width: 6px;
   height: 6px;
   border-radius: 50%;
-  background: var(--lock, #6fd3a8);
+  background: var(--chalk, #f3f0ea);
   flex-shrink: 0;
 }
 
@@ -234,10 +234,9 @@
 .studio .onboarding-action-hint {
   margin: 2px 0 0;
   padding: 8px 12px;
-  border-radius: 0 7px 7px 0;
+  border-radius: var(--r-sm, 7px);
   background: rgb(255 255 255 / 4.5%);
-  border: 0;
-  border-left: 2px solid var(--lock, #6fd3a8);
+  border: 1px solid var(--line-2, rgb(255 255 255 / 15%));
   font-size: 12px;
   line-height: 1.5;
   color: rgb(243 240 234 / 88%);

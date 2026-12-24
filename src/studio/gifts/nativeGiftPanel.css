@@ -166,19 +166,25 @@
   height: 24px;
   padding: 0 9px;
   border-radius: 6px;
-  border: 1px solid rgb(111 211 168 / 28%);
-  background: rgb(111 211 168 / 10%);
-  color: var(--lock);
+  border: 1px solid var(--line-2);
+  background: rgb(255 255 255 / 6%);
+  color: var(--chalk);
   font-size: 11.5px;
   font-weight: 600;
   cursor: pointer;
   transition: background 120ms ease, border-color 120ms ease;
 }
 
+.studio .native-gift-panel .ngp-ext-pill .icon {
+  width: 12px;
+  height: 12px;
+  flex: none;
+}
+
 .studio .native-gift-panel .ngp-ext-pill:hover:not(:disabled),
 .studio .native-gift-panel .ngp-ext-pill.is-active {
-  background: rgb(111 211 168 / 20%);
-  border-color: rgb(111 211 168 / 48%);
+  background: rgb(255 255 255 / 14%);
+  border-color: rgb(243 240 234 / 36%);
 }
 
 /* Contextual Banners */
@@ -195,18 +201,18 @@
 }
 
 .studio .native-gift-panel .ngp-banner.is-accent {
-  background: rgb(240 176 63 / 8%);
+  background: rgb(255 255 255 / 4%);
   color: var(--drift);
 }
 
 .studio .native-gift-panel .ngp-banner.is-warn {
-  background: rgb(240 176 63 / 10%);
+  background: rgb(255 255 255 / 4%);
   color: var(--drift);
 }
 
 .studio .native-gift-panel .ngp-banner.is-error {
-  background: rgb(255 77 77 / 12%);
-  color: #ff9a9a;
+  background: rgb(255 255 255 / 4%);
+  color: #ff8a80;
 }
 
 .studio .native-gift-panel .ngp-banner-text {
@@ -219,8 +225,8 @@
   height: 22px;
   padding: 0 8px;
   border-radius: 5px;
-  border: 1px solid rgb(240 176 63 / 36%);
-  background: rgb(240 176 63 / 16%);
+  border: 1px solid var(--line-2);
+  background: rgb(255 255 255 / 7%);
   color: var(--drift);
   font-size: 11px;
   font-weight: 600;
@@ -228,7 +234,7 @@
 }
 
 .studio .native-gift-panel .ngp-banner-btn:hover:not(:disabled) {
-  background: rgb(240 176 63 / 26%);
+  background: rgb(255 255 255 / 13%);
 }
 
 .studio .native-gift-panel .ngp-banner-dismiss {
@@ -273,7 +279,7 @@
   padding: 5px 10px;
   border-radius: 8px;
   background: rgb(24 24 27 / 96%);
-  border: 1px solid rgb(111 211 168 / 40%);
+  border: 1px solid var(--line-2);
   color: var(--chalk);
   font-size: 12px;
   font-weight: 500;
@@ -333,15 +339,15 @@
 }
 
 .studio .native-gift-panel .ngp-card[data-selected='true'] {
-  background: rgb(111 211 168 / 11%);
-  border-color: rgb(111 211 168 / 62%);
-  box-shadow: 0 0 0 1px rgb(111 211 168 / 22%) inset;
+  background: rgb(243 240 234 / 9%);
+  border-color: rgb(243 240 234 / 52%);
+  box-shadow: 0 0 0 1px rgb(243 240 234 / 18%) inset;
 }
 
 .studio .native-gift-panel .ngp-card[data-paid='true'][data-selected='true'] {
-  background: rgb(240 176 63 / 11%);
-  border-color: rgb(240 176 63 / 64%);
-  box-shadow: 0 0 0 1px rgb(240 176 63 / 20%) inset;
+  background: rgb(255 255 255 / 8%);
+  border-color: var(--drift);
+  box-shadow: inset 0 0 0 1px rgb(255 255 255 / 8%);
 }
 
 .studio .native-gift-panel .ngp-card.is-disabled {
@@ -366,7 +372,7 @@
 }
 
 .studio .native-gift-panel .ngp-card-expiry.is-soon {
-  background: rgb(240 176 63 / 22%);
+  background: rgb(255 255 255 / 8%);
   color: var(--drift);
   font-weight: 600;
 }
@@ -424,6 +430,7 @@
 
 .studio .native-gift-panel .ngp-card-meta.is-verified-free {
   color: var(--lock);
+  font-weight: 500;
 }
 
 .studio .native-gift-panel .ngp-card-meta.is-valuable {
@@ -576,12 +583,12 @@
 }
 
 .studio .native-gift-panel .ngp-sel-badge.is-free {
-  background: rgb(111 211 168 / 16%);
+  background: rgb(255 255 255 / 9%);
   color: var(--lock);
 }
 
 .studio .native-gift-panel .ngp-sel-badge.is-paid {
-  background: rgb(240 176 63 / 18%);
+  background: rgb(255 255 255 / 8%);
   color: var(--drift);
 }
 
@@ -700,8 +707,8 @@
 }
 
 .studio .native-gift-panel .ngp-primary-btn.is-mint {
-  background: var(--lock);
-  color: #0b1611;
+  background: var(--chalk);
+  color: var(--ink);
 }
 
 .studio .native-gift-panel .ngp-primary-btn.is-amber {
@@ -914,8 +921,8 @@
 .studio .native-gift-panel .ngp-ext-tag {
   padding: 2px 6px;
   border-radius: 4px;
-  background: rgb(111 211 168 / 16%);
-  color: var(--lock);
+  background: rgb(255 255 255 / 10%);
+  color: var(--chalk);
   font-size: 11px;
   font-weight: 600;
 }
@@ -968,9 +975,9 @@
 }
 
 .studio .native-gift-panel .ngp-ext-card-btn.is-mint {
-  border-color: rgb(111 211 168 / 34%);
-  background: rgb(111 211 168 / 15%);
-  color: var(--lock);
+  border-color: rgb(243 240 234 / 24%);
+  background: rgb(243 240 234 / 12%);
+  color: var(--chalk);
 }
 
 .studio .native-gift-panel .ngp-ext-card-btn:hover:not(:disabled) {
