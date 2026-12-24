@@ -31,10 +31,15 @@ const lock = JSON.parse(await readFile(new URL('../packaging/ffmpeg/build-lock.j
 const config = createRequire(import.meta.url)('../electron-builder.config.cjs')
 const windowsToolLock = JSON.parse(await readFile(new URL('../packaging/tools-lock.json', import.meta.url), 'utf8'))
 const macToolLock = JSON.parse(await readFile(new URL('../packaging/tools-mac-lock.json', import.meta.url), 'utf8'))
+const linuxToolLock = JSON.parse(await readFile(new URL('../packaging/tools-linux-lock.json', import.meta.url), 'utf8'))
 
-test('all actual Windows/macOS tool assets pass the same preparation validation', () => {
-  for (const asset of [...windowsToolLock.assets, ...macToolLock.assets]) assert.equal(validateToolAsset(asset), asset, asset.name)
+test('all actual Windows/macOS/Linux tool assets pass the same preparation validation and share yt-dlp version', () => {
+  for (const asset of [...windowsToolLock.assets, ...macToolLock.assets, ...linuxToolLock.assets]) assert.equal(validateToolAsset(asset), asset, asset.name)
   assert.ok(macToolLock.assets.some(asset => asset.name === 'yt-dlp_macos'))
+  assert.ok(linuxToolLock.assets.some(asset => asset.name === 'yt-dlp_linux'))
+  assert.ok(linuxToolLock.assets.some(asset => asset.name === 'yt-dlp_linux_aarch64'))
+  assert.equal(macToolLock.ytdlpVersion, windowsToolLock.ytdlpVersion)
+  assert.equal(linuxToolLock.ytdlpVersion, windowsToolLock.ytdlpVersion)
 })
 
 test('tool asset validation rejects path traversal, separators, invalid lengths/hashes and sizes', () => {
@@ -185,8 +190,18 @@ test('macOS builder config defaults to valid ad-hoc signing and preserves DMG dr
   assert.deepEqual(m1, { width: 540, height: 436, ppmX: 2835, ppmY: 2835, unit: 1 })
   assert.deepEqual(m2, { width: 1080, height: 872, ppmX: 5670, ppmY: 5670, unit: 1 })
 
-  // Verify dedicated .fy plugin file icon assets across Windows (.ico) and macOS (.icns) plus clean 1024px source PNG.
+  // Verify dedicated .fy plugin file icon assets across Windows (.ico), macOS (.icns) and Linux (512px MIME PNG + XML) plus clean 1024px source PNG.
   assert.equal(adhoc.mac.fileAssociations[0].icon, 'packaging/fy.icns')
+  assert.equal(adhoc.linux.fileAssociations[0].icon, 'packaging/fy-plugin-source.png')
+  assert.ok(Array.isArray(adhoc.deb.fpm) && adhoc.deb.fpm.some(entry => entry.endsWith('=/usr/share/icons/hicolor/512x512/mimetypes/application-x-fy1sync-plugin.png')))
+  assert.ok(Array.isArray(adhoc.deb.fpm) && adhoc.deb.fpm.some(entry => entry.endsWith('=/usr/share/mime/packages/z-fy1sync-plugin.xml')))
+  const fy512 = await readFile(fileURLPath('../packaging/fy-plugin-512.png'))
+  const fy512Metrics = parsePngMetrics(fy512)
+  assert.equal(fy512Metrics.width, 512)
+  assert.equal(fy512Metrics.height, 512)
+  const fyMimeXml = await readFile(fileURLPath('../packaging/fy-mime.xml'), 'utf8')
+  assert.match(fyMimeXml, /<mime-type type="application\/x-fy1sync-plugin">/)
+  assert.match(fyMimeXml, /<icon name="application-x-fy1sync-plugin"\/>/)
   if (process.platform === 'win32') {
     assert.ok(adhoc.extraResources.some(entry => entry.from === 'packaging/fy-plugin.ico' && entry.to === 'icons/fy-plugin.ico'))
   }

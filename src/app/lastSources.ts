@@ -1,3 +1,4 @@
+import { isValidPluginPlatformId } from '../../packages/plugin-sdk'
 import { getPlatformLabel, parseSourceInput } from '../core/mediaSources'
 import { isRtmpScheme } from '../core/rtmpUrl'
 import { savedRoomInput } from '../core/savedRoomIdentity'
@@ -16,8 +17,12 @@ export interface LastSource {
 }
 export type LastSources = Partial<Record<SourceRole, LastSource>>
 type StoragePort = Pick<Storage, 'getItem' | 'setItem'>
-const PLATFORMS = new Set(['youtube', 'twitch', 'douyu', 'bilibili', 'huya', 'douyin', 'direct', 'test'])
+const BUILTIN_PLATFORMS = new Set(['youtube', 'twitch', 'douyu', 'bilibili', 'huya', 'douyin', 'direct', 'test'])
 const RTMP_SCHEME_TEXT = /rtmps?:\/\//i
+
+function isPersistablePlatform(platform: unknown): platform is PlatformId {
+  return typeof platform === 'string' && (BUILTIN_PLATFORMS.has(platform) || isValidPluginPlatformId(platform))
+}
 
 function storage(): StoragePort | null {
   try { return typeof localStorage === 'undefined' ? null : localStorage } catch { return null }
@@ -27,7 +32,7 @@ function validate(raw: unknown): LastSource | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
   const value = raw as Partial<LastSource>
   if (typeof value.input !== 'string' || !value.input.trim() || value.input.length > 8192 || /[\x00-\x1f\x7f]/.test(value.input)
-    || typeof value.platform !== 'string' || !PLATFORMS.has(value.platform) || typeof value.label !== 'string' || value.label.length > 200) return null
+    || !isPersistablePlatform(value.platform) || typeof value.label !== 'string' || value.label.length > 200) return null
   // Never persist RTMP/RTMPS URLs in localStorage because playpath/query commonly carry stream keys.
   if (isRtmpScheme(value.input)) return null
   let input = savedRoomInput(value.platform, value.input)
@@ -46,7 +51,14 @@ function validate(raw: unknown): LastSource | null {
     } catch { return null }
   }
   const parsed = parseSourceInput(input)
-  if (!parsed.ok || parsed.platform !== value.platform) return null
+  if (!parsed.ok) return null
+  if (BUILTIN_PLATFORMS.has(value.platform)) {
+    if (parsed.platform !== value.platform) return null
+  } else if (value.platform === 'ytdlp-generic') {
+    if (parsed.platform !== 'direct') return null
+  } else if (parsed.platform === 'test') {
+    return null
+  }
   const customLabel = value.platform === 'direct' && value.customLabel === true ? true : undefined
   // Strip control characters and any embedded RTMP/RTMPS URLs (which may carry stream keys) from persisted labels.
   const label = value.label

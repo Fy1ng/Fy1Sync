@@ -138,6 +138,105 @@ describe('watch-scene combos sanitization & storage', () => {
     expect(readWatchCombos(storage)).toHaveLength(1)
   })
 
+  it('persists ytdlp-generic and dynamic plugin platforms in watch combos while rejecting spoofed, RTMP, credential, or invalid-id sources', () => {
+    const generic = sanitizeComboSource({
+      input: 'https://www.nicovideo.jp/watch/sm12345',
+      platform: 'ytdlp-generic',
+      label: '通用取流 / www.nicovideo.jp',
+      quality: '1080p',
+    })
+    const customPlugin = sanitizeComboSource({
+      input: 'https://kick.com/xqc',
+      platform: 'kick',
+      label: 'Kick / xqc',
+    })
+    expect(generic).toEqual({
+      input: 'https://www.nicovideo.jp/watch/sm12345',
+      platform: 'ytdlp-generic',
+      label: '通用取流 / www.nicovideo.jp',
+      quality: '1080p',
+    })
+    expect(customPlugin).toEqual({
+      input: 'https://kick.com/xqc',
+      platform: 'kick',
+      label: 'Kick / xqc',
+    })
+
+    // Reject spoofing mainstream platform as ytdlp-generic, RTMP, credentials, DASH .mpd, and invalid platform IDs.
+    expect(sanitizeComboSource({ input: 'https://live.bilibili.com/6', platform: 'ytdlp-generic', label: 'spoof' })).toBeNull()
+    expect(sanitizeComboSource({ input: 'rtmps://edge.example/live/secret', platform: 'ytdlp-generic', label: 'rtmp' })).toBeNull()
+    expect(sanitizeComboSource({ input: 'https://user:pass@example.com/live', platform: 'kick', label: 'creds' })).toBeNull()
+    expect(sanitizeComboSource({ input: 'https://cdn.example/live.mpd', platform: 'ytdlp-generic', label: 'dash' })).toBeNull()
+    expect(sanitizeComboSource({ input: 'https://example.com/live', platform: 'file', label: 'file' })).toBeNull()
+    expect(sanitizeComboSource({ input: 'https://example.com/live', platform: 'Bad_Platform', label: 'bad' })).toBeNull()
+
+    const genericSession: StreamSessionView = {
+      id: S1,
+      input: 'https://www.nicovideo.jp/watch/sm12345',
+      phase: 'ready',
+      stream: {
+        platform: 'ytdlp-generic',
+        url: '/media/s1.m3u8',
+        kind: 'hls',
+        label: '通用取流 / www.nicovideo.jp',
+        channel: 'www.nicovideo.jp',
+        requiresProxy: false,
+        qualities: [{ id: '1080p', label: '1080p' }],
+        quality: '1080p',
+      },
+      buffer: null,
+      error: null,
+    }
+    const base = planPresetApply(createInitialWorkspace(), '1x2', [S1], false).nextState
+    const { combo } = captureWatchCombo({
+      name: '通用站点组合',
+      workspace: base,
+      sessions: [genericSession],
+      sourceIntentById: new Map(),
+      readExtraAudio: () => ({ muted: false, volume: 0.8 }),
+      synced: {
+        mainRole: 'official',
+        official: {
+          descriptor: {
+            platform: 'ytdlp-generic',
+            kind: 'hls',
+            input: 'https://vimeo.com/123456',
+            url: '/media/vimeo.m3u8',
+            label: '通用取流 / vimeo.com',
+            loop: false,
+            viaProxy: false,
+          },
+          muted: false,
+          volume: 1,
+        },
+        commentary: {
+          descriptor: {
+            platform: 'kick',
+            kind: 'hls',
+            input: 'https://kick.com/xqc',
+            url: '/media/kick.m3u8',
+            label: 'Kick / xqc',
+            loop: false,
+            viaProxy: false,
+          },
+          muted: false,
+          volume: 0.9,
+        },
+      },
+    })
+    const storage = memoryStorage()
+    writeWatchCombos([combo], storage)
+    const restored = readWatchCombos(storage)
+    expect(restored).toHaveLength(1)
+    expect(restored[0]!.synced.official?.source).toMatchObject({ platform: 'ytdlp-generic', input: 'https://vimeo.com/123456' })
+    expect(restored[0]!.synced.commentary?.source).toMatchObject({ platform: 'kick', input: 'https://kick.com/xqc' })
+    expect(restored[0]!.slots.find(s => s.slotId === 'slot-1')?.extra?.source).toMatchObject({
+      platform: 'ytdlp-generic',
+      input: 'https://www.nicovideo.jp/watch/sm12345',
+      quality: '1080p',
+    })
+  })
+
   it('caps stored combos at MAX_WATCH_COMBOS and performs 1-to-1 greedy diff without double-assigning sessions', () => {
     const storage = memoryStorage()
     const base = createInitialWorkspace()

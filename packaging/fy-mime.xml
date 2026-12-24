@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="application/x-fy1sync-plugin">
+    <comment>Fy1Sync 插件包</comment>
+    <glob pattern="*.fy"/>
+    <icon name="application-x-fy1sync-plugin"/>
+    <generic-icon name="application-x-executable"/>
+  </mime-type>
+</mime-info>

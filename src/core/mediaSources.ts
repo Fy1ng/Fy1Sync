@@ -13,7 +13,7 @@ import { isRtmpScheme, isRtmpUrl, parseRtmpUrl } from './rtmpUrl'
 
 export const PLATFORM_LABEL: Record<BuiltinPlatformId, string> & Record<string, string | undefined> = {
   youtube: 'YouTube', twitch: 'Twitch', douyu: '斗鱼', bilibili: '哔哩哔哩', huya: '虎牙', douyin: '抖音',
-  direct: '直链', file: '本地文件', test: '测试片源',
+  'ytdlp-generic': '通用取流', direct: '直链', file: '本地文件', test: '测试片源',
 }
 
 export interface DynamicPlatformMatchEntry {

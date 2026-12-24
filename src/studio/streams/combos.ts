@@ -15,6 +15,7 @@
  *   new ones, preventing ghost sessions and spurious `stream-limit` failures.
  */
 
+import { isValidPluginPlatformId } from '../../../packages/plugin-sdk'
 import { parseDouyinInput } from '../../core/douyinInput'
 import { getPlatformLabel, parseSourceInput } from '../../core/mediaSources'
 import { isRtmpScheme } from '../../core/rtmpUrl'
@@ -32,11 +33,15 @@ export const MAX_WATCH_COMBOS = 32
 const MAX_COMBO_NAME_LENGTH = 48
 const MAX_STORAGE_BYTES = 262_144
 
-const ALLOWED_PLATFORMS: ReadonlySet<string> = new Set([
+const BUILTIN_ALLOWED_PLATFORMS: ReadonlySet<string> = new Set([
   'youtube', 'twitch', 'douyu', 'bilibili', 'huya', 'douyin', 'direct', 'test',
 ])
 const ROOM_PLATFORMS: ReadonlySet<string> = new Set(['douyu', 'bilibili', 'huya', 'douyin'])
 const RTMP_SCHEME_TEXT = /rtmps?:\/\//i
+
+function isPersistableComboPlatform(platform: unknown): platform is PlatformId {
+  return typeof platform === 'string' && (BUILTIN_ALLOWED_PLATFORMS.has(platform) || isValidPluginPlatformId(platform))
+}
 
 export interface SanitizedComboSource {
   readonly input: string
@@ -118,8 +123,7 @@ export function sanitizeComboSource(raw: unknown): SanitizedComboSource | null {
     || !value.input.trim()
     || value.input.length > 8192
     || /[\x00-\x1f\x7f]/.test(value.input)
-    || typeof value.platform !== 'string'
-    || !ALLOWED_PLATFORMS.has(value.platform)
+    || !isPersistableComboPlatform(value.platform)
   ) {
     return null
   }
@@ -145,7 +149,14 @@ export function sanitizeComboSource(raw: unknown): SanitizedComboSource | null {
   }
 
   const parsed = parseSourceInput(input)
-  if (!parsed.ok || parsed.platform !== value.platform) return null
+  if (!parsed.ok) return null
+  if (BUILTIN_ALLOWED_PLATFORMS.has(value.platform)) {
+    if (parsed.platform !== value.platform) return null
+  } else if (value.platform === 'ytdlp-generic') {
+    if (parsed.platform !== 'direct') return null
+  } else if (parsed.platform === 'test') {
+    return null
+  }
 
   const platform = value.platform as PlatformId
   const customLabel = platform === 'direct' && value.customLabel === true ? true : undefined
