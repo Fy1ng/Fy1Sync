@@ -1,6 +1,6 @@
 {
   "name": "fy1sync",
-  "version": "0.9.2",
+  "version": "1.0.0",
   "private": true,
   "type": "module",
   "description": "Cross-platform desktop live stream player for direct 4K/2K/HDR playback and synchronized official video, commentary, and danmaku across Douyu, Bilibili, Huya, Douyin, YouTube, and Twitch.",
