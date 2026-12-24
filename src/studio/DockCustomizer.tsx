@@ -142,6 +142,13 @@ interface ActiveBarDrag {
   active: boolean
   offsetX: number
   toIndex: number
+  /** Held across microtask-deferred store updates so transforms clear in the exact commit that reorders DOM. */
+  committingOrderKey?: string
+}
+
+interface PendingFlip {
+  expectedOrderKey: string | null
+  rects: Map<string, number>
 }
 
 const DRAG_THRESHOLD_PX = 4
@@ -172,13 +179,21 @@ export function DockCustomizer({ compact = false }: { compact?: boolean }): Reac
   const rootRef = useRef<HTMLDivElement | null>(null)
   const barRef = useRef<HTMLDivElement | null>(null)
   const dragRef = useRef<ActiveBarDrag | null>(null)
-  const pendingFlipRef = useRef<Map<string, number> | null>(null)
+  const pendingFlipRef = useRef<PendingFlip | null>(null)
+  const activeAnimsRef = useRef<WeakMap<HTMLElement, Animation>>(new WeakMap())
   const justDraggedRef = useRef(false)
   const justDraggedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const layoutRef = useRef(settings.dockLayout)
   layoutRef.current = settings.dockLayout
   const itemsRef = useRef(items)
   itemsRef.current = items
+  const visibleOrderKeyRef = useRef(visibleOrderKey)
+  visibleOrderKeyRef.current = visibleOrderKey
+
+  // Drop drag transforms atomically in the exact render where the committed order lands.
+  const effectiveDrag = drag && (!drag.committingOrderKey || drag.committingOrderKey !== visibleOrderKey)
+    ? drag
+    : null
 
   useEffect(() => () => {
     if (justDraggedTimerRef.current !== null) {
@@ -187,37 +202,59 @@ export function DockCustomizer({ compact = false }: { compact?: boolean }): Reac
     }
   }, [])
 
-  const captureSlotLefts = useCallback((): void => {
+  // Safety cleanup: clear committing drag state once the expected order lands (or on timeout fallback).
+  const committingKey = drag?.committingOrderKey
+  useEffect(() => {
+    if (!committingKey) return
+    if (committingKey === visibleOrderKey) {
+      setDrag(prev => (prev?.committingOrderKey === committingKey ? null : prev))
+      return
+    }
+    const timer = setTimeout(() => {
+      pendingFlipRef.current = null
+      setDrag(prev => (prev?.committingOrderKey === committingKey ? null : prev))
+    }, 80)
+    return () => clearTimeout(timer)
+  }, [committingKey, visibleOrderKey])
+
+  const captureSlotLefts = useCallback((expectedOrderKey: string | null = null): void => {
     const barNode = barRef.current
     if (!barNode) return
-    const map = new Map<string, number>()
+    const rects = new Map<string, number>()
     for (const node of barNode.querySelectorAll<HTMLElement>('[data-dock-slot-id]')) {
       const id = node.dataset.dockSlotId
-      if (id) map.set(id, node.getBoundingClientRect().left)
+      if (id) rects.set(id, node.getBoundingClientRect().left)
     }
-    pendingFlipRef.current = map
+    pendingFlipRef.current = { expectedOrderKey, rects }
   }, [])
 
   useLayoutEffect(() => {
-    const before = pendingFlipRef.current
+    const pending = pendingFlipRef.current
+    if (!pending) return
+    if (pending.expectedOrderKey !== null && pending.expectedOrderKey !== visibleOrderKey) {
+      return
+    }
     pendingFlipRef.current = null
-    if (!before || before.size === 0) return
+    if (pending.rects.size === 0) return
     const barNode = barRef.current
     if (!barNode) return
     for (const node of barNode.querySelectorAll<HTMLElement>('[data-dock-slot-id]')) {
       const id = node.dataset.dockSlotId
       if (!id) continue
-      const prevLeft = before.get(id)
+      const prevLeft = pending.rects.get(id)
       if (prevLeft === undefined) continue
+      activeAnimsRef.current.get(node)?.cancel()
+      activeAnimsRef.current.delete(node)
       const deltaX = prevLeft - node.getBoundingClientRect().left
       if (Math.abs(deltaX) > 0.5 && canAnimateElement(node)) {
-        node.animate(
+        const anim = node.animate(
           [
             { transform: `translate3d(${deltaX}px, 0, 0)` },
             { transform: 'translate3d(0, 0, 0)' },
           ],
           { duration: SLIDE_SETTLE_MS, easing: EASE_OUT },
         )
+        activeAnimsRef.current.set(node, anim)
       }
     }
   }, [visibleOrderKey, settleSeq])
@@ -244,7 +281,7 @@ export function DockCustomizer({ compact = false }: { compact?: boolean }): Reac
   }, [session, captureSlotLefts])
 
   // Global pointer tracking for strictly horizontal in-bar sliding reorder.
-  const isTrackingDrag = drag !== null
+  const isTrackingDrag = drag !== null && !drag.committingOrderKey
   useEffect(() => {
     if (!isTrackingDrag) return
 
@@ -303,13 +340,12 @@ export function DockCustomizer({ compact = false }: { compact?: boolean }): Reac
     const finishDrag = (commit: boolean, suppressNextClick: boolean): void => {
       const current = dragRef.current
       if (!current) return
-      if (current.active) {
-        captureSlotLefts()
-      }
       dragRef.current = null
-      setDrag(null)
       restoreCursor()
-      if (!current.active) return
+      if (!current.active) {
+        setDrag(null)
+        return
+      }
       if (suppressNextClick) {
         justDraggedRef.current = true
         if (justDraggedTimerRef.current !== null) clearTimeout(justDraggedTimerRef.current)
@@ -318,14 +354,24 @@ export function DockCustomizer({ compact = false }: { compact?: boolean }): Reac
           justDraggedRef.current = false
         }, 0)
       }
-      setSettleSeq(seq => seq + 1)
-      if (!commit) return
-      if (current.toIndex !== current.fromIndex) {
+      if (commit && current.toIndex !== current.fromIndex) {
+        const reorderedIds = current.slots.map(slot => slot.id)
+        const [movedId] = reorderedIds.splice(current.fromIndex, 1)
+        if (movedId) reorderedIds.splice(current.toIndex, 0, movedId)
+        const expectedOrderKey = reorderedIds.join('|')
+        captureSlotLefts(expectedOrderKey)
+        // Hold transforms across the microtask gap until the reordered snapshot lands in DOM.
+        setDrag({ ...current, committingOrderKey: expectedOrderKey })
         session.updateSettings({
           dockLayout: moveVisibleDockItem(layoutRef.current, itemsRef.current, current.id, current.toIndex),
         })
+        setSelectedId(current.id)
+        return
       }
-      setSelectedId(current.id)
+      captureSlotLefts(visibleOrderKeyRef.current)
+      setDrag(null)
+      setSettleSeq(seq => seq + 1)
+      if (commit) setSelectedId(current.id)
     }
 
     const onPointerUp = (event: PointerEvent): void => {
@@ -420,7 +466,7 @@ export function DockCustomizer({ compact = false }: { compact?: boolean }): Reac
     setDrag(next)
   }
 
-  const draggedItem = drag?.active ? (items.find(i => i.id === drag.id) ?? null) : null
+  const draggedItem = effectiveDrag?.active ? (items.find(i => i.id === effectiveDrag.id) ?? null) : null
   const activeInspectId = draggedItem?.id ?? hoveredId ?? selectedId ?? visibleItems[0]?.id ?? hiddenItems[0]?.id ?? null
   const inspectedItem = activeInspectId ? (items.find(item => item.id === activeInspectId) ?? null) : null
   const inspectedVisibleIndex = inspectedItem && !inspectedItem.hidden
@@ -452,7 +498,7 @@ export function DockCustomizer({ compact = false }: { compact?: boolean }): Reac
       >
         <div
           ref={barRef}
-          className={`dock-stage-bar${drag?.active ? ' is-reordering' : ''}`}
+          className={`dock-stage-bar${effectiveDrag?.active ? ' is-reordering' : ''}`}
           role="list"
           aria-label="底栏当前显示按钮"
         >
@@ -460,18 +506,18 @@ export function DockCustomizer({ compact = false }: { compact?: boolean }): Reac
             <span className="dock-stage-empty muted">底栏右侧已隐藏全部按钮，可点击下方按钮恢复</span>
           ) : (
             visibleItems.map((item, visibleIndex) => {
-              const isDraggingThis = Boolean(drag?.active && drag.id === item.id)
+              const isDraggingThis = Boolean(effectiveDrag?.active && effectiveDrag.id === item.id)
               const isSelected = selectedId === item.id
               let slotTransform: string | undefined
-              if (drag?.active) {
+              if (effectiveDrag?.active) {
                 if (isDraggingThis) {
-                  slotTransform = `translate3d(${drag.offsetX}px, 0, 0)`
+                  slotTransform = `translate3d(${effectiveDrag.offsetX}px, 0, 0)`
                 } else {
-                  const step = drag.slots[drag.fromIndex]!.width + drag.gap
+                  const step = effectiveDrag.slots[effectiveDrag.fromIndex]!.width + effectiveDrag.gap
                   let shiftX = 0
-                  if (drag.fromIndex < drag.toIndex && visibleIndex > drag.fromIndex && visibleIndex <= drag.toIndex) {
+                  if (effectiveDrag.fromIndex < effectiveDrag.toIndex && visibleIndex > effectiveDrag.fromIndex && visibleIndex <= effectiveDrag.toIndex) {
                     shiftX = -step
-                  } else if (drag.toIndex < drag.fromIndex && visibleIndex >= drag.toIndex && visibleIndex < drag.fromIndex) {
+                  } else if (effectiveDrag.toIndex < effectiveDrag.fromIndex && visibleIndex >= effectiveDrag.toIndex && visibleIndex < effectiveDrag.fromIndex) {
                     shiftX = step
                   }
                   slotTransform = `translate3d(${shiftX}px, 0, 0)`
@@ -484,15 +530,15 @@ export function DockCustomizer({ compact = false }: { compact?: boolean }): Reac
                   data-dock-slot-id={item.id}
                   className={`dock-stage-slot${isDraggingThis ? ' is-dragging' : ''}${isSelected ? ' is-selected' : ''}${item.kind === 'plugin' ? ' is-plugin' : ''}`}
                   style={slotTransform ? { transform: slotTransform } : undefined}
-                  onMouseEnter={() => { if (!drag?.active) setHoveredId(item.id) }}
-                  onMouseLeave={() => { if (!drag?.active) setHoveredId(prev => (prev === item.id ? null : prev)) }}
+                  onMouseEnter={() => { if (!effectiveDrag?.active) setHoveredId(item.id) }}
+                  onMouseLeave={() => { if (!effectiveDrag?.active) setHoveredId(prev => (prev === item.id ? null : prev)) }}
                 >
                   <button
                     type="button"
                     className="dock-stage-btn"
                     aria-label={item.label}
                     aria-pressed={isSelected}
-                    title={drag?.active ? undefined : `${item.label}${item.kind === 'plugin' ? `（插件 · ${item.pluginName ?? item.pluginId}）` : ''} — 左右拖动排序`}
+                    title={effectiveDrag?.active ? undefined : `${item.label}${item.kind === 'plugin' ? `（插件 · ${item.pluginName ?? item.pluginId}）` : ''} — 左右拖动排序`}
                     onPointerDown={(event) => beginBarDrag(event, item.id)}
                     onClick={() => {
                       if (justDraggedRef.current) return

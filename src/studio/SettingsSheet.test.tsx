@@ -1384,22 +1384,35 @@ describe('settings account navigation', () => {
     const danmakuSlot = previewBar.querySelector<HTMLElement>('[data-dock-slot-id="builtin:danmaku"]')!
     expect(danmakuSlot.querySelectorAll('.dock-glyph-dm-cell')).toHaveLength(2)
 
-    // Stub geometry with mixed widths (danmaku=78px, others=36px, gap=6px) and an 80px scrollLeft offset.
+    // Stub geometry reflecting live DOM order + inline translate3d(Xpx, ...) with mixed widths
+    // (danmaku=78px, others=36px, gap=6px) and a dynamic scrollLeft offset.
     let currentScrollLeft = 80
     Object.defineProperty(previewBar, 'scrollLeft', { configurable: true, get: () => currentScrollLeft })
     vi.spyOn(previewBar, 'getBoundingClientRect').mockReturnValue({
       left: 100, right: 400, top: 200, bottom: 248, width: 300, height: 48, x: 100, y: 200, toJSON: () => {},
     })
-    const slots = [...previewBar.querySelectorAll<HTMLElement>('[data-dock-slot-id]')]
-    let cursorLeft = 104
-    slots.forEach((slot) => {
-      const width = slot.dataset.dockSlotId === 'builtin:danmaku' ? 78 : 36
-      const left = cursorLeft
-      vi.spyOn(slot, 'getBoundingClientRect').mockReturnValue({
-        left, right: left + width, top: 206, bottom: 242, width, height: 36, x: left, y: 206, toJSON: () => {},
+    const parseTranslateX = (transform: string): number => {
+      const m = /translate3d\(([-\d.]+)px/.exec(transform)
+      return m ? Number(m[1]) : 0
+    }
+    const stubSlotRect = (slot: HTMLElement): void => {
+      vi.spyOn(slot, 'getBoundingClientRect').mockImplementation(() => {
+        const siblings = [...previewBar.querySelectorAll<HTMLElement>('[data-dock-slot-id]')]
+        let x = 104
+        for (const sib of siblings) {
+          const w = sib.dataset.dockSlotId === 'builtin:danmaku' ? 78 : 36
+          if (sib === slot) {
+            const left = x + parseTranslateX(slot.style.transform)
+            return { left, right: left + w, top: 206, bottom: 242, width: w, height: 36, x: left, y: 206, toJSON: () => {} }
+          }
+          x += w + 6
+        }
+        return { left: 104, right: 140, top: 206, bottom: 242, width: 36, height: 36, x: 104, y: 206, toJSON: () => {} }
       })
-      cursorLeft += width + 6
-    })
+    }
+    for (const slot of previewBar.querySelectorAll<HTMLElement>('[data-dock-slot-id]')) {
+      stubSlotRect(slot)
+    }
 
     const pipSlot = previewBar.querySelector<HTMLElement>('[data-dock-slot-id="builtin:pip"]')!
     const cameraSlot = previewBar.querySelector<HTMLElement>('[data-dock-slot-id="builtin:camera"]')!
@@ -1429,13 +1442,25 @@ describe('settings account navigation', () => {
     fireEvent.scroll(previewBar)
     expect(pipSlot.style.transform).toBe('translate3d(-126px, 0, 0)')
 
-    // 4. Release pointerId=1 -> commits 画中画 to index 0, clears reordering class, and never hides it.
-    await act(async () => {
-      fireEvent.pointerUp(window, { pointerId: 1, clientX: 164, clientY: 310 })
-    })
+    // 4. Release pointerId=1 while session.updateSettings defers snapshot emission via queueMicrotask:
+    // transforms MUST remain held until the reordered DOM commits so zero stale-order FLIP bounce fires!
+    const animateCalls: Array<{ id: string; keyframes: unknown }> = []
+    const origAnimate = HTMLElement.prototype.animate
+    HTMLElement.prototype.animate = function mockAnimate(keyframes: Keyframe[] | PropertyIndexedKeyframes | null) {
+      animateCalls.push({ id: this.dataset.dockSlotId ?? '', keyframes })
+      return { cancel() {}, finished: Promise.resolve() } as unknown as Animation
+    }
+    try {
+      await act(async () => {
+        fireEvent.pointerUp(window, { pointerId: 1, clientX: 164, clientY: 310 })
+      })
+    } finally {
+      HTMLElement.prototype.animate = origAnimate
+    }
     expect(previewBar.classList.contains('is-reordering')).toBe(false)
     expect(session.snapshot.settings.dockLayout.hidden).not.toContain('builtin:pip')
     expect(session.snapshot.settings.dockLayout.order[0]).toBe('builtin:pip')
+    expect(animateCalls).toEqual([])
 
     // 5. Wait a tick so the post-drag click suppression resets, then clicking a button remains responsive.
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)) })
@@ -1445,16 +1470,6 @@ describe('settings account navigation', () => {
     // 6. Dragging the wider coupled 弹幕 slot (78px) left past a 36px neighbor shifts that neighbor
     // by +(78 + 6) = +84px, and pressing Escape cancels cleanly without mutating dockLayout.
     const orderBeforeCancel = [...session.snapshot.settings.dockLayout.order]
-    const liveSlots = [...previewBar.querySelectorAll<HTMLElement>('[data-dock-slot-id]')]
-    let nextCursor = 104
-    liveSlots.forEach((slot) => {
-      const width = slot.dataset.dockSlotId === 'builtin:danmaku' ? 78 : 36
-      const left = nextCursor
-      vi.spyOn(slot, 'getBoundingClientRect').mockReturnValue({
-        left, right: left + width, top: 206, bottom: 242, width, height: 36, x: left, y: 206, toJSON: () => {},
-      })
-      nextCursor += width + 6
-    })
     const castSlot = previewBar.querySelector<HTMLElement>('[data-dock-slot-id="builtin:cast"]')!
     const danmakuBtn = within(danmakuSlot).getByRole('button', { name: /^弹幕$/ })
     fireEvent.pointerDown(danmakuBtn, { button: 0, pointerId: 3, clientX: 350, clientY: 224 })
