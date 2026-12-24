@@ -145,7 +145,15 @@ export function registerPlatformRoomFeatures(options: PlatformRoomOptions) {
         selectedLifetime.signal,
       )
       if (delegated.handled) {
-        douyinSnapshot = (delegated.value as DouyinLotterySnapshot | null) ?? null
+        const raw = (delegated.value as DouyinLotterySnapshot | null) ?? null
+        const now = Date.now()
+        douyinSnapshot = raw
+          && typeof raw.observedAt === 'number'
+          && Number.isFinite(raw.observedAt)
+          && raw.observedAt > now
+          && raw.observedAt - now <= 5_000
+          ? { ...raw, observedAt: now }
+          : raw
         return douyinSnapshot
       }
       return null

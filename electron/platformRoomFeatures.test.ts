@@ -128,3 +128,87 @@ it('bounds delegated Bilibili lottery checkedAt clamping strictly to <= 5000ms p
     vi.useRealTimers()
   }
 })
+
+it('bounds delegated Douyin lottery observedAt clamping strictly to <= 5000ms positive clock skew', async () => {
+  vi.useFakeTimers()
+  const now = 1_700_000_000_000
+  vi.setSystemTime(now)
+  const { createStubPlatformHost } = await import('./plugins/testPluginHost')
+  const api = new FeatureApi()
+  const relay = new DanmakuRelay()
+  vi.spyOn(relay, 'queryRoomClient').mockResolvedValue({ roomId: '7777777777777777777' })
+  let nextObservedAt: number = now
+  const platformHost = createStubPlatformHost({
+    douyin: {
+      id: 'douyin',
+      label: '抖音',
+      domains: ['live.douyin.com'],
+      capabilities: ['room-features'],
+      roomFeatures: {
+        async handle(kind) {
+          expect(kind).toBe('getDouyinLottery')
+          return {
+            room: 'douyin:100',
+            roomId: '7777777777777777777',
+            status: 'active',
+            observedAt: nextObservedAt,
+            activity: {
+              id: '9000000000000000042',
+              prize: { kind: 'virtual-currency', name: '测试福袋', description: '', count: 10, winners: 2 },
+              conditions: [{ type: 1, label: '发弹幕' }],
+              commentCommand: '口令',
+              webSupport: 'unknown',
+              platformTime: 1_700_000_000,
+              drawTime: 1_700_000_060,
+            },
+          }
+        },
+      },
+    },
+  })
+  const openExternal = vi.fn(async () => {})
+  const features = registerPlatformRoomFeatures({
+    api,
+    relay,
+    source: () => null,
+    openExternal,
+    network: networkContext,
+    enabled: true,
+    bilibiliAccount: vi.fn(async () => null),
+    bilibiliCookieHeader: async () => '',
+    proxy: { enabled: false, hosts: [], allowNonStandardPorts: false, maxRedirects: 0, requestTimeoutMs: 1000 },
+    platformHost,
+  })
+  const invoke = (method: string, args: unknown) => api.invoke(method, args, { senderId: 1 })
+  try {
+    features.select('douyin:100')
+
+    // Boundary 1: now + 5000ms -> clamped to `now`, so openDouyinLotteryRoom succeeds.
+    nextObservedAt = now + 5_000
+    const clamped = await invoke('getDouyinLottery', { room: 'douyin:100' })
+    expect(clamped).toMatchObject({ ok: true, value: { observedAt: now } })
+    expect(await invoke('openDouyinLotteryRoom', {
+      room: 'douyin:100',
+      roomId: '7777777777777777777',
+      activityId: '9000000000000000042',
+    })).toEqual({ ok: true, value: { opened: true } })
+    expect(openExternal).toHaveBeenCalledTimes(1)
+
+    // Boundary 2: now + 5001ms -> NOT clamped, so openDouyinLotteryRoom rejects with not-available.
+    nextObservedAt = now + 5_001
+    const beyondSkew = await invoke('getDouyinLottery', { room: 'douyin:100' })
+    expect(beyondSkew).toMatchObject({ ok: true, value: { observedAt: now + 5_001 } })
+    expect(await invoke('openDouyinLotteryRoom', {
+      room: 'douyin:100',
+      roomId: '7777777777777777777',
+      activityId: '9000000000000000042',
+    })).toMatchObject({ ok: false, code: 'not-available' })
+    expect(openExternal).toHaveBeenCalledTimes(1)
+  } finally {
+    features.dispose()
+    platformHost.dispose()
+    relay.closeAll()
+    api.dispose()
+    vi.useRealTimers()
+  }
+})

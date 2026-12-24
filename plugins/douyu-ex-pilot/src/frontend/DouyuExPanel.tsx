@@ -474,9 +474,9 @@ function QuickRenewalPane({
     }
   }, [retirePlan])
 
-  useEffect(() => {
-    onBusyChange(busy === 'give')
-  }, [busy, onBusyChange])
+  useEffect(() => () => {
+    onBusyChange(false)
+  }, [onBusyChange])
 
   useEffect(() => {
     retirePlan()
@@ -530,6 +530,7 @@ function QuickRenewalPane({
   const handleConfirmGive = async () => {
     if (!plan || !ready || busy) return
     setBusy('give')
+    onBusyChange(true)
     setError('')
     if (livePlanRef.current && livePlanRef.current.id === plan.id) {
       livePlanRef.current.used = true
@@ -543,6 +544,7 @@ function QuickRenewalPane({
     } catch (caught) {
       if (mountedRef.current) setError(displayError(caught, '续牌执行未完成，请核对背包与粉丝牌状态'))
     } finally {
+      onBusyChange(false)
       if (mountedRef.current) setBusy(null)
     }
   }

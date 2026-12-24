@@ -279,12 +279,18 @@ export class DouyuPluginBridge {
 
   reportGiftPrices(room: string, prices: readonly DouyuGiftPriceItem[]): void {
     if (!this.deps.insights || !/^[1-9][0-9]{0,11}$/.test(room) || !Array.isArray(prices)) return
+    const now = Date.now()
     this.deps.insights.setRoomGiftPrices(room, prices.map(item => ({
       kind: 'gift' as const,
       id: item.id,
       amountMinor: item.amountMinor,
       currency: 'YUCHI' as const,
-      checkedAt: item.checkedAt,
+      checkedAt: typeof item.checkedAt === 'number'
+        && Number.isFinite(item.checkedAt)
+        && item.checkedAt > now
+        && item.checkedAt - now <= 5_000
+        ? now
+        : item.checkedAt,
       source: item.source,
     })))
   }

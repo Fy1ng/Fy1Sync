@@ -211,7 +211,9 @@ describe('DouyuExPanel', () => {
     expect(await screen.findByText(/续牌结果：已完成/)).toBeInTheDocument()
 
     // 3. 扩展功能 -> 自动钓鱼 toggle creates and starts the task
-    fireEvent.click(within(tablist).getByRole('tab', { name: '扩展功能' }))
+    const extTab = within(tablist).getByRole('tab', { name: '扩展功能' })
+    expect(extTab).toBeEnabled()
+    fireEvent.click(extTab)
     const fishToggle = screen.getByRole('switch', { name: /自动钓鱼/ })
     fireEvent.click(fishToggle)
     await waitFor(() => {
