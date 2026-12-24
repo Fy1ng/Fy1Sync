@@ -2445,6 +2445,7 @@ button {
 .studio .dm-switch {
   display: flex;
   align-items: center;
+  gap: 4px;
 }
 
 .studio .dm-toggle {

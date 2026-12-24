@@ -1,13 +1,11 @@
 /**
  * WYSIWYG horizontal customizer for the player bottom-right dock.
  * Renders a realistic miniature player bottom bar with real icons (built-in controls
- * and plugin-contributed dock icons), supporting direct horizontal pointer drag-and-drop
- * reordering, drag-down-to-hide / drag-up-to-insert, click-to-toggle hidden tray,
- * and keyboard/button precision nudging.
+ * and plugin-contributed dock icons), supporting direct in-bar horizontal sliding
+ * reorder with smooth animations, one-click hide/restore, and keyboard nudging.
  */
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
-import { createPortal } from 'react-dom'
 import { useSession, useSessionSnapshot } from '../app/SessionContext'
 import { usePluginHost } from '../plugins/pluginHost'
 import { PluginErrorBoundary } from '../plugins/PluginErrorBoundary'
@@ -17,14 +15,13 @@ import {
   moveVisibleDockItem,
   pluginDockItemId,
   resolveDockItems,
-  restoreDockItemAt,
   setDockItemVisible,
   type BuiltinDockItemId,
   type PluginDockItemDescriptor,
   type ResolvedDockItem,
 } from './dockCustomization'
 import { Icon } from './kit'
-import { applyScrollOffsets, canAnimateElement, cancelSlotGhost, cloneVisualSubtree, EASE_EXIT, scheduleSlotGhost } from './motion'
+import { applyScrollOffsets, canAnimateElement, cancelSlotGhost, cloneVisualSubtree, EASE_EXIT, EASE_OUT, scheduleSlotGhost } from './motion'
 
 interface PluginDockMeta {
   descriptors: PluginDockItemDescriptor[]
@@ -109,9 +106,13 @@ function DockItemGlyph({
       return <Icon name="gift" />
     case 'builtin:danmaku':
       return (
-        <span className="dock-glyph-danmaku">
-          <span className="dock-glyph-dm-char">弹</span>
-          {!mini && <Icon name="tune" />}
+        <span className={`dock-glyph-danmaku${mini ? ' is-mini' : ''}`}>
+          <span className="dock-glyph-dm-cell dock-glyph-dm-char">弹</span>
+          {!mini && (
+            <span className="dock-glyph-dm-cell">
+              <Icon name="tune" />
+            </span>
+          )}
         </span>
       )
     case 'builtin:fullscreen':
@@ -121,21 +122,30 @@ function DockItemGlyph({
   }
 }
 
-interface ActivePointerDrag {
+interface SlotMeasure {
+  id: string
+  left: number
+  width: number
+}
+
+interface ActiveBarDrag {
   id: string
   pointerId: number
-  source: 'bar' | 'tray'
-  startX: number
-  startY: number
-  clientX: number
-  clientY: number
+  startContentX: number
+  lastClientX: number
+  fromIndex: number
+  slots: readonly SlotMeasure[]
+  gap: number
+  minOffset: number
+  maxOffset: number
+  targetLefts: readonly number[]
   active: boolean
-  dropMode: 'none' | 'bar' | 'hide'
-  insertIndex: number
-  caretX: number | null
+  offsetX: number
+  toIndex: number
 }
 
 const DRAG_THRESHOLD_PX = 4
+const SLIDE_SETTLE_MS = 170
 
 export function DockCustomizer({ compact = false }: { compact?: boolean }): ReactNode {
   const session = useSession()
@@ -152,23 +162,23 @@ export function DockCustomizer({ compact = false }: { compact?: boolean }): Reac
   const visibleItems = useMemo(() => items.filter(item => !item.hidden), [items])
   const hiddenItems = useMemo(() => items.filter(item => item.hidden), [items])
   const customized = isDockLayoutCustomized(settings.dockLayout)
+  const visibleOrderKey = visibleItems.map(item => item.id).join('|')
 
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const [hoveredId, setHoveredId] = useState<string | null>(null)
-  const [drag, setDrag] = useState<ActivePointerDrag | null>(null)
+  const [drag, setDrag] = useState<ActiveBarDrag | null>(null)
+  const [settleSeq, setSettleSeq] = useState(0)
 
   const rootRef = useRef<HTMLDivElement | null>(null)
   const barRef = useRef<HTMLDivElement | null>(null)
-  const trayRef = useRef<HTMLDivElement | null>(null)
-  const dragRef = useRef<ActivePointerDrag | null>(null)
+  const dragRef = useRef<ActiveBarDrag | null>(null)
+  const pendingFlipRef = useRef<Map<string, number> | null>(null)
   const justDraggedRef = useRef(false)
   const justDraggedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const layoutRef = useRef(settings.dockLayout)
   layoutRef.current = settings.dockLayout
   const itemsRef = useRef(items)
   itemsRef.current = items
-  const visibleItemsRef = useRef(visibleItems)
-  visibleItemsRef.current = visibleItems
 
   useEffect(() => () => {
     if (justDraggedTimerRef.current !== null) {
@@ -177,120 +187,102 @@ export function DockCustomizer({ compact = false }: { compact?: boolean }): Reac
     }
   }, [])
 
+  const captureSlotLefts = useCallback((): void => {
+    const barNode = barRef.current
+    if (!barNode) return
+    const map = new Map<string, number>()
+    for (const node of barNode.querySelectorAll<HTMLElement>('[data-dock-slot-id]')) {
+      const id = node.dataset.dockSlotId
+      if (id) map.set(id, node.getBoundingClientRect().left)
+    }
+    pendingFlipRef.current = map
+  }, [])
+
+  useLayoutEffect(() => {
+    const before = pendingFlipRef.current
+    pendingFlipRef.current = null
+    if (!before || before.size === 0) return
+    const barNode = barRef.current
+    if (!barNode) return
+    for (const node of barNode.querySelectorAll<HTMLElement>('[data-dock-slot-id]')) {
+      const id = node.dataset.dockSlotId
+      if (!id) continue
+      const prevLeft = before.get(id)
+      if (prevLeft === undefined) continue
+      const deltaX = prevLeft - node.getBoundingClientRect().left
+      if (Math.abs(deltaX) > 0.5 && canAnimateElement(node)) {
+        node.animate(
+          [
+            { transform: `translate3d(${deltaX}px, 0, 0)` },
+            { transform: 'translate3d(0, 0, 0)' },
+          ],
+          { duration: SLIDE_SETTLE_MS, easing: EASE_OUT },
+        )
+      }
+    }
+  }, [visibleOrderKey, settleSeq])
+
   const handleToggle = useCallback((id: string, visible: boolean): void => {
+    captureSlotLefts()
     session.updateSettings({
       dockLayout: setDockItemVisible(layoutRef.current, id, visible),
     })
-  }, [session])
+  }, [session, captureSlotLefts])
 
   const handleMoveVisible = useCallback((id: string, targetVisibleIndex: number): void => {
+    captureSlotLefts()
     session.updateSettings({
       dockLayout: moveVisibleDockItem(layoutRef.current, itemsRef.current, id, targetVisibleIndex),
     })
-  }, [session])
-
-  const handleRestoreAt = useCallback((id: string, targetVisibleIndex: number): void => {
-    session.updateSettings({
-      dockLayout: restoreDockItemAt(layoutRef.current, itemsRef.current, id, targetVisibleIndex),
-    })
-  }, [session])
+  }, [session, captureSlotLefts])
 
   const handleReset = useCallback((): void => {
+    captureSlotLefts()
     session.updateSettings({
       dockLayout: { order: [...DEFAULT_DOCK_LAYOUT.order], hidden: [...DEFAULT_DOCK_LAYOUT.hidden] },
     })
-  }, [session])
+  }, [session, captureSlotLefts])
 
-  // Global pointer tracking during an active drag gesture (supports horizontal reorder + cross-zone hide/restore).
+  // Global pointer tracking for strictly horizontal in-bar sliding reorder.
   const isTrackingDrag = drag !== null
   useEffect(() => {
     if (!isTrackingDrag) return
-
-    const computeDropTarget = (current: ActivePointerDrag, clientX: number, clientY: number): Pick<ActivePointerDrag, 'dropMode' | 'insertIndex' | 'caretX'> => {
-      const trayNode = trayRef.current
-      if (current.source === 'bar' && trayNode) {
-        const trayRect = trayNode.getBoundingClientRect()
-        if (
-          trayRect.width > 0
-          && clientX >= trayRect.left - 8
-          && clientX <= trayRect.right + 8
-          && clientY >= trayRect.top - 8
-          && clientY <= trayRect.bottom + 12
-        ) {
-          return { dropMode: 'hide', insertIndex: 0, caretX: null }
-        }
-      }
-
-      const barNode = barRef.current
-      if (barNode) {
-        const barRect = barNode.getBoundingClientRect()
-        if (
-          barRect.width > 0
-          && clientX >= barRect.left - 40
-          && clientX <= barRect.right + 40
-          && clientY >= barRect.top - 52
-          && clientY <= barRect.bottom + 42
-        ) {
-          const scrollLeft = barNode.scrollLeft
-          const slotNodes = [...barNode.querySelectorAll<HTMLElement>('[data-dock-slot-id]')]
-          const rects = slotNodes.map(node => node.getBoundingClientRect())
-          let insertIndex = rects.length
-          for (let i = 0; i < rects.length; i++) {
-            const rect = rects[i]!
-            if (clientX < rect.left + rect.width / 2) {
-              insertIndex = i
-              break
-            }
-          }
-          if (current.source === 'bar') {
-            const fromIdx = visibleItemsRef.current.findIndex(item => item.id === current.id)
-            if (fromIdx >= 0 && (insertIndex === fromIdx || insertIndex === fromIdx + 1)) {
-              return { dropMode: 'none', insertIndex, caretX: null }
-            }
-          }
-          const maxContentX = Math.max(barRect.width, barNode.scrollWidth)
-          let caretX: number
-          if (rects.length === 0) {
-            caretX = scrollLeft + Math.max(8, barRect.width / 2)
-          } else if (insertIndex === 0) {
-            caretX = Math.max(0, rects[0]!.left - barRect.left + scrollLeft - 3)
-          } else if (insertIndex >= rects.length) {
-            caretX = Math.min(maxContentX, rects[rects.length - 1]!.right - barRect.left + scrollLeft + 3)
-          } else {
-            const prevRight = rects[insertIndex - 1]!.right
-            const nextLeft = rects[insertIndex]!.left
-            caretX = (prevRight + nextLeft) / 2 - barRect.left + scrollLeft
-          }
-          return { dropMode: 'bar', insertIndex, caretX }
-        }
-      }
-
-      return { dropMode: 'none', insertIndex: 0, caretX: null }
-    }
 
     const restoreCursor = (): void => {
       document.body.style.cursor = ''
       document.body.style.userSelect = ''
     }
 
-    const updateDragAt = (clientX: number, clientY: number): void => {
+    const updateDragAt = (clientX: number): void => {
       const current = dragRef.current
-      if (!current) return
-      const dx = clientX - current.startX
-      const dy = clientY - current.startY
-      const active = current.active || Math.hypot(dx, dy) >= DRAG_THRESHOLD_PX
+      const barNode = barRef.current
+      if (!current || !barNode) return
+      const barRect = barNode.getBoundingClientRect()
+      const pointerContentX = clientX - barRect.left + barNode.scrollLeft
+      const rawOffsetX = pointerContentX - current.startContentX
+      const active = current.active || Math.abs(rawOffsetX) >= DRAG_THRESHOLD_PX
       if (!active) return
       if (!current.active) {
         document.body.style.cursor = 'grabbing'
         document.body.style.userSelect = 'none'
       }
-      const target = computeDropTarget(current, clientX, clientY)
-      const next: ActivePointerDrag = {
+      const offsetX = Math.max(current.minOffset, Math.min(current.maxOffset, rawOffsetX))
+      const draggedLeft = current.slots[current.fromIndex]!.left + offsetX
+      let toIndex = current.fromIndex
+      let bestDist = Infinity
+      for (let k = 0; k < current.targetLefts.length; k++) {
+        const dist = Math.abs(draggedLeft - current.targetLefts[k]!)
+        if (dist < bestDist) {
+          bestDist = dist
+          toIndex = k
+        }
+      }
+      const next: ActiveBarDrag = {
         ...current,
+        lastClientX: clientX,
         active: true,
-        clientX,
-        clientY,
-        ...target,
+        offsetX,
+        toIndex,
       }
       dragRef.current = next
       setDrag(next)
@@ -299,21 +291,25 @@ export function DockCustomizer({ compact = false }: { compact?: boolean }): Reac
     const onPointerMove = (event: PointerEvent): void => {
       const current = dragRef.current
       if (!current || event.pointerId !== current.pointerId) return
-      updateDragAt(event.clientX, event.clientY)
+      updateDragAt(event.clientX)
     }
 
     const onBarScroll = (): void => {
       const current = dragRef.current
       if (!current?.active) return
-      updateDragAt(current.clientX, current.clientY)
+      updateDragAt(current.lastClientX)
     }
 
     const finishDrag = (commit: boolean, suppressNextClick: boolean): void => {
       const current = dragRef.current
+      if (!current) return
+      if (current.active) {
+        captureSlotLefts()
+      }
       dragRef.current = null
       setDrag(null)
       restoreCursor()
-      if (!current || !current.active) return
+      if (!current.active) return
       if (suppressNextClick) {
         justDraggedRef.current = true
         if (justDraggedTimerRef.current !== null) clearTimeout(justDraggedTimerRef.current)
@@ -322,22 +318,14 @@ export function DockCustomizer({ compact = false }: { compact?: boolean }): Reac
           justDraggedRef.current = false
         }, 0)
       }
+      setSettleSeq(seq => seq + 1)
       if (!commit) return
-      if (current.dropMode === 'hide' && current.source === 'bar') {
-        handleToggle(current.id, false)
-        setSelectedId(current.id)
-      } else if (current.dropMode === 'bar') {
-        if (current.source === 'bar') {
-          const fromIdx = visibleItemsRef.current.findIndex(item => item.id === current.id)
-          if (fromIdx >= 0) {
-            const targetIdx = current.insertIndex > fromIdx ? current.insertIndex - 1 : current.insertIndex
-            handleMoveVisible(current.id, targetIdx)
-          }
-        } else {
-          handleRestoreAt(current.id, current.insertIndex)
-        }
-        setSelectedId(current.id)
+      if (current.toIndex !== current.fromIndex) {
+        session.updateSettings({
+          dockLayout: moveVisibleDockItem(layoutRef.current, itemsRef.current, current.id, current.toIndex),
+        })
       }
+      setSelectedId(current.id)
     }
 
     const onPointerUp = (event: PointerEvent): void => {
@@ -375,23 +363,58 @@ export function DockCustomizer({ compact = false }: { compact?: boolean }): Reac
       window.removeEventListener('blur', onBlur)
       window.removeEventListener('keydown', onKeyDown, true)
     }
-  }, [isTrackingDrag, handleMoveVisible, handleRestoreAt, handleToggle])
+  }, [isTrackingDrag, session, captureSlotLefts])
 
-  const beginPointerDrag = (event: React.PointerEvent, id: string, source: 'bar' | 'tray'): void => {
+  const beginBarDrag = (event: React.PointerEvent, id: string): void => {
     if (event.button !== 0) return
     if (dragRef.current !== null) return
-    const next: ActivePointerDrag = {
+    const barNode = barRef.current
+    if (!barNode) return
+    const barRect = barNode.getBoundingClientRect()
+    const scrollLeft = barNode.scrollLeft
+    const slotNodes = [...barNode.querySelectorAll<HTMLElement>('[data-dock-slot-id]')]
+    const slots: SlotMeasure[] = slotNodes
+      .map(node => {
+        const slotId = node.dataset.dockSlotId
+        if (!slotId) return null
+        const rect = node.getBoundingClientRect()
+        return { id: slotId, left: rect.left - barRect.left + scrollLeft, width: rect.width }
+      })
+      .filter((entry): entry is SlotMeasure => entry !== null)
+    const fromIndex = slots.findIndex(slot => slot.id === id)
+    if (fromIndex < 0 || slots.length <= 1) return
+
+    const gap = slots.length >= 2
+      ? Math.max(0, slots[1]!.left - (slots[0]!.left + slots[0]!.width))
+      : 6
+    const baseLeft = slots[0]!.left
+    const others = slots.filter((_, idx) => idx !== fromIndex)
+    const targetLefts: number[] = []
+    let cursor = baseLeft
+    for (let k = 0; k < slots.length; k++) {
+      targetLefts.push(cursor)
+      if (k < others.length) {
+        cursor += others[k]!.width + gap
+      }
+    }
+    const startLeft = slots[fromIndex]!.left
+    const minOffset = targetLefts[0]! - startLeft
+    const maxOffset = targetLefts[targetLefts.length - 1]! - startLeft
+
+    const next: ActiveBarDrag = {
       id,
       pointerId: event.pointerId,
-      source,
-      startX: event.clientX,
-      startY: event.clientY,
-      clientX: event.clientX,
-      clientY: event.clientY,
+      startContentX: event.clientX - barRect.left + scrollLeft,
+      lastClientX: event.clientX,
+      fromIndex,
+      slots,
+      gap,
+      minOffset,
+      maxOffset,
+      targetLefts,
       active: false,
-      dropMode: 'none',
-      insertIndex: 0,
-      caretX: null,
+      offsetX: 0,
+      toIndex: fromIndex,
     }
     dragRef.current = next
     setDrag(next)
@@ -404,17 +427,13 @@ export function DockCustomizer({ compact = false }: { compact?: boolean }): Reac
     ? visibleItems.findIndex(item => item.id === inspectedItem.id)
     : -1
 
-  const ghostPortalHost = drag?.active && draggedItem && typeof document !== 'undefined'
-    ? (rootRef.current?.closest('dialog[open]') ?? rootRef.current?.closest('.studio') ?? document.body)
-    : null
-
   return (
     <div ref={rootRef} className={`dock-customizer${compact ? ' is-compact' : ''}`}>
       <div className="dock-customizer-head">
         <p className="muted">
           {compact
-            ? '左右拖动下方按钮实时调整顺序；拖到下方隐藏区或点右上角 × 隐藏，点击已隐藏项恢复。'
-            : '左右拖动下方右侧控制栏按钮调整顺序；向下拖入隐藏区或点击图标右上角 × 隐藏，在播放器底栏右键也可随时调出。'}
+            ? '左右拖动下方按钮实时调整顺序；点右上角 × 隐藏，点已隐藏项恢复。'
+            : '左右拖动下方右侧控制栏按钮实时调整顺序；点击图标右上角 × 或下方按钮可隐藏，在播放器底栏右键也可随时调出。'}
         </p>
         <button
           type="button"
@@ -428,27 +447,43 @@ export function DockCustomizer({ compact = false }: { compact?: boolean }): Reac
 
       {/* Horizontal sortable right-dock buttons bar (no simulated left controls) */}
       <div
-        className={`dock-stage-preview${drag?.active && drag.dropMode === 'bar' ? ' is-drop-target' : ''}`}
+        className="dock-stage-preview"
         aria-label="播放器底栏实时预览"
       >
         <div
           ref={barRef}
-          className="dock-stage-bar"
+          className={`dock-stage-bar${drag?.active ? ' is-reordering' : ''}`}
           role="list"
           aria-label="底栏当前显示按钮"
         >
           {visibleItems.length === 0 ? (
-            <span className="dock-stage-empty muted">底栏右侧已隐藏全部按钮，可从下方拖入或点击恢复</span>
+            <span className="dock-stage-empty muted">底栏右侧已隐藏全部按钮，可点击下方按钮恢复</span>
           ) : (
             visibleItems.map((item, visibleIndex) => {
               const isDraggingThis = Boolean(drag?.active && drag.id === item.id)
               const isSelected = selectedId === item.id
+              let slotTransform: string | undefined
+              if (drag?.active) {
+                if (isDraggingThis) {
+                  slotTransform = `translate3d(${drag.offsetX}px, 0, 0)`
+                } else {
+                  const step = drag.slots[drag.fromIndex]!.width + drag.gap
+                  let shiftX = 0
+                  if (drag.fromIndex < drag.toIndex && visibleIndex > drag.fromIndex && visibleIndex <= drag.toIndex) {
+                    shiftX = -step
+                  } else if (drag.toIndex < drag.fromIndex && visibleIndex >= drag.toIndex && visibleIndex < drag.fromIndex) {
+                    shiftX = step
+                  }
+                  slotTransform = `translate3d(${shiftX}px, 0, 0)`
+                }
+              }
               return (
                 <div
                   key={item.id}
                   role="listitem"
                   data-dock-slot-id={item.id}
                   className={`dock-stage-slot${isDraggingThis ? ' is-dragging' : ''}${isSelected ? ' is-selected' : ''}${item.kind === 'plugin' ? ' is-plugin' : ''}`}
+                  style={slotTransform ? { transform: slotTransform } : undefined}
                   onMouseEnter={() => { if (!drag?.active) setHoveredId(item.id) }}
                   onMouseLeave={() => { if (!drag?.active) setHoveredId(prev => (prev === item.id ? null : prev)) }}
                 >
@@ -457,8 +492,8 @@ export function DockCustomizer({ compact = false }: { compact?: boolean }): Reac
                     className="dock-stage-btn"
                     aria-label={item.label}
                     aria-pressed={isSelected}
-                    title={`${item.label}${item.kind === 'plugin' ? `（插件 · ${item.pluginName ?? item.pluginId}）` : ''} — 拖动排序`}
-                    onPointerDown={(event) => beginPointerDrag(event, item.id, 'bar')}
+                    title={drag?.active ? undefined : `${item.label}${item.kind === 'plugin' ? `（插件 · ${item.pluginName ?? item.pluginId}）` : ''} — 左右拖动排序`}
+                    onPointerDown={(event) => beginBarDrag(event, item.id)}
                     onClick={() => {
                       if (justDraggedRef.current) return
                       setSelectedId(item.id)
@@ -499,13 +534,6 @@ export function DockCustomizer({ compact = false }: { compact?: boolean }): Reac
                 </div>
               )
             })
-          )}
-          {drag?.active && drag.dropMode === 'bar' && drag.caretX !== null && (
-            <span
-              className="dock-drop-caret"
-              aria-hidden="true"
-              style={{ transform: `translate3d(${drag.caretX}px, 0, 0)` }}
-            />
           )}
         </div>
       </div>
@@ -571,76 +599,49 @@ export function DockCustomizer({ compact = false }: { compact?: boolean }): Reac
         </div>
       )}
 
-      {/* Hidden buttons tray + drop-to-hide zone */}
+      {/* Hidden buttons tray */}
       <div
-        ref={trayRef}
-        className={`dock-hidden-tray${drag?.active && drag.source === 'bar' ? ' is-hide-armed' : ''}${drag?.active && drag.dropMode === 'hide' ? ' is-drop-hide' : ''}`}
+        className="dock-hidden-tray"
         aria-label="已隐藏的底栏按钮"
       >
         <div className="dock-hidden-head">
           <span className="muted">
-            {drag?.active && drag.dropMode === 'hide' && draggedItem
-              ? `松开鼠标以隐藏「${draggedItem.label}」`
-              : drag?.active && drag.source === 'bar'
-                ? '拖到此处松开即可隐藏该按钮'
-                : hiddenItems.length > 0
-                  ? `已隐藏按钮 (${hiddenItems.length}) — 点击恢复，或向上拖入上方底栏指定位置`
-                  : '可将上方不需要的按钮向下拖至此处隐藏，或点击图标右上角 ×'}
+            {hiddenItems.length > 0
+              ? `已隐藏按钮 (${hiddenItems.length}) — 点击即可恢复显示`
+              : '点击上方图标右上角 × 或下方「隐藏」按钮可将不常用按钮收到此处'}
           </span>
         </div>
         {hiddenItems.length > 0 && (
           <div className="dock-hidden-list" role="list" aria-label="可恢复按钮列表">
-            {hiddenItems.map((item) => {
-              const isDraggingThis = Boolean(drag?.active && drag.id === item.id)
-              return (
-                <button
-                  key={item.id}
-                  type="button"
-                  role="listitem"
-                  data-dock-hidden-id={item.id}
-                  className={`dock-hidden-chip${isDraggingThis ? ' is-dragging' : ''}`}
-                  aria-label={`恢复显示 ${item.label}`}
-                  title={`点击恢复「${item.label}」，或拖入上方底栏指定位置`}
-                  onPointerDown={(event) => beginPointerDrag(event, item.id, 'tray')}
-                  onMouseEnter={() => { if (!drag?.active) setHoveredId(item.id) }}
-                  onMouseLeave={() => { if (!drag?.active) setHoveredId(prev => (prev === item.id ? null : prev)) }}
-                  onClick={() => {
-                    if (justDraggedRef.current) return
-                    handleToggle(item.id, true)
-                    setSelectedId(item.id)
-                  }}
-                >
-                  <span className="dock-hidden-plus" aria-hidden="true">+</span>
-                  <span className="dock-hidden-glyph" aria-hidden="true">
-                    <DockItemGlyph item={item} pluginIconMeta={iconRenderers.get(item.id)} mini />
-                  </span>
-                  <span>{item.label}</span>
-                  {item.kind === 'plugin' && (
-                    <span className="dock-hidden-plugin-tag">{item.pluginName ?? item.pluginId}</span>
-                  )}
-                </button>
-              )
-            })}
+            {hiddenItems.map((item) => (
+              <button
+                key={item.id}
+                type="button"
+                role="listitem"
+                data-dock-hidden-id={item.id}
+                className="dock-hidden-chip"
+                aria-label={`恢复显示 ${item.label}`}
+                title={`点击恢复「${item.label}」`}
+                onMouseEnter={() => { if (!drag?.active) setHoveredId(item.id) }}
+                onMouseLeave={() => { if (!drag?.active) setHoveredId(prev => (prev === item.id ? null : prev)) }}
+                onClick={() => {
+                  handleToggle(item.id, true)
+                  setSelectedId(item.id)
+                }}
+              >
+                <span className="dock-hidden-plus" aria-hidden="true">+</span>
+                <span className="dock-hidden-glyph" aria-hidden="true">
+                  <DockItemGlyph item={item} pluginIconMeta={iconRenderers.get(item.id)} mini />
+                </span>
+                <span>{item.label}</span>
+                {item.kind === 'plugin' && (
+                  <span className="dock-hidden-plugin-tag">{item.pluginName ?? item.pluginId}</span>
+                )}
+              </button>
+            ))}
           </div>
         )}
       </div>
-
-      {/* Floating pointer-tracking drag ghost portaled outside backdrop-filter/overflow ancestors */}
-      {drag?.active && draggedItem && ghostPortalHost && createPortal(
-        <div
-          className={`dock-drag-ghost${drag.dropMode === 'hide' ? ' is-hiding' : ''}`}
-          aria-hidden="true"
-          style={{ left: `${drag.clientX}px`, top: `${drag.clientY}px` }}
-        >
-          <span className="dock-drag-ghost-icon">
-            <DockItemGlyph item={draggedItem} pluginIconMeta={iconRenderers.get(draggedItem.id)} />
-          </span>
-          <span className="dock-drag-ghost-label">
-            {drag.dropMode === 'hide' ? `隐藏 ${draggedItem.label}` : draggedItem.label}
-          </span>
-        </div>,
-        ghostPortalHost,
-      )}
     </div>
   )
 }
