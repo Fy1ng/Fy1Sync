@@ -140,8 +140,8 @@
   width: 15px;
   height: 15px;
   border-radius: 50%;
-  background: rgb(223 196 135 / 20%);
-  color: #dfc487;
+  background: rgb(255 255 255 / 10%);
+  color: var(--drift);
   font-size: 10px;
   font-weight: 700;
 }
@@ -153,11 +153,11 @@
   justify-content: space-between;
   gap: 8px 12px;
   padding: 9px 12px;
-  border: 1px solid rgb(223 196 135 / 28%);
-  border-radius: 10px;
-  background: rgb(223 196 135 / 8%);
+  border: 1px solid var(--line-2);
+  border-radius: 8px;
+  background: rgb(255 255 255 / 4.5%);
   font-size: 12px;
-  color: #dfc487;
+  color: var(--drift);
 }
 
 .studio .search-warnings-text {

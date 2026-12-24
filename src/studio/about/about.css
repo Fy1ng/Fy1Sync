@@ -284,9 +284,9 @@
 .studio .about-update-fallback {
   margin: 0;
   padding: 8px 10px;
-  border: 1px solid rgb(240 176 63 / 32%);
+  border: 1px solid var(--line-2);
   border-radius: var(--r-sm);
-  background: rgb(245 196 105 / 8%);
+  background: rgb(255 255 255 / 4.5%);
   color: var(--drift);
   font-size: 12px;
   line-height: 1.5;

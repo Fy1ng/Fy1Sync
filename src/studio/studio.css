@@ -3048,8 +3048,8 @@ button {
 }
 
 .studio .peer-sync-tag.is-host {
-  background: rgb(245 190 96 / 20%);
-  color: #f6c978;
+  background: rgb(255 255 255 / 10%);
+  color: var(--drift);
 }
 
 .studio .peer-sync-wait-box {
@@ -3059,8 +3059,8 @@ button {
   gap: 8px;
   padding: 8px 10px;
   font-size: 12px;
-  background: rgb(245 190 96 / 12%);
-  border: 1px solid rgb(245 190 96 / 32%);
+  background: rgb(255 255 255 / 4.5%);
+  border: 1px solid var(--line-2);
   border-radius: 8px;
 }
 
@@ -5050,7 +5050,7 @@ html[data-titlebar='custom']:not(:has(:fullscreen)) .notice-center {
   gap: 4px 10px;
   padding: 8px 14px;
   border-top: 1px solid var(--line);
-  background: rgb(240 176 63 / 8%);
+  background: rgb(255 255 255 / 4%);
   font-size: 11px;
   color: var(--drift);
 }
@@ -5920,16 +5920,17 @@ html[data-titlebar='custom']:not(:has(:fullscreen)) .notice-center {
 }
 
 .studio .cast-actions .menu-item.is-danger {
-  background: rgb(255 77 77 / 14%);
-  border: 1px solid rgb(255 77 77 / 36%);
+  background: rgb(255 255 255 / 6%);
+  border: 1px solid var(--line-2);
   border-radius: 7px;
-  color: #ff9b93;
+  color: #ff8a80;
   font-weight: 500;
   text-align: center;
 }
 
 .studio .cast-actions .menu-item.is-danger:hover:not(:disabled) {
-  background: rgb(255 77 77 / 24%);
+  background: rgb(255 255 255 / 12%);
+  color: #ffa49c;
 }
 
 .studio .cast-section {
@@ -6073,9 +6074,9 @@ html[data-titlebar='custom']:not(:has(:fullscreen)) .notice-center {
   margin: 0;
   padding: 8px;
   border-radius: 6px;
-  background: rgb(245 158 11 / 12%);
-  border: 1px solid rgb(245 158 11 / 30%);
-  color: #fde68a;
+  background: rgb(255 255 255 / 4.5%);
+  border: 1px solid var(--line-2);
+  color: var(--drift);
   font-size: 12px;
   line-height: 1.45;
 }
@@ -7051,8 +7052,8 @@ html[data-titlebar='custom']:not(:has(:fullscreen)) .notice-center {
   flex-direction: column;
   gap: 8px;
   padding: 10px 12px;
-  background: color-mix(in srgb, var(--drift) 7%, transparent);
-  border: 1px solid color-mix(in srgb, var(--drift) 36%, transparent);
+  background: rgb(255 255 255 / 4.5%);
+  border: 1px solid var(--line-2);
   border-radius: var(--r-sm);
 }
 

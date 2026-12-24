@@ -424,8 +424,8 @@
   gap: 8px;
   padding: 10px;
   border-radius: 8px;
-  background: rgb(240 176 63 / 12%);
-  border: 1px solid rgb(240 176 63 / 36%);
+  background: rgb(255 255 255 / 4.5%);
+  border: 1px solid var(--line-2);
   color: var(--drift);
   font-size: 12px;
 }

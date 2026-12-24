@@ -201,18 +201,18 @@
 }
 
 .studio .native-gift-panel .ngp-banner.is-accent {
-  background: rgb(240 176 63 / 8%);
+  background: rgb(255 255 255 / 4%);
   color: var(--drift);
 }
 
 .studio .native-gift-panel .ngp-banner.is-warn {
-  background: rgb(240 176 63 / 10%);
+  background: rgb(255 255 255 / 4%);
   color: var(--drift);
 }
 
 .studio .native-gift-panel .ngp-banner.is-error {
-  background: rgb(255 77 77 / 12%);
-  color: #ff9a9a;
+  background: rgb(255 255 255 / 4%);
+  color: #ff8a80;
 }
 
 .studio .native-gift-panel .ngp-banner-text {
@@ -225,8 +225,8 @@
   height: 22px;
   padding: 0 8px;
   border-radius: 5px;
-  border: 1px solid rgb(240 176 63 / 36%);
-  background: rgb(240 176 63 / 16%);
+  border: 1px solid var(--line-2);
+  background: rgb(255 255 255 / 7%);
   color: var(--drift);
   font-size: 11px;
   font-weight: 600;
@@ -234,7 +234,7 @@
 }
 
 .studio .native-gift-panel .ngp-banner-btn:hover:not(:disabled) {
-  background: rgb(240 176 63 / 26%);
+  background: rgb(255 255 255 / 13%);
 }
 
 .studio .native-gift-panel .ngp-banner-dismiss {
@@ -345,9 +345,9 @@
 }
 
 .studio .native-gift-panel .ngp-card[data-paid='true'][data-selected='true'] {
-  background: rgb(240 176 63 / 11%);
-  border-color: rgb(240 176 63 / 64%);
-  box-shadow: 0 0 0 1px rgb(240 176 63 / 20%) inset;
+  background: rgb(255 255 255 / 8%);
+  border-color: var(--drift);
+  box-shadow: inset 0 0 0 1px rgb(255 255 255 / 8%);
 }
 
 .studio .native-gift-panel .ngp-card.is-disabled {
@@ -372,7 +372,7 @@
 }
 
 .studio .native-gift-panel .ngp-card-expiry.is-soon {
-  background: rgb(240 176 63 / 22%);
+  background: rgb(255 255 255 / 8%);
   color: var(--drift);
   font-weight: 600;
 }
@@ -587,7 +587,7 @@
 }
 
 .studio .native-gift-panel .ngp-sel-badge.is-paid {
-  background: rgb(240 176 63 / 18%);
+  background: rgb(255 255 255 / 8%);
   color: var(--drift);
 }
 

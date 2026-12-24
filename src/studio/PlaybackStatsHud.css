@@ -78,7 +78,7 @@
 .studio .stats-hud-decoder[data-mode='safe-mode'],
 .studio .stats-hud-decoder[data-mode='cli-disabled'] {
   color: var(--drift);
-  background: rgb(240 176 63 / 11%);
+  background: rgb(255 255 255 / 8%);
 }
 
 .studio .stats-hud-actions {
@@ -233,7 +233,7 @@
 
 .studio .stats-hud-badge[data-tone='warn'] {
   color: var(--drift);
-  background: rgb(240 176 63 / 12%);
+  background: rgb(255 255 255 / 8%);
 }
 
 .studio .stats-hud-tone[data-tone='ok'] {

@@ -82,7 +82,7 @@
 .studio .following-account-label { font-size: 12px; color: #d7d7dc; }
 .studio .following-account-label.is-muted { color: #96969d; }
 .studio .following-banner { padding: 9px 12px; border-radius: 8px; border: 1px solid #ffffff1a; background: #ffffff08; font-size: 12px; line-height: 1.5; color: #cfcfd6; }
-.studio .following-banner.is-warn { border-color: rgb(223 196 135 / 35%); background: rgb(223 196 135 / 10%); color: #ebd7a5; }
+.studio .following-banner.is-warn { border-color: var(--line-2); background: rgb(255 255 255 / 5%); color: var(--drift); }
 .studio .following-banner.is-success { border-color: var(--line-2); background: rgb(255 255 255 / 6%); color: var(--chalk); }
 .studio .following-filters { display: flex; flex-direction: column; gap: 10px; }
 .studio .following-filters > input[type="search"] { width: 100%; }
@@ -112,7 +112,7 @@
 .studio .following-status { font-size: 11px; padding: 1px 6px; border-radius: 5px; background: #ffffff10; color: #a8a8b0; white-space: nowrap; }
 .studio .following-status.is-live { display: inline-flex; align-items: center; gap: 5px; padding: 0 2px; background: transparent; color: var(--chalk); font-weight: 500; }
 .studio .following-status.is-live::before { content: ''; width: 6px; height: 6px; border-radius: 50%; background: var(--lock); flex: none; }
-.studio .following-status.is-replay { background: rgb(223 196 135 / 14%); color: #dfc487; }
+.studio .following-status.is-replay { background: rgb(255 255 255 / 7%); color: var(--drift); }
 .studio .following-row-area { font-size: 11px; color: #8c8c94; }
 .studio .following-row-sub { font-size: 12px; color: #b6b6be; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .studio .following-row-badges { display: flex; align-items: center; gap: 6px; }
