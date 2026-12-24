@@ -154,6 +154,30 @@ describe('bounded official routes and credential isolation', () => {
     return expect(h.gateway.readBalance('default', '100', signal())).rejects.toThrow()
   })
 
+  it('bounds optional cross-process backward clock skew tolerance strictly and clamps it to 1000ms', async () => {
+    let checkedAt = NOW - 500
+    const gateway500 = new DouyuGiftPurchaseGateway(
+      { proxy: resolveConfig({}).proxy, cookieHeader: async () => COOKIE, resolve: async () => ['93.184.216.34'] },
+      async () => ({ uid: '42', checkedAt, balances: { YUCHI: 100000, YUWAN: 0 } }),
+      () => NOW,
+      { maxBackwardClockSkewMs: 500 },
+    )
+    expect((await gateway500.readBalance('default', '100', signal())).checkedAt).toBe(NOW - 500)
+    checkedAt = NOW - 501
+    await expect(gateway500.readBalance('default', '100', signal())).rejects.toMatchObject({ code: 'invalid-data' })
+
+    let clampedCheckedAt = NOW - 1_000
+    const gatewayClamped = new DouyuGiftPurchaseGateway(
+      { proxy: resolveConfig({}).proxy, cookieHeader: async () => COOKIE, resolve: async () => ['93.184.216.34'] },
+      async () => ({ uid: '42', checkedAt: clampedCheckedAt, balances: { YUCHI: 100000, YUWAN: 0 } }),
+      () => NOW,
+      { maxBackwardClockSkewMs: 9_999 },
+    )
+    expect((await gatewayClamped.readBalance('default', '100', signal())).checkedAt).toBe(NOW - 1_000)
+    clampedCheckedAt = NOW - 1_001
+    await expect(gatewayClamped.readBalance('default', '100', signal())).rejects.toMatchObject({ code: 'invalid-data' })
+  })
+
   it('rechecks authentication after the balance provider and sanitizes private failures', async () => {
     let calls = 0
     const h = setup({ cookieHeader: async () => ++calls > 1 ? COOKIE.replace('SYNTHETIC_PRIVATE_AUTH', 'changed') : COOKIE })

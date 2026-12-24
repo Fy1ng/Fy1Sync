@@ -925,7 +925,7 @@ describe('fy1.platform-douyu + fy1.douyu-ex-pilot Real-Worker Pure-Core Dual-Plu
         accountId: 'default',
         room: '6979222',
       })
-      expect(platformBalance.ok).toBe(true)
+      expect(platformBalance).toMatchObject({ ok: true })
       if (platformBalance.ok) {
         expect((platformBalance.value as { balances: { YUCHI: number; YUWAN: number } }).balances).toEqual({
           YUCHI: 1850,

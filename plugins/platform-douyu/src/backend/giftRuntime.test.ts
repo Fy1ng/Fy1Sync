@@ -517,4 +517,34 @@ describe('fy1.platform-douyu giftRuntime', () => {
     expect(h.handlers.size).toBe(0)
     expect(h.hostListenerCount()).toBe(0)
   })
+
+  it('tolerates minor cross-process backward clock skew on getGiftBalance while still rejecting stale balance proofs', async () => {
+    const h = createGiftTestHarness()
+    let skewMs = -25
+    h.inspectBalanceSpy.mockImplementation(async () => ({
+      uid: '10086',
+      checkedAt: Date.now() + skewMs,
+      balances: { YUCHI: 1850, YUWAN: 3420 },
+    }))
+    const runtime = await createDouyuGiftRuntime(h.ctx, { roomResolver: { resolve: h.resolveRoomSpy } })
+    try {
+      const getGiftBalance = h.handlers.get('getGiftBalance')!
+
+      // Minor cross-process Windows clock skew (-25ms) between Main and UtilityProcess MUST succeed.
+      const fresh = await getGiftBalance({ accountId: 'acc-1', room: '6979222', refresh: true }) as {
+        uid: string
+        balances: { YUCHI: number; YUWAN: number }
+      }
+      expect(fresh.uid).toBe('10086')
+      expect(fresh.balances).toEqual({ YUCHI: 1850, YUWAN: 3420 })
+
+      // Genuinely stale balance proof (-2000ms) MUST still be rejected.
+      skewMs = -2_000
+      await expect(
+        getGiftBalance({ accountId: 'acc-1', room: '6979222', refresh: true }),
+      ).rejects.toMatchObject({ code: 'invalid-data' })
+    } finally {
+      runtime.dispose()
+    }
+  })
 })

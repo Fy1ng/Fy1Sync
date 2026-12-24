@@ -333,6 +333,8 @@ export async function activate(ctx: PluginBackendContext): Promise<void> {
       request: pluginFetch,
     },
     (id, room) => ctx.douyu.inspectBalance(id, room) as Promise<DouyuGiftBalanceRead>,
+    Date.now,
+    { maxBackwardClockSkewMs: 500 },
   )
 
   inventoryService = new DouyuInventoryService({

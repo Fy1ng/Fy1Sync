@@ -146,10 +146,32 @@ export interface DouyuGiftPurchaseVerified {
   balance?: DouyuGiftBalanceRead
 }
 
+export interface DouyuGiftPurchaseGatewayOptions {
+  /**
+   * Maximum tolerated backward wall-clock skew (ms, clamped to 0..1000) when
+   * the balance provider runs in another OS process across IPC. Defaults to 0.
+   */
+  readonly maxBackwardClockSkewMs?: number
+}
+
 const VERIFIED_MAX_AGE_MS = 5_000
+const MAX_BACKWARD_CLOCK_SKEW_LIMIT_MS = 1_000
 
 export class DouyuGiftPurchaseGateway extends DouyuBackpackGateway {
-  constructor(deps: DouyuActionDependencies, private readonly balances: DouyuGiftBalanceProvider, private readonly now: () => number = Date.now) { super(deps) }
+  private readonly maxBackwardClockSkewMs: number
+
+  constructor(
+    deps: DouyuActionDependencies,
+    private readonly balances: DouyuGiftBalanceProvider,
+    private readonly now: () => number = Date.now,
+    options?: DouyuGiftPurchaseGatewayOptions,
+  ) {
+    super(deps)
+    const rawSkew = options?.maxBackwardClockSkewMs ?? 0
+    this.maxBackwardClockSkewMs = Number.isFinite(rawSkew)
+      ? Math.max(0, Math.min(Math.trunc(rawSkew), MAX_BACKWARD_CLOCK_SKEW_LIMIT_MS))
+      : 0
+  }
 
   async readCatalog(room: string, signal: AbortSignal): Promise<DouyuGiftCatalog> {
     if (!validDouyuRoom(room) || !hostAllowed(CATALOG_HOST, this.deps.proxy.hosts)) return invalid()
@@ -182,7 +204,8 @@ export class DouyuGiftPurchaseGateway extends DouyuBackpackGateway {
       const result = inventoryFields(await abortable(this.balances(accountId, room, active), active))
       const values = inventoryFields(result.balances)
       const checkedAt = inventoryInteger(result.checkedAt)
-      if (result.uid !== credentials.uid || checkedAt === null || checkedAt < requestedAt || checkedAt > this.now() + 1000) return invalid()
+      const minAllowedCheckedAt = requestedAt - this.maxBackwardClockSkewMs
+      if (result.uid !== credentials.uid || checkedAt === null || checkedAt < minAllowedCheckedAt || checkedAt > this.now() + 1000) return invalid()
       if (Object.keys(values).some(key => key !== 'YUCHI' && key !== 'YUWAN')
         || [values.YUCHI, values.YUWAN].some(value => value !== null && inventoryInteger(value) === null)) return invalid()
       await this.confirm(target, credentials, active)

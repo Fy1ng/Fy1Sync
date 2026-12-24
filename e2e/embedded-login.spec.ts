@@ -114,8 +114,13 @@ async function assertNativeCard(application: ElectronApplication, page: Page, pl
     return state.ok && state.value?.platform === platform && ['ready', 'verifying'].includes(state.value.phase)
   }).toBe(true)
   await expect.poll(async () => {
-    const state = await nativeSnapshot(application)
-    return state.views.length === 2 && state.views.some(view => view.local && view.visible && view.bounds.width > 0)
+    const [state, host] = await Promise.all([
+      nativeSnapshot(application),
+      card.getByTestId('embedded-login-host').boundingBox(),
+    ])
+    const localView = state.views.find(view => view.local && view.visible && view.bounds.width > 0)
+    if (state.views.length !== 2 || !localView || !host) return false
+    return (['x', 'y', 'width', 'height'] as const).every(field => Math.abs(localView.bounds[field] - host[field]) <= 2)
   }).toBe(true)
   const snapshot = await nativeSnapshot(application)
   expect(snapshot.windowCount).toBe(1)
