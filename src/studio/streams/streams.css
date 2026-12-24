@@ -68,9 +68,9 @@
 }
 
 .studio .streams-stage .is-swap-target {
-  outline: 2px solid var(--lock, #52c987);
+  outline: 2px solid var(--chalk, #f3f0ea);
   outline-offset: -2px;
-  box-shadow: inset 0 0 0 9999px rgb(82 201 135 / 12%);
+  box-shadow: inset 0 0 0 9999px rgb(243 240 234 / 10%);
 }
 
 /* ---------- primary pane slot controls (shown on hover/focus in split mode) ---------- */
@@ -332,9 +332,10 @@
   align-items: center;
   gap: 6px;
   padding: 2px 8px;
-  border-radius: 999px;
-  background: rgb(82 201 135 / 14%);
-  color: var(--lock, #52c987);
+  border-radius: 5px;
+  border: 1px solid rgb(255 255 255 / 13%);
+  background: rgb(255 255 255 / 8%);
+  color: var(--chalk);
   font-size: 11px;
 }
 

@@ -42,17 +42,19 @@
 }
 
 .plugin-host-badge {
-  font-size: 12px;
-  padding: 3px 8px;
-  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 5px;
   border: 1px solid var(--line);
   background: var(--panel-2);
   color: var(--ash);
 }
 
 .plugin-host-badge.is-faulted {
-  color: var(--tally);
-  border-color: color-mix(in srgb, var(--tally) 45%, transparent);
+  color: #ff8a80;
+  border-color: rgb(255 77 77 / 34%);
+  background: rgb(255 77 77 / 13%);
 }
 
 .plugin-drop-hint {
@@ -134,39 +136,45 @@
   display: inline-flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 4px;
+  gap: 6px 8px;
 }
 
 .plugin-platform-badge {
   font-size: 11px;
-  font-weight: 500;
+  font-weight: 600;
   padding: 2px 7px;
-  border-radius: 999px;
-  border: 1px solid color-mix(in srgb, var(--lock) 42%, transparent);
-  background: color-mix(in srgb, var(--lock) 10%, var(--panel));
+  border-radius: 5px;
+  border: 1px solid rgb(255 255 255 / 13%);
+  background: rgb(255 255 255 / 9%);
   color: var(--chalk);
 }
 
 .plugin-platform-badge.is-failed {
-  border-color: color-mix(in srgb, var(--tally) 50%, transparent);
-  background: color-mix(in srgb, var(--tally) 12%, var(--panel));
-  color: var(--tally);
+  border-color: rgb(255 77 77 / 36%);
+  background: rgb(255 77 77 / 13%);
+  color: #ff8a80;
 }
 
 .plugin-platform-caps {
   display: inline-flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 4px;
+  gap: 2px 0;
+  font-size: 11.5px;
+  color: var(--ash);
 }
 
 .plugin-capability-chip {
-  font-size: 10.5px;
-  padding: 1px 6px;
-  border-radius: 999px;
-  border: 1px solid var(--line);
-  background: var(--panel);
+  display: inline-flex;
+  align-items: center;
+  font-size: 11.5px;
   color: var(--ash);
+}
+
+.plugin-capability-chip + .plugin-capability-chip::before {
+  content: '·';
+  margin: 0 6px;
+  color: var(--ash-2);
 }
 
 .plugin-card-head {
@@ -180,27 +188,27 @@
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 8px;
+  gap: 7px;
 }
 
 .plugin-source-tag {
   font-size: 11px;
-  padding: 2px 6px;
-  border-radius: 999px;
-  background: var(--panel);
-  border: 1px solid var(--line);
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: rgb(255 255 255 / 5%);
   color: var(--ash);
 }
 
 .plugin-source-tag.is-bundled {
-  color: var(--lock);
-  border-color: color-mix(in srgb, var(--lock) 45%, transparent);
-  background: color-mix(in srgb, var(--lock) 10%, var(--panel));
+  color: var(--chalk);
+  font-weight: 500;
+  border: 1px solid rgb(243 240 234 / 18%);
+  background: rgb(243 240 234 / 11%);
 }
 
 .plugin-source-tag.is-hotfix {
   color: var(--drift);
-  border-color: color-mix(in srgb, var(--drift) 48%, transparent);
+  border: 1px solid color-mix(in srgb, var(--drift) 42%, transparent);
   background: color-mix(in srgb, var(--drift) 10%, var(--panel));
 }
 
@@ -267,6 +275,16 @@
   flex-wrap: wrap;
   gap: 8px;
   margin-top: 4px;
+}
+
+.studio .plugin-card-actions > .btn-quiet.is-danger {
+  color: color-mix(in srgb, var(--chalk) 78%, var(--ash));
+}
+
+.studio .plugin-card-actions > .btn-quiet.is-danger:hover:not(:disabled),
+.studio .plugin-card-actions > .btn-quiet.is-danger:focus-visible {
+  color: #ff8a80;
+  background: rgb(255 77 77 / 13%);
 }
 
 .plugin-uninstall-confirm {
@@ -373,12 +391,14 @@
 }
 
 .plugin-ext-link {
-  color: var(--lock);
-  text-decoration: none;
+  color: var(--chalk);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  text-decoration-color: rgb(243 240 234 / 35%);
 }
 
 .plugin-ext-link:hover {
-  text-decoration: underline;
+  text-decoration-color: var(--chalk);
 }
 
 .plugin-workspace-page {
@@ -436,8 +456,8 @@
 }
 
 .dock-stage-preview.is-drop-target {
-  border-color: color-mix(in srgb, var(--lock) 65%, transparent);
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--lock) 30%, transparent);
+  border-color: rgb(243 240 234 / 45%);
+  box-shadow: inset 0 0 0 1px rgb(243 240 234 / 20%);
 }
 
 .dock-stage-bar {
@@ -504,11 +524,11 @@
 }
 
 .studio .dock-stage-slot.is-plugin .dock-stage-btn {
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--lock) 28%, transparent);
+  box-shadow: inset 0 0 0 1px rgb(255 255 255 / 16%);
 }
 
 .studio .dock-stage-slot.is-plugin.is-selected .dock-stage-btn {
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--lock) 65%, transparent);
+  box-shadow: inset 0 0 0 1px rgb(243 240 234 / 52%);
 }
 
 .studio .dock-stage-remove {
@@ -560,8 +580,8 @@
   width: 2.5px;
   margin-left: -1.25px;
   border-radius: 999px;
-  background: var(--lock);
-  box-shadow: 0 0 10px color-mix(in srgb, var(--lock) 85%, transparent);
+  background: var(--chalk);
+  box-shadow: 0 0 8px rgb(243 240 234 / 42%);
   pointer-events: none;
   z-index: 5;
 }
@@ -574,7 +594,7 @@
   width: 7px;
   height: 7px;
   border-radius: 50%;
-  background: var(--lock);
+  background: var(--chalk);
 }
 
 .dock-drop-caret::before {
@@ -748,8 +768,8 @@
 }
 
 .studio .dock-hidden-chip:hover {
-  border-color: color-mix(in srgb, var(--lock) 55%, transparent);
-  background: color-mix(in srgb, var(--lock) 10%, var(--panel-2));
+  border-color: rgb(243 240 234 / 40%);
+  background: rgb(255 255 255 / 9%);
 }
 
 .studio .dock-hidden-chip.is-dragging {
@@ -758,7 +778,7 @@
 }
 
 .dock-hidden-plus {
-  color: var(--lock);
+  color: var(--chalk);
   font-weight: 700;
 }
 
@@ -788,7 +808,7 @@
   gap: 7px;
   padding: 6px 11px;
   border-radius: var(--r-sm);
-  border: 1px solid color-mix(in srgb, var(--lock) 65%, transparent);
+  border: 1px solid rgb(243 240 234 / 42%);
   background: var(--smoke-deep);
   backdrop-filter: blur(18px);
   color: var(--chalk);
@@ -940,8 +960,10 @@
 }
 
 .plugin-source-tag.is-update {
-  color: var(--lock);
-  border-color: color-mix(in srgb, var(--lock) 45%, transparent);
+  color: var(--chalk);
+  font-weight: 500;
+  border: 1px solid rgb(243 240 234 / 22%);
+  background: rgb(243 240 234 / 11%);
 }
 
 .plugin-install-source {
@@ -1014,14 +1036,9 @@ html:has(:fullscreen) .plugin-drop-guide {
   display: flex;
   align-items: center;
   justify-content: center;
-  border: 2px dashed color-mix(in srgb, var(--lock, #f0b03f) 76%, transparent);
+  border: 1.5px dashed rgb(243 240 234 / 36%);
   border-radius: 16px;
-  background: radial-gradient(
-    circle at center,
-    color-mix(in srgb, var(--lock, #f0b03f) 10%, transparent) 0%,
-    transparent 62%
-  );
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--lock, #f0b03f) 18%, transparent);
+  background: rgb(255 255 255 / 2.5%);
 }
 
 .plugin-drop-guide-card {
@@ -1031,8 +1048,8 @@ html:has(:fullscreen) .plugin-drop-guide {
   gap: 8px;
   padding: 24px 32px;
   border-radius: 14px;
-  border: 1px solid color-mix(in srgb, var(--lock, #f0b03f) 42%, var(--line, rgb(255 255 255 / 12%)));
-  background: color-mix(in srgb, var(--panel, #17191f) 92%, transparent);
+  border: 1px solid var(--line-2, rgb(255 255 255 / 15%));
+  background: color-mix(in srgb, var(--panel, #17191f) 94%, transparent);
   box-shadow: 0 18px 48px rgb(0 0 0 / 48%);
   text-align: center;
 }
@@ -1053,7 +1070,7 @@ html:has(:fullscreen) .plugin-drop-guide {
 .plugin-drop-guide-icon {
   width: 36px;
   height: 36px;
-  color: var(--lock, #f0b03f);
+  color: var(--chalk, #f3f0ea);
   margin-bottom: 2px;
 }
 

@@ -27,7 +27,7 @@
 }
 
 .studio .start-player-pill {
-  border: 1px solid color-mix(in srgb, var(--lock) 35%, transparent);
+  border: 1px solid var(--line-2);
 }
 
 .studio .start-player-dot {
@@ -35,7 +35,6 @@
   height: 7px;
   border-radius: 50%;
   background: var(--lock);
-  box-shadow: 0 0 8px color-mix(in srgb, var(--lock) 70%, transparent);
 }
 
 .studio .intake.is-window {

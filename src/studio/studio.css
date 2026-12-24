@@ -1877,11 +1877,11 @@ button {
   gap: 6px;
   padding: 2px 8px;
   font-size: 11px;
-  font-weight: 600;
-  color: var(--lock);
-  background: color-mix(in srgb, var(--lock) 14%, transparent);
-  border: 1px solid color-mix(in srgb, var(--lock) 36%, transparent);
-  border-radius: 999px;
+  font-weight: 500;
+  color: var(--chalk);
+  background: rgb(255 255 255 / 8%);
+  border: 1px solid rgb(255 255 255 / 14%);
+  border-radius: 5px;
 }
 
 .studio .direct-toggle {
@@ -2049,8 +2049,8 @@ button {
 }
 
 .studio .pip-status-badge[data-tone='ready'] {
-  color: var(--lock);
-  border: 1px solid color-mix(in srgb, var(--lock) 45%, transparent);
+  color: var(--chalk);
+  border: 1px solid var(--line-2);
 }
 
 .studio .quick-switch-banner {
@@ -2059,7 +2059,7 @@ button {
   bottom: calc(var(--bar-clearance, 120px) + 12px);
   z-index: 26;
   max-width: min(560px, calc(100% - 32px));
-  border: 1px solid color-mix(in srgb, var(--lock) 40%, var(--line-2));
+  border: 1px solid var(--line-2);
   box-shadow: 0 8px 24px rgb(0 0 0 / 48%);
   transform: translateX(-50%);
   transition: bottom 220ms var(--ease);
@@ -6450,7 +6450,7 @@ html[data-titlebar='custom']:not(:has(:fullscreen)) .notice-center {
 
 .studio .settings-search-item-path {
   font-size: 11px;
-  color: var(--lock);
+  color: var(--ash);
 }
 
 .studio .settings-search-item-desc {
@@ -6467,7 +6467,7 @@ html[data-titlebar='custom']:not(:has(:fullscreen)) .notice-center {
 
 .studio .group.is-search-hit,
 .studio section.is-search-hit {
-  outline: 2px solid color-mix(in srgb, var(--lock) 72%, transparent);
+  outline: 2px solid rgb(243 240 234 / 48%);
   outline-offset: 4px;
   border-radius: var(--r-sm);
   transition: outline-color 240ms var(--ease);
